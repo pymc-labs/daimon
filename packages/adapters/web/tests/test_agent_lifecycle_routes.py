@@ -7,25 +7,32 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.web import agent_lifecycle as web_lifecycle
 from daimon.core.agent_ownership import owns_agent
-from daimon.core.stores import web_audit
+from daimon.core.authz import Subject
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_owners, agent_tool_rules, web_audit
 from mux.testing.drivers.anthropic.ma import json_body
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, Agents, agent_client, agent_people, make_admin, sign_in_token
 
 
-def _archiving(agents: Agents) -> list[str]:
+def _archiving(agents: Agents, agent_id: str = "ag_w") -> list[str]:
     archived: list[str] = []
 
     def archive(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        archived.append("ag_w")
+        archived.append(agent_id)
         return httpx.Response(
             200,
-            json={**agents.agent.model_dump(mode="json"), "archived_at": "2030-01-15T12:00:00Z"},
+            json={
+                **agents.agent.model_dump(mode="json"),
+                "id": agent_id,
+                "archived_at": "2030-01-15T12:00:00Z",
+            },
         )
 
-    agents.router.add("POST", r"/v1/agents/ag_w/archive$", archive)
+    agents.router.add("POST", rf"/v1/agents/{agent_id}/archive$", archive)
     return archived
 
 
@@ -125,3 +132,51 @@ async def test_an_admin_copies_an_agent_and_owns_the_copy(
         )
     assert [(r.action, r.target) for r in rows] == [("Copied agent", "twin")]
     assert owned, "the admin who made the copy owns it"
+
+
+async def test_failed_copy_audit_rolls_back_tool_rules_and_owner(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        agents, owner, admin = await agent_people(session)
+    await make_admin(sessions, admin)
+    created = _copying(agents)
+    archived = _archiving(agents, "ag_copy")
+    tenant_id = owner.tenant_id
+    copy_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_copy")
+    async with sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session,
+            tenant_id=tenant_id,
+            agent_id="ag_w",
+            agent_name="helper",
+            tool_key="crm/export",
+            server_url="https://crm.example.com/mcp",
+            rule="deny",
+            set_by="admin",
+            actor=Subject(is_admin=True, platform_user_id="admin"),
+        )
+
+    async def fail_audit(session: AsyncSession, name: str) -> None:
+        assert name == "twin"
+        assert await agent_owners.owner_of(session, tenant_id, copy_uuid) == admin.account_id
+        rules = await agent_tool_rules.list_rules(session, tenant_id=tenant_id, agent_id="ag_copy")
+        assert [rule.tool_key for rule in rules] == ["crm/export"]
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(web_lifecycle, "recorded", lambda *_args: fail_audit)
+    token = await sign_in_token(sessions, admin)
+    async with agent_client(agents, tenant_id, sessions, token) as client:
+        with pytest.raises(RuntimeError, match="audit write failed"):
+            await client.post("/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN)
+
+    assert [body["name"] for body in created] == ["twin"]
+    assert archived == ["ag_copy"]
+    async with sessions() as session:
+        assert await agent_owners.owner_of(session, tenant_id, copy_uuid) is None
+        assert not await agent_tool_rules.list_rules(
+            session, tenant_id=tenant_id, agent_id="ag_copy"
+        )

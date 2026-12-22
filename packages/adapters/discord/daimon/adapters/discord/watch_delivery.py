@@ -104,7 +104,7 @@ async def deliver_dm_report(
         raise AdmissionDenied(reason="invoker_not_allowed")
     owner = watch.owner_external_id
 
-    async def guild_id() -> int:
+    async def guild_id(*, before_turn: bool) -> int:
         async with sessionmaker() as db:
             tenant = await get_tenant(db, watch.tenant_id)
             enabled = await dm_enabled(db, tenant_id=watch.tenant_id)
@@ -122,16 +122,21 @@ async def deliver_dm_report(
             ),
         )
         if granted is None:
-            # A failed role lookup says nothing about the owner: skip this report, keep the watch.
-            raise AdmissionDenied(reason="invoker_not_allowed")
+            # Only the check before the turn can put this report back on the queue.
+            reason = (
+                "membership_unavailable"
+                if before_turn and membership_resolver is not None
+                else "invoker_not_allowed"
+            )
+            raise AdmissionDenied(reason=reason)
         if not (dm_policy(watch.tenant_id).allows(owner) and granted):
             raise await _pause(
                 sessionmaker, watch, "Watch paused: you can no longer get DMs from Daimon here."
             )
         return int(tenant.external_id)
 
-    async def still_open() -> int:
-        guild = await guild_id()
+    async def still_open(*, before_turn: bool = False) -> int:
+        guild = await guild_id(before_turn=before_turn)
         try:
             present = await member_present(guild, int(owner))
         except discord.NotFound as exc:
@@ -147,7 +152,7 @@ async def deliver_dm_report(
                 raise AdmissionDenied(reason="runs_elsewhere")
         return guild
 
-    await still_open()
+    await still_open(before_turn=True)
     text = await run_turn(watch)
     guild = await still_open()
     posted: list[str] = []

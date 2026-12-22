@@ -229,15 +229,25 @@ async def test_agent_grant_leaving_the_owner_out_runs_no_turn_and_pauses_the_wat
     assert dm_store.paused, "the watch is paused"
 
 
-async def test_failed_role_lookup_skips_this_report_and_keeps_the_watch_running(dm_store):
-    """A lookup that could not say is no refusal: no pause, no notice, no turn."""
-    dm_store.granted = None
-    ports, dm = _ports()
-    with pytest.raises(AdmissionDenied):
+@pytest.mark.parametrize(
+    ("answers", "reason", "turns", "chunks"),
+    [
+        ([None], "membership_unavailable", 0, 0),
+        ([True, None], "invoker_not_allowed", 1, 0),
+        ([True, True, None], "invoker_not_allowed", 1, 1),
+    ],
+)
+async def test_failed_role_lookup_only_retries_before_the_turn(
+    dm_store, answers, reason, turns, chunks
+):
+    dm_store.admits.side_effect = answers
+    ports, dm = _ports(text="word " * 1200)
+    with pytest.raises(AdmissionDenied) as refused:
         await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
-    ports["run_turn"].assert_not_awaited()
-    dm.send.assert_not_awaited()
-    assert not dm_store.paused, "the watch is not paused"
+    assert refused.value.reason == reason
+    assert ports["run_turn"].await_count == turns
+    assert dm.send.await_count == chunks
+    assert not dm_store.paused
 
 
 async def test_dm_disabled_runs_no_turn_and_pauses_the_watch(dm_store):

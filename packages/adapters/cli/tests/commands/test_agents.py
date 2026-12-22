@@ -399,9 +399,12 @@ async def test_agents_bind_google_missing_scopes_raises_and_writes_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("features_fail", [False, True])
 async def test_agents_create_calls_sdk_create(
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    features_fail: bool,
 ) -> None:
     """create calls beta.agents.create with params from the spec file."""
     async with db_session_factory() as s, s.begin():
@@ -429,7 +432,27 @@ async def test_agents_create_calls_sdk_create(
     spec_path = tmp_path / "agent.yaml"
     spec_path.write_text("name: new-agent\nmodel: claude-sonnet-4-6\n")
 
-    await agents_create(rt=rt, console=console, path=spec_path)
+    if features_fail:
+        from daimon.core.defaults import reconcile_agents
+
+        async def fail_features(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("feature write failed")
+
+        archived: list[str] = []
+
+        def on_archive(_req: httpx.Request, _m: object) -> httpx.Response:
+            archived.append("ag_new")
+            return httpx.Response(
+                200, json=_agent_json(agent_id="ag_new", name="new-agent", tenant_id=tenant_id)
+            )
+
+        monkeypatch.setattr(reconcile_agents, "_sync_features", fail_features)
+        router.add("POST", r"/v1/agents/ag_new/archive$", on_archive)
+        with pytest.raises(RuntimeError, match="feature write failed"):
+            await agents_create(rt=rt, console=console, path=spec_path)
+        assert archived == ["ag_new"]
+    else:
+        await agents_create(rt=rt, console=console, path=spec_path)
 
     assert len(created_bodies) == 1, f"expected 1 POST to /agents, got {len(created_bodies)}"
     body = created_bodies[0]

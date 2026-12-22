@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core import agent_editing
+from daimon.core import agent_editing, agent_lifecycle
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_editing import (
     AgentActor,
@@ -52,22 +52,27 @@ _TOOLSET: Tool = {
 
 
 @pytest.mark.parametrize(
-    ("failure", "cleanup_failure"),
+    ("surface", "failure", "cleanup_failure"),
     [
-        ("features", None),
-        ("owner", None),
-        ("commit", None),
-        ("cancelled_commit", None),
-        ("start", "lock"),
-        ("start", "commit"),
-        ("start", "provider"),
-        ("cancelled_commit", "lock"),
+        ("edit", "features", None),
+        ("edit", "owner", None),
+        ("edit", "commit", None),
+        ("edit", "cancelled_commit", None),
+        ("edit", "start", "lock"),
+        ("edit", "start", "commit"),
+        ("edit", "start", "provider"),
+        ("edit", "cancelled_commit", "lock"),
+        ("setup", "features", None),
+        ("setup", "owner", None),
+        ("setup", "commit", None),
+        ("setup", "cancelled_commit", None),
     ],
 )
 async def test_failed_creation_discards_the_provider_record(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    surface: str,
     failure: str,
     cleanup_failure: str | None,
 ) -> None:
@@ -100,12 +105,14 @@ async def test_failed_creation_discards_the_provider_record(
                 raise original
 
     archive = AsyncMock(side_effect=cleanup_error if cleanup_failure == "provider" else None)
+    module = agent_editing if surface == "edit" else agent_lifecycle
     monkeypatch.setattr(agent_editing, "agent_name_lock", lock)
-    monkeypatch.setattr(agent_editing, "archive_agent", archive)
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     if failure == "features":
         monkeypatch.setattr(reconcile_agents, "_sync_features", AsyncMock(side_effect=original))
     if failure == "owner":
-        monkeypatch.setattr(agent_editing, "record_agent_creator", AsyncMock(side_effect=original))
+        monkeypatch.setattr(module, "record_agent_creator", AsyncMock(side_effect=original))
     start = AsyncMock(side_effect=original) if failure == "start" else None
     expected = (
         AgentDiscardFailedError
@@ -113,13 +120,22 @@ async def test_failed_creation_discards_the_provider_record(
         else type(original)
     )
     with pytest.raises(expected) as raised:
-        await agent_editing.create_agent(
-            _deps(router, db_session_factory),
-            actor=actor,
-            spec=AgentSpec(name="new", model="claude-sonnet-4-6"),
-            owner=True,
-            start=start,
-        )
+        deps = _deps(router, db_session_factory)
+        spec = AgentSpec(name="new", model="claude-sonnet-4-6")
+        if surface == "edit":
+            await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=True, start=start)
+        else:
+            await agent_lifecycle.create_user_agent(
+                deps.client,
+                deps.session_factory,
+                tenant_id=actor.tenant_id,
+                spec=spec,
+                account_id=actor.account_id,
+                public_url=None,
+                door_names=frozenset(),
+                creator_account_id=actor.account_id,
+                taken_message="taken",
+            )
     assert lock_count == 2
     assert raised.value is original or raised.value.__cause__ is original
     if cleanup_failure == "lock":
