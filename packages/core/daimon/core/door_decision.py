@@ -397,14 +397,14 @@ def _require_matching_release(
     if rebuilt != original.released:
         raise ReadRefused("invalid")
 
-    document_bytes = _document_bytes(original.pin, bounded)
+    document_bytes = _document_bytes(bounded)
     if document_bytes != original.document_bytes:
         raise ReadRefused("access")
 
 
-def _document_bytes(pin: ReadPin, evidence: SignedEvidence) -> bytes:
+def _document_bytes(evidence: SignedEvidence) -> bytes:
     try:
-        return document_text(read_document_for(pin.execution.account_id, evidence)).encode("utf-8")
+        return document_text(read_document_for(evidence)).encode("utf-8")
     except (TypeError, ValueError):
         raise ReadRefused("invalid") from None
 
@@ -739,7 +739,7 @@ def _dispatch_record(
         facts=deepcopy(facts),
         operation=deepcopy(operation),
         arguments_json=arguments_json,
-        document_bytes=_document_bytes(pin, evidence),
+        document_bytes=_document_bytes(evidence),
         history=deepcopy(evidence.history),
         released=deepcopy(released),
         deadline=deadline,

@@ -421,6 +421,9 @@ class PlaceCalculation:
     def history(self) -> History:
         return _history(self.found)
 
+    def open_spaces(self, server: str) -> tuple[OpenSpace, ...]:
+        return _open_spaces(self.facts, self.found, server)
+
 
 async def calculate_place_in(
     session: AsyncSession,

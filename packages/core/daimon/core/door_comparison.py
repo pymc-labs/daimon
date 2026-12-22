@@ -32,6 +32,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SEALED,
     MA_METADATA_KEY_THREAD,
 )
+from daimon.core.door_document import member_space
 from daimon.core.door_execution import LEASE_MARGIN, ExecutionFacts, ExecutionPin, ExecutionRefused
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_selection import (
@@ -82,7 +83,7 @@ from daimon.core.turn.admission import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_hold import TurnHold
-from daimon_door import Document, History, LiveCaller, Person, Placed, Read, Space, digest
+from daimon_door import Document, History, LiveCaller, Placed, Read, digest
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Acquisition, Lease, Slot, acquisition_key, lease_instant
@@ -1107,21 +1108,21 @@ def memory_access_permitted(
     )
 
 
-def read_document_for(account_id: UUID, evidence: SignedEvidence) -> Document:
+def read_document_for(evidence: SignedEvidence) -> Document:
     if not isinstance(cast("object", evidence), SignedEvidence):
         raise TypeError("confirmed receiver evidence required")
 
     history = evidence.history
     return Document(
         evidence.receiver,
-        LiveCaller(Person(str(account_id))),
+        LiveCaller(evidence.person),
         Read(),
         Placed(
             "space",
             evidence.parent_id,
             evidence.thread_id,
             evidence.policy_rev,
-            spaces=(Space(evidence.space_name, "member", {}),),
+            spaces=(member_space(evidence.space_name, evidence.settings_json),),
             history=History(history.rooms, history.closed_threads, history.open_threads, "closed"),
             all_readers_internal=True,
         ),
