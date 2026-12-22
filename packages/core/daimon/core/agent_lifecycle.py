@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import AsyncIterator
 
 import anthropic as anthropic_errors
 import structlog
@@ -273,9 +272,8 @@ async def archive_sealed_refusal(
 ) -> str | None:
     """Why `subject` may not archive `agent`, or None when it may.
 
-    Archiving clears every channel pick of the agent's own names
-    (`forget_archived_agent`). A private channel that picks it changes only from
-    inside, so the archive is refused before any write. Call it in every archive path.
+    Archiving can clear channel picks of the agent's own names. A private channel
+    that picks it changes only from inside, so the archive is refused before any write.
     """
     channels = await list_channels_picking_agent(
         session, tenant_id=tenant_id, agent_names=_own_names(name, agent)
@@ -300,11 +298,19 @@ async def archive_agent_and_cleanup(
     scope: Scope,
 ) -> None:
     """Archive an authorized agent and release its names before archiving memory."""
-    async with _locked_archive_names(
-        client, sessionmaker, tenant_id=tenant_id, name=name, agent=agent
-    ) as names:
+    names = _own_names(name, agent)
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name, aliases=names):
+        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=sessionmaker)
+        used = {
+            alias for other in active if other.id != agent.id for alias in _own_names("", other)
+        }
         await archive_agent(client, agent.id, scope=scope, records=sessionmaker)
-        await _forget_archived_agent(sessionmaker, tenant_id=tenant_id, names=names, agent=agent)
+        await _forget_archived_agent(
+            sessionmaker,
+            tenant_id=tenant_id,
+            names=tuple(alias for alias in names if alias not in used),
+            agent=agent,
+        )
 
     # Memory bindings use the archived UUID and can be retired after name reuse.
     await archive_memory_store_best_effort(
@@ -316,49 +322,13 @@ async def archive_agent_and_cleanup(
     )
 
 
-@contextlib.asynccontextmanager
-async def _locked_archive_names(
-    client: AsyncAnthropic | None,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    name: str,
-    agent: BetaManagedAgentsAgent,
-) -> AsyncIterator[tuple[str, ...]]:
-    """Read which names can be cleared while creation and rename are excluded."""
-    names = _own_names(name, agent)
-    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name, aliases=names):
-        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=sessionmaker)
-        used = {
-            alias for other in active if other.id != agent.id for alias in _own_names("", other)
-        }
-        yield tuple(alias for alias in names if alias not in used)
-
-
-async def forget_archived_agent(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    name: str,
-    agent: BetaManagedAgentsAgent,
-    client: AsyncAnthropic | None,
-) -> tuple[str, ...]:
-    """Clear bindings for an already archived agent and return the rules dropped."""
-    async with _locked_archive_names(
-        client, sessionmaker, tenant_id=tenant_id, name=name, agent=agent
-    ) as names:
-        return await _forget_archived_agent(
-            sessionmaker, tenant_id=tenant_id, names=names, agent=agent
-        )
-
-
 async def _forget_archived_agent(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
     names: tuple[str, ...],
     agent: BetaManagedAgentsAgent,
-) -> tuple[str, ...]:
+) -> None:
     if names:
         try:
             async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
@@ -368,7 +338,7 @@ async def _forget_archived_agent(
                 if updated != policy:
                     await set_access_policy(session, tenant_id=tenant_id, policy=updated)
                 await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
-            return tuple(n for n in names if n in policy.agent_rules)
+            return
         except (AccessPolicyUnreadable, PolicyBusyError):
             _log.warning(
                 "agent_lifecycle.agent_rule_kept",
@@ -379,7 +349,6 @@ async def _forget_archived_agent(
             )
     async with sessionmaker.begin() as session:
         await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
-    return ()
 
 
 async def _clear_references(

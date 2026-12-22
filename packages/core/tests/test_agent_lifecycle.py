@@ -18,7 +18,6 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import (
     archive_agent_and_cleanup,
     archive_memory_store_best_effort,
-    forget_archived_agent,
     strip_credentialed_mcp_servers,
 )
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
@@ -47,6 +46,8 @@ from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
+    list_response,
+    make_archive_agent_handler,
     make_fake_memory_store_handler,
 )
 from sqlalchemy import func, select, text
@@ -185,7 +186,32 @@ async def _seed_archived(
     return scope
 
 
-async def test_forget_archived_agent_drops_its_rules_and_scope_rows(
+async def _archive_with_fake_provider(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    agent: BetaManagedAgentsAgent,
+) -> None:
+    archive = make_archive_agent_handler(name=agent.name)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            return list_response([])
+        return archive(request)
+
+    async with build_fake_anthropic(respond) as client:
+        await archive_agent_and_cleanup(
+            client,
+            sessions,
+            tenant_id=tenant_id,
+            name=name,
+            agent=agent,
+            scope=resource_scope(tenant_id=str(tenant_id)),
+        )
+
+
+async def test_archive_drops_its_rules_and_scope_rows(
     db_session: AsyncSession, db_committing_engine: AsyncEngine
 ) -> None:
     """An archived agent's rule must not outlive it: a later agent taking
@@ -214,11 +240,8 @@ async def test_forget_archived_agent_drops_its_rules_and_scope_rows(
         },
     )
 
-    dropped = await forget_archived_agent(
-        sessions, tenant_id=tenant.id, name="doomed", agent=agent, client=None
-    )
+    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
 
-    assert dropped == ("doomed", "doomed-ma")
     async with sessions() as s:
         policy = await load_access_policy(s, tenant_id=tenant.id)
         assert policy.agent_rules == {
@@ -236,7 +259,7 @@ async def _busy(*_args: object, **_kwargs: object) -> AsyncIterator[AsyncSession
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "busy"])
-async def test_forget_archived_agent_still_clears_scope_rows_when_the_policy_is_out_of_reach(
+async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
@@ -257,17 +280,14 @@ async def test_forget_archived_agent_still_clears_scope_rows_when_the_policy_is_
         monkeypatch.setattr(agent_lifecycle, "policy_write_transaction", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    dropped = await forget_archived_agent(
-        sessions, tenant_id=tenant.id, name="doomed", agent=agent, client=None
-    )
+    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
 
-    assert dropped == ()
     async with sessions() as s:
         assert await get_scope(s, scope=scope) is None
         assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
 
 
-async def test_forget_archived_agent_drops_rows_keyed_by_its_id(
+async def test_archive_drops_rows_keyed_by_its_id(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """No agents table cascades, so rows keyed by the agent's id go explicitly."""
@@ -286,8 +306,8 @@ async def test_forget_archived_agent_drops_rows_keyed_by_its_id(
     await db_session.commit()
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    await forget_archived_agent(
-        db_session_factory, tenant_id=tenant.id, name="doomed", agent=agent, client=None
+    await _archive_with_fake_provider(
+        db_session_factory, tenant_id=tenant.id, name="doomed", agent=agent
     )
 
     async with db_session_factory() as s:
@@ -428,8 +448,8 @@ async def test_archive_cleanup_waits_for_name_reuse(
         agent_name_lock(sessions, tenant_id=tenant.id, name=reused_name),
     ):
         cleanup = tasks.create_task(
-            forget_archived_agent(
-                sessions, tenant_id=tenant.id, name=requested_name, agent=archived, client=None
+            _archive_with_fake_provider(
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
             )
         )
         await _wait_for_name_lock(sessions, tenant.id, reused_name, cleanup)
@@ -444,7 +464,6 @@ async def test_archive_cleanup_waits_for_name_reuse(
                 writer, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
             )
 
-    assert set(cleanup.result()) == set(rules) - {reused_name}
     async with sessions() as session:
         assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == {
             reused_name: rules[reused_name]

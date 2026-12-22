@@ -11,8 +11,7 @@ reuses the defaults rename's helpers.
 `replace_seeded` frees the name when the defaults pipeline holds it: the seeded,
 Daimon-managed agent (and its readers) take a retired name on the provider and
 are archived there. Nothing in the database names that retired agent, so the
-scope rows that named the seeded agent now name the renamed one. This never
-calls `forget_archived_agent`, which would clear those rows.
+scope rows that named the seeded agent now name the renamed one.
 
 The rename holds the source and destination name locks and the tenant's defaults
 reconcile lock. Create and archive wait for those names, and `defaults apply`
