@@ -27,7 +27,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelReaders, ChannelWriters, TenantAccessPolicy
 from daimon.core.agent_fork import fork_agent, fork_host_agent
-from daimon.core.agent_ownership import agent_name_lock
+from daimon.core.agent_ownership import agent_name_lock, agent_records_in_transaction
 from daimon.core.agent_pins import agent_aliases, agent_pin_names
 from daimon.core.agent_reach import load_agent_reach
 from daimon.core.authz import Action, AgentRef, Decision, Place, Subject, authorize
@@ -66,6 +66,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive,
+    lock_policy_writes_exclusive_retrying,
     policy_write_transaction,
     set_access_policy,
 )
@@ -1126,19 +1127,25 @@ async def set_agent_rule(
     agent = await find_agent_by_daimon_tag(
         anthropic, tenant_id=tenant_id, name=agent_name, records=sessionmaker
     )
-    if agent is None and (
-        runs_in is not None
-        or agent_name
-        in agent_aliases(
-            await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessionmaker)
-        )
-    ):
+    if agent is None and runs_in is not None:
         raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
-    pins = agent_pin_names(agent.name, agent.metadata) if agent is not None else ()
-    names = tuple(n for n in (agent_name, *pins) if n)
+    original_id = agent.id if agent is not None else None
     target = tuple(dict.fromkeys(runs_in)) if runs_in is not None else None
-    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-        await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=agent_name) as session:
+        records = await agent_records_in_transaction(session)
+        agent = await find_agent_by_daimon_tag(
+            anthropic, tenant_id=tenant_id, name=agent_name, records=records
+        )
+        if (agent.id if agent is not None else None) != original_id:
+            raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
+        if agent is None and agent_name in agent_aliases(
+            await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        ):
+            raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
+        pins = agent_pin_names(agent.name, agent.metadata) if agent is not None else ()
+        names = tuple(n for n in (agent_name, *pins) if n)
+        # All provider lookups finish before taking the policy lock.
+        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
         decision = authorize(

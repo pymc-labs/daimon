@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, cast, get_args
 
 import anthropic
@@ -29,7 +29,12 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
-from daimon.core.agent_ownership import agent_name_lock, owns_agent, record_agent_creator
+from daimon.core.agent_ownership import (
+    agent_name_lock,
+    agent_records_in_transaction,
+    owns_agent,
+    record_agent_creator,
+)
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Action, AgentReach, Subject, Surface, authorize, build_agent_ref
@@ -44,8 +49,9 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_TENANT,
 )
+from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.defaults.reconcile_agents import AgentNameTaken, reconcile_agent
+from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
 from daimon.core.errors import AgentNameReserved, DaimonError
@@ -79,7 +85,7 @@ from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.rule_views import binding_refusal, clear_refusal, render_binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
-from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
+from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy, lock_access_policy
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
@@ -879,6 +885,8 @@ async def set_places(
             )
     except ChannelRuleRefused as exc:
         raise AgentEditError(str(exc), kind="invalid") from exc
+    except PolicyBusyError as exc:
+        raise AgentEditError(str(exc), kind="unavailable") from exc
     turn_on, turn_off = default_changes(before, after)
     async with deps.session_factory.begin() as session:
         # Re-checked at the write: a pick an inside admin made after `check_places`
@@ -964,15 +972,19 @@ async def create_agent(
 ) -> str:
     """Create ``spec`` as a user-owned agent and return its MA id.
 
-    The name lock covers the check and create. With ``owner`` the actor is
-    recorded as its owner. ``start`` runs with the new agent's MA id once it
-    exists; if it or the owner record fails, the new agent is archived.
+    The name lock covers the check, create and owner record. ``start`` runs
+    after commit so its work can use separate database connections. The
+    new agent is archived if recording its owner or starting it fails.
     """
-    async with agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name):
-        await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
+    async with agent_name_lock(
+        deps.session_factory, tenant_id=actor.tenant_id, name=spec.name
+    ) as session:
+        records = await agent_records_in_transaction(session)
+        locked = replace(deps, session_factory=records)
+        await reject_name_taken(locked, tenant_id=actor.tenant_id, name=spec.name)
         try:
             await refuse_reader_name_in_tenant(
-                deps.client, tenant_id=actor.tenant_id, name=spec.name, records=deps.session_factory
+                deps.client, tenant_id=actor.tenant_id, name=spec.name, records=records
             )
         except AgentNameReserved as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc
@@ -993,8 +1005,7 @@ async def create_agent(
                 # managed=True would make the next defaults apply archive it, as
                 # it is not in the seeded spec list.
                 managed=False,
-                references=deps.session_factory,
-                sessions=deps.session_factory,
+                sessions=records,
                 door_names=deps.door_names,
                 # Never update an agent that took the name since the check above.
                 create_only=True,
@@ -1010,23 +1021,32 @@ async def create_agent(
         try:
             if owner and created:
                 await record_agent_creator(
-                    deps.session_factory,
+                    records,
                     tenant_id=actor.tenant_id,
                     agent_id=derive_agent_uuid(
                         tenant_id=actor.tenant_id, ma_agent_id=outcome.anthropic_id
                     ),
                     account_id=actor.account_id,
                 )
-            if start is not None and created:
-                await start(outcome.anthropic_id)
         except BaseException as exc:
-            if start is None or not created:
-                raise
-            # Shielded: a cancellation must not cancel the removal too.
-            removed = False
             with anyio.CancelScope(shield=True):
-                removed = await discard_created(deps, actor, outcome.anthropic_id)
-            if not removed and isinstance(exc, Exception):
-                raise AgentDiscardFailedError(spec.name) from exc
+                removed = await discard_created(locked, actor, outcome.anthropic_id)
+                if not removed and isinstance(exc, Exception):
+                    raise AgentDiscardFailedError(spec.name) from exc
+            raise
+
+    if start is not None and created:
+        try:
+            await start(outcome.anthropic_id)
+        except BaseException as exc:
+            with anyio.CancelScope(shield=True):
+                async with agent_name_lock(
+                    deps.session_factory, tenant_id=actor.tenant_id, name=spec.name
+                ) as session:
+                    records = await agent_records_in_transaction(session)
+                    locked = replace(deps, session_factory=records)
+                    removed = await discard_created(locked, actor, outcome.anthropic_id)
+                    if not removed and isinstance(exc, Exception):
+                        raise AgentDiscardFailedError(spec.name) from exc
             raise
     return outcome.anthropic_id

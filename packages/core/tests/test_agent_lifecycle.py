@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import Fernet
-from daimon.core import agent_lifecycle
+from daimon.core import agent_editing, agent_lifecycle, agent_ownership
 from daimon.core._models import ThreadModelConsent
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import (
@@ -20,17 +21,22 @@ from daimon.core.agent_lifecycle import (
 )
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_ownership import agent_name_lock
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.authz import Subject, Surface
+from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
 )
+from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
-from daimon.core.scope import ChannelScopeRef, TenantScopeRef
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
+from daimon.core.specs import AgentSpec
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -39,10 +45,12 @@ from daimon.core.stores.access_policy import (
 )
 from daimon.core.stores.agent_avatars import get_avatar_by_token, get_or_create_avatar
 from daimon.core.stores.agent_memory_stores import get_memory_store_id, insert_memory_store
+from daimon.core.stores.agent_owners import owner_of
+from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.testing.db import build_test_engine, isolated_test_schema
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
@@ -380,6 +388,50 @@ async def _wait_for_name_lock(
     assert not waiter.done(), "the concurrent operation must wait for the name lock"
 
 
+@pytest.mark.parametrize("reuse_name", [False, True])
+async def test_agent_rule_refuses_when_its_agent_is_archived_while_waiting(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    reuse_name: bool,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    active = [ma_agent(id="ag_old", name="helper", tenant_id=tenant.id)]
+    client = build_fake_anthropic(
+        lambda _request: list_response([agent.model_dump(mode="json") for agent in active])
+    )
+
+    async def write_rule() -> None:
+        with pytest.raises(ChannelRuleRefused) as refused:
+            await set_agent_rule(
+                client,
+                sessions,
+                tenant_id=tenant.id,
+                platform="discord",
+                agent_name="helper",
+                runs_in=("c1",),
+                subject=Subject(is_admin=True),
+                default=DeploymentDefault(agent_name="daimon"),
+            )
+        assert refused.value.reason == "agent_not_found"
+
+    async with (
+        client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        agent_name_lock(sessions, tenant_id=tenant.id, name="helper"),
+    ):
+        writer = tasks.create_task(write_rule())
+        await _wait_for_name_lock(sessions, tenant.id, "helper", writer)
+        active.clear()
+        if reuse_name:
+            active.append(ma_agent(id="ag_replacement", name="helper", tenant_id=tenant.id))
+
+    policy = await load_access_policy(db_session, tenant_id=tenant.id)
+    assert policy.agent_rules == {}
+
+
 @pytest.mark.parametrize(
     ("requested_name", "reused_name"),
     [
@@ -529,20 +581,113 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
         assert "doomed" not in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
 
 
+class _TwoConnections(AsyncAdaptedQueuePool):
+    def _do_get(self):
+        assert self.checkedout() < self.size(), "the two-connection pool is exhausted"
+        return super()._do_get()
+
+
+@pytest.mark.parametrize("with_start", [False, True])
+async def test_two_creators_can_share_a_two_connection_pool(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    with_start: bool,
+) -> None:
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    pooled = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=_TwoConnections,
+        pool_size=2,
+        max_overflow=0,
+    )
+    sessions = async_sessionmaker(pooled, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(tenant.id))
+    await db_session.commit()
+    both_locked = asyncio.Barrier(2)
+    both_started = asyncio.Barrier(2)
+    lock_names = agent_ownership.lock_agent_names
+
+    async def lock_together(
+        session: AsyncSession, *, tenant_id: uuid.UUID, names: tuple[str, ...]
+    ) -> None:
+        await lock_names(session, tenant_id=tenant_id, names=names)
+        await both_locked.wait()
+
+    monkeypatch.setattr(agent_ownership, "lock_agent_names", lock_together)
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "sk-test")
+    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    actor = agent_editing.AgentActor(tenant.id, account.id, Subject(), Surface.WEB)
+    deps = agent_editing.AgentEditDeps(client, sessions, None, frozenset())
+    observers = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+
+    async def start(record_id: str) -> None:
+        jti = uuid.uuid4()
+        async with sessions.begin() as writer:
+            await create_mcp_token_row(
+                writer,
+                jti=jti,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                agent_id=record_id,
+                label=None,
+                created_at=datetime.now(UTC),
+            )
+        async with observers() as reader:
+            assert await get_mcp_token(reader, jti=jti) is not None
+            agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=record_id)
+            assert await owner_of(reader, tenant.id, agent_id) == account.id
+        await both_started.wait()
+
+    async def edit(name: str) -> str:
+        return await agent_editing.create_agent(
+            deps,
+            actor=actor,
+            spec=AgentSpec(name=name, model="gpt-6-astra"),
+            owner=True,
+            start=start if with_start else None,
+        )
+
+    try:
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(
+                edit("first")
+                if with_start
+                else agent_lifecycle.create_user_agent(
+                    client,
+                    sessions,
+                    tenant_id=tenant.id,
+                    spec=AgentSpec(name="first", model="gpt-6-astra"),
+                    account_id=account.id,
+                    public_url=None,
+                    door_names=frozenset(),
+                    creator_account_id=account.id,
+                    taken_message="taken",
+                )
+            )
+            second = tasks.create_task(edit("second"))
+        first_result = first.result()
+        first_id = first_result if isinstance(first_result, str) else first_result.anthropic_id
+        assert first_id is not None and first_id != second.result()
+    finally:
+        await client.close()
+        await pooled.dispose()
+
+
 async def test_creator_waits_for_archive_and_reference_cleanup(
     db_session: AsyncSession, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class TwoConnections(AsyncAdaptedQueuePool):
-        def _do_get(self):
-            assert self.checkedout() < self.size(), "archive and creator exhausted the pool"
-            return super()._do_get()
-
     schema = isolated_test_schema(db_committing_engine)
     assert schema is not None
     engine = build_test_engine(
         db_committing_engine.url.render_as_string(hide_password=False),
         schema,
-        poolclass=TwoConnections,
+        poolclass=_TwoConnections,
         pool_size=2,
         max_overflow=0,
     )

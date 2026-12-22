@@ -333,7 +333,11 @@ class _Creatable(_Agents):
         self.router.add("POST", r"/v1/agents/ag_new/archive$", self._archive)
 
     def _list(self) -> httpx.Response:
-        rows = [a.model_dump(mode="json") for a in (self.agent, self.made) if a is not None]
+        rows = [
+            a.model_dump(mode="json")
+            for a in (self.agent, self.made)
+            if a is not None and a.archived_at is None
+        ]
         return httpx.Response(200, json={"data": rows, "has_more": False})
 
     def _create(self, req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
@@ -403,8 +407,13 @@ async def test_a_new_agent_on_another_provider_is_made_or_left_unmade(
         failed = await client.post(
             "/api/agents", json={"name": "other", "model": "gpt-6-astra"}, headers=_OWN
         )
-    assert failed.status_code == 403, failed.text
-    assert agents.archived == ["ag_new"], "the half-made agent is archived"
+        assert failed.status_code == 403, failed.text
+        assert agents.archived == ["ag_new"]
+        assert agents.made is not None and agents.made.archived_at is not None
+        retry = await client.post(
+            "/api/agents", json={"name": "other", "model": "claude-sonnet-4-6"}, headers=_OWN
+        )
+    assert retry.status_code == 200, retry.text
 
 
 async def test_a_failed_later_step_leaves_the_provider_unchanged(
