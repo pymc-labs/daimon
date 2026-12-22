@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
 
 import structlog
-from daimon.core import spaces
+from daimon.core import caller, spaces
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
     CallerProof,
     CallerRefused,
+    TurnEvidence,
 )
 from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_document import document_person, member_space
+from daimon.core.mcp_auth import SessionCredential
+from daimon.core.mcp_identity import RelayBinding
 from daimon.core.personal_access import private_history
 from daimon.core.place_decision import calculate_place_in, room_maps
 from daimon.core.signed_contents import is_canonical_id
@@ -27,8 +33,10 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.external_ids import PersonalEmailUnreadable
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.spaces import named_space_id
 from daimon_door import Document, History, LiveCaller, Person, Placed, Read, Space, UnattendedCaller
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -45,6 +53,45 @@ class PrivateReadScope:
     policy_rev: int
     spaces: tuple[Space, ...]
     history: History
+
+
+async def gather_live_private_evidence(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    credential: SessionCredential,
+    agent_name: str,
+    session_key: UUID,
+    now: datetime,
+) -> TurnEvidence:
+    """Gather turn facts for a verified session credential with no routine claim."""
+    turn = await caller.session_turn(
+        sessions,
+        RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        agent_id=credential.agent_id,
+        platform="discord",
+        now=now,
+    )
+    asker = credential.asker_user_id
+    principal = None
+    if asker and asker.strip():
+        async with sessions() as session:
+            with suppress(MultipleResultsFound):
+                principal = await find_platform_principal(
+                    session, tenant_id=credential.tenant_id, platform="discord", external_id=asker
+                )
+    return TurnEvidence(
+        turn=turn,
+        person=credential.account_id,
+        asker_user_id=asker,
+        held=credential.hold.channel_id if credential.hold else None,
+        foreign_home=(
+            principal is None
+            or principal.account_id != credential.account_id
+            or principal.foreign_home_id is not None
+        ),
+    )
 
 
 async def private_read_scope(
@@ -172,3 +219,24 @@ def private_read_document(scope: PrivateReadScope) -> Document:
             private_coverage="checked",
         ),
     )
+
+
+async def live_private_read_document(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    discord: DiscordAdmission,
+    proof: CallerProof | CallerRefused,
+    guild_id: str,
+    server: str,
+    ready_by: float,
+) -> Document | CallerRefused:
+    """Build the audience document for a live private read from fresh Discord facts."""
+    if isinstance(proof, CallerRefused):
+        return proof
+    if proof.caller_kind != "live" or proof.place != "private":
+        return _NO_SPACE
+
+    scope = await private_read_scope(
+        sessions, discord=discord, proof=proof, guild_id=guild_id, server=server, ready_by=ready_by
+    )
+    return scope if isinstance(scope, CallerRefused) else private_read_document(scope)
