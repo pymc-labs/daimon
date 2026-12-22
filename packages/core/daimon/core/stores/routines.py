@@ -1020,9 +1020,11 @@ async def record_result(
     skip = None
     completion_time = None
     if error is None and slot is not None and finished_at is not None:
+        # `synchronize_session=False`: as in `retention._delete_batch`.
         stored = (
             await session.execute(
-                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone)
+                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone),
+                execution_options={"synchronize_session": False},
             )
         ).one_or_none()
         accepted = stored is not None
