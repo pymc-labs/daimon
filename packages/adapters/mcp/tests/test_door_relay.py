@@ -264,8 +264,10 @@ class Entry:
 
             async def relayed(request):
                 served = door_relay.served_receiver(self.settings, "tools")
-                message = await request.json()
-                return await handler(door_relay.SessionRequest(credential, *served, message))
+                raw = await request.body()
+                return await handler(
+                    door_relay.SessionRequest(credential, *served, json.loads(raw), raw)
+                )
 
             inner = Starlette(routes=[Route(path, relayed, methods=["POST"])])
         mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
@@ -433,7 +435,11 @@ async def wire(tmp_path):
                 observed.signatures.append(args[3])
                 return sign(*args)
 
-            return SimpleNamespace(door_names=signer.door_names, door_token=observe_sign)
+            return SimpleNamespace(
+                door_names=signer.door_names,
+                door_token=observe_sign,
+                approved_write_token=signer.approved_write_token,
+            )
 
         observed.signer_for = signer_for
         yield observed
@@ -2611,3 +2617,415 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    "action", ["approve", "deny", "stop", "repeat", "renew", "batch-in-order", "batch-reversed"]
+)
+async def test_room_write_from_mention_to_relay(read_setup, wire, action):
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.connector_relay import ConnectorRelay
+    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_approval import WRITE_ALREADY_DONE
+    from daimon.core.ops_events import drain_ops_events
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.platform_names import KnownName
+    from daimon.core.turn import persistence, run
+    from daimon.core.turn.approvals import RoomWriteHost
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn.state import ToolUseBlock, extract_final_response
+    from daimon.core.turn_origin import current_origin_id, turn_origin
+    from daimon.testing.builders import plain_turn_deps
+    from daimon.testing.ma_models import ma_environment
+    from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
+    from mux.testing.drivers.anthropic.ma import send_events_response, sse_response
+
+    from packages.adapters.discord.tests.test_room_write_approval import (
+        DiscordTransport,
+        _buttons,
+        _text,
+    )
+    from packages.core.tests.test_door_decision import MESSAGE, SMALL, THREAD
+    from packages.core.tests.test_door_issue import _rows, build_issuer
+    from packages.core.tests.turn.conftest import (
+        make_agent_message,
+        make_mcp_tool_result,
+        make_mcp_tool_use,
+        make_requires_action,
+        make_status_idle,
+    )
+    from packages.core.tests.turn.test_run_prepared_turn import (
+        _admission,
+        _prepared_turn,
+        with_invocation,
+    )
+
+    setup = read_setup
+    options = await build_issuer(setup, receiver_url=wire.url, certificate=wire.ca)
+    settings, identity = options["settings"], options["credential"]
+    (declaration,) = settings.mcp_identity.doors
+    signer = wire.signer_for(declaration)
+    async with setup.sessions.begin() as db:
+        await mux_state.release_lease(db, setup.lease)
+        token, jti, expiry = await mint_chat_mcp_token(
+            db,
+            account_id=identity.account_id,
+            agent_id=identity.agent_id,
+            secret=SECRET.encode(),
+            now=datetime.now(UTC),
+            chat_session_id=identity.grant,
+            session_kind="room",
+            receiver_name=declaration.name,
+        )
+        renewed_token, _, _ = await mint_chat_mcp_token(
+            db,
+            account_id=identity.account_id,
+            agent_id=identity.agent_id,
+            secret=SECRET.encode(),
+            now=datetime.now(UTC),
+            chat_session_id=identity.grant,
+            session_kind="room",
+            receiver_name=declaration.name,
+        )
+    identity = replace(identity, jti=jti, expires_at=expiry)
+    transport = DiscordTransport()
+    (workspace,) = declaration.workspaces
+    transport.guild.id = int(workspace.removeprefix("discord:"))
+    transport.id, transport.parent_id = int(THREAD), int(GENERAL)
+    cards = RoomWriteApprovals()
+    cancel = asyncio.Event()
+    results, decisions = [], []
+    batch = action.startswith("batch-")
+    batch_allowed = asyncio.Event()
+    first_rendered = asyncio.Event()
+    first_result_id = None
+    enabled_cards = asyncio.Queue()
+
+    async def record_enabled(view):
+        enabled_cards.put_nowait(_buttons(view)[0])
+
+    transport.before_enable_ack = record_enabled
+
+    class Lifecycle(RecordingLifecycle):
+        async def on_render(self, state):
+            await super().on_render(state)
+            if any(
+                isinstance(block, ToolUseBlock)
+                and block.id == first_result_id
+                and block.status != "pending"
+                for block in state.content
+            ):
+                first_rendered.set()
+
+    raw_call = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "revise", "arguments": {"name": "First"}},
+    }
+    events = [
+        make_mcp_tool_use(
+            event_id="tu_write", name="revise", mcp_server_name="tools", input={"name": "First"}
+        ),
+        make_status_idle(
+            event_id="pause", stop_reason=make_requires_action(event_ids=["tu_write"])
+        ),
+        make_mcp_tool_result(event_id="result", mcp_tool_use_id="tu_write", text="tool result"),
+        make_agent_message(event_id="answer", text="Finished"),
+        make_status_idle(event_id="end"),
+    ]
+
+    if action == "repeat":
+        events[-2:-2] = [
+            make_mcp_tool_use(
+                event_id="tu_repeat",
+                name="revise",
+                mcp_server_name="tools",
+                input={"name": "First"},
+            ),
+            make_status_idle(
+                event_id="repeat", stop_reason=make_requires_action(event_ids=["tu_repeat"])
+            ),
+        ]
+
+    def sse(*items):
+        return sse_response([event.model_dump(mode="json") for event in items]).content
+
+    async def call_relay(auth):
+        response = await relay_client.post(
+            RELAY, json=raw_call, headers={"Authorization": f"Bearer {auth}"}
+        )
+        assert response.status_code == 200 and "result" in response.json()
+        results.append(response.json()["result"])
+
+    class BatchStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal first_result_id
+            other = events[0].model_copy(update={"id": "tu_twin"})
+            pause = make_status_idle(
+                event_id="pause", stop_reason=make_requires_action(event_ids=["tu_write", other.id])
+            )
+            yield sse(events[0], other, pause)
+            await batch_allowed.wait()
+            rows = sorted(await _rows(setup), key=lambda row: (row.created_at, row.id))
+            ids = [json.loads(row.decision_id)[2] for row in rows]
+            if action == "batch-reversed":
+                ids.reverse()
+            first_result_id, second_id = ids
+            await call_relay(token)
+            yield sse(
+                make_mcp_tool_result(
+                    event_id="first", mcp_tool_use_id=first_result_id, text="first result"
+                )
+            )
+            await first_rendered.wait()
+            await call_relay(token)
+            yield sse(
+                make_mcp_tool_result(
+                    event_id="second", mcp_tool_use_id=second_id, text="second result"
+                ),
+                *events[-2:],
+            )
+
+    async def provider(request):
+        path = request.url.path
+        if request.method == "GET":
+            if path == AGENT_PATH:
+                return httpx.Response(200, json=setup.saved)
+            if path == SESSION_PATH:
+                return httpx.Response(200, json=setup.effective)
+            if path.endswith("/credentials"):
+                return list_response(
+                    [
+                        {
+                            "id": "cred_room",
+                            "type": "credential",
+                            "vault_id": "receiver",
+                            "display_name": "Receiver",
+                            "created_at": _at(1).isoformat(),
+                            "auth": {
+                                "type": "static_bearer",
+                                "mcp_server_url": setup.snapshot.declared_receivers[0].local_url,
+                            },
+                            "metadata": {
+                                "daimon_chat_identity": str(identity.agent_id),
+                                "daimon_chat_jti": str(identity.jti),
+                                "daimon_chat_session": identity.grant,
+                                "daimon_session_kind": "room",
+                                "daimon_receiver_name": "tools",
+                            },
+                        }
+                    ]
+                )
+            if path.endswith("/events/stream"):
+                if batch:
+                    return httpx.Response(
+                        200, headers={"content-type": "text/event-stream"}, stream=BatchStream()
+                    )
+                return sse_response([event.model_dump(mode="json") for event in events])
+            if path.endswith("/events"):
+                return list_response([])
+        if request.method == "POST" and path.endswith("/events"):
+            envelope = json.loads(request.content)
+            for item in envelope["events"]:
+                if item["type"] == "user.tool_confirmation":
+                    decisions.append(item)
+                    if item["result"] == "allow" and not batch:
+                        assert action in {"approve", "repeat", "renew"}
+                        for _ in range(2 if action == "repeat" else 1):
+                            await call_relay(renewed_token if action == "renew" else token)
+            if batch and len(decisions) == 2:
+                assert all(item["result"] == "allow" for item in decisions)
+                batch_allowed.set()
+            return send_events_response([])
+        if request.method == "POST" and path.endswith("/interrupt"):
+            return httpx.Response(200, json=setup.effective)
+        pytest.fail(f"Unexpected provider request: {request.method} {path}")
+
+    async with build_async_anthropic(
+        transport=httpx.MockTransport(provider),
+        api_key="test",
+        base_url="https://provider.example",
+        max_retries=0,
+    ) as client:
+
+        async def ordinary_connector(*_args):
+            pytest.fail("The approved change must use the declared receiver")
+
+        handler = door_relay.build_door_handler(
+            settings=settings,
+            discord=setup.discord.reader,
+            signer=signer,
+            client=client,
+            resolver=new_resolver_cache(),
+            sessions=setup.sessions,
+        )
+        relay = ConnectorRelay(
+            auth=DaimonJWTVerifier(secret=SECRET.encode(), sessionmaker=setup.sessions),
+            settings=settings,
+            sessionmaker=setup.sessions,
+            public_url=str(settings.mcp.public_url),
+            load_connectors=ordinary_connector,
+            token_for=ordinary_connector,
+            post_card=ordinary_connector,
+            signed_door=handler,
+        )
+        app = Starlette(
+            routes=[Route("/mcp/connectors/{server_key}", relay.handle, methods=["POST"])]
+        )
+        deps = plain_turn_deps(
+            client, setup.sessions, settings=settings, public_url=str(settings.mcp.public_url)
+        )
+        admission = with_invocation(
+            _admission(
+                account_id=identity.account_id,
+                agent=BetaManagedAgentsAgent.model_validate(setup.saved),
+                env=ma_environment(),
+                memory_read_only=True,
+            ),
+            identity.tenant_id,
+            human=True,
+            external_user_id=ASKER,
+            channel_id=GENERAL,
+            thread_id=THREAD,
+        )
+        admission = replace(
+            admission, origin_channel_id=GENERAL, origin_thread_id=THREAD, budget_channel_id=SMALL
+        )
+        prepared = replace(
+            _prepared_turn(
+                deps=deps,
+                admission=admission,
+                tenant_id=identity.tenant_id,
+                external_user_id=ASKER,
+                ma_session_id=setup.mapping.ma_session_id,
+                mapping_id=setup.mapping.id,
+                session_account_id=identity.account_id,
+            ),
+            snapshot=setup.snapshot,
+        )
+
+        async def show(issued, server, stopped):
+            assert issued.apply_live is not None
+            return await cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=transport,
+                sessions=setup.sessions,
+                apply_live=issued.apply_live,
+                stopped=stopped,
+                db_clock=setup.clock.read,
+            )
+
+        if action in {"approve", "repeat"} or batch:
+            wire.replies.extend(_json_reply(RESULT) for _ in range(2 if batch else 1))
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+            ) as relay_client,
+            turn_origin(
+                setup.sessions,
+                tenant_id=identity.tenant_id,
+                account_id=identity.account_id,
+                platform="discord",
+                parent_channel_id=GENERAL,
+                thread_id=THREAD,
+                public_thread=True,
+                responder_ma_agent_id=AGENT,
+                responder_name="reader",
+                role=Role.USER,
+                sender_foreign=False,
+                shared_channel=False,
+                platform_channel_id=THREAD,
+                platform_message_id=MESSAGE,
+                direct_mention_message_id=MESSAGE,
+                direct_mention_user_id=ASKER,
+                mention_check=lambda: True,
+            ) as origin,
+            asyncio.timeout(4),
+            asyncio.TaskGroup() as tasks,
+        ):
+            assert current_origin_id.get() == origin.id
+            turn = tasks.create_task(
+                run_prepared(
+                    deps,
+                    prepared,
+                    tenant_id=identity.tenant_id,
+                    thread_id=THREAD,
+                    external_user_id=ASKER,
+                    user_message="@Daimon Save this change",
+                    direct_mention_message_id=MESSAGE,
+                    mention_check=lambda: True,
+                    room_write=RoomWriteHost(setup.discord.reader, KnownName("Garden"), show),
+                    cancel=cancel,
+                    now=setup.clock.now,
+                    lifecycle=Lifecycle(),
+                )
+            )
+            if action == "stop":
+                await enabled_cards.get()
+                assert not results and not wire.posts
+                cancel.set()
+            else:
+                for _ in range(2 if batch else 1):
+                    button = await enabled_cards.get()
+                    if action == "deny":
+                        button = _buttons(transport.edits[-1])[1]
+                    proof = button.custom_id.split(":")[1]
+                    row = next(row for row in await _rows(setup) if row.id.hex == proof)
+                    assert not results and not wire.posts
+                    assert await cards.handle_press(
+                        transport.click(
+                            button, user=int(ASKER), message=int(row.card.message_ids[-1])
+                        )
+                    )
+
+    # Join bounded cleanup and turn reporting before the pool fixture checks its connections.
+    async with asyncio.timeout(2):
+        await asyncio.gather(
+            *tuple(run._PENDING_FINALIZERS),
+            *tuple(persistence._PENDING_FINALIZERS),
+            drain_outcomes(),
+            drain_ops_events(),
+        )
+
+    rows = await _rows(setup)
+    if batch:
+        assert len(wire.posts) == 2
+        assert sorted(row.status for row in rows) == ["done", "done"]
+        assert len(results) == 2 and all(result.get("isError") is not True for result in results)
+        assert extract_final_response(turn.result().state.content) == "Finished"
+        return
+    assert len(rows) == 1
+    assert (rows[0].status, len(wire.posts)) == {
+        "approve": ("done", 1),
+        "repeat": ("done", 1),
+        "renew": ("retired", 0),
+        "deny": ("denied", 0),
+        "stop": ("retired", 0),
+    }[action]
+    if action != "stop":
+        assert turn.result().state.error is None
+        assert extract_final_response(turn.result().state.content) == "Finished"
+        assert decisions[0]["result"] == ("deny" if action == "deny" else "allow")
+    notice = _text(transport.edits[-1])
+    if action in {"approve", "repeat"}:
+        assert results[0].get("isError") is not True
+        assert "Approved." not in notice and "at" in notice
+    if action == "repeat":
+        assert results[1]["isError"] and results[1]["content"][0]["text"] == WRITE_ALREADY_DONE
+        assert decisions[1]["result"] == "deny"
+        assert decisions[1]["deny_message"] == WRITE_ALREADY_DONE
+        assert len(transport.sent) == 1
+    if action == "deny":
+        assert decisions[0]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+    if action == "renew":
+        assert results[0]["isError"]
+        assert (
+            results[0]["content"][0]["text"]
+            == "A person needs to request and confirm this in chat."
+        )
+        assert "Nothing changed." in notice

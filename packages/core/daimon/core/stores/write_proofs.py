@@ -650,13 +650,17 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
     # Blocked repeat retires all matching unused work before refusing.
     if any(row.unconfirmed_at is not None for row in group):
         await _retire_unused(session, group, facts.now)
-        return Result(Outcome.REFUSED)
+        return Result(Outcome.UNCONFIRMED)
     # Prior denial prevents a fresh ask, while existing siblings keep their answers.
     if any(row.status == "denied" for row in group):
         return Result(Outcome.REFUSED)
     # Automatic grants, incomplete paths, disallowed policy and unsupported approval kinds.
     if event.policy != Decision.ASK:
         return Result(Outcome.REFUSED)
+
+    # A provider retry after a completed send needs no second card.
+    if (done := next((row for row in group if row.status == "done"), None)) is not None:
+        return Result(Outcome.ALREADY_DONE, done)
 
     for row in facts.rows:
         await _refresh_unused(session, facts, row, Unavailable.UNKNOWN)
@@ -988,6 +992,19 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
             row,
         )
     return await _expire(session, facts, row)
+
+
+async def read_card_proof(
+    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID
+) -> WriteProofRow | None:
+    row = await session.scalar(
+        select(WriteProof).where(
+            WriteProof.tenant_id == tenant,
+            WriteProof.run_id == run,
+            WriteProof.id == proof,
+        )
+    )
+    return WriteProofRow.model_validate(row) if row is not None else None
 
 
 async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:

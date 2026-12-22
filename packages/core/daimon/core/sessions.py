@@ -1937,7 +1937,7 @@ async def create_session(
                             servers=servers,
                             tools=tools,
                             hidden=hidden,
-                            policy=tool_safety,
+                            policy=door_request.settings.tool_safety,
                             hold=hold,
                             seal_ids=frozenset(origin_seal_ids),
                             credential_seal_ids=credential_seal_ids,

@@ -93,6 +93,7 @@ from daimon.adapters.discord.provider_actions import (
     provider_action_options,
 )
 from daimon.adapters.discord.reactions import QUEUED, WORKING
+from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.startup_replay import completed_orphan_text
@@ -164,6 +165,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.discord_card import card_message_body
 from daimon.core.discord_rest import classify_discord_member_404, reader_from_settings
 from daimon.core.door_selection import eligible_agent_doors
@@ -215,6 +217,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
+from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
@@ -262,6 +265,7 @@ from daimon.core.turn.admission import (
     complete_opened_thread_admission,
     is_direct_mention_admission,
 )
+from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.bookkeeping import orphan_scope, release_turn_markers
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.driver import cancel_and_drain
@@ -836,6 +840,8 @@ class DaimonBot(commands.Bot):
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
+        self._room_write_cards = RoomWriteApprovals()
+        self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
@@ -3318,6 +3324,8 @@ class DaimonBot(commands.Bot):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         """Remember the clicker's name for /billing; the command tree handles the rest."""
         if not self._allows_guild(interaction.guild_id):
+            return
+        if await self._room_write_cards.handle_press(interaction):
             return
         remember_guild_user(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, user=interaction.user
@@ -7110,6 +7118,23 @@ class DaimonBot(commands.Bot):
             mention_check=still_original,
         )
 
+        from daimon.core.config import DoorServer
+        from daimon.core.door_issue import IssuedApproval
+        from daimon.core.turn.posture import ToolConfirmationResult
+
+        async def wait_for_room_write(
+            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
+        ) -> ToolConfirmationResult:
+            assert issued.apply_live is not None
+            return await self._room_write_cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=thread,
+                sessions=self.runtime.sessionmaker,
+                apply_live=issued.apply_live,
+                stopped=stopped,
+            )
+
         outcome: RunOutcome | None = None
         archive_after = False
         watch.phase = "running"
@@ -7164,6 +7189,15 @@ class DaimonBot(commands.Bot):
                         client=self,
                     ),
                     active_turn_message_id=marked_message_id,
+                    room_write=(
+                        RoomWriteHost(
+                            self._room_write_admission,
+                            KnownName(message.author.display_name, message.author.name),
+                            wait_for_room_write,
+                        )
+                        if direct_mention_message_id is not None
+                        else None
+                    ),
                     direct_mention_message_id=origin.direct_mention_message_id,
                     mention_check=still_original,
                     **provider_action_options(

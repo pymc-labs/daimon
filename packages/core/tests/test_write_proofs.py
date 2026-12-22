@@ -237,7 +237,7 @@ async def test_exact_replay_precedes_repeat_block(
     assert (await case.commit(lost_execution, seconds=5)) == proofs.Result(
         proofs.Outcome.REPLAYED, loss.row
     )
-    assert (await case.commit(case.issue("new"), seconds=5)).outcome is proofs.Outcome.REFUSED
+    assert (await case.commit(case.issue("new"), seconds=5)).outcome is proofs.Outcome.UNCONFIRMED
 
     final = await case.commit(settlement(claimed, resolution), seconds=6)
     assert (await case.commit(lost_execution, seconds=7)) == proofs.Result(
@@ -532,7 +532,7 @@ async def test_uncertainty_precedes_new_card(case: Case) -> None:
     claimed = await case.claimed()
     await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
     assert await case.commit(case.issue("retry"), seconds=5) == proofs.Result(
-        proofs.Outcome.REFUSED
+        proofs.Outcome.UNCONFIRMED
     )
     assert set(await case.rows()) == {first.id}
 
@@ -578,7 +578,7 @@ async def test_late_success_keeps_block(case: Case) -> None:
     late = await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=8)
     assert late.row is not None and late.row.status == "done"
     assert late.row.unconfirmed_at == at(4) and late.row.finished_at == at(8)
-    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.REFUSED
+    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.UNCONFIRMED
     assert (await case.commit(case.claim(), seconds=10)).outcome is proofs.Outcome.ALREADY_DONE
 
 
@@ -589,7 +589,7 @@ async def test_late_refusal_keeps_block(case: Case) -> None:
     late = await case.commit(settlement(claimed, proofs.WriteResolution.REFUSED), seconds=8)
     assert late.row is not None and late.row.status == "failed"
     assert late.row.unconfirmed_at == at(4) and late.row.finished_at == at(8)
-    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.REFUSED
+    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.UNCONFIRMED
 
 
 async def test_distinct_change_after_loss(case: Case) -> None:

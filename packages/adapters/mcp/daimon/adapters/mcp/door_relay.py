@@ -49,7 +49,7 @@ from daimon.core.door_selection import (
     PRIVATE_DRAFT,
     agent_arrays,
     door_declaration,
-    listed_reads,
+    listed_session_tools,
     saved_agent_matches,
 )
 from daimon.core.ma_identity import derive_agent_uuid
@@ -412,7 +412,7 @@ def build_door_handler(
         tools: list[JsonValue] = []
         try:
             async with asyncio.timeout_at(deadline):
-                reads = await listed_reads(
+                reads = await listed_session_tools(
                     sessions,
                     declaration=declaration,
                     credential=credential,

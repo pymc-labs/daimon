@@ -133,6 +133,7 @@ class PolicyApproval:
     decide: ToolCallDecider
     #: Sees the turn so far before each batch is decided (e.g. ids earlier calls returned).
     observe: Callable[[TurnState], None] | None = None
+    on_render: Callable[[TurnState], Awaitable[None]] | None = None
 
 
 ToolConfirmation = RequireApproval | AutoApprove | PolicyApproval

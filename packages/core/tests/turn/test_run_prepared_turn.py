@@ -7474,7 +7474,13 @@ async def test_turn_uses_executing_door(
     if case == "batch":
         expected.append(("tu_totals", "allow", None))
     if signed_write:
-        expected.append(("tu_signed", "deny", access))
+        expected.append(
+            (
+                "tu_signed",
+                "deny",
+                "Nothing changed. A person needs to request and confirm this in chat.",
+            )
+        )
     if mixed:
         expected.append(("tu_write", "allow", None))
     if repeat:
@@ -7763,6 +7769,14 @@ async def test_private_receiver_provider_pause(
         assert cancel.is_set()
         assert [(item.allow, item.deny_message) for item in observed] == [(False, refusal)]
         assert all(verdict == "deny" for _, verdict, _ in decisions)
+    elif case == "write":
+        assert decisions == [
+            (
+                "tu_read",
+                "deny",
+                "Nothing changed. A person needs to request and confirm this in chat.",
+            )
+        ]
     elif case in ("routine", "chat", "draft"):
         assert decisions == [("tu_read", "allow", None)]
     else:

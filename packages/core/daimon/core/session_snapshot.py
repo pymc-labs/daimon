@@ -152,6 +152,7 @@ class DeclaredReceiver(BaseModel):
     digest: _DoorText
     local_url: _DoorText
     channel_scoped: StrictBool
+    writes: tuple[_DoorText, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class DoorSlot(DeclaredReceiver):

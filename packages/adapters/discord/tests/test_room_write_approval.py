@@ -639,3 +639,61 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     else:
         assert "I couldn't confirm whether the change was saved." in text
         assert "Nothing changed." not in text
+
+
+async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
+    card_case, db_committing_engine
+):
+    from packages.core.tests.write_proof_support import settlement
+
+    card = RunningCard(card_case)
+    ticks = asyncio.Queue()
+    pollers = set()
+
+    async def wait_for_poll():
+        pollers.add(asyncio.current_task())
+        tick = asyncio.get_running_loop().create_future()
+        ticks.put_nowait(tick)
+        await tick
+
+    card.cards = RoomWriteApprovals(wait_for_poll=wait_for_poll)
+    card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
+    async with asyncio.timeout(4):
+        approval = await card.run()
+        assert approval.allow and approval.retire_unsent is not None
+        claimed = await card.case.claimed()
+        card.now = at(4)
+        editing, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_first_notice(_view):
+            editing.set()
+            await release.wait()
+
+        card.transport.before_edit = hold_first_notice
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(approval.retire_unsent())
+            await editing.wait()
+            tasks.create_task(approval.retire_unsent())
+            release.set()
+
+        failed = asyncio.Event()
+
+        def disconnect(_connection, _cursor, statement, *_):
+            if "FROM write_proofs" in statement and not failed.is_set():
+                failed.set()
+                raise OSError("database unavailable")
+
+        engine = db_committing_engine.sync_engine
+        sql_event.listen(engine, "before_cursor_execute", disconnect)
+        try:
+            (await ticks.get()).set_result(None)
+            await failed.wait()
+            next_tick = await ticks.get()
+        finally:
+            sql_event.remove(engine, "before_cursor_execute", disconnect)
+
+        await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+        next_tick.set_result(None)
+        await asyncio.gather(*pollers)
+    assert len(pollers) == 1
+    assert "Change saved" in _text(card.transport.edits[-1])
