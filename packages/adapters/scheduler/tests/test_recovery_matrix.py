@@ -3513,6 +3513,7 @@ SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
 #: held notice, or queue a wake that a chat adapter runs (`OTHER_SHUTDOWN_LANES`).
 RUNS_NO_AGENT = frozenset(
     {
+        "_check_lock_session",
         "_archive_idle_relay_vaults",
         "_close_github_app_sessions",
         "_drain_github_installation_reconciliations",

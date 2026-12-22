@@ -4,7 +4,7 @@ This is the canonical proof that the routines integration coverage closes:
 
 1. ``last_result_tail`` is populated on success.
 2. ``last_error`` is populated on failure (``session.error`` event).
-3. The advisory lock blocks a second concurrent scheduler.
+3. The advisory lock blocks a second scheduler until the first loses its session.
 
 The tests take a real ``AsyncEngine`` bound to the test Postgres from the
 ``schema_engine`` fixture, an own pooled engine on the worker's test schema. The
@@ -15,11 +15,14 @@ end-to-end without touching real network or the live Anthropic API.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from decimal import Decimal
+from typing import Any
 
 import httpx
 import pytest
@@ -48,16 +51,14 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
 from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
     BetaManagedAgentsUnknownError,
 )
-from daimon.adapters.scheduler.main import (
-    _acquire_advisory_lock,  # pyright: ignore[reportPrivateUsage]  # named test seam for advisory-lock contention
-)
+from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import run as scheduler_run
 from daimon.core.config import Settings
-from daimon.core.db import build_engine
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.turn import driver as turn_driver
 from daimon.core.turn.io import MuxTurnIO, TurnIO
+from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
@@ -71,7 +72,7 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_model_config, ma_session
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 
 @pytest.fixture(autouse=True)
@@ -345,55 +346,150 @@ async def test_failure_records_last_error(
     )
 
 
+async def _run_replacement(schema: str, tenant_id: str) -> int:
+    engine = build_test_engine(_test_dsn(), schema, pool_pre_ping=True)
+    events: list[BetaManagedAgentsSessionEvent] = [
+        BetaManagedAgentsAgentMessageEvent(
+            id="evt_msg_1",
+            type="agent.message",
+            processed_at=_NOW,
+            content=[BetaManagedAgentsTextBlock(type="text", text="took over")],
+        ),
+        BetaManagedAgentsSessionStatusIdleEvent(
+            id="evt_idle_1",
+            type="session.status_idle",
+            processed_at=_NOW,
+            stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+        ),
+    ]
+    try:
+        return await scheduler_run(
+            ["--once"],
+            _anthropic_factory=_build_fake_anthropic_factory(
+                events, tenant_id=uuid.UUID(tenant_id)
+            ),
+            _engine_override=engine,
+        )
+    finally:
+        await engine.dispose()
+
+
 async def test_advisory_lock_blocks_second_run(
     schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
+    db_schema: str,
     monkeypatch: pytest.MonkeyPatch,
     turn_io_spy: list[TurnIO],
 ) -> None:
     engine, sm, tenant_id = schema_engine
     _set_required_env(monkeypatch)
-    lock_key = int(os.environ["DAIMON_SCHEDULER__ADVISORY_LOCK_KEY"])
+    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "3600")
 
-    # Seed a due routine — its last_fired_at must remain unchanged because
-    # the second `run` should bail before it can claim anything.
-    async with sm() as s, s.begin():
-        row = await create_routine(
-            s,
-            created_by_user_id="u1",
-            agent_id="agent_x",
-            agent_name="daimon",
-            cron_expr="* * * * *",
-            timezone_="UTC",
-            trigger_message="should-not-fire",
-            next_fire_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5),
-            tenant_id=tenant_id,
-        )
+    ticked = asyncio.Event()
+    entered = {name: asyncio.Event() for name in ("housekeeping", "erasure")}
+    ended: set[str] = set()
+    acquired: list[AsyncConnection | None] = []
+    backend: int | None = None
+    acquire = scheduler_main._acquire_advisory_lock  # pyright: ignore[reportPrivateUsage]
+    tick = scheduler_main._run_one_tick_step  # pyright: ignore[reportPrivateUsage]
 
-    # Hold the advisory lock from a separate, raw engine — independent of
-    # the per-test-schema engine, since advisory locks are global to the DB.
-    holder_engine = build_engine(_test_dsn())
-    holder_conn = await _acquire_advisory_lock(holder_engine, lock_key)
-    assert holder_conn is not None, "holder must acquire the lock first"
+    async def record_acquisition(db: AsyncEngine, key: int) -> AsyncConnection | None:
+        nonlocal backend
+        connection = await acquire(db, key)
+        if not acquired and connection is not None:
+            backend = await connection.scalar(text("SELECT pg_backend_pid()"))
+            await connection.rollback()
+        acquired.append(connection)
+        return connection
 
-    try:
-        rc = await scheduler_run(
-            ["--once"],
+    async def observe_tick(**kwargs: Any) -> None:
+        await tick(**kwargs)
+        if not kwargs.get("wait_for_completion"):
+            assert not ticked.is_set(), "the old scheduler reached another tick"
+            ticked.set()
+
+    def parked(name: str) -> Callable[..., Awaitable[None]]:
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            entered[name].set()
+            try:
+                await asyncio.Future()
+            finally:
+                ended.add(name)
+
+        return hold
+
+    async def run(*args: str) -> int:
+        return await scheduler_run(
+            list(args),
             _anthropic_factory=_build_fake_anthropic_factory([], tenant_id=tenant_id),
             _engine_override=engine,
         )
-        assert rc == 1, "second scheduler must exit non-zero when lock is held"
-        _assert_ran_on_configured_path(turn_io_spy, fires=0)
 
-        async with sm() as s:
-            refreshed = await get_routine(s, row.id, tenant_id=tenant_id)
-        assert refreshed is not None
-        assert refreshed.last_fired_at is None, (
-            "no claim should happen when scheduler bails on lock contention"
-        )
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", record_acquisition)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", observe_tick)
+    hang_timeout_s = 30
+    async with asyncio.timeout(hang_timeout_s), asyncio.TaskGroup() as runs:
+        with monkeypatch.context() as first:
+            first.setattr(scheduler_main, "_send_held_owner_notices", parked("housekeeping"))
+            first.setattr(scheduler_main, "sweep_erasure", parked("erasure"))
+            owner = runs.create_task(run())
+            try:
+                await ticked.wait()
+                for barrier in entered.values():
+                    await barrier.wait()
+
+                async with sm() as s, s.begin():
+                    row = await create_routine(
+                        s,
+                        created_by_user_id="u1",
+                        agent_id="agent_x",
+                        agent_name="daimon",
+                        cron_expr="* * * * *",
+                        timezone_="UTC",
+                        trigger_message="takes over once",
+                        next_fire_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5),
+                        tenant_id=tenant_id,
+                    )
+
+                assert await run("--once") == 1
+                _assert_ran_on_configured_path(turn_io_spy, fires=0)
+                async with sm() as s:
+                    before = await get_routine(s, row.id, tenant_id=tenant_id)
+                assert before is not None and before.last_fired_at is None
+
+                assert backend is not None
+                async with engine.connect() as control:
+                    assert await control.scalar(
+                        text("SELECT pg_terminate_backend(:pid)"), {"pid": backend}
+                    )
+                assert await owner == 1
+                assert ended == set(entered)
+                assert len(acquired) == 2 and acquired[1] is None
+                assert acquired[0] is not None and acquired[0].closed
+            finally:
+                owner.cancel()
+
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import asyncio, runpy, sys; "
+        "run = runpy.run_path(sys.argv[1])['_run_replacement']; "
+        "sys.exit(asyncio.run(run(*sys.argv[2:])))",
+        __file__,
+        db_schema,
+        str(tenant_id),
+    )
+    try:
+        assert await asyncio.wait_for(child.wait(), timeout=hang_timeout_s) == 0
     finally:
-        await holder_conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
-        await holder_conn.close()
-        await holder_engine.dispose()
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+    _assert_ran_on_configured_path(turn_io_spy, fires=0)
+    async with sm() as s:
+        after = await get_routine(s, row.id, tenant_id=tenant_id)
+    assert after is not None and after.last_fired_at is not None and after.last_error is None
+    assert after.last_result_tail == "took over"
 
 
 def _build_archived_agent_factory(

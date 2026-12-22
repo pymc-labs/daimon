@@ -11,12 +11,13 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import anthropic
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
@@ -149,6 +150,12 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.secret_shares import clear_lapsed_shares
 from daimon.core.stores.security_audit import append_github_token_event
 from daimon.core.stores.thread_sessions import mark_dead, record_app_token_refresh
+from daimon.core.stores.worker_ownership import (
+    OWNER_HARD_EXIT_S,
+    OWNER_PROBE_INTERVAL_S,
+    OWNER_PROBE_TIMEOUT_S,
+    OWNER_RETRY_BUDGET_S,
+)
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
@@ -225,7 +232,7 @@ async def _poll_compute_tasks(compute: ComputeSessions) -> None:
 
 
 async def _acquire_advisory_lock(engine: AsyncEngine, key: int) -> AsyncConnection | None:
-    """Keep the original connection checked out until its session lock is released."""
+    """Return the checked-out lock holder. Pool check-in can leave the lock held."""
     conn = await engine.connect()
     try:
         result = await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": key})
@@ -247,65 +254,190 @@ async def _acquire_advisory_lock(engine: AsyncEngine, key: int) -> AsyncConnecti
     return conn
 
 
-async def _holds_scheduler_lock(connection: AsyncConnection, key: int) -> bool:
+async def _holds_scheduler_lock(
+    connection: AsyncConnection, key: int, *, require_live: Callable[[], object] | None = None
+) -> bool:
     if connection.closed or connection.invalidated:
         return False
-    try:
-        held = await connection.scalar(
-            text("""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks
-                    WHERE locktype = 'advisory'
-                      AND granted
-                      AND mode = 'ExclusiveLock'
-                      AND pid = pg_backend_pid()
-                      AND database = (
-                          SELECT oid FROM pg_database
-                          WHERE datname = current_database()
-                      )
-                      AND classid = CAST(:upper AS oid)
-                      AND objid = CAST(:lower AS oid)
-                      AND objsubid = 1
-                )
-            """),
-            {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF},
-        )
-    except Exception:
-        held = False
-    finally:
-        try:
-            await connection.rollback()
-        except Exception:
-            held = False
+    held = await connection.scalar(
+        text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_locks
+                WHERE locktype = 'advisory'
+                  AND granted
+                  AND mode = 'ExclusiveLock'
+                  AND pid = pg_backend_pid()
+                  AND database = (
+                      SELECT oid FROM pg_database
+                      WHERE datname = current_database()
+                  )
+                  AND classid = CAST(:upper AS oid)
+                  AND objid = CAST(:lower AS oid)
+                  AND objsubid = 1
+            )
+        """),
+        {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF},
+    )
+    # A failed or cancelled command leaves a suspect socket. Its owner
+    # discards it instead of sending a rollback to the same socket.
+    if require_live is not None:
+        require_live()
+    await connection.rollback()
     return held is True
 
 
-async def _release_advisory_lock(connection: AsyncConnection, key: int) -> None:
-    failed = False
-    try:
-        if not connection.closed and not connection.invalidated:
-            try:
-                unlocked = await connection.scalar(
-                    text("SELECT pg_advisory_unlock(:key)"), {"key": key}
-                )
-            except asyncio.CancelledError:
-                await connection.invalidate()
-                raise
-            except Exception:
-                unlocked = False
-            if unlocked is not True:
-                failed = True
-                await connection.invalidate()
-    except Exception:
-        failed = True
-    finally:
+_SCHEDULER_LOCK_CHECK_BUDGET_S = OWNER_PROBE_TIMEOUT_S + OWNER_RETRY_BUDGET_S
+
+
+class _SchedulerLockLost(RuntimeError):
+    """The original scheduler session can no longer be trusted."""
+
+
+class _SchedulerLock:
+    """Watch one physical session and serialize its ownership checks."""
+
+    def __init__(
+        self,
+        connection: AsyncConnection,
+        key: int,
+        *,
+        on_lost: Callable[[], None] | None = None,
+    ) -> None:
+        self.connection = connection
+        self.key = key
+        self.raw: asyncpg.Connection | None = None
+        self.lost = asyncio.Event()
+        self._use_connection = asyncio.Lock()
+        self._discard = False
+        self._on_lost = on_lost
+
+    async def watch(self) -> None:
+        raw = (await self.connection.get_raw_connection()).driver_connection
+        if not isinstance(raw, asyncpg.Connection):
+            raise self._lose("missing_driver")
+        self.raw = raw
+        raw.add_termination_listener(self.on_disconnect)  # pyright: ignore[reportUnknownMemberType]
+        self.require_live()
+
+    def on_disconnect(self, _raw: object) -> None:
+        self._lose("session_terminated")
+
+    def _lose(self, reason: str, error: Exception | None = None) -> _SchedulerLockLost:
+        if not self.lost.is_set():
+            self.lost.set()
+            log.error(
+                "scheduler.lock.lost",
+                reason=reason,
+                error_type=type(error).__name__ if error is not None else None,
+            )
+            if self._on_lost is not None:
+                self._on_lost()
+        return _SchedulerLockLost(reason)
+
+    def require_live(self) -> asyncpg.Connection:
+        if self.lost.is_set():
+            raise _SchedulerLockLost("session_lost")
+        if (
+            self._discard
+            or self.raw is None
+            or self.raw.is_closed()
+            or self.connection.closed
+            or self.connection.invalidated
+        ):
+            raise self._lose("session_closed")
+        return self.raw
+
+    @contextlib.asynccontextmanager
+    async def _checked_connection(
+        self,
+    ) -> AsyncIterator[tuple[asyncpg.Connection, Callable[[], asyncpg.Connection]]]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SCHEDULER_LOCK_CHECK_BUDGET_S
+
+        def check() -> asyncpg.Connection:
+            if loop.time() >= deadline:
+                raise TimeoutError
+            return self.require_live()
+
+        # Report expiry even if the driver stalls while handling cancellation.
+        timer = loop.call_at(deadline, self._lose, "probe_timeout", TimeoutError())
         try:
-            await connection.close()
+            async with asyncio.timeout_at(deadline), self._use_connection:
+                raw = check()
+                try:
+                    yield raw, check
+                except asyncio.CancelledError:
+                    # Cancellation while waiting for the lock has no effect on
+                    # the owner. Cancellation inside a command does.
+                    self._discard = True
+                    raise
+                check()
+        except TimeoutError as error:
+            raise self._lose("probe_timeout", error) from None
+        except _SchedulerLockLost:
+            raise
+        except Exception as error:
+            raise self._lose("probe_failed", error) from None
+        finally:
+            timer.cancel()
+
+    async def probe(self) -> None:
+        async with self._checked_connection() as (raw, _):
+            # One command gets the full budget. At five seconds it can still
+            # complete on the original connection.
+            await raw.fetchval("SELECT 1")  # pyright: ignore[reportUnknownMemberType]
+
+    async def verify_holder(self) -> None:
+        async with self._checked_connection() as (_, check):
+            if not await _holds_scheduler_lock(self.connection, self.key, require_live=check):
+                raise self._lose("lock_missing")
+
+    async def release(self) -> None:
+        raw, connection = self.raw, self.connection
+        if raw is not None:
+            raw.remove_termination_listener(self.on_disconnect)  # pyright: ignore[reportUnknownMemberType]
+
+        try:
+            if (
+                raw is not None
+                and not self.lost.is_set()
+                and not self._discard
+                and not raw.is_closed()
+                and not connection.invalidated
+                and not connection.closed
+            ):
+                async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
+                    unlocked = await connection.scalar(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": self.key}
+                    )
+                    if unlocked is True:
+                        await connection.close()
+                        return
+                log.error("scheduler.erasure_cleanup_failed")
         except Exception:
-            failed = True
-        if failed:
             log.error("scheduler.erasure_cleanup_failed")
+        finally:
+            # Break the physical session before handing a suspect connection
+            # back. Invalidation clears the pool entry and SQLAlchemy state.
+            if not connection.closed:
+                try:
+                    if raw is not None and not raw.is_closed():
+                        raw.terminate()
+                except Exception:
+                    log.error("scheduler.erasure_cleanup_failed")
+                deadline = asyncio.get_running_loop().time() + OWNER_PROBE_TIMEOUT_S
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await connection.invalidate()
+                except Exception:
+                    log.error("scheduler.erasure_cleanup_failed")
+                if connection.invalidated or (raw is not None and raw.is_closed()):
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await connection.close()
+                    except Exception:
+                        log.error("scheduler.erasure_cleanup_failed")
 
 
 async def _dm_open(
@@ -1506,6 +1638,20 @@ async def _workflows_once(engine: workflows.WorkflowEngine) -> None:
     await workflows.run_once(engine)
 
 
+async def _wait_for_lock_loss(
+    lost: asyncio.Event, stop_event: asyncio.Event, require_live: Callable[[], object] | None
+) -> None:
+    while not lost.is_set():
+        if require_live is None or stop_event.is_set():
+            await lost.wait()
+        else:
+            require_live()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(OWNER_PROBE_INTERVAL_S):
+                    await lost.wait()
+    raise _SchedulerLockLost("session_lost")
+
+
 async def _run_loops(
     *,
     tick: Callable[[], Awaitable[None]],
@@ -1522,6 +1668,8 @@ async def _run_loops(
     erasure_sweep: Callable[[], Awaitable[None]] | None = None,
     catalog_sweep: Callable[[], Awaitable[None]] | None = None,
     staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
+    lock_loss_event: asyncio.Event | None = None,
+    require_live_lock: Callable[[], object] | None = None,
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1551,15 +1699,28 @@ async def _run_loops(
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
     (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
+    if lock_loss_event is not None and lock_loss_event.is_set():
+        raise _SchedulerLockLost("session_lost")
+
     async with asyncio.TaskGroup() as loops:
+        loss_waiter = (
+            loops.create_task(_wait_for_lock_loss(lock_loss_event, stop_event, require_live_lock))
+            if lock_loss_event is not None
+            else None
+        )
         # Not cancelled on stop: each ends after the pass in flight.
+        foreground: list[asyncio.Task[None]] = []
         for step, event in (
             (housekeeping, "scheduler.housekeeping_completed"),
             (github_sessions, "scheduler.github_sessions_completed"),
         ):
-            loops.create_task(
-                _repeat_until_stopped(
-                    _tick_progress(step, event=event), interval_s=interval_s, stop_event=stop_event
+            foreground.append(
+                loops.create_task(
+                    _repeat_until_stopped(
+                        _tick_progress(step, event=event),
+                        interval_s=interval_s,
+                        stop_event=stop_event,
+                    )
                 )
             )
         background = [
@@ -1625,6 +1786,12 @@ async def _run_loops(
         )
         for task in background:
             task.cancel()
+        if loss_waiter is not None:
+            # Keep watching while the final passes and cancellation cleanup finish.
+            await asyncio.wait([*foreground, *background])
+            if lock_loss_event is not None and lock_loss_event.is_set():
+                raise _SchedulerLockLost("session_lost")
+            loss_waiter.cancel()
 
 
 async def run(
@@ -1711,15 +1878,27 @@ async def run(
         if lock_conn is None:
             log.warning("scheduler.lock.not_acquired", key=key)
             return 1
-        stack.push_async_callback(_release_advisory_lock, lock_conn, key)
-
         stop_event = asyncio.Event()
-        lock_lost = False
         event_loop = asyncio.get_running_loop()
 
         def on_signal() -> None:
             mark_shutting_down()
             stop_event.set()
+
+        def on_lock_loss() -> None:
+            event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
+            if args.once or routine_error is not None:
+                log.error("scheduler.erasure_lock_lost")
+                on_signal()
+            else:
+                mark_shutting_down()
+
+        lock_session = _SchedulerLock(lock_conn, key, on_lost=on_lock_loss)
+        stack.push_async_callback(lock_session.release)
+        try:
+            await lock_session.watch()
+        except _SchedulerLockLost:
+            return 1
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -1737,13 +1916,14 @@ async def run(
         signer = identity_signer(settings.mcp_identity)
 
         async def may_dispatch() -> bool:
-            nonlocal lock_lost
-            if lock_lost or stop_event.is_set():
+            if stop_event.is_set():
                 return False
-            if not await _holds_scheduler_lock(lock_conn, key):
-                lock_lost = True
-                log.error("scheduler.erasure_lock_lost")
-                on_signal()
+            try:
+                await lock_session.verify_holder()
+            except _SchedulerLockLost:
+                if not args.once and routine_error is None:
+                    log.error("scheduler.erasure_lock_lost")
+                    raise
                 return False
             return not stop_event.is_set()
 
@@ -1771,14 +1951,14 @@ async def run(
             )
             if args.once:
                 erasure_complete = await _sweep_erasure()
-                return 0 if erasure_complete and not lock_lost else 1
+                return 0 if erasure_complete and not lock_session.lost.is_set() else 1
 
             await _repeat_until_stopped(
                 erasure_sweep,
                 interval_s=scheduler_settings.tick_interval_s,
                 stop_event=stop_event,
             )
-            return 1 if lock_lost else 0
+            return int(lock_session.lost.is_set())
 
         client = (
             await _anthropic_factory(settings)
@@ -1925,7 +2105,21 @@ async def run(
         )
 
         dm_turn_deps.start_context_providers()
+        first_tick = True
+
+        async def _check_lock_session() -> None:
+            nonlocal first_tick
+            if first_tick:
+                lock_session.require_live()
+                first_tick = False
+            else:
+                await lock_session.probe()
+
         if args.once:
+            try:
+                await _check_lock_session()
+            except _SchedulerLockLost:
+                return 1
             await _run_one_tick_step(
                 now=datetime.now(UTC),
                 sm=sm,
@@ -1989,9 +2183,16 @@ async def run(
             # Last: a long turn must not hold back a sweep, and the providers are started.
             if not stop_event.is_set():
                 await _reattach_agent_chats(agent_chats, wait=True)
-            return 0 if approval_recovery_complete and erasure_complete and not lock_lost else 1
+            return (
+                0
+                if approval_recovery_complete
+                and erasure_complete
+                and not lock_session.lost.is_set()
+                else 1
+            )
 
         async def tick() -> None:
+            await _check_lock_session()
             await _run_one_tick_step(
                 now=datetime.now(UTC),
                 sm=sm,
@@ -2067,29 +2268,32 @@ async def run(
         ):
             if not scheduler_settings.usage_sweep_enabled:
                 log.warning("scheduler.usage_sweep.disabled")
-            await _run_loops(
-                tick=tick,
-                housekeeping=housekeeping,
-                github_sessions=github_sessions,
-                usage_sweep=usage_sweep if scheduler_settings.usage_sweep_enabled else None,
-                privacy_sweep=privacy_sweep,
-                retention_sweep=retention_sweep_loop,
-                erasure_sweep=erasure_sweep,
-                catalog_sweep=lambda: _sweep_selfhosted_catalogs(sm),
-                compute_sweep=lambda: _sweep_compute(compute),
-                compute_task_poll=lambda: _poll_compute_tasks(compute),
-                interval_s=scheduler_settings.tick_interval_s,
-                stop_event=stop_event,
-                workflow_loops=lambda: _workflow_loops(
-                    workflow_engine, stop_event=stop_event, db=engine
-                ),
-                staged_loops=[
-                    functools.partial(staged.run_staged_loop, loop, sm, settings)
-                    for loop in staged.LOOPS
-                ],
-            )
+            with contextlib.suppress(_SchedulerLockLost):
+                await _run_loops(
+                    tick=tick,
+                    housekeeping=housekeeping,
+                    github_sessions=github_sessions,
+                    usage_sweep=usage_sweep if scheduler_settings.usage_sweep_enabled else None,
+                    privacy_sweep=privacy_sweep,
+                    retention_sweep=retention_sweep_loop,
+                    erasure_sweep=erasure_sweep,
+                    catalog_sweep=lambda: _sweep_selfhosted_catalogs(sm),
+                    compute_sweep=lambda: _sweep_compute(compute),
+                    compute_task_poll=lambda: _poll_compute_tasks(compute),
+                    interval_s=scheduler_settings.tick_interval_s,
+                    stop_event=stop_event,
+                    lock_loss_event=lock_session.lost,
+                    require_live_lock=lock_session.require_live,
+                    workflow_loops=lambda: _workflow_loops(
+                        workflow_engine, stop_event=stop_event, db=engine
+                    ),
+                    staged_loops=[
+                        functools.partial(staged.run_staged_loop, loop, sm, settings)
+                        for loop in staged.LOOPS
+                    ],
+                )
 
-        return 1 if lock_lost else 0
+    return int(lock_session.lost.is_set())
 
 
 @scheduler_step
