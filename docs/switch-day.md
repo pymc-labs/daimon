@@ -49,9 +49,15 @@ Finish this preparation before shutting down the deployment.
   membership.
 - Routines on OpenAI or Gemini agents cannot read from the receiver. Review
   those routines before moving their agents.
-- Drive sharing through the receiver is unavailable. Toggl and HubSpot
-  changes through the receiver are unavailable in private chats. Account for
-  these limits when reviewing saved instructions and announcing the outage.
+- Check each receiver tool that changes data. It needs a person's approval in
+  a Discord room and is unavailable in private chats, except for Gmail drafts.
+  A tool whose approval would show private details is unavailable everywhere.
+  Update saved instructions that use these tools and name them when you
+  announce the outage.
+- Check the [Rooms with outside people](outside-people.md) setting. With the
+  setting Off or Report only, an answer may still be posted if the room opens
+  to outsiders during a read. Set it to On to apply the room's audience check
+  when Daimon posts.
 - Settle references to an old tool that became several new ones. Every saved
   instruction must still name the action it means.
 - During the staging rehearsal, run the preview in step 10 and settle every
@@ -73,12 +79,12 @@ server, run that guide's commands.
 ## Prepare both registrations and review access
 
 <!-- step registration -->
-### 1. Install and check the new registration
+### 1. Check the new registration
 
-Load the reviewed configuration with both registrations for this CLI check.
-Apply the receiver declaration to the deployment during the same outage as
-the agent move in step 11. Keep the old registration through the move so the
-command can identify its address.
+Load the reviewed configuration with both registrations in the environment
+where you run the `daimon` commands. Steps 10 and 11 need both too, because the
+move reads the old server's address from its registration. The running
+deployment gets the receiver declaration in step 15.
 
 ```bash
 daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"
@@ -233,9 +239,9 @@ link to make the totals match.
 <!-- step start -->
 ### 15. Start for acceptance
 
-Confirm the new server is ready and both registrations are still present.
-Start the new server, then the services needed for acceptance. Point incoming
-events at the new server where needed. Keep ordinary routines paused and the
+Apply the reviewed configuration with both registrations to the deployment.
+Start the new server and confirm that it is ready. Then start the services
+needed for acceptance. Point incoming events at the new server where needed. Keep ordinary routines paused and the
 outage in effect. Start only the workers needed for the acceptance checks.
 
 When company data becomes available in an open Discord thread or private chat,
@@ -262,11 +268,6 @@ next message. Daimon carries forward recent conversation text.
 If Daimon restarts during an answer in a Discord thread that ever had the
 receiver, it discards any reply it has yet to post. Retry the request in
 the same thread.
-
-Check the [Rooms with outside people](outside-people.md) setting before the
-outage. With the setting Off or Report only, an answer may still be posted
-if the room opens to outsiders during a read. Set it to On to apply the
-room's audience check when Daimon posts.
 
 <!-- step check -->
 ### 16. Check the working system
