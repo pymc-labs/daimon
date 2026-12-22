@@ -9,7 +9,6 @@ import threading
 import types
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -22,8 +21,6 @@ from daimon.adapters.discord.audience_fold import RoomRow, more_open_facts, rows
 from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import tenant_of
-from daimon.adapters.discord.signed_events import ReadyAllocation
-from daimon.adapters.discord.signed_worker import Offered
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
@@ -32,6 +29,7 @@ from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -44,8 +42,7 @@ from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
 from . import test_audience_fold as model
-from .signed_support import OWNER, ActiveHandle, Probe, connect, controlled_waits, drain, hold_exit
-from .signed_support import Clock as ElapsedClock
+from .shared_fakes import controlled_waits
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
 TENANT = tenant_of(fake.GUILD)
@@ -205,726 +202,113 @@ async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraw
     assert await _fact(db_session_factory, clock, "2") == RoomFacts(True, False), "reconciled"
 
 
-@pytest.mark.parametrize(
-    "outcome, sequence, stored",
-    [
-        ("no_reader", "", None),
-        ("unavailable_guild", "", None),
-        ("missing_tenant", "take read parsed enter commit abandon", None),
-        ("archived_tenant", "take read parsed enter commit abandon", None),
-        ("no_internal_roles", "take read parsed enter retirement T+ commit T- abandon", (2, False)),
-        ("busy_policy_fence", "take read parsed enter retirement T+ commit T- abandon", (2, False)),
-        (
-            "changed_policy_roles",
-            "take read parsed enter retirement T+ commit T- abandon",
-            (3, False),
-        ),
-        (
-            "changed_team_room",
-            "take read parsed enter retirement T+ commit T- abandon",
-            (3, False),
-        ),
-        ("absent_ticket", "read enter R+ commit R- R0 ordinary", (1, True)),
-        ("missing_parsed_callback", "take read enter R+ commit R- R0 abandon ordinary", (1, True)),
-        ("failed_parsed_callback", "take read enter R+ commit R- R0", (1, True)),
-        (
-            "duplicate_callback",
-            "take read parsed enter R+ commit R- R0 abandon ordinary",
-            (1, True),
-        ),
-        (
-            "mismatched_snapshot",
-            "take read parsed enter R+ commit R- R0 abandon ordinary",
-            (1, True),
-        ),
-        ("reservation_exhaustion", "take read enter R+ commit R- R0 abandon ordinary", (1, True)),
-        ("raw_switch_off", "take read parsed enter commit R0 abandon ordinary", (1, True)),
-        ("raw_replay_refusal", "take read parsed enter commit R0 abandon ordinary", (1, True)),
-        ("pre_commit_crossing", "take read parsed enter R+ rollback R- abandon", None),
-        (
-            "cancelled_before_transaction",
-            "take read parsed rollback commit_uncertain abandon",
-            None,
-        ),
-        (
-            "cancelled_raw_replacement",
-            "take read parsed enter R+ rollback commit_uncertain R- abandon",
-            None,
-        ),
-        (
-            "cancelled_direct_retirement_commit",
-            "take read parsed enter retirement T+ rollback commit_uncertain T- abandon",
-            (2, False),
-        ),
-        (
-            "commit_failure",
-            "take read parsed enter R+ rollback commit_uncertain T0 R- abandon",
-            None,
-        ),
-        (
-            "raw_commit_error",
-            "take read parsed enter R+ commit commit_uncertain T0 R- abandon",
-            (1, True),
-        ),
-        (
-            "post_commit_crossing",
-            "take read parsed enter R+ commit R- R0 commit_uncertain retirement T0 abandon",
-            (1, True),
-        ),
-        (
-            "post_commit_processing_failure",
-            "take read parsed enter R+ commit R- R0 commit_uncertain abandon",
-            (1, True),
-        ),
-        ("without_renewal_record", "take read parsed enter R+ commit R- R0 published", (1, True)),
-        ("untracked_tenant", "read enter R+ commit R- R0 ordinary", (1, True)),
-        ("raw_success", "take read parsed enter R+ commit R- R0 published", (1, True)),
-    ],
-)
-async def test_signed_observations_cover_each_ordinary_publication_exit(
-    pooled, monkeypatch, outcome, sequence, stored
-):
-    from daimon.adapters.discord import signed_worker
-    from daimon.adapters.discord.signed_events import ScanTicket, WriterState
-    from daimon.core.session_fence_retry import FenceUnavailable
-    from daimon.core.stores.tenants import set_provision_status
-
-    clock = Clock()
-    guild_id = fake.GUILD + 1 if outcome == "missing_tenant" else fake.GUILD
-    world = World(guild_id)
-    tenant = tenant_of(guild_id)
-    observer = ActiveHandle(
-        OWNER, clock=ElapsedClock(), guilds=() if outcome == "untracked_tenant" else (guild_id,)
-    )
-    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
-    observer.ownership_restored()
-    inbox = observer.bind(asyncio.get_running_loop())
-    Probe().drain(inbox)
-    inbox.worker_at = 0.0
-    ready = ReadyAllocation(tenant, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
-    if outcome not in {"absent_ticket", "untracked_tenant"}:
-        assert inbox.put_ready(guild_id, Offered(ready, 0.0)), (
-            "the actual mailbox has an allocation"
-        )
-    held = None
-    if outcome == "reservation_exhaustion":
-        monkeypatch.setattr(signed_worker, "SIGNED_SCAN_SLOTS", 1)
-        other = replace(ready, t=tenant_of(guild_id + 1))
-        held = ScanTicket(1, guild_id + 1, other.t, other)
-        assert inbox.reserve_scan(held), "another tenant owns the sole reservation"
-
-    seed = outcome in {
-        "no_internal_roles",
-        "busy_policy_fence",
-        "changed_policy_roles",
-        "changed_team_room",
-        "cancelled_direct_retirement_commit",
-    }
-    if seed:
-        assert await world.sync(pooled, clock).reconcile(world.guild), (
-            "there is a generation to retire"
-        )
-        world.discord.log.clear()
-    if outcome == "archived_tenant":
-        await set_provision_status(pooled, tenant_id=tenant, archive=True)
-    async with pooled.begin() as session:
-        if outcome in {"no_internal_roles", "cancelled_direct_retirement_commit"}:
-            await set_access_policy(session, tenant_id=tenant, policy=TenantAccessPolicy())
-        elif outcome not in {"raw_switch_off", "missing_tenant"}:
-            await set_feature_value(
-                session,
-                tenant_id=tenant,
-                target=FeatureTarget("workspace"),
-                key="spaces",
-                value="on",
-                set_by=None,
-                surface="chat",
-            )
-
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    reader = audience._reader
-    timeline, notifications = [], []
-    attempt = None
-    writer_release = asyncio.Event()
-    error = RuntimeError("post-commit processing failed")
-    cancelled = asyncio.CancelledError("publication cancelled")
-    offer = inbox.offer
-    step, read, run_slot = audience._step, reader.read, audience._run_slot
-    raw_replace = audience_sync.raw_store.replace_raw_facts
-    raw_published = audience._raw_published
-    previous = observer.writers.get(tenant, WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0))
-    before_exit = []
-    at_mark = []
-    at_uncertainty = []
-    mark = store.mark_unknown
-
-    async def observed_mark(session, **kwargs):
-        if asyncio.current_task() is attempt:
-            state = observer.writers[tenant]
-            at_mark.append((timeline.count("retirement"), state.retirement_active))
-        return await mark(session, **kwargs)
-
-    monkeypatch.setattr(store, "mark_unknown", observed_mark)
-    invalidate = observer.invalidate
-
-    def observed_invalidation(actual, reason):
-        if reason == "commit_uncertain" and asyncio.current_task() is attempt:
-            state = observer.writers[actual]
-            at_uncertainty.append((state.raw_active, state.retirement_active, tuple(timeline)))
-        invalidate(actual, reason)
-
-    monkeypatch.setattr(observer, "invalidate", observed_invalidation)
-
-    def observe(notice):
-        nonlocal previous
-        accepted = offer(notice)
-        if asyncio.current_task() is not attempt or attempt is None:
-            return accepted
-        notifications.append((notice, accepted))
-        if notice.kind == "writers_changed":
-            state = notice.payload
-            if state.raw_version != previous.raw_version:
-                label = (
-                    "R+"
-                    if state.raw_active > previous.raw_active
-                    else ("R-" if state.raw_active < previous.raw_active else "R0")
-                )
-            else:
-                label = (
-                    "T+"
-                    if state.retirement_active > previous.retirement_active
-                    else ("T-" if state.retirement_active < previous.retirement_active else "T0")
-                )
-            previous = state
-        elif notice.kind == "invalidate":
-            label = notice.payload
-        elif notice.kind == "published" and notice.payload.ticket is None:
-            label = "ordinary"
-        else:
-            label = notice.kind
-        timeline.append(label)
-        return accepted
-
-    async def observe_slot(*args):
-        nonlocal attempt
-        attempt = asyncio.current_task()
-        await run_slot(*args)
-
-    async def read_at_boundary(*args, **kwargs):
-        callback = kwargs.pop("on_parsed", None)
-        if callback is not None and outcome != "missing_parsed_callback":
-
-            def parsed(scan):
-                callback(scan)
-                if outcome == "duplicate_callback":
-                    callback(scan)
-
-            kwargs["on_parsed"] = parsed
-        snapshot = await read(*args, **kwargs)
-        if outcome == "raw_replay_refusal":
-            assert audience._note(tenant, "GUILD_MEMBER_UPDATE", world.server.members[0])
-        return replace(snapshot) if outcome == "mismatched_snapshot" else snapshot
-
-    async def observe_read(_request):
-        timeline.append("read")
-
-    def reject_parsed(*args):
-        raise error
+def _database_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: async_sessionmaker[AsyncSession],
+    task_name: str,
+    fail: Callable[[], BaseException | None],
+    *,
+    acknowledged: bool = False,
+) -> None:
+    """Make the transactions of one kind of task fail: before their commit, or, with
+    `acknowledged`, after it, as when the answer to the commit is lost."""
+    begin = factory.begin
 
     @asynccontextmanager
-    async def transaction(actual):
-        if asyncio.current_task() is not attempt:
-            await writer_release.wait()
-            async with step(actual) as session:
-                yield session
-            return
-        try:
-            if outcome == "cancelled_before_transaction":
-                raise cancelled
-            async with step(actual) as session:
-                timeline.append("enter")
-                yield session
-                before_exit.append(tuple(timeline))
-                if outcome == "cancelled_direct_retirement_commit":
-                    raise cancelled
-                if outcome == "commit_failure":
-                    raise SQLAlchemyError("commit failed")
-                if outcome == "post_commit_crossing":
-                    audience._note(tenant, "CHANNEL_DELETE", {})
-                if outcome == "without_renewal_record":
-                    audience._changes[tenant] += 1
-        except BaseException:
-            timeline.append("rollback")
-            raise
-        timeline.append("commit")
-        if outcome == "raw_commit_error":
-            raise SQLAlchemyError("commit acknowledgement lost")
-
-    async def replace_raw(*args, **kwargs):
-        if outcome == "cancelled_raw_replacement":
-            raise cancelled
-        await raw_replace(*args, **kwargs)
-        if outcome == "pre_commit_crossing":
-            audience._note(tenant, "CHANNEL_DELETE", {})
-
-    def prune(*args, **kwargs):
-        raw_published(*args, **kwargs)
-        if outcome == "post_commit_processing_failure":
+    async def failing():
+        task = asyncio.current_task()
+        error = fail() if task is not None and task.get_name() == task_name else None
+        async with begin() as session:
+            yield session
+            if error is not None and not acknowledged:
+                raise error
+        if error is not None:
             raise error
 
-    async def policy_fence(*args, **kwargs):
-        if outcome == "busy_policy_fence":
-            raise FenceUnavailable(0.0, "advisory")
-        changed = TenantAccessPolicy(internal_role_ids=(ROLES[0],))
-        if outcome == "changed_team_room":
-            changed = TenantAccessPolicy(
-                internal_role_ids=ROLES,
-                team_role_ids=(str(fake.CORE),),
-                team_room_ids=("2",),
-            )
-        async with pooled.begin() as session:
-            await set_access_policy(session, tenant_id=tenant, policy=changed)
-        await real_fence(*args, **kwargs)
-
-    monkeypatch.setattr(inbox, "offer", observe)
-    monkeypatch.setattr(reader, "read", read_at_boundary)
-    monkeypatch.setattr(audience, "_run_slot", observe_slot)
-    monkeypatch.setattr(audience, "_step", transaction)
-    monkeypatch.setattr(audience_sync.raw_store, "replace_raw_facts", replace_raw)
-    monkeypatch.setattr(audience, "_raw_published", prune)
-    if outcome in {"busy_policy_fence", "changed_policy_roles", "changed_team_room"}:
-        real_fence = audience_sync.lock_policy_writes_shared
-        monkeypatch.setattr(audience_sync, "lock_policy_writes_shared", policy_fence)
-    if outcome == "failed_parsed_callback":
-        monkeypatch.setattr(observer, "parsed", reject_parsed)
-    if outcome == "raw_replay_refusal":
-
-        def malformed_change(*args):
-            raise audience_sync.ReadFailed("raw replay refused")
-
-        monkeypatch.setattr(audience_sync, "raw_change", malformed_change)
-    if outcome == "no_reader":
-        audience._reader = None
-    if outcome == "unavailable_guild":
-        world.guild.unavailable = True
-    world.server.hooks["guild"] = observe_read
-    try:
-        if outcome.startswith("cancelled_") or outcome == "post_commit_processing_failure":
-            # The public waiter returns False after a failed slot. Inspect the
-            # actual worker task for the separate exception identity assertion.
-            audience._request(world.guild, fresh=True)
-            task = audience._slots[tenant].task
-            assert task is not None, "the reconcile task owns the attempt"
-            expected = error if outcome == "post_commit_processing_failure" else cancelled
-            with pytest.raises(type(expected)) as caught:
-                await asyncio.wait_for(task, 5)
-            assert caught.value is expected, "the ordinary exception propagates intact"
-        else:
-            ordinary = await asyncio.wait_for(audience.reconcile(world.guild), 5)
-            assert ordinary is (
-                "published" in sequence
-                or "ordinary" in sequence
-                or outcome == "failed_parsed_callback"
-            ), "the signed path does not choose the ordinary return"
-
-        if outcome in {"busy_policy_fence", "changed_policy_roles", "changed_team_room"}:
-            assert at_mark == [(1, 1)], "retirement invalidation and activity precede mark_unknown"
-        if outcome == "raw_success":
-            assert before_exit == [("take", "read", "parsed", "enter", "R+")], (
-                "the publication has not escaped before transaction acknowledgement"
-            )
-        if outcome == "post_commit_crossing":
-            assert "published" not in timeline and "ordinary" not in timeline, (
-                "a crossed committed generation never transfers"
-            )
-        if outcome == "raw_commit_error":
-            assert at_uncertainty == [
-                (1, 0, ("take", "read", "parsed", "enter", "R+", "commit"))
-            ], "raw activity remains live at commit uncertainty"
-        if outcome == "cancelled_direct_retirement_commit":
-            assert at_uncertainty == [
-                (0, 1, ("take", "read", "parsed", "enter", "retirement", "T+", "rollback"))
-            ], "direct retirement remains active at commit uncertainty"
-        if outcome == "raw_success":
-            transfers = [
-                n.payload for n, accepted in notifications if accepted and n.kind == "published"
-            ]
-            assert len(transfers) == 1
-            publication = transfers[0]
-            assert publication.raw and publication.rooms is not None
-            expected_rows = rows_of(publication.rooms)
-            async with pooled() as session:
-                committed_rows = await store.read_channel_rows(
-                    session,
-                    tenant_id=tenant,
-                    channel_ids=set(publication.rooms),
-                    now=clock.now,
-                )
-            assert committed_rows == expected_rows, "the notice carries the committed room inputs"
-
-        assert timeline == sequence.split(), (
-            "publication keeps the exact observation and commit order"
-        )
-        assert world.discord.log == (
-            []
-            if outcome in {"no_reader", "unavailable_guild"}
-            else [f"{guild_id}:{route}" for route in ("guild", "channels", "threads", "members")]
-        ), "the ordinary REST request inventory is unchanged"
-        status = await _status(pooled, clock, guild_id)
-        assert (None if status is None else (status.generation, status.complete)) == stored
-        assert not observer._reads, "no gateway-owned record survives the attempt"
-        published = [
-            notice.payload
-            for notice, accepted in notifications
-            if notice.kind == "published" and accepted
-        ]
-        for publication in published:
-            assert publication.generation == stored[0]
-            assert publication.raw is (outcome not in {"raw_switch_off", "raw_replay_refusal"})
-            if publication.ticket is not None:
-                ticket = publication.ticket
-                assert inbox._reservations[tenant].ticket is ticket, (
-                    "only the accepted worker owns it"
-                )
-                inbox.release_scan(ticket)
-        assert set(inbox._reservations) == (set() if held is None else {held.tenant_id})
-        if outcome == "without_renewal_record":
-            assert tenant not in audience._published, "publication does not depend on renewal"
-        if outcome == "failed_parsed_callback":
-            assert observer.lost_through > inbox.base_issued, "the callback failure is numbered"
-        if outcome in {"raw_commit_error", "post_commit_crossing", "commit_failure"}:
-            writer_release.set()
-            await asyncio.wait_for(_writes_done(audience), 5)
-            retired = await _status(pooled, clock, guild_id)
-            assert (None if retired is None else (retired.generation, retired.complete)) == (
-                None if outcome == "commit_failure" else (2, False)
-            ), "a committed generation retires and a rolled-back generation never appears"
-    finally:
-        writer_release.set()
-        if held is not None:
-            inbox.release_scan(held)
-        await asyncio.wait_for(_writes_done(audience), 5)
-        observer.stop()
-        await client.close()
+    monkeypatch.setattr(factory, "begin", failing)
 
 
 @pytest.mark.parametrize(
-    "failure,repopulate",
+    "case,stored",
     [
-        ("cancelled", True),
-        ("cancelled", False),
-        ("unexpected", True),
-        ("unexpected", False),
-        ("sql", False),
+        ("unavailable", None),
+        ("missing_tenant", None),
+        ("archived_tenant", None),
+        ("no_internal_roles", (2, False)),
+        ("commit_failed", (2, False)),
+        ("commit_answer_lost", (3, False)),
+        ("cancelled", (1, True)),
     ],
-    ids=["cancelled_repopulated", "cancelled", "unexpected_repopulated", "unexpected", "sql_retry"],
 )
-async def test_unknown_retry_remains_observed_between_writer_tasks(
-    pooled, monkeypatch, failure, repopulate
-):
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    audience = world.sync(pooled, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
-    if failure == "sql":
-        assert await audience.reconcile(world.guild), (
-            "there is a generation for the retry to retire"
-        )
-    entered, finish = asyncio.Event(), asyncio.Event()
-    retry_entered, retry_finished = asyncio.Event(), asyncio.Event()
-    error = RuntimeError("retire failed")
-    completions = []
-    offer = inbox.offer
-    retire = store.retire_facts
-    attempts = 0
-
-    def observe(notice):
-        if notice.kind == "writers_changed" and notice.payload.retirement_active == 0:
-            completions.append(observer.lost_through)
-        return offer(notice)
-
-    async def fail(session, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 2:
-            retired = await retire(session, **kwargs)
-            retry_entered.set()
-            await retry_finished.wait()
-            return retired
-        entered.set()
-        await finish.wait()
-        if failure == "sql":
-            raise SQLAlchemyError("retire transaction failed")
-        raise error
-
-    monkeypatch.setattr(inbox, "offer", observe)
-    monkeypatch.setattr(store, "retire_facts", fail)
-    audience._invalidate(TENANT, guild_id=fake.GUILD, cause="channel_changed")
-    task = audience._writers[TENANT]
-    try:
-        await asyncio.wait_for(entered.wait(), 5)
-        assert observer.writers[TENANT].retirement_active == 1, "dequeued retirement remains active"
-        if repopulate:
-            audience._invalidate(TENANT, guild_id=fake.GUILD, cause="member_changed")
-            assert audience._writers[TENANT] is task and TENANT in audience._unknown_due
-        completions.clear()
-        before = observer.issued
-        if failure == "cancelled":
-            task.cancel()
-        else:
-            finish.set()
-        if failure == "sql":
-            await asyncio.wait_for(task, 5)
-            state = observer.writers[TENANT]
-            assert state.retirement_due and state.retirement_active == 0
-            assert audience._withdraw_cause[TENANT] == (fake.GUILD, "channel_changed")
-            assert TENANT in audience._unknown_failed and TENANT not in audience._writers
-            assert observer.lost_through == 0, "ordinary retry retains responsibility without loss"
-            clock.now += timedelta(seconds=60)
-            await asyncio.wait_for(audience.tick([]), 5)
-            retry = audience._writers[TENANT]
-            await asyncio.wait_for(retry_entered.wait(), 5)
-            assert observer.writers[TENANT].retirement_active == 1
-            assert (await _status(pooled, clock)).complete, (
-                "the reader still sees the previous commit"
-            )
-            retry_finished.set()
-            await asyncio.wait_for(retry, 5)
-            state = observer.writers[TENANT]
-            assert not state.retirement_due and state.retirement_active == 0
-            assert observer.lost_through == 0 and attempts == 2
-            assert not (await _status(pooled, clock)).complete, "the retry committed the retirement"
-            return
-        with pytest.raises(
-            asyncio.CancelledError if failure == "cancelled" else RuntimeError
-        ) as raised:
-            await asyncio.wait_for(task, 5)
-        if failure == "unexpected":
-            assert raised.value is error, "ordinary error propagates intact"
-        assert completions == [before + 2], "invalidation and permanent loss precede completion"
-        assert observer.writers[TENANT].retirement_active == 0
-        assert (TENANT in audience._unknown_due) is repopulate and TENANT not in audience._writers
-    finally:
-        finish.set()
-        retry_finished.set()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        await asyncio.wait_for(_writes_done(audience), 5)
-        observer.stop()
-
-
-WRITER_EXITS = {
-    # family: (writer task, active field, active count at the transaction exit, failure reason)
-    "raw_batch": ("discord.audience_raw_facts", "raw_active", 1, "raw_failed"),
-    "stale_mark": ("discord.audience_raw_facts", "raw_active", 2, "raw_failed"),
-    "queued_retirement": ("discord.audience_unknown", "retirement_active", 1, "retirement"),
-    "direct_no_roles": ("discord.audience_reconcile", "retirement_active", 1, "commit_uncertain"),
-    "direct_busy_fence": (
-        "discord.audience_reconcile",
-        "retirement_active",
-        1,
-        "commit_uncertain",
-    ),
-    "closure": ("discord.audience_close", "closure_active", 1, "closure"),
-}
-
-
-@pytest.mark.parametrize(
-    "family,exit",
-    [
-        (family, exit)
-        for family in WRITER_EXITS
-        for exit in ("normal", "early_return", "sql", "timeout", "cancelled", "lost_ack")
-        if exit != "early_return" or family in {"raw_batch", "closure"}
-    ]
-    + [("direct_raw", "commit_cancel"), ("stale_mark", "pre_pop_cancel")],
-)
-async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypatch, family, exit):
-    from daimon.core.session_fence_retry import FenceUnavailable
-
-    if family == "direct_raw":
-        task_name, field, active_at_exit, reason = (
+async def test_a_read_that_cannot_publish_leaves_no_newer_facts_standing(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    stored: tuple[int, bool] | None,
+) -> None:
+    """The stored set is the older one, or it is withdrawn. A commit whose answer was lost
+    may have landed, so it is withdrawn too. A cancel comes from a disconnect, which does
+    its own withdrawal."""
+    guild_id = fake.GUILD + 1 if case == "missing_tenant" else fake.GUILD
+    clock, world = Clock(), World(guild_id)
+    audience = world.sync(pooled, clock)
+    if stored is not None:
+        assert await audience.reconcile(world.guild)
+    if case == "unavailable":
+        world.guild.unavailable = True
+    elif case == "archived_tenant":
+        await set_provision_status(pooled, tenant_id=TENANT, archive=True)
+    elif case == "no_internal_roles":
+        async with pooled.begin() as session:
+            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+    elif case != "missing_tenant":
+        error = asyncio.CancelledError() if case == "cancelled" else SQLAlchemyError(case)
+        _database_steps(
+            monkeypatch,
+            pooled,
             "discord.audience_reconcile",
-            "raw_active",
-            1,
-            "commit_uncertain",
+            lambda: error,
+            acknowledged=case == "commit_answer_lost",
         )
-    else:
-        task_name, field, active_at_exit, reason = WRITER_EXITS[family]
-    if exit == "pre_pop_cancel":
-        active_at_exit = 1
-    targets = []
+    assert await asyncio.wait_for(audience.reconcile(world.guild), 5) is False
+    await asyncio.wait_for(_writes_done(audience), 5)
+    status = await _status(pooled, clock, guild_id)
+    assert (None if status is None else (status.generation, status.complete)) == stored
+
+
+async def test_a_failed_unknown_mark_is_written_at_the_next_tick(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
     clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    async with pooled.begin() as session:
-        await set_feature_value(
-            session,
-            tenant_id=TENANT,
-            target=FeatureTarget("workspace"),
-            key="spaces",
-            value="on",
-            set_by=None,
-            surface="chat",
-        )
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    state = _watched(audience, world)
-    if not family.startswith("direct_"):
-        await audience.tick([world.guild])  # connects, publishes raw facts and keeps a basis
-        await audience.settle()
-        assert TENANT in audience._raw and TENANT in audience._stored
-    gate = _gate(world.server)  # hold any read the writer asks for
-    timeline = []
-    offer = inbox.offer
-    step = audience._step
-    entries = 0
-    injected = False
-    failure = {
-        "sql": SQLAlchemyError("transaction failed"),
-        "timeout": TimeoutError(),
-        "cancelled": asyncio.CancelledError("writer cancelled"),
-        "pre_pop_cancel": asyncio.CancelledError("stale mark cancelled"),
-        "lost_ack": SQLAlchemyError("commit acknowledgement lost"),
-    }.get(exit)
+    audience = world.sync(pooled, clock)
+    assert await audience.reconcile(world.guild)
+    failures = [SQLAlchemyError("down")]
+    _database_steps(
+        monkeypatch,
+        pooled,
+        "discord.audience_unknown",
+        lambda: failures.pop() if failures else None,
+    )
+    await asyncio.wait_for(audience.mark_unknown(world.guild), 5)
+    status = await _status(pooled, clock)
+    assert not failures and status is not None and status.complete, "the mark did not land"
 
-    def observe(notice):
-        accepted = offer(notice)
-        if notice.tenant_id == TENANT and asyncio.current_task().get_name() == task_name:
-            if notice.kind == "writers_changed":
-                timeline.append(("active", getattr(notice.payload, field), observer.lost_through))
-            elif notice.kind == "invalidate":
-                timeline.append(("invalidate", notice.payload, observer.lost_through))
-        return accepted
-
-    @asynccontextmanager
-    async def transaction(actual):
-        nonlocal entries, injected
-        chosen = False
-        if exit == "pre_pop_cancel" and entries == 0:
-            entries += 1
-            assert audience._raw_due.get(TENANT)
-            assert observer.writers[TENANT].raw_active == 0
-            raise SQLAlchemyError("raw step failed before dequeue")
-        async with step(actual) as session:
-            if exit == "early_return" and asyncio.current_task().get_name() == task_name:
-                if family == "raw_batch":
-                    audience._raw.pop(TENANT)
-                else:
-                    audience._stored[TENANT] = replace(audience._stored[TENANT])
-            yield session
-            if injected or asyncio.current_task().get_name() != task_name:
-                return
-            entries += 1
-            if family == "stale_mark" and entries == 1:
-                raise SQLAlchemyError("raw batch failed")  # the stale mark follows
-            injected = chosen = True
-            targets.append(session)
-            active = getattr(observer.writers[TENANT], field)
-            timeline.append(("barrier", active, observer.lost_through))
-            assert active == active_at_exit, "the writer is active through its transaction"
-            if failure is not None and exit != "lost_ack":
-                raise failure
-        if chosen and exit == "lost_ack":
-            raise failure
-
-    monkeypatch.setattr(inbox, "offer", observe)
-    monkeypatch.setattr(audience, "_step", transaction)
-    try:
-        if family in {"raw_batch", "stale_mark"}:
-            audience._queue_raw(
-                TENANT, "GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER), "nick": "example"}
-            )
-            task = audience._raw_writers[TENANT]
-        elif family == "queued_retirement":
-            audience._invalidate(TENANT, guild_id=fake.GUILD, cause="channel_changed")
-            task = audience._writers[TENANT]
-        elif family == "closure":
-            _open_room_one(world.server)
-            state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
-            task = audience._closers[TENANT]
-        else:
-            if family == "direct_no_roles":
-                async with pooled.begin() as session:
-                    await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
-            elif family == "direct_busy_fence":
-
-                async def busy(*args, **kwargs):
-                    raise FenceUnavailable(0.0, "advisory")
-
-                monkeypatch.setattr(audience_sync, "lock_policy_writes_shared", busy)
-            gate.set()
-            audience._request(world.guild, fresh=True)
-            task = audience._slots[TENANT].task
-        if exit == "commit_cancel":
-            assert task is not None
-            async with hold_exit(monkeypatch, task, lambda s: s in targets) as committing:
-                assert injected and observer.writers[TENANT].raw_active == 1
-                assert observer.lost_through == 0
-                assert await _status(pooled, clock) is None
-                await asyncio.wait_for(audience.disconnected([]), 5)
-                assert task.cancelled() and not committing.done(), (
-                    "disconnect returns while the database exit is still held"
-                )
-                barrier = next(i for i, item in enumerate(timeline) if item[0] == "barrier")
-                completion = next(
-                    item for item in timeline[barrier + 1 :] if item[:2] == ("active", 0)
-                )
-                assert completion[2] > inbox.base_issued, (
-                    "an unresolved publication exit loses continuity before writer completion"
-                )
-                assert inbox.lost and not observer._eligible_for_service()
-                assert await _status(pooled, clock) is None
-            committed = await _status(pooled, clock)
-            assert committed is not None and committed.complete and committed.generation == 1
-            assert observer.writers[TENANT].raw_active == 0
-            assert observer.lost_through > inbox.base_issued and not observer._reads
-            assert TENANT not in audience._published
-            assert all(n.kind != "published" for n in drain(inbox))
-            return
-        (outcome,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        if exit in {"cancelled", "pre_pop_cancel"}:
-            assert isinstance(outcome, asyncio.CancelledError), "the cancellation propagates"
-        else:
-            assert not isinstance(outcome, BaseException), "an expected exit is handled"
-        assert injected, "the chosen transaction exit was reached"
-        await asyncio.wait_for(_writes_done(audience), 5)  # follow-up withdrawals complete too
-        assert getattr(observer.writers[TENANT], field) == 0, "every exit completes the writer"
-        barrier = timeline.index(next(e for e in timeline if e[0] == "barrier"))
-        after = timeline[barrier + 1 :]
-        first_decrement = next(
-            i for i, e in enumerate(after) if e[0] == "active" and e[1] < active_at_exit
-        )
-        failures = [e for e in after[:first_decrement] if e == ("invalidate", reason, e[2])]
-        assert bool(failures) is (failure is not None), (
-            "a failed exit invalidates before the decrement and a clean exit does not"
-        )
-        final = max(i for i, e in enumerate(after) if e[0] == "active" and e[1] == 0)
-        losses = timeline[barrier][2] < after[final][2]
-        if exit == "pre_pop_cancel":
-            assert entries == 2 and TENANT not in audience._raw_due
-            assert after[first_decrement][2] > timeline[barrier][2], (
-                "the stale-mark writer owns loss even when the batch never dequeued"
-            )
-            assert inbox.lost and TENANT not in audience._raw_writers
-        else:
-            assert losses is (exit == "cancelled" and not family.startswith("direct_")), (
-                "only abnormal propagation from a dequeued writer records loss before completion"
-            )
-    finally:
-        gate.set()
-        await asyncio.wait_for(_writes_done(audience), 5)
-        await asyncio.wait_for(audience.settle(), 5)
-        observer.stop()
+    clock.now += timedelta(seconds=60)
+    await asyncio.wait_for(audience.tick([]), 5)
+    await asyncio.wait_for(_writes_done(audience), 5)
+    status = await _status(pooled, clock)
+    assert status is not None and not status.complete
 
 
 @pytest.mark.parametrize("family", ["raw", "closure"])
-@pytest.mark.parametrize("failure", ["normal", "cancelled", "unexpected"])
-@pytest.mark.parametrize("again", [False, True])
-async def test_dequeued_writer_owns_its_outcome(pooled, monkeypatch, family, failure, again):
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_a_writer_that_dies_does_not_block_the_next_change(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    failure: type[BaseException],
+) -> None:
     clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
     async with pooled.begin() as session:
         await set_feature_value(
             session,
@@ -935,358 +319,59 @@ async def test_dequeued_writer_owns_its_outcome(pooled, monkeypatch, family, fai
             set_by=None,
             surface="chat",
         )
-    audience = world.sync(pooled, clock, signed_observer=observer)
+    audience = world.sync(pooled, clock)
     state = _watched(audience, world)
     gate = await _held_read(audience, world)
-    drain(inbox)
-    entered, finish = asyncio.Event(), asyncio.Event()
     raw = family == "raw"
-    registry = audience._raw_writers if raw else audience._closers
-    reason = "raw_failed" if raw else "closure"
-    field = "raw_active" if raw else "closure_active"
-    error = RuntimeError("dequeued operation failed")
-    original = audience_sync.raw_store.put_members if raw else store.close_rooms
-    observed = []
-    completions = []
-    offer = inbox.offer
-    first = True
+    writers = audience._raw_writers if raw else audience._closers
+    failures = [failure("writer died")]
+    _database_steps(
+        monkeypatch,
+        pooled,
+        "discord.audience_raw_facts" if raw else "discord.audience_close",
+        lambda: failures.pop() if failures else None,
+    )
 
-    def record(notice):
-        if notice.kind == "invalidate":
-            observed.append(notice.payload)
-        if notice.kind == "writers_changed" and getattr(notice.payload, field) == 0:
-            completions.append(observer.lost_through)
-        return offer(notice)
-
-    async def write(*args, **kwargs):
-        nonlocal first
-        if first:
-            first = False
-            entered.set()
-            await finish.wait()
-            if failure == "unexpected":
-                raise error
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(inbox, "offer", record)
-    if raw:
-        monkeypatch.setattr(audience_sync.raw_store, "put_members", write)
-    else:
-        monkeypatch.setattr(store, "close_rooms", write)
-
-    def admit():
-        if raw:
-            audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
+    def change() -> None:
+        if raw:  # a nickname: the room rule does not see it, so nothing closes
+            data = {**_raw_member(20, fake.FRIEND), "nick": "example"}
+            state.parsers["GUILD_MEMBER_UPDATE"](data)
         else:
-            audience._closing_due.add(TENANT)
-            audience._start_closer(TENANT)
+            _open_room_one(world.server)
+            state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
 
-    if raw:
-        admit()
-    else:
-        _open_room_one(world.server)
-        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
-    task = registry[TENANT]
     try:
-        await asyncio.wait_for(entered.wait(), 5)
-        current = observer.writers[TENANT]
-        if raw:
-            assert not audience._raw_due.get(TENANT)
-            assert (current.raw_due, current.raw_active) == (False, 1), (
-                "a popped raw batch remains active at its first mutation"
-            )
-        else:
-            assert observed.count("closure") == 1, "closure invalidation precedes close_rooms"
-            assert (current.closure_due, current.closure_active) == (False, 1)
-        if again:
-            admit()
-            assert registry[TENANT] is task
-            current = observer.writers[TENANT]
-            if raw:
-                assert current.raw_due and current.raw_active == 1
-            else:
-                assert current.closure_due and current.closure_active == 1
-        completions.clear()
-        observed.clear()
-        before = observer.issued
-        if failure == "cancelled":
-            task.cancel()
-        else:
-            finish.set()
-        (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        if failure == "normal":
-            assert result is None and observer.lost_through == 0
-        elif failure == "unexpected" and not raw:
-            assert result is None, "the ordinary closer handles a computation or SQL fault"
-            assert "closure" in observed
-        else:
-            if failure == "cancelled":
-                assert isinstance(result, asyncio.CancelledError)
-            else:
-                assert result is error
-            assert reason in observed
-            assert completions and completions[0] > before, (
-                "a dequeued failure records loss before completion despite later admissions"
-            )
-            due = bool(audience._raw_due.get(TENANT)) if raw else TENANT in audience._closing_due
-            assert due is again
-        assert TENANT not in registry
-        assert getattr(observer.writers[TENANT], field) == 0
-    finally:
-        finish.set()
-        gate.set()
+        change()
+        (task,) = writers.values()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        await asyncio.wait_for(audience.settle(), 5)
-        observer.stop()
-
-
-@pytest.mark.parametrize("failure", ["read", "unexpected"])
-async def test_raw_construction_failure_precedes_the_ordinary_response(
-    pooled, monkeypatch, failure
-):
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    order = []
-    offer = inbox.offer
-
-    def record(notice):
-        if notice.kind == "invalidate":
-            order.append(notice.payload)
-        return offer(notice)
-
-    def broken(*args):
-        if failure == "read":
-            raise audience_sync.ReadFailed("roles_missing")
-        raise RuntimeError("malformed change")
-
-    def ordinary(*args, **kwargs):
-        order.append("ordinary")
-
-    logger = types.SimpleNamespace(warning=ordinary, exception=ordinary)
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(inbox, "offer", record)
-            patch.setattr(audience_sync, "raw_change", broken)
-            patch.setattr(audience_sync, "log", logger)
-            audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", {})
-        assert order == ["raw_failed", "ordinary"], "raw failure precedes the ordinary response"
-        assert not audience._raw_due and not audience._raw_writers
-    finally:
-        observer.stop()
-
-
-@pytest.mark.parametrize("mark_fails", [False, True])
-async def test_raw_batch_failure_is_visible_before_each_fallback(pooled, monkeypatch, mark_fails):
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    async with pooled.begin() as session:
-        await set_feature_value(
-            session,
-            tenant_id=TENANT,
-            target=FeatureTarget("workspace"),
-            key="spaces",
-            value="on",
-            set_by=None,
-            surface="chat",
-        )
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    gate = await _held_read(audience, world)
-    drain(inbox)
-    order = []
-    offer = inbox.offer
-    stale = audience_sync.raw_store.stale_raw_facts
-    step = audience._step
-    stale_session = None
-    at_exit = []
-
-    def record(notice):
-        if notice.kind == "invalidate":
-            order.append(notice.payload)
-        return offer(notice)
-
-    async def fail(*args, **kwargs):
-        raise TimeoutError
-
-    async def mark(session, **kwargs):
-        nonlocal stale_session
-        stale_session = session
-        order.append("stale")
-        if mark_fails:
-            raise TimeoutError
-        return await stale(session, **kwargs)
-
-    @asynccontextmanager
-    async def transaction(tenant):
-        async with step(tenant) as session:
-            try:
-                yield session
-            finally:
-                if session is stale_session:
-                    at_exit.append(observer.writers[TENANT].raw_active)
-
-    monkeypatch.setattr(inbox, "offer", record)
-    monkeypatch.setattr(audience_sync.raw_store, "put_members", fail)
-    monkeypatch.setattr(audience_sync.raw_store, "stale_raw_facts", mark)
-    monkeypatch.setattr(audience, "_step", transaction)
-    try:
-        audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
-        await asyncio.wait_for(audience._raw_writers[TENANT], 5)
-        assert order[:2] == ["raw_failed", "stale"], "batch failure precedes stale marking"
-        assert at_exit == [2]
-        if mark_fails:
-            assert order[2:4] == ["raw_failed", "retirement"], (
-                "stale failure precedes ordinary retirement"
-            )
+        assert not failures and not writers, "the dead writer left its place"
+        if raw:
+            change()
+            (task,) = writers.values()
+            assert await asyncio.wait_for(task, 5) is None, "the next change gets its own writer"
+        elif failure is RuntimeError:
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "the server is withdrawn"
     finally:
         gate.set()
         await asyncio.wait_for(audience.settle(), 5)
-        observer.stop()
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
 
 
-async def test_failed_closure_admits_retirement_before_quiet(pooled, monkeypatch):
+async def test_facts_another_process_replaced_are_no_longer_renewed_but_read_again(
+    pooled: async_sessionmaker[AsyncSession],
+) -> None:
     clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    state = _watched(audience, world)
-    gate = await _held_read(audience, world)
-    drain(inbox)
-    fallback = audience._withdraw_and_read
-    overlap = []
-
-    async def fail(*args, **kwargs):
-        raise TimeoutError
-
-    def withdraw(*args, **kwargs):
-        fallback(*args, **kwargs)
-        current = observer.writers[TENANT]
-        overlap.append((current.closure_active, current.retirement_due))
-
-    monkeypatch.setattr(store, "close_rooms", fail)
-    monkeypatch.setattr(audience, "_withdraw_and_read", withdraw)
-    try:
-        _open_room_one(world.server)
-        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
-        await asyncio.wait_for(_writes_done(audience), 5)
-        assert overlap == [(1, True)], "retirement is due before closure becomes quiet"
-        assert not (await _status(pooled, clock)).complete
-    finally:
-        gate.set()
-        await asyncio.wait_for(audience.settle(), 5)
-        observer.stop()
-    assert (await _status(pooled, clock)).complete
-
-
-@pytest.mark.parametrize("outcome", ["renewed", "refused", "replaced"])
-async def test_renewal_invalidates_only_the_current_publication(pooled, monkeypatch, outcome):
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    audience = world.sync(pooled, clock, signed_observer=observer)
-    try:
-        assert await audience.reconcile(world.guild)
-        drain(inbox)
-        original = audience._published[TENANT]
-        renewed = store.renew_fresh_until
-
-        async def renew(*args, **kwargs):
-            if outcome == "renewed":
-                return await renewed(*args, **kwargs)
-            if outcome == "replaced":
-                audience._published[TENANT] = replace(original)
-            return False
-
-        monkeypatch.setattr(store, "renew_fresh_until", renew)
-        clock.now += timedelta(seconds=60)
-        await audience._renew_one(TENANT, original)
-        notices = drain(inbox)
-        assert [(n.kind, n.payload) for n in notices] == (
-            [("invalidate", "retirement")] if outcome == "refused" else []
-        ), "only refusal of the current generation invalidates"
-        assert (TENANT in audience._published) is (outcome != "refused")
-        if outcome == "replaced":
-            assert audience._published[TENANT] is not original
-    finally:
-        observer.stop()
-
-
-@pytest.mark.parametrize("outcome", ["partial", "before_parse", "after_parse", "expired"])
-async def test_interrupted_scan_abandons_only_its_own_ticket(pooled, monkeypatch, outcome):
-    from daimon.adapters.discord.signed_events import ScanTicket
-
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
-    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
-    observer.ownership_restored()
-    inbox = observer.bind(asyncio.get_running_loop())
-    Probe().drain(inbox)
-    inbox.worker_at = 0.0
-    ready = ReadyAllocation(TENANT, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
-    other = replace(ready, t=tenant_of(fake.GUILD + 1))
-    held = ScanTicket(99, fake.GUILD + 1, other.t, other)
-    assert inbox.reserve_scan(held)
-    assert inbox.put_ready(fake.GUILD, Offered(ready, 0.0))
-    audience = world.sync(pooled, clock, signed_observer=observer, reader={"attempts": 2})
-    entered, finish = asyncio.Event(), asyncio.Event()
-    read = audience._reader.read
-
-    async def hold(*args, **kwargs):
-        if outcome == "before_parse":
-            entered.set()
-            await finish.wait()
-        snapshot = await read(*args, **kwargs)
-        if outcome == "after_parse":
-            entered.set()
-            await finish.wait()
-        if outcome == "expired":
-            clock.now += timedelta(seconds=601)
-        return snapshot
-
-    if outcome == "partial":
-        world.server.members += [fake.rest_member(1000 + n, fake.CORE) for n in range(1000)]
-
-        async def fail_page(request):
-            return httpx.Response(503) if request.url.params["after"] != "0" else None
-
-        world.server.hooks["members"] = fail_page
-
-    monkeypatch.setattr(audience._reader, "read", hold)
-    audience.request_reconcile(world.guild)
-    task = audience._slots[TENANT].task
-    assert task is not None
-    try:
-        if outcome in {"before_parse", "after_parse"}:
-            await asyncio.wait_for(entered.wait(), 5)
-            assert (TENANT in inbox._reservations) is (outcome == "after_parse")
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 5)
-        else:
-            await asyncio.wait_for(task, 5)
-        notices = drain(inbox)
-        expected = ["take"]
-        if outcome in {"after_parse", "expired"}:
-            expected.append("parsed")
-        assert [n.kind for n in notices] == [*expected, "abandon"], (
-            "the interrupted read abandons exactly once without a publication or retirement"
-        )
-        assert notices[-1].payload is notices[0].payload.ticket
-        assert not observer._reads
-        assert set(inbox._reservations) == {other.t}
-        assert inbox._reservations[other.t].ticket is held
-        assert await _status(pooled, clock) is None
-    finally:
-        finish.set()
-        if not task.done():
-            task.cancel()
-        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        inbox.release_scan(held)
-        observer.stop()
-        await client.close()
+    old, new = world.sync(pooled, clock), world.sync(pooled, clock)
+    for audience in (old, new):
+        await audience.tick([world.guild])
+        await audience.settle()
+    clock.now += timedelta(seconds=60)
+    await old.tick([world.guild])
+    await old.settle()
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete and status.generation == 3
+    assert world.server.reads["guild"] == 3, "the refused renewal asked for a read"
 
 
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(
@@ -1455,7 +540,7 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
     assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
     closes = _spy(monkeypatch, "close_rooms")
     reader_paused, reader_released = asyncio.Event(), asyncio.Event()
-    reader_clock = ElapsedClock()
+    reader_clock = types.SimpleNamespace(now=0.0)
 
     async def pause(delay):
         assert delay == store.FACTS_WAIT_POLL_S, "the real reader reached its poll"
@@ -1464,7 +549,7 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
         reader_clock.now += delay
 
     monkeypatch.setattr(store, "_pause", pause)
-    monkeypatch.setattr(store, "_clock", reader_clock)
+    monkeypatch.setattr(store, "_clock", lambda: reader_clock.now)
 
     gate, reading = asyncio.Event(), threading.Event()
 
