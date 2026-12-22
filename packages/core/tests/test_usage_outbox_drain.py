@@ -1,6 +1,8 @@
 """Pending ordinary provider usage settles exactly once when its cost is known."""
 
 import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
@@ -132,19 +134,39 @@ _MEASURED = {"completeness": "measured", "input_tokens": 1000, "output_tokens": 
 _MEASURED |= {"input_cached_tokens": 0, "input_cache_write_tokens": 0}
 
 
+@contextlib.contextmanager
+def _stopped_loop_clock() -> Iterator[Callable[[float], Awaitable[None]]]:
+    """Stop the event loop's clock, so a busy machine runs no timeout out.
+
+    Yields what a stalled read awaits to let `seconds` pass: a budget that long cuts it
+    off there. A read nothing cuts off returns, so the test fails instead of hanging.
+    """
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+
+    async def pass_time(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        for _ in range(10):  # let the loop fire what is now due
+            await asyncio.sleep(0)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, "time", lambda: now)
+        yield pass_time
+
+
 async def _reread(
     sm,
     monkeypatch,
     *,
     seen_ago: timedelta,
-    budget_s: float = 10.0,
     stall: bool = False,
     final: bool = True,
     legacy: bool = False,
 ) -> tuple[int, list[str]]:
     """One durable re-read pass over an unknown OpenAI turn, answered as measured."""
     from daimon.core.turn import openai_deployment
-    from daimon.core.turn.openai_late_usage import DurableRereads
+    from daimon.core.turn.openai_late_usage import PASS_BUDGET_S, DurableRereads
     from mux.drivers.openai import OpenAIUsage
 
     read: list[str] = []
@@ -152,7 +174,7 @@ async def _reread(
     async def reconcile_turn(self, scope, session, turn_id):
         read.append(turn_id)
         if stall:
-            await asyncio.Event().wait()
+            await pass_time(PASS_BUDGET_S)
         return (pending.model_copy(update=measured),)
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
@@ -169,9 +191,8 @@ async def _reread(
         row = (await mux_state.pending_outbox(db))[0]
     pending = row.observation
     measured = _MEASURED | {"revision": 2, "final": final}
-    reads = await DurableRereads(budget_s=budget_s).run(
-        sm, markup=Decimal(1), now=datetime.now(UTC)
-    )
+    with _stopped_loop_clock() as pass_time:
+        reads = await DurableRereads().run(sm, markup=Decimal(1), now=datetime.now(UTC))
     return reads, read
 
 
@@ -295,9 +316,7 @@ async def test_a_billed_fallback_whose_thread_moved_is_read_once(sm, monkeypatch
 
 
 async def test_a_stalled_reread_ends_the_pass_at_its_time_budget(sm, monkeypatch):
-    reads, read = await _reread(
-        sm, monkeypatch, seen_ago=timedelta(hours=3), budget_s=0.05, stall=True
-    )
+    reads, read = await _reread(sm, monkeypatch, seen_ago=timedelta(hours=3), stall=True)
     assert reads == 1 and read == ["turn"]
     assert await _pending(sm) == 1 and await _debited(sm) == 0
 
@@ -307,7 +326,7 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
 ):
     """The cut-off row waits out its backoff instead of taking the next pass's whole budget."""
     from daimon.core.turn import openai_deployment
-    from daimon.core.turn.openai_late_usage import DurableRereads
+    from daimon.core.turn.openai_late_usage import PASS_BUDGET_S, DurableRereads
     from mux.drivers.openai import OpenAIUsage
 
     first: list[str] = []
@@ -315,7 +334,7 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
     async def reconcile_turn(self, scope, session, turn_id):
         first.append(session.id)
         if session.id == first[0]:  # the first row read is the slow one
-            await asyncio.Event().wait()
+            await pass_time(PASS_BUDGET_S)
         return (pending.model_copy(update=measured | {"session": session}),)
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
@@ -326,11 +345,12 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
     async with sm() as db:
         pending = (await mux_state.pending_outbox(db))[0].observation
     measured = _MEASURED | {"revision": 2, "final": True}
-    rereads, now = DurableRereads(budget_s=1.0), datetime.now(UTC)  # room for a real read
-    assert await rereads.run(sm, markup=Decimal(1), now=now) == 1, "the slow read is cut off"
-    assert await _debited(sm) == 0, "nothing was read through"
-    later = now + timedelta(seconds=1)
-    assert await rereads.run(sm, markup=Decimal(1), now=later) == 1, "only the other row is due"
+    rereads, now = DurableRereads(), datetime.now(UTC)
+    with _stopped_loop_clock() as pass_time:
+        assert await rereads.run(sm, markup=Decimal(1), now=now) == 1, "the slow read is cut off"
+        assert await _debited(sm) == 0, "nothing was read through"
+        later = now + timedelta(seconds=1)
+        assert await rereads.run(sm, markup=Decimal(1), now=later) == 1, "only the other row is due"
     assert await _debited(sm) < 0, "the row behind the slow one was read"
 
 
