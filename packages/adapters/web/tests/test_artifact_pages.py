@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools.artifacts import PersonCall, delete_impl
+from daimon.adapters.web import pages as web_pages
 from daimon.adapters.web import turns as web_turns
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.security import content_security_policy
@@ -262,6 +263,126 @@ async def test_the_page_api_refuses_cross_site_calls(
     assert bare.status_code == 403 and foreign.status_code == 403
     assert bare.json()["error"]["code"] == "forbidden"
     assert own.status_code == 200 and own.json() == {"revision": 0}
+
+
+@pytest.mark.parametrize(
+    ("signed_in", "method", "body", "status"),
+    [
+        (False, "db.set", {"path": "votes/a", "data": {}}, 401),
+        (False, "consent", {}, 401),
+        (True, "unknown", {}, 404),
+        (True, "db.set", {"path": "votes/a"}, 422),
+        (True, "db.set", {"path": "votes", "data": {}}, 422),
+        (True, "db.add", {"collection": "_events", "data": {}}, 403),
+        (True, "db.list", {"collection": "votes", "orderBy": "nested.field"}, 422),
+        (True, "notify", {"event": "invalid name"}, 422),
+    ],
+)
+async def test_page_api_rejects_bad_requests_before_reading_the_page(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    signed_in: bool,
+    method: str,
+    body: dict[str, JsonValue],
+    status: int,
+) -> None:
+    t = await team(db_session_factory)
+    page = await publish(db_session_factory, t.owner, data="write", events=True)
+
+    async def unexpected_lookup(*_: object, **_kwargs: object) -> None:
+        pytest.fail("the page API looked up the page before validating the request")
+
+    monkeypatch.setattr(artifact_store, "get_by_public_id", unexpected_lookup)
+    async with page_client(db_session_factory, t.member if signed_in else None) as client:
+        response = await client.post(f"/a/{page.public_id}/_api/{method}", json=body, headers=OWN)
+    assert response.status_code == status, response.text
+
+
+@pytest.mark.parametrize(("limited", "status"), [(False, 403), (True, 429)])
+async def test_denied_page_writes_do_not_lock_the_page(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    limited: bool,
+    status: int,
+) -> None:
+    t = await team(db_session_factory)
+    page = await publish(db_session_factory, t.owner, data="write" if limited else "off")
+    get_page = artifact_store.get_by_public_id
+
+    async def lookup(db: AsyncSession, public_id: str, *, for_update: bool = False):
+        assert not for_update, "the page write locked before checking limits or capability"
+        return await get_page(db, public_id)
+
+    monkeypatch.setattr(artifact_store, "get_by_public_id", lookup)
+    if limited:
+        monkeypatch.setattr(web_pages.RateLimiter, "allow", lambda *_args, **_kwargs: False)
+    async with page_client(db_session_factory, t.member) as client:
+        response = await client.post(
+            f"/a/{page.public_id}/_api/db.set", json={"path": "votes/a", "data": {}}, headers=OWN
+        )
+    assert response.status_code == status, response.text
+
+
+async def test_consent_with_an_invalid_session_never_locks_the_page(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t = await team(db_session_factory)
+    page = await publish(db_session_factory, t.owner, ask=True)
+    get_page = artifact_store.get_by_public_id
+
+    async def lookup(db: AsyncSession, public_id: str, *, for_update: bool = False):
+        assert not for_update, "the page locked before the session was checked"
+        return await get_page(db, public_id)
+
+    monkeypatch.setattr(artifact_store, "get_by_public_id", lookup)
+    async with page_client(db_session_factory) as client:
+        client.cookies.set(COOKIE, "invalid-session", domain="web.example.com")
+        response = await client.post(f"/a/{page.public_id}/_api/consent", headers=OWN)
+    assert response.status_code == 401, response.text
+
+
+async def test_page_write_rechecks_admission_after_waiting_for_the_lock(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    page = await publish(
+        sessions, t.owner, access="people", data="write", editors=(t.member.account_id,)
+    )
+
+    async with (
+        page_client(sessions, t.member) as client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as editor,
+    ):
+        await artifact_store.update_settings(
+            editor,
+            page,
+            PageChange(editors=()),
+            account_id=t.owner.account_id,
+            role="owner",
+            now=datetime.now(UTC),
+        )
+        request = tasks.create_task(
+            client.post(
+                f"/a/{page.public_id}/_api/db.set",
+                json={"path": "votes/a", "data": {}},
+                headers=OWN,
+            )
+        )
+        while not request.done() and not await editor.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not request.done(), "the page write must wait for the access change to commit"
+
+    assert request.result().status_code == 404
+    async with sessions() as db:
+        assert await artifact_store.get_doc(db, page.id, "votes", "a") is None
 
 
 async def test_collection_rules_bind_every_page_api_path_but_not_managers(

@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import structlog
 from daimon.adapters.web.chat import chattable_agents, open_thread, post_message
+from daimon.adapters.web.cookies import session_token
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.security import SITE_SIGN_IN, content_host_of, netloc_of, site_origin
 from daimon.adapters.web.viewer import PageVisitor, page_on, person_viewer, resolve_viewer
@@ -41,6 +42,7 @@ from daimon.core.artifact_pages.content import SANDBOX, content_policy, inject_r
 from daimon.core.artifact_pages.documents import (
     NOTES_COLLECTION,
     DocumentWrite,
+    ListQuery,
     build_list_query,
     check_doc_id,
     check_list_size,
@@ -48,10 +50,10 @@ from daimon.core.artifact_pages.documents import (
     may_read,
     rule_of,
 )
-from daimon.core.artifact_pages.events import build_event, event_matches
+from daimon.core.artifact_pages.events import build_event, check_event_name, event_matches
 from daimon.core.artifact_pages.model import ArtifactError, ErrorCode, page_url
 from daimon.core.artifact_pages.tickets import Ticket, link_digest, open_ticket, seal
-from daimon.core.config import origin_of
+from daimon.core.config import ArtifactPagesSettings, origin_of
 from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.stores import artifact_consents as consents_store
 from daimon.core.stores import artifact_pages as artifact_store
@@ -110,10 +112,7 @@ _WRITES: Final = frozenset({"db.set", "db.add", "db.delete"})
 _NO_PAGE = "There is no page here, or you can't open it."
 _NO_LINK = "This link doesn't work"
 _ASK_FIRST = "Allow this page to ask first."
-
-_METHODS: Final = frozenset(
-    {"db.get", "db.list", "db.set", "db.add", "db.delete", "db.revision", "notify", "thread"}
-)
+_SIGN_IN = "Sign in to use this page."
 
 
 class _Params(BaseModel):
@@ -148,6 +147,15 @@ class _Notify(_Params):
 
 class _Ask(_Params):
     text: str = Field(min_length=1, max_length=100_000)
+
+
+type _PageCall = (
+    tuple[Literal["db.get", "db.delete"], str, str]
+    | tuple[Literal["db.list"], ListQuery]
+    | tuple[Literal["db.set", "db.add"], str, str, DocumentWrite]
+    | tuple[Literal["notify"], _Notify]
+    | tuple[Literal["db.revision", "thread"]]
+)
 
 
 class RateLimiter:
@@ -258,6 +266,43 @@ def _page_doc(path: str) -> tuple[str, str]:
     return check_page_collection(collection), check_doc_id(doc_id)
 
 
+def _prepare(method: str, body: bytes, limits: ArtifactPagesSettings) -> _PageCall:
+    """Parse and validate the arguments that require no page or viewer."""
+    match method:
+        case "db.get" | "db.delete":
+            collection, doc_id = _page_doc(_Doc.model_validate_json(body).path)
+            return method, collection, doc_id
+        case "db.list":
+            listing = _List.model_validate_json(body)
+            return method, build_list_query(
+                check_page_collection(listing.collection),
+                order_by=listing.orderBy,
+                descending=listing.direction == "desc",
+                limit=listing.limit,
+                limits=limits,
+            )
+        case "db.set":
+            doc = _Set.model_validate_json(body)
+            collection, doc_id = _page_doc(doc.path)
+            return method, collection, doc_id, DocumentWrite(mode=doc.write, data=doc.data)
+        case "db.add":
+            new = _Add.model_validate_json(body)
+            return (
+                method,
+                check_page_collection(new.collection),
+                secrets.token_hex(10),
+                DocumentWrite(data=new.data),
+            )
+        case "notify":
+            event = _Notify.model_validate_json(body)
+            check_event_name(event.event)
+            return method, event
+        case "db.revision" | "thread":
+            return (method,)
+        case _:
+            raise ArtifactError("not_found", f"No method {method}.")
+
+
 async def _read_capped(request: Request) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
@@ -303,7 +348,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         )
         if artifact is None or role == "none":
             if not visitor.signed_in:
-                raise ArtifactError("unauthenticated", "Sign in to use this page.")
+                raise ArtifactError("unauthenticated", _SIGN_IN)
             raise ArtifactError("not_found", _NO_PAGE)
         return artifact, visitor
 
@@ -465,16 +510,25 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         except HTTPException as exc:
             return _error(ArtifactError(_CODE_OF.get(exc.status_code, "invalid"), str(exc.detail)))
 
+    async def consent_viewer(
+        db: AsyncSession, request: Request, public_id: str, *, for_update: bool = False
+    ) -> tuple[ArtifactRow, uuid.UUID]:
+        artifact, visitor = await admitted(db, request, public_id, for_update=for_update)
+        _check_capability(artifact, "ask")
+        if visitor.caller is None:
+            raise ArtifactError("forbidden", "Sign in to ask the agent.")
+        return artifact, visitor.caller.person.id
+
     @router.post("/a/{public_id}/_api/consent", response_model=None)
     async def consent(public_id: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]
         """The viewer's Allow on the shell's own sheet: page code has no way to call this."""
         try:
+            if not session_token(request, runtime.web):
+                raise ArtifactError("unauthenticated", _SIGN_IN)
             async with runtime.pages_db.begin() as db:
-                artifact, visitor = await admitted(db, request, public_id, for_update=True)
-                _check_capability(artifact, "ask")
-                if visitor.caller is None:
-                    raise ArtifactError("forbidden", "Sign in to ask the agent.")
-                await consents_store.record_consent(db, artifact, visitor.caller.person.id)
+                await consent_viewer(db, request, public_id)
+                artifact, person_id = await consent_viewer(db, request, public_id, for_update=True)
+                await consents_store.record_consent(db, artifact, person_id)
             return JSONResponse({}, headers=_HEADERS)
         except ArtifactError as exc:
             return _error(exc)
@@ -482,18 +536,19 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/a/{public_id}/_api/{method}", response_model=None)
     async def api(public_id: str, method: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]
         try:
-            body = await _read_capped(request)
+            if not (session_token(request, runtime.web) or request.headers.get(LINK_HEADER)):
+                raise ArtifactError("unauthenticated", _SIGN_IN)
+            operation = _prepare(method, await _read_capped(request), limits)
             async with runtime.pages_db.begin() as db:
-                artifact, visitor = await admitted(
-                    db,
-                    request,
-                    public_id,
-                    for_update=method in {"db.set", "db.add", "db.delete", "notify"},
-                )
+                artifact, visitor = await admitted(db, request, public_id)
                 throttle(request, artifact, visitor, ask=False)
-                return JSONResponse(
-                    await call(db, artifact, visitor, method, body), headers=_HEADERS
-                )
+                _check_capability(artifact, method)
+                if method in _WRITES or method == "notify":
+                    # The first read lets refused requests leave without a row lock.
+                    # Admission and capability can change while a valid write waits.
+                    artifact, visitor = await admitted(db, request, public_id, for_update=True)
+                    _check_capability(artifact, method)
+                return JSONResponse(await call(db, artifact, visitor, operation), headers=_HEADERS)
         except ArtifactError as exc:
             return _error(exc)
         except ValidationError as exc:
@@ -504,11 +559,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             )
 
     async def call(
-        db: AsyncSession, artifact: ArtifactRow, visitor: PageVisitor, method: str, body: bytes
+        db: AsyncSession, artifact: ArtifactRow, visitor: PageVisitor, operation: _PageCall
     ) -> dict[str, JsonValue]:
-        if method not in _METHODS:
-            raise ArtifactError("not_found", f"No method {method}.")
-        _check_capability(artifact, method)
         viewer, now = visitor.viewer, runtime.now()
         role = admit(artifact, viewer, now)
         # Collection rules bind viewers, not managers; a public page's viewers are anonymous.
@@ -516,9 +568,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         me = shown_as(artifact, viewer, role).account_id
         # Reads report the revision read with the page, before their data.
         revision = artifact.data_revision
-        match method:
-            case "db.get":
-                collection, doc_id = _page_doc(_Doc.model_validate_json(body).path)
+        match operation:
+            case ("db.get", collection, doc_id):
                 doc = await artifact_store.get_doc(db, artifact.id, collection, doc_id)
                 rule = rule_of(artifact.collection_rules, collection)
                 if doc is not None and bound and not may_read(rule, doc.created_by_account_id, me):
@@ -528,16 +579,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                     "data": None if doc is None else doc.data,
                     "revision": revision,
                 }
-            case "db.list":
-                p = _List.model_validate_json(body)
-                query = build_list_query(
-                    check_page_collection(p.collection),
-                    order_by=p.orderBy,
-                    descending=p.direction == "desc",
-                    limit=p.limit,
-                    limits=limits,
-                )
-                own = bound and rule_of(artifact.collection_rules, p.collection).read == "own"
+            case ("db.list", query):
+                own = bound and rule_of(artifact.collection_rules, query.collection).read == "own"
                 if own and me is None:
                     return {"docs": [], "revision": revision}
                 if own:
@@ -548,17 +591,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                     "docs": [{"id": d.doc_id, "data": d.data} for d in docs],
                     "revision": revision,
                 }
-            case "db.set" | "db.add":
-                if method == "db.set":
-                    p = _Set.model_validate_json(body)
-                    (collection, doc_id), write = (
-                        _page_doc(p.path),
-                        DocumentWrite(mode=p.write, data=p.data),
-                    )
-                else:
-                    a = _Add.model_validate_json(body)
-                    collection, doc_id = check_page_collection(a.collection), secrets.token_hex(10)
-                    write = DocumentWrite(data=a.data)
+            case ("db.set" | "db.add", collection, doc_id, write):
                 _, revision = await artifact_store.write_doc(
                     db,
                     artifact,
@@ -572,20 +605,18 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                     limits=limits,
                 )
                 return {"id": doc_id, "revision": revision}
-            case "db.delete":
-                collection, doc_id = _page_doc(_Doc.model_validate_json(body).path)
+            case ("db.delete", collection, doc_id):
                 rule = rule_of(artifact.collection_rules, collection) if bound else None
                 return {
                     "revision": await artifact_store.delete_doc(
                         db, artifact, collection, doc_id, rule=rule, account_id=me
                     )
                 }
-            case "db.revision":
+            case ("db.revision",):
                 return {"revision": revision}
-            case "notify":
-                p = _Notify.model_validate_json(body)
-                return {"id": await notify(db, artifact, visitor, p.event, p.data)}
-            case _:  # thread
+            case ("notify", event):
+                return {"id": await notify(db, artifact, visitor, event.event, event.data)}
+            case ("thread",):
                 return {"messages": await thread_of(db, artifact, visitor)}
 
     async def notify(
