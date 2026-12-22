@@ -55,12 +55,14 @@ from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import run as scheduler_run
 from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.config import Settings
+from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import INTERRUPTED_ERROR, create_routine, get_routine
 from daimon.core.turn import driver as turn_driver
 from daimon.core.turn.io import MuxTurnIO, TurnIO
 from daimon.core.turn.outcomes import current_outcome
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -377,20 +379,11 @@ async def _run_replacement(schema: str, tenant_id: str) -> int:
         await engine.dispose()
 
 
-async def test_advisory_lock_blocks_second_run(
-    schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
-    db_schema: str,
-    monkeypatch: pytest.MonkeyPatch,
-    turn_io_spy: list[TurnIO],
-) -> None:
-    engine, sm, tenant_id = schema_engine
-    _set_required_env(monkeypatch)
-    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "3600")
-
-    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
-    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+async def _seed_lock_test_routines(
+    sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, due: dt.datetime
+) -> list[RoutineRow]:
     async with sm.begin() as s:
-        rows = [
+        return [
             await create_routine(
                 s,
                 created_by_user_id="u1",
@@ -404,6 +397,21 @@ async def test_advisory_lock_blocks_second_run(
             )
             for _ in range(2)
         ]
+
+
+async def test_advisory_lock_blocks_second_run(
+    schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    turn_io_spy: list[TurnIO],
+) -> None:
+    engine, sm, tenant_id = schema_engine
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "3600")
+
+    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
+    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+    rows = await _seed_lock_test_routines(sm, tenant_id, due)
 
     started, draining, finish_drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
     fired: list[uuid.UUID] = []
@@ -531,6 +539,110 @@ async def test_advisory_lock_blocks_second_run(
             assert len(acquired) == 2 and acquired[1] is None
             assert acquired[0] is not None and acquired[0].closed
     _assert_ran_on_configured_path(turn_io_spy, fires=0)
+
+
+async def test_once_returns_queued_routine_when_lock_is_lost(
+    schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, sm, tenant_id = schema_engine
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
+    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+    rows = await _seed_lock_test_routines(sm, tenant_id, due)
+    started, queued = asyncio.Event(), asyncio.Event()
+    fired: list[uuid.UUID] = []
+    interruptions: list[str] = []
+    acquired_after_loss: list[bool] = []
+    dispatcher: RoutineDispatcher | None = None
+    backend: int | None = None
+
+    watch = scheduler_main._SchedulerLock.watch  # pyright: ignore[reportPrivateUsage]
+    disconnect = scheduler_main._SchedulerLock.on_disconnect  # pyright: ignore[reportPrivateUsage]
+    start_claim = RoutineDispatcher.start_claim
+    fail = RoutineFireStore.fail
+
+    async def record_backend(owner) -> None:
+        nonlocal backend
+        await watch(owner)
+        backend = int(owner.raw.get_server_pid())
+
+    def free_slot_on_disconnect(owner, raw: object) -> None:
+        disconnect(owner, raw)
+        assert owner.lost.is_set() and dispatcher is not None
+        dispatcher.semaphore.release()
+
+    def track_dispatcher(holder: RoutineDispatcher, row: RoutineRow, work: Any) -> None:
+        nonlocal dispatcher
+        if dispatcher is None:
+            dispatcher = holder
+            acquire_slot = holder.semaphore.acquire
+            attempts = 0
+
+            async def acquire() -> bool:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 2:
+                    queued.set()
+                result = await acquire_slot()
+                if attempts == 2:
+                    acquired_after_loss.append(True)
+                return result
+
+            monkeypatch.setattr(holder.semaphore, "acquire", acquire)
+        start_claim(holder, row, work)
+
+    async def fire(row: RoutineRow) -> None:
+        fired.append(row.id)
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_running"
+        started.set()
+        await asyncio.Future()
+
+    async def build_fire(**_kwargs: object) -> Callable[[RoutineRow], Awaitable[None]]:
+        return fire
+
+    async def record_failure(
+        store: RoutineFireStore,
+        session: AsyncSession,
+        *,
+        error: str,
+        reason: TerminationReason | None,
+    ) -> bool | None:
+        if reason is TerminationReason.INTERRUPTED:
+            interruptions.append(error)
+        return await fail(store, session, error=error, reason=reason)
+
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", record_backend)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "on_disconnect", free_slot_on_disconnect)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler_main, "_build_fire", build_fire)
+    monkeypatch.setattr(RoutineDispatcher, "start_claim", track_dispatcher)
+    monkeypatch.setattr(RoutineFireStore, "fail", record_failure)
+    async with asyncio.timeout(30), asyncio.TaskGroup() as runs:
+        owner = runs.create_task(
+            scheduler_run(
+                ["--once"],
+                _anthropic_factory=_build_fake_anthropic_factory([], tenant_id=tenant_id),
+                _engine_override=engine,
+            )
+        )
+        await started.wait()
+        await queued.wait()
+        assert len(fired) == 1 and backend is not None
+        async with engine.connect() as control:
+            assert await control.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend})
+        assert await owner == 1
+
+    assert not acquired_after_loss and len(fired) == 1
+    assert interruptions == [INTERRUPTED_ERROR]
+    running = next(row for row in rows if row.id == fired[0])
+    waiting = next(row for row in rows if row.id != fired[0])
+    async with sm() as session:
+        interrupted = await get_routine(session, running.id, tenant_id=tenant_id)
+        returned = await get_routine(session, waiting.id, tenant_id=tenant_id)
+    assert interrupted is not None and interrupted.last_error == INTERRUPTED_ERROR
+    assert returned is not None and returned.next_fire_at == due and returned.last_error is None
 
 
 def _build_archived_agent_factory(

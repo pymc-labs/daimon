@@ -1643,6 +1643,23 @@ async def _wait_for_lock_loss(lost: asyncio.Event) -> None:
     raise _SchedulerLockLost("session_lost")
 
 
+async def _probe_before_stop(
+    probe: Callable[[], Awaitable[None]], stop_event: asyncio.Event
+) -> None:
+    if stop_event.is_set():
+        return
+    checking = asyncio.ensure_future(probe())
+    stopping = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait((checking, stopping), return_when=asyncio.FIRST_COMPLETED)
+        if checking in done:
+            checking.result()
+    finally:
+        checking.cancel()
+        stopping.cancel()
+        await asyncio.gather(checking, stopping, return_exceptions=True)
+
+
 async def _probe_lock_until_stopped(
     probe: Callable[[], Awaitable[None]], stop_event: asyncio.Event
 ) -> None:
@@ -1651,8 +1668,7 @@ async def _probe_lock_until_stopped(
             async with asyncio.timeout(OWNER_PROBE_INTERVAL_S):
                 await stop_event.wait()
         except TimeoutError:
-            if not stop_event.is_set():
-                await probe()
+            await _probe_before_stop(probe, stop_event)
 
 
 @contextlib.asynccontextmanager
@@ -2147,7 +2163,7 @@ async def run(
                 lock_session.require_live()
                 first_tick = False
             else:
-                await lock_session.probe()
+                await _probe_before_stop(lock_session.probe, stop_event)
 
         if args.once:
             try:
@@ -2162,6 +2178,7 @@ async def run(
                         max_age=timedelta(seconds=scheduler_settings.max_age_s),
                         max_concurrent_fires=scheduler_settings.max_concurrent_fires,
                         dispatch_timeout_s=scheduler_settings.dispatch_timeout_s,
+                        dispatcher=dispatcher,
                         wait_for_completion=True,
                         notify_owner=notify_owner,
                     )

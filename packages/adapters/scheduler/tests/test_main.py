@@ -5908,12 +5908,11 @@ async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_sta
         await tick()
         assert len(dispatched) == 1
         async with owner._use_connection, asyncio.TaskGroup() as tasks:
-            tasks.create_task(tick())
+            waiting_tick = tasks.create_task(tick())
             await pending.wait()
             startup.handlers[signal.SIGTERM]()
-            # Release the session while shutdown is already signalled.
-            owner._use_connection.release()
-            await owner._use_connection.acquire()
+            await waiting_tick
+            assert not owner.lost.is_set()
 
     watch = scheduler_main._SchedulerLock.watch
 
@@ -5927,6 +5926,7 @@ async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_sta
     monkeypatch.setattr(scheduler_main._SchedulerLock, "probe", probe)
     monkeypatch.setattr(scheduler_main, "_run_loops", run_two_ticks)
     monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_SCHEDULER_LOCK_CHECK_BUDGET_S", 0.25)
     assert await startup.run() == 0
     assert dispatched == [True]
 
