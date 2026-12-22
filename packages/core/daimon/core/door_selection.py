@@ -1,4 +1,4 @@
-"""Select declared receiver reads for a personal session."""
+"""Select declared reads and the writes a person may be asked about for a personal session."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TypeGuard, cast
+from typing import Final, TypeGuard, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
@@ -20,6 +20,7 @@ from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
+from daimon.core.door_approval import Decision, decide
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
@@ -31,8 +32,10 @@ from daimon.core.place_decision import (
     Operation,
     Placed,
     PlaceDecision,
+    Restriction,
     decide_operation,
     is_receiver_tool_restricted,
+    receiver_restriction,
 )
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
@@ -47,6 +50,9 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 )
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
+#: The declared writes a session may be offered, each only with a person's approval.
+_OFFERED_WRITES: Final = frozenset({"toggl_log"})
+
 
 @dataclass(frozen=True, slots=True)
 class DoorRequest:
@@ -59,6 +65,18 @@ class DoorRequest:
 class DoorChoice:
     registration: DoorRegistration
     reads: tuple[str, ...]
+    writes: tuple[str, ...] = ()
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return self.reads + self.writes
+
+    def subset(self, selected: Collection[str]) -> DoorChoice:
+        return DoorChoice(
+            self.registration,
+            tuple(name for name in self.reads if name in selected),
+            tuple(name for name in self.writes if name in selected),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +91,42 @@ def door_declaration(settings: Settings, registration: DoorRegistration) -> Door
     return next(
         (door for door in settings.mcp_identity.doors if door.name == registration.name), None
     )
+
+
+def declared_door_choice(registration: DoorRegistration, declaration: DoorServer) -> DoorChoice:
+    """Every operation of this declaration that a session may be offered."""
+    tools = declaration.door.tools
+    return DoorChoice(
+        registration,
+        tuple(name for name, kind in tools if kind == "read"),
+        tuple(name for name, kind in tools if kind != "read" and name in _OFFERED_WRITES),
+    )
+
+
+def write_may_be_asked(
+    declaration: DoorServer,
+    *,
+    caller: CallPlace,
+    tool: str,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+) -> bool:
+    """Whether a person may be asked to approve this write. Nothing makes it automatic."""
+    server = declaration.name
+    rule = receiver_restriction(restrictions, server=server, tool=tool)
+    decision = decide(
+        reserved=True,
+        verified=declaration.channel_scoped is False,
+        declared=dict(declaration.door.tools).get(tool) if tool in _OFFERED_WRITES else None,
+        denied=rule == "deny"
+        or operator_denied_key(policy, server_name=server, tool_name=tool) is not None,
+        read_only=caller.held is not None,
+        explicit_ask=rule == "ask",
+        operator_write=False,
+        attended_write=_personal_caller(caller),
+        automatic=False,
+    )
+    return decision is Decision.ASK
 
 
 def checked_door_arrays(
@@ -134,8 +188,8 @@ def door_pair(
                 "mcp_server_name": name,
                 "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
                 "configs": [
-                    {"name": read, "enabled": True, "permission_policy": {"type": "always_ask"}}
-                    for read in choice.reads
+                    {"name": tool, "enabled": True, "permission_policy": {"type": "always_ask"}}
+                    for tool in choice.names
                 ],
             }
         ),
@@ -166,12 +220,10 @@ def _installed_pair(
     (server,) = matching_servers
     (toolset,) = matching_toolsets
     selected = {config.name for config in toolset.configs}
-    if tool_name not in selected or not selected.issubset(choice.reads):
+    if tool_name not in selected or not selected.issubset(choice.names):
         return None
 
-    installed = DoorChoice(
-        choice.registration, tuple(read for read in choice.reads if read in selected)
-    )
+    installed = choice.subset(selected)
     expected_server, expected_toolset = door_pair(installed)
     if (
         server != expected_server
@@ -194,9 +246,11 @@ def installed_door_choice(
     """Recover the enabled subset from one exact generated server and toolset."""
     if declaration.name != registration.name or declaration.channel_scoped is not False:
         return None
-    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
     return _installed_pair(
-        DoorChoice(registration, reads), servers=servers, tools=tools, tool_name=tool_name
+        declared_door_choice(registration, declaration),
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
     )
 
 
@@ -315,13 +369,24 @@ async def placed_doors(
         )
         if not door_space_allows(decision, name):
             continue
+        declared = declared_door_choice(registration, declaration)
         reads = tuple(
-            tool
-            for tool, kind in declaration.door.tools
-            if kind == "read" and _read_permitted(decision, policy, name, tool)
+            tool for tool in declared.reads if _read_permitted(decision, policy, name, tool)
         )
+        writes = tuple(
+            tool
+            for tool in declared.writes
+            if write_may_be_asked(
+                declaration,
+                caller=request.caller,
+                tool=tool,
+                policy=policy,
+                restrictions=decision.restrictions,
+            )
+        )
+        # The relay serves no write yet, so a write alone would install a dead connection.
         if reads:
-            choices.append(DoorChoice(registration, reads))
+            choices.append(DoorChoice(registration, reads, writes))
     return tuple(choices)
 
 
@@ -555,7 +620,7 @@ async def select_door_mount(
     hidden: frozenset[str],
     vault_ids: tuple[str, ...],
 ) -> tuple[DoorChoice, ...]:
-    """Select placed reads while the caller holds the agent writer transaction."""
+    """Verify placed operations while the caller holds the agent writer transaction."""
     if not choices or not request.candidates:
         return ()
 
@@ -615,12 +680,13 @@ async def select_door_mount(
             or agent.name not in declaration.agents
         ):
             continue
-        reads = tuple(tool for tool, kind in declaration.door.tools if kind == "read")
+        declared = declared_door_choice(registration, declaration)
         for choice in choices:
             if (
                 choice.registration != registration
                 or not choice.reads
-                or choice.reads != tuple(tool for tool in reads if tool in choice.reads)
+                or choice != declared.subset(choice.names)
+                or (choice.writes and caller.held is not None)
             ):
                 continue
             if selected.setdefault(registration.name, choice) != choice:

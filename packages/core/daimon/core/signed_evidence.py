@@ -1,4 +1,4 @@
-"""Decide and confirm evidence for a signed read in a public Discord thread."""
+"""Decide and confirm evidence for a signed operation in a public Discord thread."""
 
 from __future__ import annotations
 
@@ -25,8 +25,11 @@ from daimon.core.channel_visibility import (
     discord_base_permissions,
     discord_channel_permissions,
 )
+from daimon.core.config import Settings
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import LiveGuild
+from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_selection import door_declaration, write_may_be_asked
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import is_guild_admin_by_permissions
 from daimon.core.permissions import ChannelPermissions, channel_permissions
@@ -35,7 +38,7 @@ from daimon.core.place_decision import (
     Operation,
     Restriction,
     calculate_place_in,
-    is_receiver_tool_restricted,
+    receiver_restriction,
     room_maps,
 )
 from daimon.core.signed_contents import (
@@ -74,6 +77,7 @@ from daimon.core.stores.discord_signed_evidence import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import list_synced
+from daimon.core.tool_safety import ToolSafetyPolicy
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -602,6 +606,69 @@ async def signed_evidence_in(
     expected_viewers: frozenset[str] | None = None,
     live: LiveGuild | None = None,
 ) -> EvidenceCandidate | EvidenceRefused:
+    """Calculate a read's evidence. A rule that asks refuses it, as a denial does."""
+    return await _room_evidence_in(
+        session,
+        caller=caller,
+        operation=operation,
+        expected_viewers=expected_viewers,
+        live=live,
+        refuse_ask=True,
+    )
+
+
+async def signed_write_evidence_in(
+    session: AsyncSession,
+    *,
+    caller: CallPlace,
+    operation: Operation,
+    settings: Settings,
+    registration: DoorRegistration,
+    agent_name: str,
+    policy: ToolSafetyPolicy,
+) -> EvidenceCandidate | EvidenceRefused:
+    """Calculate the evidence for asking a person about a write. It never permits the write."""
+    refused = EvidenceRefused("policy_denied")
+    declaration = door_declaration(settings, registration)
+    if (
+        declaration is None
+        or agent_name not in declaration.agents
+        or operation.server != registration.name
+        or operation.server_url != registration.local_url
+        or operation.tool is None
+    ):
+        return refused
+    result = await _room_evidence_in(
+        session,
+        caller=caller,
+        operation=operation,
+        expected_viewers=None,
+        live=None,
+        refuse_ask=False,
+    )
+    if isinstance(result, EvidenceCandidate) and (
+        declaration.workspaces != frozenset({f"discord:{result.facts.guild_id}"})
+        or not write_may_be_asked(
+            declaration,
+            caller=caller,
+            tool=operation.tool,
+            policy=policy,
+            restrictions=result.facts.restrictions,
+        )
+    ):
+        return refused
+    return result
+
+
+async def _room_evidence_in(
+    session: AsyncSession,
+    *,
+    caller: CallPlace,
+    operation: Operation,
+    expected_viewers: frozenset[str] | None,
+    live: LiveGuild | None,
+    refuse_ask: bool,
+) -> EvidenceCandidate | EvidenceRefused:
     """Calculate room evidence in the caller's fresh read-only snapshot."""
     if not clean_evidence_transaction(session):
         return EvidenceRefused("invalid")
@@ -788,7 +855,8 @@ async def signed_evidence_in(
             return EvidenceRefused("policy_denied")
 
     restrictions = await calculation.restrictions_in(session, operation)
-    if is_receiver_tool_restricted(restrictions, server=operation.server, tool=tool):
+    rule = receiver_restriction(restrictions, server=operation.server, tool=tool)
+    if rule == "deny" or (rule == "ask" and refuse_ask):
         return EvidenceRefused("policy_denied")
     if pending:
         return EvidenceRefused("synchronizing")

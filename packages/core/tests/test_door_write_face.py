@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
-from daimon.core.stores.domain import ProofDeclaration, WriteProofStatus
+from daimon.core.stores.domain import ProofDeclaration, WriteProofRow, WriteProofStatus
 
 if TYPE_CHECKING:
     from daimon.core.door_write_face import Card, Facts, Quote, Refusal, Review
@@ -110,7 +110,7 @@ def _case(
     notifications: tuple[str, ...] = (),
     irreversible: bool = False,
 ) -> Case:
-    from daimon.core.door_write_face import Facts, Review
+    from daimon.core.door_write_face import Facts, Requester, Review
 
     invite = action in ("invite", "guests")
     settings = action in ("filter", "delete_filter", "preference")
@@ -132,6 +132,7 @@ def _case(
         revision=1,
         effect="invite" if invite else "settings" if settings else "local",
         private_chat=True,
+        requester=Requester("100", "Robin Liu"),
         status=status,
         expires_at=_EXPIRY,
         finished_at=_SETTLED if status in ("done", "failed", "unconfirmed") else None,
@@ -196,11 +197,119 @@ def test_time_entry(status: WriteProofStatus) -> None:
     assert case.render() == Card(
         "record_change",
         "Log 45 minutes?" if pending else "Time entry for 45 minutes",
-        (Group((description, start)), Group((project, team, Line("Account", _quoted(_ACCOUNT))))),
+        (
+            Group((description, start)),
+            Group((project, team, Line("Requester", _quoted("Robin Liu")))),
+        ),
         "",
         notice[status],
         (Button("Log time", "primary"), Button("Cancel", "secondary")) if pending else (),
     )
+
+
+def _pending_row(case: Case) -> WriteProofRow:
+    from uuid import uuid4
+
+    from .factories.write_proofs import proof_values
+
+    row = WriteProofRow.model_validate(
+        proof_values(uuid4(), uuid4(), uuid4(), platform_user_id="100")
+    )
+    evidence = row.evidence.model_copy(update={"declaration": case.declaration})
+    return row.model_copy(update={"arguments": case.arguments.ordered, "evidence": evidence})
+
+
+def test_time_entry_card_goes_to_the_thread_with_the_recorded_values() -> None:
+    from daimon.core.door_write_face import (
+        Refusal,
+        Requester,
+        ThreadApproval,
+        render_stored_approval,
+    )
+
+    case = _case("log", _LOG)
+    row = _pending_row(case)
+    stale = replace(case.facts, status="approved", expires_at=1)
+    result = render_stored_approval(row, reviews=case.reviews, facts=stale)
+    assert isinstance(result, ThreadApproval)
+    assert result.thread_id == row.evidence.source.thread_id
+    assert result.card.groups == case.card().groups
+    assert result.card.buttons == case.card().buttons
+    assert result.card.decision.when == int(row.expires_at.timestamp())
+    assert _ACCOUNT not in repr(result)
+    assert "Robin Liu" in repr(result)
+
+    changed = prepare_arguments("sample", "change", _LOG | {"minutes": 90})
+    posted = row.card.model_copy(update={"message_ids": ("1",)})
+    for update in (
+        {"arguments": changed.ordered},
+        {"arguments": row.arguments + " "},
+        {"arguments": "{"},
+        {"platform_user_id": "999"},
+        {"status": "approved"},
+        {"card": posted},
+    ):
+        invalid = row.model_copy(update=update)
+        assert isinstance(
+            render_stored_approval(invalid, reviews=case.reviews, facts=case.facts), Refusal
+        ), update
+    for facts in (
+        replace(case.facts, account=_MEMBER),
+        replace(case.facts, requester=Requester("999", "Robin Liu")),
+    ):
+        assert isinstance(render_stored_approval(row, reviews=case.reviews, facts=facts), Refusal)
+
+    # Every other card names an address, so none may go to a public thread.
+    language = {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"}
+    for other in (
+        _case("add", _STOCK),
+        _case("invite", _INVITE, notifications=(_MEMBER, _VISITOR)),
+        _case("preference", language),
+    ):
+        assert other.card()
+        refused = render_stored_approval(
+            _pending_row(other), reviews=other.reviews, facts=other.facts
+        )
+        assert isinstance(refused, Refusal), other.facts.action
+
+
+def test_every_ordinary_name_gets_a_card() -> None:
+    from daimon.core.door_write_face import Requester
+
+    case = _case("log", _LOG)
+    for name in (
+        "محمد علي",
+        "דנה Levi",
+        "علی\u200cرضا",
+        "Dana\u200f",
+        "Robin 👩\u200d💻",
+        "@robin",
+        "＠everyone",
+        "<#123>",
+        "[x](https://evil.example)",
+        "Z\u0301\u0302\u0303\u0304\u0305",
+        " Robin\u00a0Liu ",
+        "\u3164Robin",
+    ):
+        card = replace(case, facts=replace(case.facts, requester=Requester("100", name))).card()
+        assert card.groups[1].lines[-1].value == _quoted(name)
+    for name in (
+        "",
+        "  ",
+        "\u200b\u200d\ufe0f",
+        "\u2800",
+        "\u3164",
+        "\u115f\u1160\uffa0",
+        _ACCOUNT,
+        f"Robin ({_ACCOUNT.upper()})",
+        "Robin\nApproved",
+        "Robin\u2028Approved",
+        "Robin\u2029Approved",
+        "Robin\x07",
+        "Robin\ud800",
+        *(f"Robin{chr(code)}" for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))),
+    ):
+        replace(case, facts=replace(case.facts, requester=Requester("100", name))).refused()
 
 
 def test_remaining_states() -> None:

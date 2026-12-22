@@ -799,6 +799,127 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     assert inspect_pair("summary", tools=(disabled,)) is None
 
 
+@pytest.mark.parametrize("kind", ["write", "needs_a_person"])
+async def test_time_entry_installation_requires_the_exact_generated_pair(db_session, kind):
+    from daimon.core.door_selection import (
+        checked_door_arrays,
+        door_pair,
+        door_pair_present,
+        installed_door_choice,
+    )
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["toggl_log", kind],
+                    ["submit", "write"],
+                ]
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+    read = {"name": "summary", "enabled": True, "permission_policy": {"type": "always_ask"}}
+    write = {**read, "name": "toggl_log"}
+    mixed = {**TOOLSET, "configs": [read, write]}
+
+    def installed(raw, name="toggl_log"):
+        servers, tools = checked_door_arrays(servers=[SERVER], tools=[raw])
+        return installed_door_choice(
+            registration, declaration, servers=servers, tools=tools, tool_name=name
+        )
+
+    choice = installed(mixed)
+    assert choice is not None, "the current installation contains an explicitly paused write"
+    assert choice.reads == ("summary",)
+    assert choice.writes == ("toggl_log",)
+    assert installed(mixed, "summary") == choice
+    assert installed(TOOLSET) is None
+    assert installed(mixed, "submit") is None
+    assert installed({**mixed, "configs": [write, read]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "enabled": False}]}) is None
+    allowed = {**write, "permission_policy": {"type": "always_allow"}}
+    assert installed({**mixed, "configs": [read, allowed]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "name": "submit"}]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "extra": True}]}) is None
+    enabled = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+    assert installed({**mixed, "default_config": enabled}) is None
+
+    only = installed({**mixed, "configs": [write]})
+    assert only is not None and only.reads == () and only.writes == ("toggl_log",)
+    server, toolset = door_pair(only)
+    assert door_pair_present(only, servers=[server], tools=[toolset], tool_name="toggl_log")
+    assert not door_pair_present(only, servers=[server], tools=[toolset], tool_name="summary")
+
+    await _selection_account(db_session)
+    inputs = _selection_inputs(settings=settings)
+    transport = ScriptedTransport()
+    transport.queue(_saved_reply(), _credential_page())
+    assert await _select(db_session, transport, {**inputs, "choices": (choice,)}) == (choice,)
+    for invalid in (
+        replace(choice, writes=("submit",)),
+        replace(choice, writes=("summary",)),
+        replace(choice, writes=("toggl_log", "toggl_log")),
+        replace(choice, reads=("toggl_log",)),
+        replace(choice, reads=(), writes=()),
+        only,
+        replace(choice, registration=replace(registration, digest="stale")),
+    ):
+        assert await _select(db_session, transport, {**inputs, "choices": (invalid,)}) == ()
+    held = replace(inputs["request"], caller=replace(CALLER, held="200"))
+    assert (
+        await _select(db_session, transport, {**inputs, "request": held, "choices": (choice,)})
+        == ()
+    )
+    transport.assert_consumed()
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, True),
+        ({"kind": "needs_a_person"}, True),
+        ({"rule": "ask"}, True),
+        ({"rule": "allow"}, True),
+        ({"effects": {"reports": "read"}, "unattended_writes": ("*",)}, True),
+        ({"rule": "deny"}, False),
+        ({"denied": ("reports/toggl_log",)}, False),
+        ({"tool": "submit"}, False),
+        ({"tool": "summary"}, False),
+        ({"tool": "undeclared"}, False),
+        ({"scoped": True}, False),
+        ({"held": "200"}, False),
+        ({"attended": False}, False),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
+def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
+    from daimon.core.door_selection import write_may_be_asked
+    from daimon.core.place_decision import Restriction
+
+    tools = [["summary", "read"], ["toggl_log", change.get("kind", "write")], ["submit", "write"]]
+    settings = _settings(
+        reports={"door": {"tools": tools}, "channel_scoped": change.get("scoped", False)}
+    )
+    (declaration,) = settings.mcp_identity.doors
+    caller = replace(CALLER, **{k: v for k, v in change.items() if k in ("held", "attended")})
+    options = {k: v for k, v in change.items() if k in ("effects", "denied", "unattended_writes")}
+    tool = change.get("tool", "toggl_log")
+    rule = change.get("rule")
+    assert (
+        write_may_be_asked(
+            declaration,
+            caller=caller,
+            tool=tool,
+            policy=ToolSafetyPolicy(enabled=enabled, **options),
+            restrictions=(Restriction(f"reports/{tool}", rule, "chat"),) if rule else (),
+        )
+        is expected
+    )
+
+
 def test_spaces_off_is_not_receiver_placement() -> None:
     from daimon.core.door_selection import door_space_allows
     from daimon.core.place_decision import Off, Operation
