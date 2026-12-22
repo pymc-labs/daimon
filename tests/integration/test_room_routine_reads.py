@@ -19,7 +19,6 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import session_credential
 from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import sessions as session_builder
-from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.authz import Subject
 from daimon.core.call_place import of_routine
 from daimon.core.caller_proof import (
@@ -40,6 +39,7 @@ from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
+from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
@@ -55,7 +55,6 @@ from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import SecretStr
-from sqlalchemy import select
 
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
 
@@ -439,16 +438,10 @@ async def test_room_receiver_fallback_runs_and_bills_once(world: World, failure:
     ]
     assert session_id == accepted.id and routine.trigger_message in str(prompt["content"])
     async with world.sessions() as db:
-        usage = await db.scalars(
-            select(UsageEvent.managed_session_id).where(UsageEvent.tenant_id == routine.tenant_id)
-        )
-        assert list(usage) == [accepted.id]
-        debits = await db.scalars(
-            select(TenantLedger.delta_usd).where(
-                TenantLedger.tenant_id == routine.tenant_id, TenantLedger.reason == "turn_debit"
-            )
-        )
-        (debit,) = list(debits)
+        usage = await usage_events.list_for_tenant(db, tenant_id=routine.tenant_id)
+        assert [row.managed_session_id for row in usage] == [accepted.id]
+        entries = await tenant_ledger.list_for_tenant(db, tenant_id=routine.tenant_id)
+        (debit,) = [entry.delta_usd for entry in entries if entry.reason == "turn_debit"]
         assert debit < 0
     assert all(envelope["method"] != "tools/call" for envelope, _, _ in world.wire.calls)
 
