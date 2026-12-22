@@ -21,6 +21,7 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     canonical_door_post,
+    door_bearer,
     parse_door_request,
     public_door_answer,
 )
@@ -108,22 +109,6 @@ def _read_refusal(reason: ReadRefusalReason, admitted: DoorRequest, server: str)
         }
     )
     return _refuse(200, reason, server, response=response)
-
-
-def _bearer(request: Request) -> str | None:
-    authorization = request.headers.getlist("authorization")
-    if len(authorization) != 1:
-        return None
-    (header,) = authorization
-    token = header[7:]
-    if (
-        header[:7].lower() != "bearer "
-        or not token
-        or "," in token
-        or any(char.isspace() for char in token)
-    ):
-        return None
-    return token
 
 
 def _expiry_reason(
@@ -330,7 +315,7 @@ def build_door_handler(
                     return _refuse(503, "receiver_not_ready", server)
                 if len(secret) < 32:
                     return _refuse(503, "receiver_not_ready", server)
-                token = _bearer(request)
+                token = door_bearer(request)
                 if token is None:
                     return _refuse(401, "no_bearer", server)
                 admitted = await parse_request(request, declaration)
