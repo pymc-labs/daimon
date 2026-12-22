@@ -422,6 +422,9 @@ async def _run_continuation(
     decision = ContinuationDecision(action="dispatch", seed_user_message="finish the migration")
 
     row = row.model_copy(update={"attended": attended})
+    replacement = MagicMock(spec=discord.Message)
+    replacement.id = 43
+    replacement.delete = AsyncMock()
 
     with (
         patch(
@@ -439,12 +442,14 @@ async def _run_continuation(
         resolve_env.return_value = "env_test"
         bind.return_value = _make_prepared_turn(account_id=account.id)
 
-        async def refuse_membership(*_args, **_kwargs):
+        async def refuse_membership(*_args, send_attempted: bool = False, **_kwargs):
             from daimon.core.turn.errors import AdmissionDenied
 
             thread.send.assert_awaited_once()
             thread.send.return_value.delete.assert_not_awaited()
-            raise AdmissionDenied(reason="membership_unavailable")
+            denial = AdmissionDenied(reason="membership_unavailable")
+            denial.send_attempted = send_attempted
+            raise denial
 
         if membership_refusal_at == "bind":
             bind.side_effect = refuse_membership
@@ -494,6 +499,14 @@ async def _run_continuation(
             )
             if membership_refusal_at == "send":
                 await refuse_membership()
+            if membership_refusal_at == "sent":
+                await refuse_membership(send_attempted=True)
+            if membership_refusal_at == "ended":
+                await kwargs["lifecycle"].end_card("Already finished.")
+                await refuse_membership()
+            if membership_refusal_at == "replaced":
+                kwargs["lifecycle"]._message_ref = replacement
+                await refuse_membership()
             return run_turn.return_value
 
         run_turn.side_effect = check_origin
@@ -506,10 +519,30 @@ async def _run_continuation(
                     row, decision, thread=thread, tenant_id=tenant.id, guild_id=workspace_id
                 )
             thread.send.assert_awaited_once()
-            thread.send.return_value.edit.assert_not_awaited()
-            thread.send.return_value.delete.assert_awaited_once()
+            initial = thread.send.return_value
+            if membership_refusal_at in ("bind", "send"):
+                initial.edit.assert_not_awaited()
+                initial.delete.assert_awaited_once()
+            else:
+                initial.delete.assert_not_awaited()
+            if membership_refusal_at in ("sent", "ended"):
+                initial.edit.assert_awaited_once()
+                contents = component_text(initial.edit.await_args.kwargs["view"].to_components())
+                expected = (
+                    "Try again in a minute."
+                    if membership_refusal_at == "sent"
+                    else "Already finished."
+                )
+                assert expected in "\n".join(contents)
+            if membership_refusal_at == "replaced":
+                replacement.delete.assert_awaited_once()
             async with db_session_factory() as session:
-                assert not await list_recoverable_turn_card_intents(session, platform="discord")
+                intents = await list_recoverable_turn_card_intents(session, platform="discord")
+            if membership_refusal_at in ("ended", "replaced"):
+                (intent,) = intents
+                assert intent.message_id == "42"
+            else:
+                assert not intents
             return "", tenant.id
         await bot._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
             row, decision, thread=thread, tenant_id=tenant.id, guild_id=workspace_id
@@ -547,6 +580,19 @@ async def test_continuation_posts_progress_immediately_and_discards_it_on_member
     await _run_continuation(
         db_session_factory,
         workspace_id="710000178",
+        reason="task_handoff",
+        guild=_make_guild(member=_make_member(admin=False)),
+        membership_refusal_at=phase,
+    )
+
+
+@pytest.mark.parametrize("phase", ["sent", "ended", "replaced"])
+async def test_continuation_keeps_sent_or_ended_cards_and_can_recover_the_original(
+    db_session_factory: async_sessionmaker[AsyncSession], phase: str
+) -> None:
+    await _run_continuation(
+        db_session_factory,
+        workspace_id="710000179",
         reason="task_handoff",
         guild=_make_guild(member=_make_member(admin=False)),
         membership_refusal_at=phase,

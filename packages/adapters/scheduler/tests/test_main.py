@@ -3374,6 +3374,7 @@ async def _fire_with_fake_turn(
     final: str = "Weekly summary: all green.",
     reports_problem: bool = False,
     agent_post_tool: str = "send_message",
+    turn_refusal: Exception | None = None,
 ) -> tuple[RoutineRow, dict[str, object]]:
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -3410,6 +3411,8 @@ async def _fire_with_fake_turn(
 
     async def fake_run_turn(**kwargs: object) -> object:
         seen.update(kwargs)
+        if turn_refusal is not None:
+            raise turn_refusal
         blocks: list[ToolUseBlock] = []
         if agent_posts_to is not None:
             blocks.append(
@@ -3482,6 +3485,30 @@ async def _fire_with_fake_turn(
         after = await get_routine(s, row.id, tenant_id=tenant.id)
     assert after is not None
     return after, seen
+
+
+async def test_claude_channel_routine_records_membership_refusal_without_alerting(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from structlog.testing import capture_logs
+
+    rest = _SentDms()
+    with capture_logs() as logs:
+        after, seen = await _fire_with_fake_turn(
+            db_session,
+            db_session_factory,
+            monkeypatch,
+            destination=("channel", "234"),
+            agent_posts_to=None,
+            send_dm=rest,
+            turn_refusal=AdmissionDenied(reason="membership_unavailable"),
+        )
+    assert seen and after.last_error is not None and "Try again in a minute." in after.last_error
+    assert after.enabled and after.delivery_status is None and not rest.sent
+    assert not any(log["event"] == "routine.fire_failed" for log in logs)
 
 
 async def test_fire_without_destination_is_unchanged(

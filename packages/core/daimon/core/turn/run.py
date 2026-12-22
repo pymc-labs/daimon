@@ -1673,6 +1673,8 @@ async def run_prepared_turn(
                     mention_check=mention_check,
                 )
     except BaseException as exc:
+        if sent and isinstance(exc, AdmissionDenied):
+            exc.send_attempted = True
         observation.finish(error=exc)
         # A cancelled turn has no answer to keep; its question stays unanswered.
         if kept_question is not None and isinstance(exc, Exception):

@@ -87,6 +87,7 @@ from daimon.core.turn.approvals import (
 )
 from daimon.core.turn.ceiling import ceiling_error, current_turn_deadline, remaining_s
 from daimon.core.turn.degraded import degraded_failure_message
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_tools import answer_host_tools, host_tools, only_host_calls
 from daimon.core.turn.io import (
     MuxTurnIO,
@@ -523,6 +524,10 @@ async def _send_decision_batch(
                 )
             except _InterruptedDuringRecovery:
                 raise _InterruptInConsume() from None
+            except AdmissionDenied as error:
+                # This gate answers a tool call, so the agent already received the prompt.
+                error.send_attempted = True
+                raise
             finally:
                 await cancel_and_drain(cancel_task)
             if cancel.is_set():

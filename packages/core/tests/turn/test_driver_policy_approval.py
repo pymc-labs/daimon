@@ -1537,8 +1537,12 @@ async def test_an_unattended_turn_gates_before_its_message_and_each_confirmation
     assert all(o["max_retries"] in {0, 2} for o in fa.options)
 
 
-async def test_a_failed_confirmation_gate_sends_no_confirmation() -> None:
+@pytest.mark.parametrize("membership_unavailable", [False, True])
+async def test_a_failed_confirmation_gate_sends_no_confirmation(
+    membership_unavailable: bool,
+) -> None:
     from daimon.core.turn.driver import unattended_sends
+    from daimon.core.turn.errors import AdmissionDenied
 
     fa = FakeAnthropic()
     _script(fa, ("tu_read", "linear", "get_issue"))
@@ -1548,15 +1552,28 @@ async def test_a_failed_confirmation_gate_sends_no_confirmation() -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
+            if membership_unavailable:
+                raise AdmissionDenied(reason="membership_unavailable")
             raise RuntimeError("session update refused")
 
-    with unattended_sends(gate), pytest.raises(RuntimeError, match="refused"):
+    expected = AdmissionDenied if membership_unavailable else RuntimeError
+    with unattended_sends(gate), pytest.raises(expected) as refused:
         await run_turn_on_leg(
             fa,
             user_message="nightly",
             tool_confirmation=PolicyApproval(decide=unattended_decider(_ON)),
         )
     assert not [e for e in _confirmations(fa) if e["result"] == "allow"]
+    if membership_unavailable:
+        assert isinstance(refused.value, AdmissionDenied) and refused.value.send_attempted
+        assert (
+            sum(
+                event["type"] == "user.message"
+                for _, batch in fa.beta.sessions.events.sent_events
+                for event in batch
+            )
+            == 1
+        )
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])

@@ -421,7 +421,7 @@ async def retry_admission_denial(
     now: Callable[[], datetime],
 ) -> bool:
     """Release a retryable refusal, or let the caller settle an exhausted wake."""
-    if not is_transient_denial(denied):
+    if denied.send_attempted or not is_transient_denial(denied):
         return False
     refund = denied.reason != "membership_unavailable"
     if not refund and claim.attempts >= WAKE_MAX_ATTEMPTS:

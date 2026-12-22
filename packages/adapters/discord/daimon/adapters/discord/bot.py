@@ -4932,7 +4932,12 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Turn a failed continuation's still-pending card into plain copy; never raises."""
 
-        if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+        membership_refusal = (
+            exc
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable"
+            else None
+        )
+        if membership_refusal is not None and not membership_refusal.send_attempted:
             if surface.discard_card_for_retry is not None:
                 try:
                     await surface.discard_card_for_retry()
@@ -4945,8 +4950,11 @@ class DaimonBot(commands.Bot):
             surface.thread is not None and self._thread_stops.get(surface.thread.id) is not None
         ):
             return
-        rid = bound_request_id()
-        text = render_error(exc, request_id=rid)
+        text = (
+            admission_refusal_message(membership_refusal.reason, self.runtime.settings)
+            if membership_refusal is not None
+            else render_error(exc, request_id=bound_request_id())
+        )
         try:
             await surface.end_card(text)
         except Exception as card_exc:  # best effort: the row is settled either way
@@ -5215,14 +5223,19 @@ class DaimonBot(commands.Bot):
 
         async def _discard_card_for_retry() -> None:
             current = lifecycle_holder[0]
-            await current.discard_for_retry()
-            if not current.card_discard_failed:
-                await retire_terminal_turn_card(
-                    self.runtime.sessionmaker,
-                    intent_id=turn_card_intent.id,
-                    expected_message_id=current.card_message_id,
-                    no_post_confirmed=not current.first_post_attempted,
-                )
+            if current.ended:
+                return
+            deleted_id = await current.discard_for_retry()
+            if deleted_id != current.card_message_id or (
+                deleted_id is None and current.first_post_attempted
+            ):
+                return
+            await retire_terminal_turn_card(
+                self.runtime.sessionmaker,
+                intent_id=turn_card_intent.id,
+                expected_message_id=deleted_id,
+                no_post_confirmed=not current.first_post_attempted,
+            )
 
         surface.discard_card_for_retry = _discard_card_for_retry
 
@@ -5454,6 +5467,7 @@ class DaimonBot(commands.Bot):
                 await end_card_refused_by_the_room(lifecycle_holder[0], surface.end_card)
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
+                surface.discard_card_for_retry = None
                 archive_after = await self._archive_requested(origin.id)
         finally:
             await self._interrupt_stopped_turn(
