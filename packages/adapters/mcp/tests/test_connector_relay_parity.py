@@ -45,6 +45,7 @@ from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
 from daimon.core import host_calls
 from daimon.core.authz import Subject
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -288,6 +289,7 @@ class Rig:
         claims: dict[str, Any] | None = None,
         key: str = _KEY,
         relay: ConnectorRelay | None = None,
+        verb: str = "POST",
     ) -> httpx.Response:
         bearer = f"t-{uuid.uuid4()}"
         self.verifier.claims[bearer] = claims if claims is not None else self.claims()
@@ -297,8 +299,11 @@ class Rig:
             transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
         ) as client:
             body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-            return await client.post(
-                f"/connectors/{key}", json=body, headers={"authorization": f"Bearer {bearer}"}
+            return await client.request(
+                verb,
+                f"/connectors/{key}",
+                json=body,
+                headers={"authorization": f"Bearer {bearer}"},
             )
 
 
@@ -1276,13 +1281,10 @@ def _on_claude_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "changes",
     [
-        {},
         {"no_confirmation_surface": False, "anthropic_disabled": True},
         {"no_confirmation_surface": False, "anthropic_disabled": True, "confirmed_call": _ID},
-        {"requester_account_id": _ID},
-        {"chat_session_id": "grant-of-no-turn"},
     ],
-    ids=["provider", "self-hosted", "self-hosted-card", "shared-thread", "no-turn"],
+    ids=["self-hosted", "self-hosted-card"],
 )
 async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
     rig: Rig, changes: dict[str, Any], connected: bool, features: dict[str, str]
@@ -1305,6 +1307,63 @@ async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
             ]
         )
     assert seen[0] == seen[1] and not rig.signed
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"chat_session_id": "missing-origin"},
+        {"chat_session_id": None},
+    ],
+    ids=["bound", "missing-origin", "unbound"],
+)
+async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str, Any]) -> None:
+    # OpenAI and Gemini use the same verified provider-turn claims.
+    rig.receivers = (_receiver("data"),)
+    claims = _signed_claims(rig) | changes
+    relay = rig.relay()
+    for method in ("initialize", "ping"):
+        _result(await rig.send(method, claims=claims, key="data", relay=relay))
+    note = await rig.send("notifications/initialized", claims=claims, key="data", relay=relay)
+    assert (note.status_code, note.content) == (202, b"")
+    assert not rig.loads
+
+    listed = await rig.send("tools/list", claims=claims, key="data", relay=relay)
+    assert _result(listed) == {"tools": []}
+    called = await rig.send("tools/call", {"name": "read"}, claims=claims, key="data", relay=relay)
+    result = _result(called)
+    assert result["isError"] is True
+    assert _text(result) == REFUSE_NO_ELIGIBLE_SPACE
+    assert not rig.signed and not rig.upstream.raw_requests
+
+    assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405
+    rig.features = {"mcp_connector_relay": "off"}
+    assert (await rig.send("tools/list", claims=claims, key="data")).status_code == 404
+
+
+@pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])
+async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig, key: str) -> None:
+    # Its recorded world answers every method; without one, all are refused.
+    rig.receivers = (_receiver(), _receiver("data"))
+    claims = _signed_claims(rig, tenant_id=str(EVAL_TENANT_ID), no_confirmation_surface=True)
+    for method, params in (
+        ("initialize", {}),
+        ("tools/list", {}),
+        ("tools/call", {"name": "read"}),
+    ):
+        answer = await rig.send(method, params, claims=claims, key=key)
+        assert answer.status_code == 403, method
+    assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+
+
+async def test_hosted_receiver_keeps_the_agents_own_connector(rig: Rig) -> None:
+    rig.receivers = (_receiver(),)
+    listed = _result(await rig.send("tools/list"))
+    assert [tool["name"] for tool in listed["tools"]] == ["read", "write"]
+    result = _result(await rig.send("tools/call", {"name": "read"}))
+    assert _text(result) == "done"
+    assert rig.upstream.calls == ["read"] and not rig.signed
 
 
 async def test_claudes_list_and_call_go_to_the_declared_receiver(rig: Rig) -> None:
