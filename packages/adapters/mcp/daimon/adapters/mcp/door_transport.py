@@ -577,7 +577,7 @@ async def buffer_door_reply(
     transport: httpx.AsyncBaseTransport | None = None,
     sign_by: float | None = None,
 ) -> BufferedDoorReply:
-    """Buffer one exchange using an authorized audience. The caller must recheck before release."""
+    """Buffer one exchange using an authorized audience and the signing deadline."""
     try:
         body = normalize_door_body(admitted.body)
     except (ValueError, RecursionError):

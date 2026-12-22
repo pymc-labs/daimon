@@ -11,11 +11,11 @@ from daimon.core.config import DiscordSettings
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.ma_identity import derive_tenant_uuid
 from pydantic import SecretStr
-from sqlalchemy import event, text
+from sqlalchemy import event
 
 from packages.adapters.discord.tests.audience_fakes import RestDiscord, RestServer, rest_member
 
-from .stores.test_discord_signed_evidence import _at
+from .stores.test_discord_signed_evidence import EVIDENCE_CLOCK, _at
 from .test_signed_evidence import BOT, GUILD
 
 
@@ -158,13 +158,7 @@ def evidence_clock(engine, *, outer=3, snapshot=3):
         if not statement.startswith("SET TRANSACTION ISOLATION LEVEL"):
             return
         seconds = snapshot if "READ ONLY" in statement else outer
-        connection.execute(
-            text("""
-            SELECT set_config('search_path', current_schema() || ', pg_catalog, public', true),
-                   set_config('test.evidence_clock', :instant, true)
-            """),
-            {"instant": _at(seconds).isoformat()},
-        )
+        connection.execute(EVIDENCE_CLOCK, {"now": _at(seconds).isoformat()})
 
     event.listen(engine, "after_cursor_execute", install)
     try:

@@ -1,11 +1,8 @@
-"""Pure decision logic for `AutoApprove` tool confirmations.
+"""Tool-confirmation decisions and policy builders.
 
-This module is pure — no `anthropic` client, no `httpx`, no DB, no clock —
-so the dedup rule (which `tool_use_id`s are still fresh) is unit-testable
-without a fake stream, which is exactly where a reconnect-dedup bug would
-otherwise hide. The SEND itself (`anthropic.beta.sessions.events.send(...)`)
-stays in `driver.py` because it is I/O; this module only decides WHAT to
-send.
+The event builders and pending-id calculation are pure. The driver owns sends,
+deduplication and cancellation. The generated receiver decider reads the
+executing session and its current placement before answering a paused call.
 
 `build_confirmation_events` hardcodes `result="allow"` because it serves
 `AutoApprove` only. The per-call posture, `PolicyApproval`, has its own pair:
@@ -76,12 +73,15 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsSession
     from daimon.core.config import Settings
+    from daimon.core.door_execution import ExecutionPin
     from daimon.core.door_selection import DoorChoice
     from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DoorMount, DoorSlot
-    from daimon.core.stores.domain import TurnOriginRow
+    from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
+    from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon_door import ToolKind
+    from mux.state.lease import Lease
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -435,6 +435,9 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
 
 
+_DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+
+
 def door_pause(
     call: ToolCall,
     *,
@@ -447,7 +450,7 @@ def door_pause(
 ) -> ToolConfirmationResult:
     if _is_unseen(call):
         return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
-    access = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+    access = _DOOR_ACCESS
     if call.server_name != slot.name:
         return access
     if direct_mention_message_id is None or not direct_mention_message_id.strip():
@@ -518,6 +521,174 @@ def door_posture(
         return await posture.decide(call)
 
     return PolicyApproval(decide=decide_call, observe=posture.observe)
+
+
+async def read_pause_stamp(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    origin_id: uuid.UUID,
+    binding: tuple[str, str, int],
+    lease: Lease,
+    message_id: str,
+    author_id: str,
+) -> ReadStamp | None:
+    """Capture the committed invocation without risking the ordinary execution grant."""
+    from daimon.core.stores.turn_origins import read_stamp_in
+
+    try:
+        async with sessions() as db:
+            stamp = await read_stamp_in(db, origin_id=origin_id, grant=binding[0], lease=lease)
+    except Exception as error:
+        log.warning("turn.door_stamp_unavailable", error_type=type(error).__name__)
+        return None
+
+    if (
+        stamp is None
+        or stamp.origin_id != origin_id
+        or stamp.message_id != message_id
+        or stamp.author_id != author_id
+        or (stamp.grant, stamp.holder, stamp.fence) != binding
+    ):
+        return None
+    return stamp
+
+
+async def decide_door_pause(
+    call: ToolCall,
+    slot: DoorSlot,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings | None,
+    policy: ToolSafetyPolicy,
+    snapshot: SessionSnapshot,
+    pin: tuple[ExecutionPin, ReadStamp] | None,
+    read_session: Callable[[], Awaitable[BetaManagedAgentsSession]],
+    clock: Callable[[], datetime],
+) -> ToolConfirmationResult:
+    """Decide this generated call using the executing attempt's original invocation."""
+    from daimon.core.call_place import of_turn
+    from daimon.core.door_comparison import effective_session_matches
+    from daimon.core.door_execution import ExecutionRefused, stamped_execution_in
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import (
+        door_declaration,
+        door_space_allows,
+        installed_door_choice,
+    )
+    from daimon.core.place_decision import Operation, decide_operation
+
+    if _is_unseen(call):
+        return _unseen_refusal(call)
+    if (
+        settings is None
+        or call.server_name != slot.name
+        or snapshot.door_mount is None
+        or slot not in snapshot.door_mount.slots
+    ):
+        return _DOOR_ACCESS
+    if pin is None:
+        return door_pause(
+            call,
+            slot=slot,
+            settings=settings,
+            choice=None,
+            policy=policy,
+            restrictions=(),
+            direct_mention_message_id=None,
+        )
+
+    execution, stamp = pin
+    try:
+        registrations = [
+            entry for entry in eligible_door_registrations(settings) if entry.name == slot.name
+        ]
+        if len(registrations) != 1:
+            return _DOOR_ACCESS
+        (registration,) = registrations
+        declaration = door_declaration(settings, registration)
+        if (
+            declaration is None
+            or execution.agent_name not in declaration.agents
+            or registration.digest != slot.digest
+            or registration.local_url != slot.local_url
+            or slot.channel_scoped is not False
+            or declaration.channel_scoped is not False
+            or snapshot.ma_agent_id != execution.ma_agent_id
+            or snapshot.agent_name != execution.agent_name
+            or snapshot.chat_session_id != execution.grant
+            or snapshot.mcp_hold is not None
+            or snapshot.memory_scope is not None
+        ):
+            return _DOOR_ACCESS
+
+        # Compare the execution after the provider request, which can outlast a relink.
+        live = await read_session()
+        async with sessions() as db:
+            facts = await stamped_execution_in(db, execution, stamp)
+        current = facts.mapping.effective_config
+        if (
+            current is None
+            or current.door_mount != snapshot.door_mount
+            or current.agent_version != snapshot.agent_version
+            or current.vault_id != snapshot.vault_id
+            or current.mcp_hold is not None
+            or current.memory_scope is not None
+            or facts.origin.own_dm_reach
+        ):
+            return _DOOR_ACCESS
+
+        if (
+            live.archived_at is not None
+            or not effective_session_matches(live, facts)
+            or type(live.agent.mcp_servers) is not list
+            or type(live.agent.tools) is not list
+        ):
+            return _DOOR_ACCESS
+        choice = installed_door_choice(
+            registration,
+            declaration,
+            servers=live.agent.mcp_servers,
+            tools=live.agent.tools,
+            tool_name=call.tool_name,
+        )
+        if choice is None:
+            return _DOOR_ACCESS
+
+        caller = of_turn(
+            facts.origin,
+            person=execution.account_id,
+            asker_user_id=stamp.author_id,
+            held=None,
+        )
+        if (
+            caller.kind != "channel"
+            or caller.room_id != execution.parent_id
+            or caller.thread_id != execution.thread_id
+            or not caller.public_thread
+            or not caller.attended
+        ):
+            return _DOOR_ACCESS
+        operation = Operation(
+            execution.ma_agent_id, registration.name, registration.local_url, call.tool_name
+        )
+        decision = await decide_operation(sessions, caller, operation, clock=clock)
+        if not door_space_allows(decision, registration.name):
+            return _DOOR_ACCESS
+        return door_pause(
+            call,
+            slot=slot,
+            settings=settings,
+            choice=choice,
+            policy=policy,
+            restrictions=decision.restrictions,
+            direct_mention_message_id=stamp.message_id,
+        )
+    except ExecutionRefused:
+        return _DOOR_ACCESS
+    except Exception as error:
+        # A failed evidence read must never fall through to ordinary approval.
+        log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
+        return _DOOR_ACCESS
 
 
 def pending_confirmation_ids(

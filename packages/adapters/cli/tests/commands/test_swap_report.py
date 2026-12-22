@@ -313,17 +313,50 @@ WORLDS = {
 }
 
 
+_FUNCTIONS = text(
+    "SELECT p.oid::regprocedure::text, pg_get_functiondef(p.oid) FROM pg_proc p"
+    " WHERE p.pronamespace = current_schema()::regnamespace AND p.prokind IN ('f', 'p')"
+)
+_TRIGGERS = text(
+    "SELECT quote_ident(g.tgname) || ' ON ' || g.tgrelid::regclass::text FROM pg_trigger g"
+    " JOIN pg_class c ON c.oid = g.tgrelid"
+    " WHERE c.relnamespace = current_schema()::regnamespace AND NOT g.tgisinternal"
+)
+
+
 @pytest.fixture
-async def migrated_rules(db_session: AsyncSession) -> None:
+async def migrated_rules(db_session: AsyncSession) -> AsyncIterator[None]:
+    """The Space triggers production has (`0258_spaces_stage_a`, then the room-pin bodies of
+    `0263_named_space_pins_stay`), taken out again afterwards.
+
+    These tests commit, so the triggers are committed too. Left in place they would change
+    the schema's shape, and the next ``fresh_schema`` test would rebuild every table (about
+    5 s). Teardown drops the triggers and functions the test added and restores any body it
+    replaced. Anything it misses still changes the shape, so the next test gets a rebuild.
+    """
+    functions = dict((await db_session.execute(_FUNCTIONS)).tuples().all())
+    triggers = set((await db_session.scalars(_TRIGGERS)).all())
     schema = await db_session.scalar(text("SELECT quote_ident(current_schema())"))
     connection = await db_session.connection()
-    migration = load_migration("spaces_stage_a")
 
     def install(sync: Connection) -> None:
         with Operations.context(MigrationContext.configure(sync)):
-            migration.install_triggers(schema)
+            load_migration("spaces_stage_a").install_triggers(schema)
+            load_migration("named_space_pins_stay").upgrade()
 
     await connection.run_sync(install)
+    yield
+    await db_session.rollback()
+    now = dict((await db_session.execute(_FUNCTIONS)).tuples().all())
+    if added := [name for name in now if name not in functions]:
+        # CASCADE also drops the triggers that call them.
+        await db_session.execute(text(f"DROP FUNCTION {', '.join(added)} CASCADE"))
+    for name, body in functions.items():
+        if now.get(name) != body:
+            await db_session.execute(text(body))
+    for trigger in set((await db_session.scalars(_TRIGGERS)).all()) - triggers:
+        await db_session.execute(text(f"DROP TRIGGER {trigger}"))
+    await db_session.commit()
 
 
 def _receiver(tenant: TenantRow, *, external_id: str | None = None) -> DoorServer:
@@ -627,7 +660,12 @@ async def test_named_swap_worlds(
 
 
 @pytest.mark.fresh_schema
-@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+# Each example is about a dozen real writes and two reports (~0.12 s): a quarter of the
+# profile's examples (25 under `ci`, 500 under `full`) keeps this test near 3 s under `ci`.
+@settings(
+    max_examples=settings.default.max_examples // 4,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 @given(
     scope=st.sampled_from(("chat", "chat_and_routines")),
     restriction=st.sampled_from(("ask", "deny")),
@@ -858,29 +896,46 @@ async def test_failed_final_agent_read_refuses_without_sql(db_session: AsyncSess
 
 @pytest.mark.fresh_schema
 @pytest.mark.parametrize(
-    ("damage", "cause"),
-    [
-        ("ALTER TABLE agent_tool_rules DROP COLUMN scope", ProgrammingError),
-        (
-            "ALTER TABLE agent_tool_rules DROP CONSTRAINT agent_tool_rules_scope_check",
-            ValidationError,
-        ),
-    ],
-    ids=["database-error", "invalid-row"],
+    "cause", [ProgrammingError, ValidationError], ids=["database-error", "invalid-row"]
 )
 async def test_failed_rule_read_refuses_without_writing(
-    db_session: AsyncSession, damage: str, cause: type[Exception]
+    db_session: AsyncSession, cause: type[Exception]
 ) -> None:
+    check = await db_session.scalar(
+        text(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+            " WHERE conname = 'agent_tool_rules_scope_check'"
+            " AND connamespace = current_schema()::regnamespace"
+        )
+    )
     tenant = await make_tenant(db_session)
     await _save(db_session, tenant, SEND_DENY)
-    await db_session.execute(text(damage))
-    if cause is ValidationError:
+    if cause is ProgrammingError:
+        await db_session.execute(text("ALTER TABLE agent_tool_rules RENAME scope TO gone"))
+    else:
+        await db_session.execute(
+            text("ALTER TABLE agent_tool_rules DROP CONSTRAINT agent_tool_rules_scope_check")
+        )
         await db_session.execute(text("UPDATE agent_tool_rules SET scope = 'invalid'"))
     await db_session.commit()
 
     engine = (await db_session.connection()).engine
-    with statements(engine) as sent, pytest.raises(IncompleteSwapRead) as caught:
-        await _report(db_session, tenant)
+    try:
+        with statements(engine) as sent, pytest.raises(IncompleteSwapRead) as caught:
+            await _report(db_session, tenant)
+    finally:
+        # Put the table back as it was: a changed shape costs the next test a rebuild.
+        await db_session.rollback()
+        await db_session.execute(text("DELETE FROM agent_tool_rules"))
+        if cause is ProgrammingError:
+            await db_session.execute(text("ALTER TABLE agent_tool_rules RENAME gone TO scope"))
+        else:
+            await db_session.execute(
+                text(
+                    f"ALTER TABLE agent_tool_rules ADD CONSTRAINT agent_tool_rules_scope_check {check}"
+                )
+            )
+        await db_session.commit()
     assert isinstance(caught.value.__cause__, cause)
     assert sent
     assert_read_only(sent)
@@ -1450,12 +1505,6 @@ async def _preview_local(
 
 
 async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -> None:
-    def install(sync: Connection) -> None:
-        with Operations.context(MigrationContext.configure(sync)):
-            load_migration("named_space_pins_stay").upgrade()
-
-    connection = await session.connection()
-    await connection.run_sync(install)
     servers: dict[str, dict[str, object]] = {"destination": {}}
     if case == "space":
         servers = {"source": {}, "archive": {}}

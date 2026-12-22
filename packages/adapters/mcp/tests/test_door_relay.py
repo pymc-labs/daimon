@@ -9,7 +9,6 @@ import json
 import ssl
 from collections import deque
 from contextlib import asynccontextmanager
-from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -26,7 +25,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay, door_transport
 from daimon.core.config import DoorServer, Settings
-from daimon.core.door_decision import ReadRefused
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
@@ -40,22 +38,22 @@ from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
-from mux.testing.drivers.anthropic.ma import list_response
+from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic import BaseModel, SecretStr, ValidationError
 from sqlalchemy import exc
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from structlog.testing import capture_logs
 
 from packages.core.tests.conftest import origin_clock as origin_clock
-from packages.core.tests.test_door_decision import AGENT_PATH, SECRET, _expected_storage
-from packages.core.tests.test_door_decision import api as api
+from packages.core.tests.test_door_decision import AGENT_PATH, SECRET, SESSION_PATH
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, GENERAL, OTHER, _at
+from packages.core.tests.test_signed_evidence import AGENT, GENERAL, _at
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
@@ -226,6 +224,7 @@ class Entry:
         content=None,
         scope_changes=None,
         raise_app_exceptions=True,
+        **handler_options,
     ):
         handler = door_relay.build_door_handler(
             settings=self.settings,
@@ -234,6 +233,7 @@ class Entry:
             client=self.provider,
             resolver=self.resolver,
             sessions=self.sessions,
+            **handler_options,
         )
         inner = Starlette(
             routes=[Route("/mcp-identity/{name:path}", handler, methods=["GET", "POST"])]
@@ -274,18 +274,11 @@ class Entry:
 
 
 @pytest.fixture
-def entry(monkeypatch):
+def entry():
     cfg = _settings()
     signer = IdentitySigner(
         generate_signing_key(), door_names=frozenset({"tools"}), doors=cfg.mcp_identity.doors
     )
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("unadmitted request reached authentication, signing or exchange")
-
-    monkeypatch.setattr(signer, "door_token", forbidden)
-    for name in ("decide_read", "verify_door_mcp_token", "buffer_door_reply"):
-        monkeypatch.setattr(door_relay, name, forbidden)
     return Entry(cfg, signer)
 
 
@@ -342,7 +335,7 @@ def _server_tls(tmp_path):
 
 
 @pytest.fixture
-async def wire(tmp_path, monkeypatch):
+async def wire(tmp_path):
     context, ca = _server_tls(tmp_path)
     signing_key = generate_signing_key()
     observed = SimpleNamespace(
@@ -409,8 +402,7 @@ async def wire(tmp_path, monkeypatch):
                 observed.signatures.append(args[3])
                 return sign(*args)
 
-            monkeypatch.setattr(signer, "door_token", observe_sign)
-            return signer
+            return SimpleNamespace(door_names=signer.door_names, door_token=observe_sign)
 
         observed.signer_for = signer_for
         yield observed
@@ -431,10 +423,13 @@ async def discovery(sessions, origin_clock, wire):
     (declaration,) = settings.mcp_identity.doors
     script = ScriptedTransport()
 
-    def respond(request):
+    async def respond(request):
         assert request.method == "GET" and request.content == b""
         assert request.headers["x-api-key"] == "test"
-        return script.dispatch(request)
+        response = script.dispatch(request)
+        if state.on_lookup is not None:
+            await state.on_lookup()
+        return response
 
     async with origin_clock(_at(3)) as clock:
         async with sessions.begin() as writer:
@@ -481,7 +476,9 @@ async def discovery(sessions, origin_clock, wire):
                 )
                 script.queue(ScriptedReply("GET", "/v1/agents" if cold else AGENT_PATH, response))
 
-            yield SimpleNamespace(
+            state = SimpleNamespace(
+                saved=saved,
+                on_lookup=None,
                 entry=endpoint,
                 issued=issued,
                 script=script,
@@ -490,6 +487,7 @@ async def discovery(sessions, origin_clock, wire):
                 tenant=tenant,
                 agent_id=agent_id,
             )
+            yield state
             script.assert_consumed()
 
 
@@ -631,18 +629,14 @@ async def test_rejected_discovery_credential_does_not_reach_provider(discovery, 
 
 @pytest.mark.parametrize("name", ["", "   ", " read", "read ", " read ", "\tread\n"])
 @pytest.mark.parametrize("valid_bearer", [False, True])
-async def test_door_handler_admits_the_body_once(discovery, wire, monkeypatch, name, valid_bearer):
-    def forbidden(*args, **kwargs):
-        pytest.fail("malformed call reached authentication or authorization")
-
-    for name_to_patch in ("decide_read", "verify_door_mcp_token", "buffer_door_reply"):
-        monkeypatch.setattr(door_relay, name_to_patch, forbidden)
+async def test_door_handler_admits_the_body_once(discovery, wire, name, valid_bearer):
     endpoint = discovery.entry
     body = CALL | {"params": {"name": name}}
     if not valid_bearer:
         endpoint.token = "rejected-bearer"
-    with capture_logs() as logs:
+    with capture_logs() as logs, statements(endpoint.sessions.kw["bind"]) as sql:
         response = await endpoint.request(body)
+    assert not sql
     assert (response.status_code, response.content) == (400, b"")
     assert [(chunk["more_body"], bool(chunk["body"])) for chunk in endpoint.receives] == [
         (True, True),
@@ -676,7 +670,6 @@ async def test_admission_consumes_only_the_expected_body(
     content = None
     if case == "valid":
         discovery.queue(cold=True)
-        discovery.queue()
         wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'))
 
         async def chunks():
@@ -796,10 +789,12 @@ async def test_discovery_works_before_the_session_exists(discovery, wire):
         *((NOTIFICATION, web.Response(status=status), status, b"") for status in (200, 202, 204)),
     ]
     engine = discovery.entry.sessions.kw["bind"]
+    router = MARouter()
+    router.add_agent(discovery.saved)
+    discovery.script.router = router
+    discovery.queue(cold=True)
     with capture_logs() as logs, statements(engine) as sql:
-        for index, (request, upstream, status, content) in enumerate(cases):
-            discovery.queue(cold=index == 0)
-            discovery.queue(version=2)
+        for request, upstream, status, content in cases:
             wire.replies.append(upstream)
             response = await discovery.entry.request(
                 request,
@@ -823,8 +818,11 @@ async def test_discovery_works_before_the_session_exists(discovery, wire):
     )
     assert [request.path for request in discovery.script.requests] == [
         "/v1/agents",
-        *([AGENT_PATH] * (len(cases) * 2 - 1)),
+        *([AGENT_PATH] * (len(cases) - 1)),
     ]
+    token_reads = [query.lower() for query in sql if "from mcp_tokens" in query.lower()]
+    assert len(token_reads) == 2 * len(cases)
+    assert sum("for share" in query for query in token_reads) == len(cases)
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
     for secret in (discovery.entry.token, "private-cookie", "private-title", "private-error"):
@@ -867,7 +865,6 @@ async def _warm_local_agent(discovery):
 
 async def _warm_discovery(discovery, wire):
     discovery.queue(cold=True)
-    discovery.queue()
     wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{}}'))
     response = await discovery.entry.request()
     assert (response.status_code, response.content) == (
@@ -1033,7 +1030,7 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
     reason,
 ):
     if isinstance(case, tuple):
-        await _check_resolver_failure(discovery, wire, monkeypatch, case[1], status, lookup=1)
+        await _check_resolver_failure(discovery, wire, monkeypatch, case[1], status)
         return
     endpoint = discovery.entry
     if case in ("wrong-workspace", "wrong-name"):
@@ -1055,15 +1052,15 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
         await _use_local_agent(discovery)
         discovery.queue(cold=True)
     elif case.startswith("local-"):
-        from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-
         operation = case.removeprefix("local-")
         if operation == "list":
             discovery.queue(cold=True)
         else:
             await _warm_local_agent(discovery)
 
-        original = getattr(SelfHostedAgents, operation)
+        pool = endpoint.sessions.kw["bind"].pool
+        connect = pool.connect
+        attempts = 0
         checkouts = []
 
         def refuse():
@@ -1074,12 +1071,15 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
                 raise OSError()
             raise _wrapped(OSError())
 
-        async def read(store, *args, **kwargs):
-            with monkeypatch.context() as patch:
-                patch.setattr(store.sessionmaker.kw["bind"].pool, "connect", refuse)
-                return await original(store, *args, **kwargs)
+        def checkout():
+            nonlocal attempts
+            attempts += 1
+            # Verification opens the first connection. Retrieval follows ownership.
+            if attempts == (3 if operation == "retrieve" else 2):
+                refuse()
+            return connect()
 
-        monkeypatch.setattr(SelfHostedAgents, operation, read)
+        monkeypatch.setattr(pool, "connect", checkout)
         with capture_logs() as logs:
             response = await endpoint.request(raise_app_exceptions=False)
         assert (
@@ -1104,18 +1104,11 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
             "renamed": {"name": "other-agent"},
             "invalid-id": {"id": "agent_other"},
             "malformed": {"tools": None},
-            "unreadable-array": {},
+            "unreadable-array": {
+                "mcp_servers": [{"type": "url", "name": "broken", "url": "relative"}]
+            },
         }[case]
         discovery.queue(**changes)
-        if case == "unreadable-array":
-            real_resolve = door_relay.find_agent_by_derived_uuid_cached
-
-            async def missing_tools(*args, **kwargs):
-                saved = await real_resolve(*args, **kwargs)
-                assert saved is not None
-                return saved.model_copy(update={"tools": None})
-
-            monkeypatch.setattr(door_relay, "find_agent_by_derived_uuid_cached", missing_tools)
 
     with capture_logs() as logs:
         response = await endpoint.request()
@@ -1124,69 +1117,24 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
     _refusal(logs, status, reason)
 
 
-@pytest.mark.parametrize(
-    ("stage", "change"),
-    [
-        *(
-            (stage, change)
-            for stage in ("provider", "receiver")
-            for change in ("revoked", "expired", "renamed")
-        ),
-        *(pytest.param("resolver", error, id=label) for label, error in _RESOLVER_FAILURES.items()),
-    ],
-)
-async def test_discovery_rechecks_authority_before_signing_and_return(
-    discovery,
-    wire,
-    monkeypatch,
-    stage,
-    change,
-):
-    if stage == "resolver":
-        factory, status = change
-        await _check_resolver_failure(discovery, wire, monkeypatch, factory, status, lookup=2)
-        return
-    entered, finish = asyncio.Event(), asyncio.Event()
-    real_resolve = door_relay.find_agent_by_derived_uuid_cached
-    observations = 0
-
-    async def resolve(*args, **kwargs):
-        nonlocal observations
-        saved = await real_resolve(*args, **kwargs)
-        observations += 1
-        if stage == "provider" and observations == 1:
-            entered.set()
-            await finish.wait()
-        return saved
-
-    async def reply(_request):
-        entered.set()
-        await finish.wait()
-        return _json_reply(PRIVATE_ERROR)
-
+@pytest.mark.parametrize("change", ["revoked", "expired", "renamed"])
+async def test_discovery_confirms_authority_before_signing(discovery, wire, change):
     endpoint = discovery.entry
-    monkeypatch.setattr(door_relay, "find_agent_by_derived_uuid_cached", resolve)
-    if stage == "receiver":
-        discovery.queue(cold=True)
-        discovery.queue(name="other-agent" if change == "renamed" else "reader")
-        wire.replies.append(reply)
-    else:
-        discovery.queue(cold=True, name="other-agent" if change == "renamed" else "reader")
 
+    async def change_credential():
+        if change == "revoked":
+            async with endpoint.sessions.begin() as db:
+                assert await revoke_mcp_token(db, jti=discovery.issued.facts.jti, now=_at(4))
+        elif change == "expired":
+            await discovery.clock.set(discovery.issued.facts.expires_at)
+
+    discovery.on_lookup = change_credential
+    discovery.queue(cold=True, name="other-agent" if change == "renamed" else "reader")
     with capture_logs() as logs:
-        async with _running(endpoint.request()) as task:
-            await _arrive(entered)
-            if change == "revoked":
-                async with endpoint.sessions.begin() as db:
-                    assert await revoke_mcp_token(db, jti=discovery.issued.facts.jti, now=_at(4))
-            elif change == "expired":
-                await discovery.clock.set(discovery.issued.facts.expires_at)
-            finish.set()
-            response = await task
-    count = int(stage == "receiver")
+        response = await endpoint.request()
     assert (response.status_code, response.content) == (200, GENERIC)
-    assert len(wire.calls) == len(wire.signatures) == count
-    assert observations == count + 1
+    assert not wire.posts and not wire.signatures
+    assert len(discovery.script.requests) == 1
     _refusal(logs, 200, "access")
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
@@ -1213,8 +1161,6 @@ async def test_discovery_refusal_never_invents_a_notification_id(
             assert deleted.rowcount == 1
     else:
         discovery.queue(cold=True)
-        if case == "acknowledged":
-            discovery.queue()
         wire.replies.append(web.Response(status=204 if case == "acknowledged" else 500))
 
     with capture_logs() as logs:
@@ -1257,28 +1203,13 @@ async def _check_resolver_failure(
     monkeypatch,
     make_error,
     status,
-    lookup,
 ):
     error = make_error()
-    real_find = door_relay.find_agent_by_derived_uuid_cached
-    resolved = 0
 
-    async def find(*args, **kwargs):
-        nonlocal resolved
-        resolved += 1
-        if resolved == lookup:
-            raise error
-        return await real_find(*args, **kwargs)
+    def fail(**kwargs):
+        raise error
 
-    monkeypatch.setattr(door_relay, "find_agent_by_derived_uuid_cached", find)
-    monkeypatch.setattr(
-        door_relay,
-        "public_door_answer",
-        lambda *_: pytest.fail("failed discovery reached public projection"),
-    )
-    if lookup == 2:
-        discovery.queue(cold=True)
-        wire.replies.append(_json_reply(PRIVATE_ERROR))
+    monkeypatch.setattr(discovery.entry.provider, "with_options", fail)
 
     with capture_logs() as logs:
         if status is None:
@@ -1294,8 +1225,7 @@ async def _check_resolver_failure(
             )
             _refusal(logs, status, "access" if status == 200 else "unavailable")
 
-    assert resolved == lookup
-    assert len(wire.calls) == len(wire.signatures) == lookup - 1
+    assert not wire.calls and not wire.signatures
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
     assert "private-error-detail" not in repr(logs)
@@ -1314,7 +1244,7 @@ async def _check_resolver_failure(
         (lambda: ExceptionGroup("failed", [exc.TimeoutError(), TypeError()]), False),
     ],
 )
-@pytest.mark.parametrize("boundary", ["verify", "confirm-first", "confirm-second"])
+@pytest.mark.parametrize("boundary", ["verify", "confirm"])
 async def test_discovery_classifies_database_only_failures_through_transaction_exit(
     discovery,
     wire,
@@ -1326,31 +1256,23 @@ async def test_discovery_classifies_database_only_failures_through_transaction_e
     error = make_error()
     endpoint = discovery.entry
     if boundary == "verify":
-        real_snapshot = door_relay.read_only_snapshot
+        close = AsyncSession.close
 
-        @asynccontextmanager
-        async def snapshot(*args):
-            async with real_snapshot(*args) as db:
-                yield db
+        async def fail_close(db):
+            monkeypatch.setattr(AsyncSession, "close", close)
+            await close(db)
             raise error
 
-        monkeypatch.setattr(door_relay, "read_only_snapshot", snapshot)
+        monkeypatch.setattr(AsyncSession, "close", fail_close)
     else:
         discovery.queue(cold=True)
-        if boundary == "confirm-second":
-            discovery.queue()
-            wire.replies.append(_json_reply(PRIVATE_ERROR))
         begin = endpoint.sessions.begin
-        transactions = 0
 
         @asynccontextmanager
         async def transaction():
-            nonlocal transactions
-            transactions += 1
             async with begin() as db:
                 yield db
-            if transactions == (1 if boundary == "confirm-first" else 2):
-                raise error
+            raise error
 
         monkeypatch.setattr(endpoint.sessions, "begin", transaction)
 
@@ -1368,7 +1290,7 @@ async def test_discovery_classifies_database_only_failures_through_transaction_e
                 await endpoint.request()
             assert raised.value is error
             assert not _events(logs, "mcp_identity.relay_refused")
-    assert len(wire.calls) == len(wire.signatures) == int(boundary == "confirm-second")
+    assert not wire.calls and not wire.signatures
     assert not _read_events(logs, "door.read_released")
 
 
@@ -1381,7 +1303,6 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
     lost_ack,
 ):
     setup = read_setup
-    expected = await _expected_storage(setup)
     setup.queue()
     committing, finish_commit, receiving, finish_reply = (asyncio.Event() for _ in range(4))
     real_commit = AsyncSession.commit
@@ -1405,7 +1326,6 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
         return _json_reply(RESULT)
 
     if not lost_ack:
-        setup.queue()
         wire.replies.append(reply)
     monkeypatch.setattr(AsyncSession, "commit", commit)
     try:
@@ -1439,7 +1359,8 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                 finish_reply.set()
                 response = await task
         assert (response.status_code, response.content) == (200, RESULT)
-        assert await setup.stored() == expected
+        assert commits == 1
+        assert await setup.stored() == (None, None)
         events = [("tools", _digest(identity.token_id))]
         assert (
             _read_events(logs, "door.read_signed")
@@ -1482,7 +1403,6 @@ async def test_signed_read_releases_only_the_projected_answer(
     sse,
 ):
     read_setup.queue()
-    read_setup.queue()
     wire.replies.append(
         web.Response(body=b"data: " + upstream + b"\n\n", content_type="text/event-stream")
         if sse
@@ -1492,7 +1412,7 @@ async def test_signed_read_releases_only_the_projected_answer(
         response = await signed_call.request(CALL | {"id": rpc_id})
     assert (response.status_code, response.content) == (200, expected)
     assert not {"mcp-session-id", "set-cookie", "location"} & response.headers.keys()
-    assert await read_setup.stored() == await _expected_storage(read_setup)
+    assert await read_setup.stored() == (None, None)
     ((envelope, identity, _call),) = wire.calls
     assert envelope["id"] == rpc_id and type(envelope["id"]) is type(rpc_id)
     matches = [("tools", _digest(identity.token_id))]
@@ -1530,7 +1450,6 @@ async def test_signed_read_maps_every_decision_refusal(
     signed_call,
     read_setup,
     wire,
-    monkeypatch,
     reason,
     status,
     body,
@@ -1548,12 +1467,43 @@ async def test_signed_read_maps_every_decision_refusal(
                 mode="json"
             )
         )
+    elif reason == "access":
+
+        async def revoke(request):
+            if request.url.path == SESSION_PATH:
+                await read_setup.change_token(revoked_at=_at(3))
+
+        read_setup.interleave = revoke
+        read_setup.queue()
+    elif reason in ("changed", "unavailable"):
+        read_setup.queue(
+            status=404 if reason == "changed" else 503,
+            saved={"error": {"message": "offline"}},
+            agent_only=True,
+        )
+    elif reason == "invalid":
+        await read_setup.change_origin(responder_ma_agent_id="")
+    elif reason == "expired":
+        await read_setup.change_origin(expires_at=_at(3))
     else:
+        from daimon.core.mux_backend import resource_scope
 
-        async def refused(*args, **kwargs):
-            raise ReadRefused(reason)
-
-        monkeypatch.setattr(door_relay, "decide_read", refused)
+        assert reason == "cancelled"
+        scope = resource_scope(
+            tenant_id=str(read_setup.room.tenant_id),
+            account_id=str(read_setup.room.caller.person),
+            authorization_id="admitted-turn",
+        )
+        async with read_setup.sessions.begin() as writer:
+            await mux_state.begin_operation(
+                writer,
+                scope,
+                key="turn-1:cancel:0",
+                request_digest="cancel-request",
+                operation_id="cancel-operation",
+                now=read_setup.clock.now(),
+                slot=read_setup.lease.slot,
+            )
 
     with capture_logs() as logs:
         response = await signed_call.request(CALL | {"id": "9"})
@@ -1572,20 +1522,22 @@ async def test_signed_read_requires_the_dispatch_input_at_signing(
     signed_call,
     read_setup,
     wire,
-    monkeypatch,
     change,
 ):
-    real_decide = door_relay.decide_read
-    real_parse = door_relay.parse_door_request
     admitted = None
+    mutations = []
 
-    async def parse(*args):
+    async def parse(request, server):
         nonlocal admitted
-        admitted = await real_parse(*args)
+        admitted = await door_transport.parse_door_request(request, server)
+        assert isinstance(admitted, door_transport.DoorRequest)
+        assert admitted.body == CALL
         return admitted
 
-    async def decide(*args, **kwargs):
-        dispatch = await real_decide(*args, **kwargs)
+    async def mutate(request):
+        if request.url.path != SESSION_PATH:
+            return
+        assert admitted is not None
         params = admitted.body["params"]
         if change == "tool":
             params["name"] = "summary"
@@ -1596,13 +1548,14 @@ async def test_signed_read_requires_the_dispatch_input_at_signing(
                 "nested": ("limit", 2),
             }[change]
             params["arguments"]["filter"][key] = value
-        return dispatch
+        mutations.append(change)
 
-    monkeypatch.setattr(door_relay, "parse_door_request", parse)
-    monkeypatch.setattr(door_relay, "decide_read", decide)
+    read_setup.interleave = mutate
     read_setup.queue()
     with capture_logs() as logs:
-        response = await signed_call.request(CALL)
+        response = await signed_call.request(CALL, parse_request=parse)
+    assert mutations == [change]
+    assert not wire.posts
     assert not wire.signatures and not wire.calls
     assert (response.status_code, response.content) == (200, GENERIC)
     assert await read_setup.stored() == (None, None)
@@ -1642,23 +1595,25 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
         return reply
 
     if case == "timeout":
+        stream = httpx.Response.aiter_bytes
 
-        async def read_timeout(*args, **kwargs):
-            raise httpx.ReadTimeout("private-timeout")
+        async def read(response, *args, **kwargs):
+            if response.url == wire.url:
+                raise httpx.ReadTimeout("private-timeout")
+            async for chunk in stream(response, *args, **kwargs):
+                yield chunk
 
-        monkeypatch.setattr(door_transport, "read_bounded_response", read_timeout)
+        monkeypatch.setattr(httpx.Response, "aiter_bytes", read)
+    elif case in ("wrong-audience", "missing-digest"):
+        signer = signed_call.signer
 
-    real_buffer = door_relay.buffer_door_reply
-    if case in ("wrong-audience", "missing-digest"):
+        def sign(server, workspace, now, document):
+            if case == "wrong-audience":
+                document.place.spaces[0].settings["extra"] = True
+            token, audience, digest = signer.door_token(server, workspace, now, document)
+            return token, audience, None if case == "missing-digest" else digest
 
-        async def buffer(*args, **kwargs):
-            reply = await real_buffer(*args, **kwargs)
-            return replace(
-                reply,
-                **({"audience": "{}"} if case == "wrong-audience" else {"call_id_digest": None}),
-            )
-
-        monkeypatch.setattr(door_relay, "buffer_door_reply", buffer)
+        signed_call.signer = SimpleNamespace(door_names=signer.door_names, door_token=sign)
 
     replies = {
         "truncated": truncated,
@@ -1686,118 +1641,55 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     )
 
 
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        ("revoked", "access"),
-        ("restriction", "access"),
-        ("viewer", "access"),
-        ("mapping", "changed"),
-        ("override", "access"),
-    ],
-)
-@pytest.mark.parametrize("with_error", [False, True])
-async def test_signed_read_rechecks_changes_while_receiver_is_working(
-    signed_call,
-    read_setup,
-    wire,
-    case,
-    reason,
-    with_error,
-):
-    from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
-    from daimon.core.stores.discord_raw_facts import MEMBER, Overwrite
+async def test_signed_read_revocation_applies_to_the_next_request(signed_call, read_setup, wire):
+    async def revoke(_request):
+        await read_setup.change_token(revoked_at=_at(3))
+        return _json_reply(PRIVATE_RESULT)
 
-    from packages.core.tests.test_signed_evidence import _channel, _ordinary, _set_tool
-
-    setup = read_setup
-    reached, finish = asyncio.Event(), asyncio.Event()
-
-    async def reply(_request):
-        reached.set()
-        await finish.wait()
-        return _json_reply(PRIVATE_ERROR if with_error else PRIVATE_RESULT)
-
-    setup.queue()
-    wire.replies.append(reply)
-    try:
-        with capture_logs() as logs:
-            async with _running(signed_call.request(CALL)) as task:
-                await _arrive(reached)
-                assert not setup.checkouts
-                if case == "revoked":
-                    await setup.change_token(revoked_at=_at(3))
-                elif case == "restriction":
-                    await _set_tool(setup.room, "tools/read", "ask")
-                elif case == "viewer":
-                    raw = _channel(
-                        setup.room.raw,
-                        GENERAL,
-                        overwrites=(Overwrite(MEMBER, OTHER, 0, DISCORD_VIEW_CHANNEL),),
-                    )
-                    await setup.room.republish(raw, _ordinary(raw))
-                elif case == "mapping":
-                    await setup.change_mapping(ma_session_id="session-changed")
-                else:
-                    changed_session = deepcopy(setup.effective)
-                    changed_session["agent"]["tools"][0]["configs"] = [
-                        changed_session["agent"]["tools"][0]["configs"][1]
-                    ]
-                if case != "revoked":
-                    setup.queue(session=changed_session if case == "override" else None)
-                finish.set()
-                response = await task
-        assert (response.status_code, response.content) == (200, GENERIC)
-        assert b"read failed" not in response.content
-        assert await setup.stored() == (None, None)
-        assert len(wire.calls) == len(wire.signatures) == 1
-        assert not _read_events(logs, "door.read_released")
-        _refusal(logs, 200, reason)
-    finally:
-        finish.set()
+    read_setup.queue()
+    wire.replies.append(revoke)
+    with capture_logs() as logs:
+        first = await signed_call.request(CALL)
+        assert (first.status_code, first.content) == (200, PROJECTED)
+        second = await signed_call.request(CALL)
+    assert (second.status_code, second.content) == (401, b"")
+    _refusal(logs, 401, "credential")
+    assert len(wire.calls) == len(wire.signatures) == 1
+    assert len(read_setup.script.requests) == 2
+    assert await read_setup.stored() == (None, None)
 
 
-async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
-    signed_call,
-    read_setup,
-    wire,
-    api,
-    monkeypatch,
-):
-    from daimon.core import session_fence_retry
+def _serve_provider(setup):
+    router = MARouter()
+    router.add("GET", AGENT_PATH, lambda *_: httpx.Response(200, json=setup.saved))
+    router.add("GET", SESSION_PATH, lambda *_: httpx.Response(200, json=setup.effective))
+    setup.script.router = router
 
-    from packages.core.tests.test_door_decision import SESSION_PATH
 
+async def test_signed_read_outlives_signing_deadline(signed_call, read_setup, wire, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    async def respond(_request):
+        nonlocal now
+        now = 120.0
+        return _json_reply(RESULT)
+
+    _serve_provider(read_setup)
+    wire.replies.append(respond)
+    with capture_logs() as logs:
+        response = await signed_call.request(CALL)
+    assert (response.status_code, response.content) == (200, RESULT)
+    assert len(_read_events(logs, "door.read_released")) == 1
+    assert len(read_setup.script.requests) == 2
+    assert await read_setup.stored() == (None, None)
+
+
+async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call, read_setup, wire):
     setup = read_setup
     first_receiving, second_receiving, release_first, release_second = (
         asyncio.Event() for _ in range(4)
     )
-    writing, finish_write, second_release_get = (asyncio.Event() for _ in range(3))
-    write = api.record_door_release_in
-    commit = AsyncSession.commit
-    committed = asyncio.Event()
-    winning_db = None
-
-    async def observe_write(db, **kwargs):
-        nonlocal winning_db
-        winning_db = db
-        written = await write(db, **kwargs)
-        assert written
-        writing.set()
-        await finish_write.wait()
-        return written
-
-    async def observe_commit(db):
-        await commit(db)
-        if db is winning_db:
-            committed.set()
-
-    async def wait_for_commit(_delay):
-        await committed.wait()
-
-    async def observe_provider(request):
-        if writing.is_set() and request.url.path == SESSION_PATH:
-            second_release_get.set()
 
     async def first(_request):
         first_receiving.set()
@@ -1811,20 +1703,7 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
         await release_second.wait()
         return _json_reply(second_result)
 
-    monkeypatch.setattr(api, "record_door_release_in", observe_write)
-    monkeypatch.setattr(AsyncSession, "commit", observe_commit)
-    monkeypatch.setattr(
-        session_fence_retry,
-        "asyncio",
-        SimpleNamespace(
-            get_running_loop=asyncio.get_running_loop,
-            timeout_at=asyncio.timeout_at,
-            sleep=wait_for_commit,
-        ),
-    )
-    setup.interleave = observe_provider
-    for _ in range(4):
-        setup.queue()
+    _serve_provider(setup)
     wire.replies.extend([first, second])
     second_call = CALL | {
         "id": "9",
@@ -1837,164 +1716,31 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
                 async with _running(signed_call.request(second_call)) as second_answer:
                     await _arrive(second_receiving)
                     release_second.set()
-                    await _arrive(writing)
-                    assert await setup.stored() == (None, None)
+                    later = await second_answer
+                    assert not first_answer.done()
                     release_first.set()
-                    await _arrive(second_release_get)
-                    finish_write.set()
-                    accepted = await second_answer
-                    refused = await first_answer
+                    earlier = await first_answer
     finally:
-        for event in (release_first, release_second, finish_write):
-            event.set()
-    assert (accepted.status_code, accepted.content) == (200, second_result)
-    assert (refused.status_code, refused.content) == (200, MENTION)
-    expected = await _expected_storage(setup)
-    expected[1]["receivers"][0]["tool_key"] = "tools/summary"
-    assert await setup.stored() == expected
-    assert [(envelope["id"], call.arguments) for envelope, _, call in wire.calls] == [
-        (9, {"filter": {"active": True, "limit": 1}}),
-        ("9", {"marker": "second"}),
+        release_first.set()
+        release_second.set()
+    assert (later.status_code, later.content) == (200, second_result)
+    assert (earlier.status_code, earlier.content) == (200, RESULT)
+    assert await setup.stored() == (None, None)
+    assert len(wire.signatures) == 2
+    assert [(body["id"], call.tool, call.arguments) for body, _, call in wire.calls] == [
+        (9, "read", {"filter": {"active": True, "limit": 1}}),
+        ("9", "summary", {"marker": "second"}),
     ]
     digests = [("tools", _digest(identity.token_id)) for _, identity, _ in wire.calls]
     assert _read_events(logs, "door.read_signed") == digests
-    assert _read_events(logs, "door.read_released") == digests[1:]
-
-
-async def _store_stop(setup, scope, key):
-    async with setup.sessions.begin() as writer:
-        await mux_state.begin_operation(
-            writer,
-            scope,
-            key=key,
-            request_digest="cancel-request",
-            operation_id="cancel-operation",
-            now=setup.clock.now(),
-            slot=setup.lease.slot,
-        )
-        await mux_state.advance_operation(
-            writer,
-            scope,
-            key,
-            "failed",
-            now=setup.clock.now(),
-            clock=mux_state.database_clock,
-            fence=setup.lease,
-        )
-
-
-@pytest.mark.parametrize(
-    ("case", "durable", "reason"),
-    [
-        ("before-commit", False, "unavailable"),
-        ("lost-ack", True, "unavailable"),
-        ("before-stop", True, "cancelled"),
-        ("failed-stop-read", True, "unavailable"),
-        ("after-stop", True, None),
-        ("blocked-commit", True, None),
-        ("blocked-stop-read", True, None),
-    ],
-)
-async def test_signed_read_requires_acknowledged_commit_and_stop_clearance(
-    signed_call,
-    read_setup,
-    wire,
-    api,
-    monkeypatch,
-    case,
-    durable,
-    reason,
-):
-    from daimon.core.mux_backend import resource_scope
-
-    setup = read_setup
-    expected = await _expected_storage(setup)
-    real_write = api.record_door_release_in
-    real_commit = AsyncSession.commit
-    real_cancel = mux_state.read_execution_cancel
-    real_project = door_relay.public_door_answer
-    entered, finish = asyncio.Event(), asyncio.Event()
-    release_db = None
-    committed = False
-    projections = []
-    writes = []
-
-    async def write(db, **kwargs):
-        nonlocal release_db
-        release_db = db
-        writes.append(db)
-        return await real_write(db, **kwargs)
-
-    async def commit(db):
-        nonlocal committed
-        if db is release_db:
-            if case == "blocked-commit":
-                entered.set()
-                await finish.wait()
-            if case == "before-commit":
-                raise exc.OperationalError("commit", None, RuntimeError("private-failure"))
-        await real_commit(db)
-        if db is release_db:
-            committed = True
-            if case == "lost-ack":
-                raise exc.OperationalError("commit", None, RuntimeError("private-failure"))
-            if case == "before-stop":
-                scope = resource_scope(
-                    tenant_id=str(setup.room.tenant_id), account_id=str(setup.room.caller.person)
-                )
-                await _store_stop(setup, scope, "turn-1:cancel:0")
-
-    async def read_cancel(db, scope, key):
-        if db is release_db and committed:
-            if case == "blocked-stop-read":
-                entered.set()
-                await finish.wait()
-            if case == "failed-stop-read":
-                raise exc.OperationalError("read", None, RuntimeError("private-failure"))
-        found = await real_cancel(db, scope, key)
-        if db is release_db and committed and case == "after-stop":
-            assert found == "missing"
-            await _store_stop(setup, scope, key)
-        return found
-
-    def project(*args):
-        projections.append(True)
-        return real_project(*args)
-
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    monkeypatch.setattr(AsyncSession, "commit", commit)
-    monkeypatch.setattr(mux_state, "read_execution_cancel", read_cancel)
-    monkeypatch.setattr(door_relay, "public_door_answer", project)
-    setup.queue()
-    setup.queue()
-    wire.replies.append(_json_reply(RESULT))
-    try:
-        with capture_logs() as logs:
-            async with _running(signed_call.request(CALL)) as task:
-                if case.startswith("blocked"):
-                    await _arrive(entered)
-                    assert not task.done()
-                    assert await setup.stored() == (expected if committed else (None, None))
-                    assert not projections
-                    assert not _read_events(logs, "door.read_released")
-                    finish.set()
-                response = await task
-    finally:
-        finish.set()
-
-    assert await setup.stored() == (expected if durable else (None, None))
-    assert len(writes) == len(wire.calls) == len(wire.signatures) == 1
-    if reason is None:
-        assert (response.status_code, response.content) == (200, RESULT)
-        assert len(projections) == len(_read_events(logs, "door.read_released")) == 1
-    else:
-        assert (response.status_code, response.content) == (503, b"")
-        assert not projections and not _read_events(logs, "door.read_released")
-        _refusal(logs, 503, reason)
+    assert _read_events(logs, "door.read_released") == digests[::-1]
+    assert len(set(digests)) == 2
+    assert [r.path for r in setup.script.requests] == [AGENT_PATH, SESSION_PATH] * 2
+    assert not setup.checkouts
 
 
 @pytest.mark.parametrize("case", ["missing-content", "invalid-content", "serialization"])
-async def test_signed_read_projection_failure_keeps_the_committed_obligation(
+async def test_signed_read_projection_failure_discards_the_reply(
     signed_call,
     read_setup,
     wire,
@@ -2011,123 +1757,33 @@ async def test_signed_read_projection_failure_keeps_the_committed_obligation(
         def serialize(*args, **kwargs):
             raise TypeError("private-serialization")
 
-        monkeypatch.setattr(door_relay, "JSONResponse", serialize)
-    read_setup.queue()
+        monkeypatch.setattr(JSONResponse, "render", serialize)
     read_setup.queue()
     wire.replies.append(_json_reply(body))
     with capture_logs() as logs:
         response = await signed_call.request(CALL)
     assert (response.status_code, response.content) == (502, b"")
-    assert await read_setup.stored() == await _expected_storage(read_setup)
+    assert await read_setup.stored() == (None, None)
     assert len(_read_events(logs, "door.read_signed")) == 1
     assert not _read_events(logs, "door.read_released")
     _refusal(logs, 502, "invalid_response")
-    if case != "serialization":
-        repeat = await signed_call.request(CALL)
-        assert (repeat.status_code, repeat.content) == (200, MENTION)
     assert len(wire.calls) == len(wire.signatures) == 1
 
 
-@pytest.mark.parametrize("stage", ["dispatch", "release", "serialization", "fresh-release"])
-async def test_signed_read_checks_authority_at_signing_projection_and_return(
-    signed_call,
-    read_setup,
-    wire,
-    monkeypatch,
-    stage,
-):
-    now = 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-    real_decide = door_relay.decide_read
-    real_response = door_relay.JSONResponse
-    release_deadline = None
-
-    async def decide(*args, **kwargs):
-        nonlocal now, release_deadline
-        decision = await real_decide(*args, **kwargs)
-        if decision.phase == stage:
-            assert decision.deadline == (120.0 if stage == "dispatch" else 119.0)
-            now = decision.deadline
-        if decision.phase == "release":
-            release_deadline = decision.deadline
-        return decision
-
-    def serialize(*args, **kwargs):
-        nonlocal now
-        response = real_response(*args, **kwargs)
-        if stage == "serialization":
-            assert release_deadline == 119.0
-            now = release_deadline
-        return response
-
-    async def exchange(_request):
-        nonlocal now
-        if stage == "fresh-release":
-            now = 120.0
-        return _json_reply(RESULT)
-
-    monkeypatch.setattr(door_relay, "decide_read", decide)
-    monkeypatch.setattr(door_relay, "JSONResponse", serialize)
-    read_setup.queue()
-    if stage != "dispatch":
-        wire.replies.append(exchange)
-        read_setup.queue()
-    with capture_logs() as logs:
-        response = await signed_call.request(CALL)
-    if stage == "fresh-release":
-        assert (response.status_code, response.content) == (200, RESULT)
-        assert len(_read_events(logs, "door.read_released")) == 1
-    else:
-        assert (response.status_code, response.content) == (503, b"")
-        assert not _read_events(logs, "door.read_released")
-        _refusal(logs, 503, "expired")
-    count = int(stage != "dispatch")
-    assert len(wire.calls) == len(wire.signatures) == count
-    assert await read_setup.stored() == (
-        await _expected_storage(read_setup) if count else (None, None)
-    )
-
-
-@pytest.mark.parametrize("stage", ["body", "receiver", "writer", "stop"])
+@pytest.mark.parametrize("stage", ["body", "receiver"])
 async def test_signed_read_cancellation_discards_private_material(
     signed_call,
     read_setup,
     wire,
-    api,
-    monkeypatch,
     stage,
 ):
     setup = read_setup
     reached, unblock = asyncio.Event(), asyncio.Event()
-    real_write = api.record_door_release_in
-    real_cancel = mux_state.read_execution_cancel
-    real_commit = AsyncSession.commit
-    release_db = None
-    committed = False
     content = None
 
     async def pause():
         reached.set()
         await unblock.wait()
-
-    async def write(db, **kwargs):
-        nonlocal release_db
-        release_db = db
-        written = await real_write(db, **kwargs)
-        if stage == "writer":
-            await pause()
-        return written
-
-    async def commit(db):
-        nonlocal committed
-        await real_commit(db)
-        if db is release_db:
-            committed = True
-
-    async def read_cancel(db, scope, key):
-        if stage == "stop" and db is release_db and committed:
-            await pause()
-        return await real_cancel(db, scope, key)
 
     async def receive(_request):
         if stage == "receiver":
@@ -2144,11 +1800,6 @@ async def test_signed_read_cancellation_discards_private_material(
     else:
         setup.queue()
         wire.replies.append(receive)
-        if stage != "receiver":
-            setup.queue()
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    monkeypatch.setattr(mux_state, "read_execution_cancel", read_cancel)
-    monkeypatch.setattr(AsyncSession, "commit", commit)
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL, content=content)) as task:
@@ -2159,9 +1810,7 @@ async def test_signed_read_cancellation_discards_private_material(
     finally:
         unblock.set()
 
-    assert await setup.stored() == (
-        await _expected_storage(setup) if stage == "stop" else (None, None)
-    )
+    assert await setup.stored() == (None, None)
     assert len(wire.calls) == len(wire.signatures) == int(stage != "body")
     assert not _events(logs, "mcp_identity.relay_refused")
     assert not _read_events(logs, "door.read_released")
@@ -2172,9 +1821,7 @@ async def test_signed_read_cancellation_discards_private_material(
     [
         ("body", "request_expired"),
         ("exchange", "request_expired"),
-        ("release", "request_expired"),
         ("serialization", "request_expired"),
-        ("cleanup", "request_expired"),
         ("signing-handoff", "request_expired"),
         ("sender", "request_expired"),
         ("authority", "expired"),
@@ -2185,7 +1832,6 @@ async def test_door_handler_bounds_the_entire_request(
     signed_call,
     read_setup,
     wire,
-    api,
     monkeypatch,
     case,
     reason,
@@ -2194,198 +1840,133 @@ async def test_door_handler_bounds_the_entire_request(
     loop = asyncio.get_running_loop()
     now = 49.0
     monkeypatch.setattr(loop, "time", lambda: now)
+    blocked, unblocked = asyncio.Event(), asyncio.Event()
     timeouts = []
-    real_timeout_at = asyncio.timeout_at
-    real_decide = door_relay.decide_read
-    real_body = door_transport._request_body
-    real_write = api.record_door_release_in
-    real_close = AsyncConnection.close
-    real_json = door_relay.JSONResponse
-    real_buffer = door_relay.buffer_door_reply
-    during_body, during_close, during_exchange, unblocked = (asyncio.Event() for _ in range(4))
-    advance_from_cleanup = asyncio.Event()
-    sender_replies = []
-    validations = 0
-    release_connection = None
+    signing_samples = []
+    handoff_samples = []
+    timeout_at = asyncio.timeout_at
+    render = JSONResponse.render
+    dispatch_start = {
+        "authority": 98.0,  # its 20-second budget ends before the request's
+        "sender": 101.0,
+        "signing-handoff": 101.0,
+    }.get(case, 100.0)
 
-    def timeout_at(deadline):
+    def observe(deadline):
         timeouts.append(deadline)
-        return real_timeout_at(deadline)
+        return timeout_at(deadline)
+
+    def monotonic():
+        nonlocal now
+        if case == "signing-handoff" and setup.script.requests and not handoff_samples:
+            handoff_samples.append(now)
+            now = 119.0
+        return now
+
+    def utc_now():
+        nonlocal now
+        signing_samples.append(now)
+        if case == "authority":
+            now = 118.0
+        elif case == "sender":
+            now = 119.0
+        return datetime.now(UTC)
 
     async def chunks():
         nonlocal now
         if case == "body":
-            during_body.set()
+            blocked.set()
             await unblocked.wait()
-        now = {"signing-handoff": 99.0, "authority": 98.0}.get(case, 100.0)
-        # A 50-second admission leaves time for two requests with shorter limits.
+        now = dispatch_start
         yield json.dumps(CALL).encode()
 
-    async def decide(*args, **kwargs):
-        nonlocal now
-        if case == "release" and "previous" in kwargs:
-            # Expire the one enclosing scope during a release await.
-            now = 119.0
-        decision = await real_decide(*args, **kwargs)
-        if decision.phase == "dispatch" and case in ("signing-handoff", "authority"):
-            assert decision.deadline == (119.0 if case == "signing-handoff" else 118.0)
-            now = decision.deadline
-        return decision
-
-    def validate(body):
-        nonlocal now, validations
-        normalized = real_body(body)
-        validations += 1
-        if case == "sender" and validations == 2:
-            now = 119.0
-        return normalized
-
     async def respond(_request):
-        nonlocal now
         if case == "exchange":
-            during_exchange.set()
+            blocked.set()
             await unblocked.wait()
-        if case == "cleanup":
-            now = 114.0
         return _json_reply(RESULT)
 
-    def construct(*args, **kwargs):
+    def serialize(response, content):
         nonlocal now
-        response = real_json(*args, **kwargs)
-        if case == "serialization":
-            now = 119.0
-        return response
+        data = render(response, content)
+        now = 119.0
+        return data
 
-    async def write(db, **kwargs):
-        nonlocal release_connection
-        release_connection = db.bind
-        return await real_write(db, **kwargs)
-
-    async def close(connection):
-        if case == "cleanup" and connection is release_connection and not during_close.is_set():
-            during_close.set()
-            await advance_from_cleanup.wait()
-        await real_close(connection)
-
-    async def buffer(*args, **kwargs):
-        answer = await real_buffer(*args, **kwargs)
-        sender_replies.append(answer.status)
-        return answer
-
-    monkeypatch.setattr(asyncio, "timeout_at", timeout_at)
-    monkeypatch.setattr(door_relay, "decide_read", decide)
-    monkeypatch.setattr(door_transport, "_request_body", validate)
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    monkeypatch.setattr(AsyncConnection, "close", close)
-    monkeypatch.setattr(door_relay, "JSONResponse", construct)
-    monkeypatch.setattr(door_relay, "buffer_door_reply", buffer)
+    monkeypatch.setattr(asyncio, "timeout_at", observe)
+    if case == "serialization":
+        monkeypatch.setattr(JSONResponse, "render", serialize)
     if case == "sender-rejected":
         (declaration,) = signed_call.settings.mcp_identity.doors
         changed = DoorServer.model_validate(declaration.model_dump() | {"issuer": "different"})
         signed_call.signer = IdentitySigner(
             generate_signing_key(), door_names=frozenset({"tools"}), doors=(changed,)
         )
-    has_exchange = case in ("exchange", "release", "serialization", "cleanup")
+    has_exchange = case in ("exchange", "serialization")
     if case != "body":
         setup.queue()
     if has_exchange:
         wire.replies.append(respond)
-    if case in ("serialization", "cleanup"):
-        setup.queue()
+    request = signed_call.request(CALL, content=chunks(), monotonic=monotonic, utc_now=utc_now)
     try:
         with capture_logs() as logs:
-            async with _running(signed_call.request(CALL, content=chunks())) as task:
-                if case in ("body", "exchange", "cleanup"):
-                    stage = {
-                        "body": during_body,
-                        "exchange": during_exchange,
-                        "cleanup": during_close,
-                    }
-                    await _arrive(stage[case])
+            async with _running(request) as task:
+                if case in ("body", "exchange"):
+                    await _arrive(blocked)
                     assert not task.done()
-                    if case == "cleanup":
-                        assert await setup.stored() == await _expected_storage(setup)
                     now = 119.0
-                    # Allow the outer timeout's scheduled cancellation to reach the handler.
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                    if case == "cleanup":
-                        assert not task.done()
-                        assert not _read_events(logs, "door.read_released")
-                        now = 120.0
-                        advance_from_cleanup.set()
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                    unblocked.set()
                 response = await task
     finally:
         unblocked.set()
-        advance_from_cleanup.set()
+    if case in ("authority", "sender"):
+        assert signing_samples == [dispatch_start]
+        assert now == (118.0 if case == "authority" else 119.0)
+        assert not wire.posts
+    elif case == "signing-handoff":
+        assert handoff_samples == [dispatch_start]
+        assert not signing_samples
+        assert not wire.posts
     assert (response.status_code, response.content) == (503, b"")
     assert timeouts[0] == 119.0
     _refusal(logs, 503, reason)
     assert len(wire.calls) == len(wire.signatures) == int(has_exchange)
     assert not _read_events(logs, "door.read_released")
     assert len(_read_events(logs, "door.read_signed")) == int(has_exchange)
-    if case == "sender":
-        assert sender_replies == [503]
-    assert await setup.stored() == (
-        await _expected_storage(setup) if case in ("serialization", "cleanup") else (None, None)
-    )
+    assert await setup.stored() == (None, None)
     assert not setup.checkouts
 
 
-@pytest.mark.parametrize("stage", ["dispatch", "release"])
-async def test_untyped_decision_failure_propagates(
-    signed_call,
-    read_setup,
-    wire,
-    monkeypatch,
-    stage,
-):
+async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire, monkeypatch):
     failure = ConnectionRefusedError("private-decision-failure")
-    decide = door_relay.decide_read
 
-    async def failing_decision(*args, **kwargs):
-        phase = "release" if "previous" in kwargs else "dispatch"
-        if phase == stage:
-            raise failure
-        return await decide(*args, **kwargs)
+    def fail(**kwargs):
+        raise failure
 
-    monkeypatch.setattr(door_relay, "decide_read", failing_decision)
-    if stage == "release":
-        read_setup.queue()
-        wire.replies.append(_json_reply(PRIVATE_ERROR))
+    monkeypatch.setattr(signed_call.provider, "with_options", fail)
     with capture_logs() as logs, pytest.raises(ConnectionRefusedError) as raised:
         await signed_call.request(CALL)
     assert raised.value is failure
     assert not _events(logs, "mcp_identity.relay_refused")
     assert not _read_events(logs, "door.read_released")
-    assert len(wire.calls) == int(stage == "release")
+    assert not wire.calls and not wire.signatures
     assert await read_setup.stored() == (None, None)
 
 
 async def test_discovery_deadline_includes_agent_retrieval(discovery, wire, monkeypatch):
-    loop = asyncio.get_running_loop()
+    await _warm_discovery(discovery, wire)
     now = 100.0
-    monkeypatch.setattr(loop, "time", lambda: now)
-    real_find = door_relay.find_agent_by_derived_uuid_cached
-    retrieving, finish = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
-    async def find(*args, **kwargs):
-        agent = await real_find(*args, **kwargs)
-        retrieving.set()
-        await finish.wait()
-        return agent
+    async def expire():
+        nonlocal now
+        now = 170.0
 
-    monkeypatch.setattr(door_relay, "find_agent_by_derived_uuid_cached", find)
-    discovery.queue(cold=True)
-    try:
-        with capture_logs() as logs:
-            async with _running(discovery.entry.request()) as task:
-                await _arrive(retrieving)
-                now = 170.0
-                response = await task
-    finally:
-        finish.set()
+    discovery.on_lookup = expire
+    discovery.queue()
+    with capture_logs() as logs:
+        response = await discovery.entry.request()
     assert (response.status_code, response.content) == (503, b"")
     assert not wire.calls and not wire.signatures
     _refusal(logs, 503, "request_expired")

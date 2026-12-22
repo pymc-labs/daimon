@@ -247,7 +247,7 @@ class ReadSetup:
 
 
 @pytest.fixture
-async def read_setup(api, certified_room, origin_clock, monkeypatch):
+async def read_setup(certified_room, origin_clock, monkeypatch):
     room = certified_room
     account_id = room.caller.person
     settings = Settings.model_validate(

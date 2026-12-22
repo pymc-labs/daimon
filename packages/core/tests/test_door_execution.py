@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -363,6 +363,76 @@ async def _ordinary_origin(db, run):
         chat_session_id=run.authority.relay.grant,
         now=run.clock.now(),
     )
+
+
+async def test_pause_stamp_requires_the_bound_author(
+    running_execution: Callable[[], AbstractAsyncContextManager[RunningExecution]],
+) -> None:
+    from daimon.core.door_execution import identify_read
+    from daimon.core.turn.approvals import read_pause_stamp
+
+    async with running_execution() as run:
+        await _add_second_principal(run)
+        async with run.sessions() as db:
+            pin, _ = await identify_read(db, facts=run.credential)
+
+        async def capture(author: str) -> ReadStamp | None:
+            return await read_pause_stamp(
+                run.sessions,
+                origin_id=run.origin_id,
+                binding=(pin.stamp.grant, pin.stamp.holder, pin.stamp.fence),
+                lease=run.lease,
+                message_id=pin.stamp.message_id,
+                author_id=author,
+            )
+
+        assert await capture("7") == pin.stamp
+        assert await capture("8") is None
+
+
+@pytest.mark.parametrize("change", ["cancel", "generation", "parent"])
+async def test_stamped_execution_requires_current_turn(
+    running_execution: Callable[[], AbstractAsyncContextManager[RunningExecution]],
+    change: str,
+) -> None:
+    from daimon.core.door_execution import ExecutionRefused, identify_read, stamped_execution_in
+
+    async with running_execution() as run:
+        async with run.sessions() as db:
+            pin, _ = await identify_read(db, facts=run.credential)
+            original = await stamped_execution_in(db, pin.execution, pin.stamp)
+            assert original.pin == pin.execution
+
+        if change == "cancel":
+            await run.cancel()
+        elif change == "generation":
+            async with run.sessions.begin() as db:
+                await mux_state.put_binding(
+                    db,
+                    run.binding.model_copy(update={"generation": 2}),
+                    expected_generation=1,
+                )
+        else:
+            await run.set_origin(parent_channel_id="15")
+
+        async with run.sessions() as db:
+            current = await turn_origins.read_stamp_in(
+                db,
+                origin_id=run.origin_id,
+                grant=pin.stamp.grant,
+                lease=run.lease,
+            )
+            assert current == pin.stamp
+            if change != "cancel":
+                fresh, _ = await identify_read(db, facts=run.credential)
+                assert fresh.stamp == pin.stamp
+                if change == "generation":
+                    assert fresh.execution == replace(pin.execution, generation=2)
+                else:
+                    assert fresh.execution == replace(pin.execution, parent_id="15")
+            reason = "cancelled" if change == "cancel" else "changed"
+            with pytest.raises(ExecutionRefused, match=f"^{reason}$"):
+                await stamped_execution_in(db, pin.execution, pin.stamp)
 
 
 async def test_identify_read_pins_the_original_author_and_principal(

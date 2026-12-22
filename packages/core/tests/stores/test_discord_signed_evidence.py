@@ -28,19 +28,18 @@ _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _DIGEST = bytes.fromhex("01" * 32)
 type _Checkpoint = Callable[[str, datetime | None], Awaitable[None]]
 
+EVIDENCE_CLOCK = text("""
+    SELECT set_config('search_path', current_schema() || ', pg_catalog, public', true),
+           set_config('test.evidence_clock', :now, true)
+""")
+
 
 def _at(seconds: int) -> datetime:
     return _NOW + timedelta(seconds=seconds)
 
 
 async def _clock(session: AsyncSession, seconds: int) -> None:
-    await session.execute(
-        text("""
-        SELECT set_config('search_path', current_schema() || ', pg_catalog, public', true),
-               set_config('test.evidence_clock', :now, true)
-    """),
-        {"now": _at(seconds).isoformat()},
-    )
+    await session.execute(EVIDENCE_CLOCK, {"now": _at(seconds).isoformat()})
 
 
 @pytest.fixture
