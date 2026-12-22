@@ -177,6 +177,7 @@ class World:
         self.vaults = _ReceiverVaults()
         self.creates = []
         self.credentials = []
+        self.credential_patches = []
         self.ordinary = []
         self.shared_auth = None
         self.while_creating = self.while_running = None
@@ -283,7 +284,10 @@ class World:
                         json={"error": {"type": "invalid_request_error", "message": "refused"}},
                     )
             elif (parts := request.url.path.split("/"))[4:5] == ["credentials"]:
-                auth = json.loads(request.content)["auth"]
+                body = json.loads(request.content)
+                if len(parts) == 6:
+                    self.credential_patches.append((request.url.path, body["metadata"]))
+                auth = body["auth"]
                 if "mcp_server_url" not in auth:
                     original = next(
                         slot for slot in self.vaults.credentials[parts[3]] if slot["id"] == parts[5]
@@ -892,6 +896,7 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
     prepared = await world.bind(admission)
     before = prepared.snapshot
     scoped_token = world.shared_auth["token"]
+    (alias,) = world.vaults.credentials[before.receiver_vault_id]
     agent = ma_agent(
         id=world.admission.agent.id,
         name=world.admission.agent.name,
@@ -907,6 +912,11 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
     assert after.chat_session_id == before.chat_session_id
     assert after.receiver_vault_id == before.receiver_vault_id
     assert after.declared_receivers == before.declared_receivers and not after.receiver_only
+    alias_path = f"/v1/vaults/{before.receiver_vault_id}/credentials/{alias['id']}"
+    (alias_patch,) = [patch for path, patch in world.credential_patches if path == alias_path]
+    assert {key for key, value in alias_patch.items() if value is None} == {"daimon_receiver_name"}
+    slots = world.vaults.credentials[after.receiver_vault_id]
+    assert all("daimon_receiver_name" not in slot["metadata"] for slot in slots)
 
     verifier = DaimonJWTVerifier(
         secret=relay.DISCOVERY_SECRET.encode(), sessionmaker=world.sessions

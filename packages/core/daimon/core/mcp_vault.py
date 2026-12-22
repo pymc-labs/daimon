@@ -565,17 +565,19 @@ async def _refresh_chat_credential_locked(
         key: value for key, value in registered_payload["auth"].items() if key != "mcp_server_url"
     }
     payload_metadata = registered_payload["metadata"]
+
     # Anthropic merges metadata patches. Explicit nulls clear old managed keys.
-    update = {
-        **registered_payload,
-        "auth": auth,
-        "metadata": {
-            **dict.fromkeys(_MANAGED_CHAT_METADATA - payload_metadata.keys()),
-            **payload_metadata,
-        },
-    }
+    def update_for(credential: BetaManagedAgentsCredential) -> dict[str, Any]:
+        existing_keys = (credential.metadata or {}).keys()
+        removed = (_MANAGED_CHAT_METADATA & existing_keys) - payload_metadata.keys()
+        return {
+            **registered_payload,
+            "auth": auth,
+            "metadata": {**dict.fromkeys(removed), **payload_metadata},
+        }
+
     if target is not None:
-        await update_credential(client, vault_id, target.id, update, scope=scope)
+        await update_credential(client, vault_id, target.id, update_for(target), scope=scope)
     for url in receiver_urls:
         if (alias := aliases.get(url)) is None:
             await store_credential(
@@ -588,7 +590,7 @@ async def _refresh_chat_credential_locked(
                 scope=scope,
             )
         else:
-            await update_credential(client, vault_id, alias.id, update, scope=scope)
+            await update_credential(client, vault_id, alias.id, update_for(alias), scope=scope)
 
 
 async def refresh_agent_mcp_vault(
