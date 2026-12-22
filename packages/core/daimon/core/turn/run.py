@@ -126,6 +126,7 @@ from daimon.core.turn.approvals import (
     chat_tool_confirmation,
     decide_door_pause,
     door_posture,
+    installed_read_pause,
     read_pause_stamp,
     skill_update_lookup,
     unattended_decider,
@@ -184,6 +185,7 @@ from daimon.core.turn.prepare import (
     bind_recorder,
     create_ma_session,
     insert_mapping,
+    private_receiver_listing,
     private_routine_receiver,
     stamp_session_seal,
 )
@@ -2239,6 +2241,52 @@ async def run_prepared_turn_impl(
             call: ToolCall, slot: DeclaredReceiver
         ) -> ToolConfirmationResult:
             assert snapshot is not None
+            denied = ToolConfirmationResult(
+                allow=False, deny_message="You can't use this tool here."
+            )
+            if admission.private_dm_id is not None or (
+                admission.grant is not None and admission.grant.is_dm
+            ):
+                from daimon.core.door_registration import eligible_door_registrations
+                from daimon.core.door_selection import door_declaration
+
+                settings = deps.settings
+                if (
+                    attempt_cancel.is_set()
+                    or cancel.is_set()
+                    or not private_receiver_listing(admission, thread_id)
+                    or slot not in snapshot.receiver_bindings
+                    or settings is None
+                ):
+                    return denied
+                registration = next(
+                    (
+                        entry
+                        for entry in eligible_door_registrations(settings)
+                        if entry.name == slot.name
+                    ),
+                    None,
+                )
+                if registration is None:
+                    return denied
+                if snapshot.declared_receivers and settings.mcp.public_url is not None:
+                    registration = registration.for_session(str(settings.mcp.public_url))
+                try:
+                    live = await effective_session()
+                except Exception as error:
+                    log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
+                    return denied
+                if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
+                    return denied
+                return installed_read_pause(
+                    call,
+                    slot,
+                    registration,
+                    door_declaration(settings, registration),
+                    servers=live.agent.mcp_servers,
+                    tools=live.agent.tools,
+                    policy=deps.tool_safety,
+                )
             owner = READ_BINDING_OWNER.get()
             active = (
                 pause_pin
@@ -2263,9 +2311,7 @@ async def run_prepared_turn_impl(
             if result.allow and (
                 attempt_cancel.is_set() or cancel.is_set() or pause_pin is not active
             ):
-                return ToolConfirmationResult(
-                    allow=False, deny_message="You can't use this tool here."
-                )
+                return denied
             return result
 
         # Host built-ins follow `ENTRY_POINT_POLICY` when nobody attends; set below.
