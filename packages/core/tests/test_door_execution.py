@@ -2708,14 +2708,16 @@ def test_execution_pin_owns_only_execution_checks(execution_api) -> None:
         "locked_read",
     }
     source = Path(execution_api.__file__)
-    decision = root / "packages/core/daimon/core/door_decision.py"
+    core = root / "packages/core/daimon/core"
+    # A read is decided and an approval is issued for the same identified turn.
+    readers = {core / "door_decision.py", core / "door_issue.py"}
     read_names = {"ReadPin", "identify_read", "locked_read"}
 
     for package in (root / "packages").glob("**/daimon"):
         for path in package.rglob("*.py"):
             if path == source:
                 continue
-            forbidden_names = names - read_names if path == decision else names
+            forbidden_names = names - read_names if path in readers else names
             body = path.read_text()
             if "door_execution" not in body and not any(name in body for name in forbidden_names):
                 continue
