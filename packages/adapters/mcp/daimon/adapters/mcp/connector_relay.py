@@ -39,6 +39,7 @@ from daimon.core.connector_relay import (
     ToolsCache,
     relay_verdict,
 )
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
@@ -258,6 +259,19 @@ def _tool_text(text: str) -> dict[str, JsonValue]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
+async def _read_message(request: Request) -> dict[str, JsonValue] | Response:
+    body = await read_capped_body(request)
+    if body is None:
+        return Response(status_code=413)
+    try:
+        message = strict_json(body.decode("utf-8"))
+    except (McpCallError, UnicodeDecodeError):
+        return _error(None, -32700, "Parse error")
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        return _error(None, -32600, "Invalid request")
+    return message
+
+
 class ConnectorRelay:
     """Serve one deployment's relay route; every dependency that leaves the process is injected."""
 
@@ -302,7 +316,21 @@ class ConnectorRelay:
                 and isinstance(self._auth, DaimonJWTVerifier)
                 and canonical_path(request, f"{self._route_prefix}/{key}")
             ):
-                access = await self._auth.verify_receiver_token(token, receiver=key)
+                try:
+                    access = await self._auth.verify_receiver_token(token, receiver=key)
+                except Exception as error:
+                    if request.method != "POST" or not is_database_io_failure(error):
+                        raise
+                    message = await _read_message(request)
+                    if not isinstance(message, dict) or "id" not in message:
+                        raise
+                    if message["method"] == "tools/list":
+                        return _reply(message["id"], {"tools": []})
+                    if message["method"] == "initialize":
+                        answer = _handshake(message["id"], "initialize", key)
+                        assert answer is not None
+                        return answer
+                    raise
             else:
                 access = await self._auth.verify_token(token)
         claims = access.claims if access is not None else {}
@@ -320,15 +348,10 @@ class ConnectorRelay:
             return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
-        body = await read_capped_body(request)
-        if body is None:
-            return Response(status_code=413)
-        try:
-            message = strict_json(body.decode("utf-8"))
-        except (McpCallError, UnicodeDecodeError):
-            return _error(None, -32700, "Parse error")
-        if not isinstance(message, dict) or not isinstance(method := message.get("method"), str):
-            return _error(None, -32600, "Invalid request")
+        message = await _read_message(request)
+        if isinstance(message, Response):
+            return message
+        method = str(message["method"])
         request_id = message.get("id")
         if unverified:
             if method == "notifications/initialized":
