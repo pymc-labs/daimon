@@ -39,6 +39,7 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
+from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
@@ -325,31 +326,34 @@ class ConnectorRelay:
             return answer
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
-        token = await self._token_for(turn, connector)
-        if token is None:
-            log.info(
-                "connector_relay.reconnect_needed",
-                server_key=key,
-                tenant_id=str(turn.tenant_id),
-                account_id=str(turn.requester),
-            )
-            self._report(turn, "connector.reconnect_needed", key, "no_token")
-            github = is_github_connector(connector.url, self._public_url)
-            return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
+        failure_kind = "refresh"
         try:
+            token = await self._token_for(turn, connector)
+            failure_kind = "transport"
+            if token is None:
+                log.info(
+                    "connector_relay.reconnect_needed",
+                    server_key=key,
+                    tenant_id=str(turn.tenant_id),
+                    account_id=str(turn.requester),
+                )
+                self._report(turn, "connector.reconnect_needed", key, "no_token")
+                github = is_github_connector(connector.url, self._public_url)
+                return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
             if method == "tools/list":
                 listed = await self._list(turn, connector, token)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(request_id, await self._call(turn, origin, connector, token, params))
-        except McpCallError as error:
+        except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
+            kind = error.kind if isinstance(error, McpCallError) else failure_kind
             log.warning(
                 "connector_relay.call_failed",
                 server_key=key,
-                kind=error.kind,
+                kind=kind,
                 tenant_id=str(turn.tenant_id),
                 account_id=str(turn.requester),
             )
-            self._report(turn, "connector.call_failed", key, error.kind)
+            self._report(turn, "connector.call_failed", key, kind)
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))

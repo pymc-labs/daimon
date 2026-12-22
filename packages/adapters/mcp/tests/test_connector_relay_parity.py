@@ -58,6 +58,7 @@ from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM
+from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
@@ -759,6 +760,44 @@ async def test_a_failing_connector_answers_a_plain_failure(rig: Rig) -> None:
     rig.upstream.handle = lambda _request: httpx.Response(302, headers={"location": _PUBLIC})  # type: ignore[method-assign]
     body = (await rig.send("tools/list")).json()
     assert body["error"]["message"] == FAILED_TEXT, f"a plain failure: {body}"
+
+
+@pytest.mark.parametrize("method", ["tools/list", "tools/call"])
+@pytest.mark.parametrize("error", [McpOAuthFlowError, httpx.ConnectError])
+async def test_refresh_failure_has_the_same_reply_as_a_connector_failure(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, method: str, error: type[Exception]
+) -> None:
+    relay = rig.relay()
+
+    async def fail_refresh(_turn: RelayTurn, _connector: Connector) -> str:
+        raise error("refresh failed")
+
+    monkeypatch.setattr(relay, "_token_for", fail_refresh)
+    response = await rig.send(method, relay=relay)
+    body = response.json()
+    if method == "tools/list":
+        assert body["error"]["message"] == FAILED_TEXT
+    else:
+        assert body["result"]["content"][0]["text"] == FAILED_TEXT
+
+
+async def test_http_failure_after_token_retrieval_reports_transport(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay = rig.relay()
+    kinds: list[str] = []
+
+    async def fail_list(*_args: object) -> None:
+        raise httpx.CloseError("upstream close failed")
+
+    def record(_turn: RelayTurn, _code: str, _key: str, kind: str) -> None:
+        kinds.append(kind)
+
+    monkeypatch.setattr(relay, "_list", fail_list)
+    monkeypatch.setattr(relay, "_report", record)
+    assert (await rig.send("tools/list", relay=relay)).json()["error"]["message"] == FAILED_TEXT
+    assert kinds == ["transport"]
 
 
 async def test_server_keys_resolve_only_in_the_turns_tenant_and_agent(rig: Rig) -> None:
