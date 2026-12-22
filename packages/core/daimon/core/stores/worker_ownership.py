@@ -45,3 +45,27 @@ async def owner_is_alive(session: AsyncSession | AsyncConnection, owner_key: int
             },
         )
     )
+
+
+async def running_work(session: AsyncSession) -> tuple[int, int, int]:
+    """Process locks, conversations and long jobs the database still shows as running.
+
+    Any advisory lock another connection holds counts: bots, the scheduler and the web app
+    each hold one for life. A process without one (an API, a relay) is not seen here.
+    """
+    row = await session.execute(
+        text("""
+        SELECT
+            (SELECT count(*) FROM pg_locks
+              WHERE locktype = 'advisory' AND granted
+                AND pid IS DISTINCT FROM pg_backend_pid()
+                AND database = (SELECT oid FROM pg_database
+                                WHERE datname = current_database())),
+            (SELECT count(*) FROM thread_lease
+              WHERE (active ->> 'expires_at')::timestamptz > clock_timestamp()),
+            (SELECT count(*) FROM long_job
+              WHERE finished_at IS NULL AND lease_expires_at > clock_timestamp())
+    """)
+    )
+    locks, conversations, jobs = row.one()
+    return locks, conversations, jobs

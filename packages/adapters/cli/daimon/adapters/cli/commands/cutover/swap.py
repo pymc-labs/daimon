@@ -1,15 +1,17 @@
-"""Preview a server move without exposing an apply operation."""
+"""Plan a server move: what each agent, saved rule and Space becomes, and what stops it."""
 
 from __future__ import annotations
 
 import re
+import uuid
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsMCPToolset
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.agent_record_facts import agent_facts
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.config import DoorServer
 from daimon.core.db import read_only_snapshot
@@ -17,13 +19,21 @@ from daimon.core.defaults import ma_index
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_selection import agent_arrays
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_identity import identity_relay_urls
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url, same_receiver_endpoint
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import retrieve_agent_version
 from daimon.core.observability import redact_text
 from daimon.core.stores.agent_mcp_credentials import list_connection_metadata
-from daimon.core.stores.agent_tool_rules import StoredAgentToolRule
+from daimon.core.stores.agent_tool_rules import StoredAgentToolRule, rule_writer_space
 from daimon.core.stores.selfhosted_resources import list_live_agent_records
 from daimon.core.stores.tenants import tenant_by_workspace
-from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
+from daimon.core.tool_safety import (
+    ResolvedAgentToolRule,
+    ToolSafetyPolicy,
+    operator_denied_key,
+    stricter_agent_tool_rule,
+)
 from mux.contracts.ids import Provider
 from mux.contracts.resources import Agent, MCPConnection
 from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, MCPToolset, agent_tools
@@ -31,14 +41,16 @@ from mux.drivers.selfhosted import agent_tool_policy
 from mux.profiles import MANAGED_AGENTS, backend_profile, get_profile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .names import Hit, Table, tool_name
+from .names import Hit, Name, Table, tool_name
 from .swap_report import (
     AgentSnapshot,
     IncompleteSwapRead,
     ProjectedRules,
     RoomResult,
     RuleMove,
+    RulePlace,
     SwapReport,
+    SwitchedOff,
     prepare_swap,
     project_rules,
     read_projection,
@@ -47,18 +59,36 @@ from .swap_report import (
 )
 from .swap_spaces import SpacePlan, plan_spaces
 
+_UNSAID = "Another old server may provide this tool. Switch it on or off by name first."
 _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
 
 
-def _safe(line: str) -> str:
+def safe(line: str) -> str:
     printable = "".join(char if char.isprintable() else " " for char in line)
     return _URL.sub("[address]", redact_text(printable))
 
 
-def _addresses(
-    agents: Sequence[BetaManagedAgentsAgent], sources: list[str], registration: DoorRegistration
+async def _addresses(
+    rt: CliRuntime,
+    tenant_id: uuid.UUID,
+    agents: Sequence[BetaManagedAgentsAgent],
+    sources: list[str],
+    registration: DoorRegistration,
 ) -> dict[str, str]:
     bindings = [entry for agent in agents for entry in agent.mcp_servers]
+    absent = set(sources).difference(entry.name for entry in bindings)
+    if absent:
+        # An earlier run took the server off its last agent: the version before that one
+        # still names its address, so its rules can be accounted for again.
+        for agent in agents:
+            if agent.version > 1 and not agent.id.startswith(DAIMON_ID_PREFIXES):
+                earlier = await retrieve_agent_version(
+                    rt.anthropic,
+                    agent.id,
+                    agent.version - 1,
+                    scope=resource_scope(tenant_id=str(tenant_id)),
+                )
+                bindings.extend(entry for entry in earlier.mcp_servers if entry.name in absent)
     addresses: dict[str, str] = {}
     for name in sources:
         matches = {canonical_mcp_url(entry.url) for entry in bindings if entry.name == name}
@@ -90,6 +120,7 @@ class ConnectionPlan:
     matched: tuple[str, ...]
     receiver_conflict: bool
     lines: tuple[str, ...]
+    review: bool
 
 
 async def _connections(
@@ -141,10 +172,12 @@ async def _connections(
         lines: list[str] = []
         if conflict:
             lines.append(f"{prefix} conflicts with {registration.name}")
+        review = conflict
         if matched:
-            lines.append(f"{prefix} for {', '.join(matched)} needs review")
+            lines.append(f"{prefix} for {', '.join(matched)} stays unused")
         elif name and name in (addresses if agent is None else aliases[agent.id]):
             lines.append(f"{prefix} uses an old server name at another address")
+            review = True
         plans.append(
             ConnectionPlan(
                 agent.id if agent is not None else None,
@@ -153,6 +186,7 @@ async def _connections(
                 matched,
                 conflict,
                 tuple(lines),
+                review,
             )
         )
     return tuple(plans), aliases
@@ -196,11 +230,22 @@ def _operator(
     return lines, review
 
 
+def _looser(effective: ResolvedAgentToolRule | None, source: StoredAgentToolRule) -> bool:
+    """Whether the receiver would hold back less than the saved rule did."""
+    if effective is None:
+        # The tool's default: a write asks and a read answers, which an allowance never beat.
+        return source.rule != "allow"
+    held = ResolvedAgentToolRule.model_validate({"rule": source.rule, "scope": source.scope})
+    return stricter_agent_tool_rule(effective, held) != effective
+
+
 @dataclass(frozen=True)
 class ResolvedMove:
     move: RuleMove
     rows: tuple[StoredAgentToolRule, ...]
     rooms: tuple[RoomResult, ...]
+    unreached: tuple[RulePlace, ...]
+    """Where an agent answers and the rule for its switched-off tool would not hold."""
     operator_denial: str | None
     clash: bool
 
@@ -216,22 +261,48 @@ def _resolve_move(
     rooms = resolve_rooms(report, move, projected, spaces.routing, platform, spaces.placements)
     evidence = tuple(row for room in rooms for row in room.evidence)
     rows = tuple(dict.fromkeys((*move.sources, *move.existing, *evidence)))
-    clash = len({(row.rule, row.scope) for row in rows if row.rule is not None}) > 1
+    clash = False
+    unreached: tuple[RulePlace, ...] = ()
     denied = None
     if move.reason is None:
-        if not rooms:
-            clash = True
-        for room in rooms:
-            if room.rule is None:
-                clash = True
-                continue
-            effective = room.rule.rule, room.rule.scope
-            clash |= any((row.rule, row.scope) != effective for row in move.sources)
+        clash = not rooms or any(
+            room.place.agent_id is None or any(_looser(room.rule, row) for row in move.sources)
+            for room in rooms
+        )
+        # A saved rule follows its Space and whoever answers there. A tool switched off on an
+        # agent is that agent's own, so its rule must hold wherever it answers and bind no other.
+        owners = {row.agent_id for row in move.sources if row.revision == 0}
+        if owners:
+            held = {room.place for room in rooms}
+            space = move.sources[0].space_id
+            unreached = tuple(
+                place
+                for place in spaces.placements
+                if place.agent_id in owners
+                and (
+                    place not in held
+                    # With no room the workspace's own rules hold too; in a room they do not.
+                    or (
+                        space is not None
+                        and place.space is not None
+                        and spaces.routing.named[place.space] != space
+                    )
+                )
+            )
+            clash |= bool(unreached) or any(place.agent_id not in owners for place in held)
         server, _, tool = move.tool_key.partition("/")
         denied = operator_denied_key(policy, server_name=server, tool_name=tool)
         if denied is not None:
             clash |= any(row.rule != "deny" for row in move.sources)
-    return ResolvedMove(move, rows, rooms, denied, clash)
+    return ResolvedMove(move, rows, rooms, unreached, denied, clash)
+
+
+def _where(place: RulePlace) -> str:
+    where = f"room {place.room}" if place.room is not None else "workspace"
+    if place.space is None:
+        return where
+    space = f"Space {place.space}"
+    return space if place.room is None else f"{where} in {space}"
 
 
 def _move_line(decision: ResolvedMove) -> str:
@@ -251,18 +322,21 @@ def _move_line(decision: ResolvedMove) -> str:
             result += ", destination placement needs review"
         for room in decision.rooms:
             place = room.place
-            where = f"room {place.room}" if place.room is not None else "workspace"
-            if place.space is not None:
-                space = f"Space {place.space}"
-                where = space if place.room is None else f"{where} in {space}"
+            where = _where(place)
             winner = room.rule
             if place.agent_id is None:
                 result += f", calling agent needs review in {where}"
+            elif winner is None and all(row.rule == "allow" for row in move.sources):
+                result += f", no saved rule in effect in {where} for {place.agent_id}"
             elif winner is None:
                 result += f", destination placement needs review in {where}"
             else:
                 setting = f"{winner.rule}/{winner.scope}"
                 result += f", effective saved {setting} in {where} for {place.agent_id}"
+        for place in decision.unreached:
+            result += (
+                f", the switched-off tool needs review in {_where(place)} for {place.agent_id}"
+            )
         if decision.operator_denial is not None:
             result += f", operator deny {decision.operator_denial}"
     label = "Clash" if decision.clash else "Rule"
@@ -289,6 +363,76 @@ def _toolsets(agent: BetaManagedAgentsAgent, record: Agent | None) -> list[MCPTo
     return found
 
 
+async def _switched_off(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agents: Sequence[BetaManagedAgentsAgent],
+    addresses: dict[str, str],
+    door: DoorServer,
+    names: Table,
+) -> SwitchedOff:
+    """Each tool an old toolset keeps from its agent, as the deny that keeps it there.
+
+    The receiver's own toolset is written for each session, so what the old one switched off
+    has to become a rule. A per-tool `always_ask` or `always_allow` holds nothing back: the
+    host sets both itself for every session.
+    """
+    found: list[tuple[StoredAgentToolRule, Name]] = []
+    for agent in agents:
+        old = {
+            server.name: server.url
+            for server in agent.mcp_servers
+            if any(same_mcp_url(server.url, address) for address in addresses.values())
+        }
+        if not old or agent.id.startswith(DAIMON_ID_PREFIXES):
+            continue
+        space = await rule_writer_space(session, tenant_id=tenant_id, agent_id=agent.id)
+        toolsets = [
+            (
+                tool.mcp_server_name,
+                tool.default_config.enabled if tool.default_config else None,
+                {config.name: config.enabled for config in tool.configs or ()},
+            )
+            for tool in _toolsets(agent, None)
+            if tool.mcp_server_name in old
+        ]
+        for name, default, switches in toolsets:
+            off = [
+                (tool, successor_for(f"{name}/{tool}", names))
+                for tool, on in switches.items()
+                if on is False
+            ]
+            for tool, _ in door.door.tools if default is False else ():
+                # What this toolset does not switch on is off. A new tool that does the work of
+                # several old ones stays on only when each of them is on.
+                before = {was for was, new in names.renames.items() if new == tool} or {tool}
+                if any(all(on.get(each) for each in before) for _, _, on in toolsets):
+                    continue
+                unsaid = any(
+                    other is not False and not any(on.get(each) is False for each in before)
+                    for _, other, on in toolsets
+                )
+                off.append((tool, Name(None, _UNSAID) if unsaid else Name(tool)))
+            for tool, successor in off:
+                row = StoredAgentToolRule(
+                    tenant_id=tenant_id,
+                    space_id=space,
+                    agent_id=agent.id,
+                    agent_name=agent.name,
+                    tool_key=f"{name}/{tool}",
+                    channel_id=None,
+                    server_url=old[name],
+                    rule="deny",
+                    scope="chat",
+                    revision=0,
+                    set_by="toolset",
+                    set_at=agent.updated_at,
+                )
+                found.append((row, successor))
+    return tuple(found)
+
+
 @dataclass(frozen=True)
 class AliasPlan:
     name: str
@@ -305,6 +449,7 @@ class AliasPlan:
 @dataclass(frozen=True)
 class AgentPlan:
     saved: AgentSnapshot
+    agent: BetaManagedAgentsAgent = field(repr=False)
     backend: str
     qualifiers: frozenset[str]
     aliases: tuple[AliasPlan, ...]
@@ -388,7 +533,8 @@ def _plan_alias(
         policy = default.permission_policy if default else None
         permission = policy.type if policy else "unspecified"
         lines.append(f"{prefix} default {enabled} {permission}")
-        review |= enabled is not True or permission != "always_allow"
+        # On or off becomes a rule (`_switched_off`); left unsaid, nobody can tell which.
+        review |= enabled is None
         configs = tool.configs or []
         if len({config.name for config in configs}) != len(configs):
             raise ValueError("Duplicate tool configuration.")
@@ -398,7 +544,6 @@ def _plan_alias(
             own = config.permission_policy
             permission = own.type if own else "inherit"
             lines.append(f"{prefix}/{config.name} {config.enabled} {permission}")
-        review |= bool(configs)
 
     connection: MCPConnection | None = None
     implicit = False
@@ -478,6 +623,7 @@ def _plan_agent(
     qualifiers: frozenset[str],
     door: DoorServer,
     names: Table,
+    public_url: str,
 ) -> AgentPlan:
     who = f"Agent {saved.name} ({saved.id}) v{saved.revision}"
     bindings = {server.name: server.url for server in agent.mcp_servers}
@@ -491,6 +637,13 @@ def _plan_agent(
         review = True
     if source and saved.name not in door.agents:
         lines.append(f"{who} blocked. {door.name} does not list this agent")
+        review = True
+    if source and record is not None:
+        lines.append(f"{who} blocked. {door.name} cannot serve an agent Daimon holds itself")
+        review = True
+    relays = identity_relay_urls(bindings.values(), public_url=public_url)
+    if source and not saved.destination_names and relays:
+        lines.append(f"{who} blocked. Another saved relay address keeps {door.name} off this agent")
         review = True
     for name in saved.destination_names:
         lines.append(f"{who} receiver endpoint already saved as {name}")
@@ -509,7 +662,9 @@ def _plan_agent(
     prompts = tuple(matcher.hits(who, original))
     needs_wording = False
     for hit in prompts:
-        if hit.new is not None and hit.new in declared:
+        if not source:
+            lines.append(f"{who} prompt {hit.old} stays. This agent has no old connection")
+        elif hit.new is not None and hit.new in declared:
             lines.append(f"{who} prompt {hit.old} would become {hit.new}")
         else:
             why = hit.say or "Undeclared tool."
@@ -543,6 +698,7 @@ def _plan_agent(
         review |= alias.review
     return AgentPlan(
         saved,
+        agent,
         # Without a Daimon-held record the agent came from the Managed Agents index.
         MANAGED_AGENTS.provider if record is None else record.spec.model.provider,
         qualifiers,
@@ -554,9 +710,9 @@ def _plan_agent(
     )
 
 
-def render_plan(plan: SwapPlan) -> tuple[list[str], int]:
+def render_plan(plan: SwapPlan, *, dry_run: bool = True) -> tuple[list[str], int]:
     """Print completed decisions without inspecting any additional records."""
-    lines = ["Dry run. Restrictions only. Nothing was written."]
+    lines = ["Dry run. Nothing was written." if dry_run else "The plan:"]
     lines.extend(plan.operator_lines)
     lines.extend(_move_line(move) for move in plan.moves)
     counts = Counter(item.status for item in plan.report.outcomes)
@@ -573,12 +729,11 @@ def render_plan(plan: SwapPlan) -> tuple[list[str], int]:
     lines.extend(plan.spaces.lines)
     moved, saved = counts["proposed"], counts["already_saved"]
     total = len(plan.report.outcomes)
-    lines.append(f"Allowances left {counts['allowance_left']}")
     lines.append(
         f"Would move {moved} + already saved {saved} + left {total - moved - saved} "
         f"= {total} source rows"
     )
-    return [_safe(line) for line in lines], int(plan.review)
+    return [safe(line) for line in lines], int(plan.review)
 
 
 async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Table) -> SwapPlan:
@@ -611,7 +766,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             if not agent.name.strip() or agent.version < 1:
                 raise ValueError("Invalid agent identity.")
             agent_arrays(agent)
-        addresses = _addresses(agents, sources, registration)
+        addresses = await _addresses(rt, tenant.id, agents, sources, registration)
         request, inventory = prepare_swap(
             tenant_id=tenant.id,
             agents=agents,
@@ -620,7 +775,15 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             public_url=str(root),
             names=names,
         )
-        report = await read_projection(session, request, inventory)
+        switched_off = await _switched_off(
+            session,
+            tenant_id=tenant.id,
+            agents=agents,
+            addresses=addresses,
+            door=door,
+            names=names,
+        )
+        report = await read_projection(session, request, inventory, switched_off)
         for row in report.saved_rules:
             bound = addresses.get(row.tool_key.partition("/")[0])
             if bound is not None and canonical_mcp_url(row.server_url) != bound:
@@ -637,6 +800,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
                 aliases[saved.id],
                 door,
                 names,
+                str(root),
             )
             for saved in inventory.agents
         )
@@ -666,6 +830,12 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             for name in sorted(set(door.agents))
             if counts[name] != 1
         )
+        if door.channel_scoped:
+            registration_issues += (
+                f"{door.name} serves no one until its entry sets channel_scoped to false",
+            )
+        if platform != "discord":
+            registration_issues += (f"{door.name} serves no one outside Discord yet",)
         projected = project_rules(report)
         moves = tuple(
             _resolve_move(
@@ -683,11 +853,9 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             or operator_review
             or spaces.review
             or any(plan.review for plan in plans)
-            or any(connection.lines for connection in connections)
+            or any(connection.review for connection in connections)
             or any(move.clash or move.move.reason is not None for move in moves)
-            or any(
-                item.status in {"unmapped", "blocked", "allowance_left"} for item in report.outcomes
-            )
+            or any(item.status in {"unmapped", "blocked"} for item in report.outcomes)
         )
         return SwapPlan(
             registration=registration,
@@ -701,20 +869,3 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             moves=moves,
             review=review,
         )
-
-
-async def run_swap(
-    rt: CliRuntime, out: Callable[[str], None], sources: list[str], target: str, names: Table
-) -> int:
-    try:
-        plan = await build_plan(rt, sources, target, names)
-        output, code = render_plan(plan)
-    except IncompleteSwapRead as exc:
-        out(_safe(f"{exc} Nothing was written."))
-        return 1
-    except Exception:
-        out("Could not complete the swap report. Nothing was written.")
-        return 1
-    for line in output:
-        out(line)
-    return code
