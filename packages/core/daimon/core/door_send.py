@@ -13,6 +13,7 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.door_approval import WRITE_ALREADY_DONE, WRITE_CHECK_FIRST
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import read_document_for
 from daimon.core.door_decision import ReadRefused
@@ -52,8 +53,6 @@ class ClaimedWrite:
 
 
 WRITE_NOT_SENT = "Couldn't save the change. Ask again to retry."
-_CHECK_FIRST = "The change may already have been made. Check before asking again."
-_ALREADY_DONE = "This change was already made."
 _CONFIRM_IN_CHAT = "A person needs to request and confirm this in chat."
 
 
@@ -130,9 +129,9 @@ async def claim_write(
         )
         if result.outcome is not write_proofs.Outcome.CLAIMED:
             message = {
-                write_proofs.Outcome.WAIT: _CHECK_FIRST,
-                write_proofs.Outcome.UNCONFIRMED: _CHECK_FIRST,
-                write_proofs.Outcome.ALREADY_DONE: _ALREADY_DONE,
+                write_proofs.Outcome.WAIT: WRITE_CHECK_FIRST,
+                write_proofs.Outcome.UNCONFIRMED: WRITE_CHECK_FIRST,
+                write_proofs.Outcome.ALREADY_DONE: WRITE_ALREADY_DONE,
             }.get(result.outcome, _CONFIRM_IN_CHAT)
             return refuse_write(result.outcome.value, message)
 
@@ -176,7 +175,7 @@ async def claim_write(
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)
         if is_database_io_failure(error):
-            return refuse_write("unavailable", _CHECK_FIRST)
+            return refuse_write("unavailable", WRITE_CHECK_FIRST)
         raise
 
 

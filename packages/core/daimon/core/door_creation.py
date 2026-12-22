@@ -203,6 +203,8 @@ async def install_session_doors(
 
     check_forward(sessions)
     use_session_credential = session_kind is not None
+    if not use_session_credential:
+        request = replace(request, room_writes=False)
     on_name_conflict = partial(
         report_receiver_name_conflict, ordinary_factory(sessions), tenant_id, agent.id
     )
@@ -597,6 +599,7 @@ def verify_session_mount(
                     digest=choice.registration.digest,
                     local_url=choice.registration.local_url,
                     channel_scoped=False,
+                    writes=choice.writes,
                 )
                 for choice in installation.choices
             )

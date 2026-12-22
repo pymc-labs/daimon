@@ -121,10 +121,14 @@ from daimon.core.turn.agent_notices import (
     without_skill_notice,
 )
 from daimon.core.turn.approvals import (
+    DOOR_WRITE_DENIED,
+    RoomWriteHost,
     agent_rule_lookup,
     channel_for_tool_rules,
     chat_tool_confirmation,
     decide_door_pause,
+    decide_room_write,
+    declared_write,
     door_posture,
     installed_read_pause,
     read_pause_stamp,
@@ -195,7 +199,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionHook,
     ProviderActionRequester,
 )
-from daimon.core.turn.state import TurnState, extract_final_response
+from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response
 from daimon.core.turn.template_mcp import origin_read_only
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn.unattended import (
@@ -1495,6 +1499,7 @@ async def run_prepared_turn(
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     confirm_write: ConfirmationHook | None = None,
+    room_write: RoomWriteHost | None = None,
     provider_action: ProviderActionHook | None = None,
     attended: bool | None = None,
     operation_key: str | None = None,
@@ -1685,6 +1690,7 @@ async def run_prepared_turn(
                     deadline=deadline,
                     now=now,
                     confirm_write=confirm_write,
+                    room_write=room_write,
                     provider_action=provider_action,
                     attended=attended,
                     operation_key=operation_key,
@@ -1912,6 +1918,7 @@ async def run_prepared_turn_impl(
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     confirm_write: ConfirmationHook | None = None,
+    room_write: RoomWriteHost | None = None,
     provider_action: ProviderActionHook | None = None,
     attended: bool | None = None,
     operation_key: str | None = None,
@@ -2007,6 +2014,7 @@ async def run_prepared_turn_impl(
         # the posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
         raise AdmissionDenied(reason="backend_unsupported")
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
+    turn_ends_at = asyncio.get_running_loop().time() + remaining_s(effective_deadline, now=now())
     unattended = unattended_invocation(origin, attended)
     # Tracks the session/mapping id (and whether recovery has taken over) the
     # FINAL attempt is running against, updated by `_run` the instant recovery
@@ -2206,8 +2214,54 @@ async def run_prepared_turn_impl(
         from daimon.core.stores.domain import ReadStamp
 
         origin_id = current_origin_id.get()
+        is_public_managed_room = (
+            platform == "discord"
+            and origin == "chat"
+            and (
+                admission.backend_revision is None
+                or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
+            )
+            and not admission.shared_channel
+            and admission.shared_owner is None
+            and admission.private_dm_id is None
+        )
         pause_pin: tuple[ExecutionPin, ReadStamp] | None = None
         private_pause_stamped = False
+        write_owner: Lease | None = None
+        write_stopped = asyncio.Event()
+        pending_writes: dict[str, Callable[[], Awaitable[None]]] = {}
+        received_results: set[str] = set()
+
+        async def finish_writes(state: TurnState | None = None) -> None:
+            # The relay can claim either proof for identical approved calls.
+            # A result cannot identify which card is still needed by its sibling.
+            if state is not None and any(
+                isinstance(block, ToolUseBlock)
+                and block.id in pending_writes
+                and block.status == "pending"
+                for block in state.content
+            ):
+                return
+            ids = (
+                tuple(pending_writes)
+                if state is None
+                else tuple(
+                    block.id
+                    for block in state.content
+                    if isinstance(block, ToolUseBlock)
+                    and block.status != "pending"
+                    and block.id in pending_writes
+                    and block.id not in received_results
+                )
+            )
+            for use_id in ids:
+                received_results.add(use_id)
+                try:
+                    # Keep the callback until turn end so a failed row read can
+                    # be retried after the turn has lost permission to send.
+                    await complete(pending_writes[use_id]())
+                except Exception as error:
+                    log.warning("turn.door_card_close_failed", error_type=type(error).__name__)
 
         async def effective_session() -> BetaManagedAgentsSession:
             from daimon.core.session_ports_compat import retrieve_session_record
@@ -2241,17 +2295,58 @@ async def run_prepared_turn_impl(
         async def decide_generated(
             call: ToolCall, slot: DeclaredReceiver
         ) -> ToolConfirmationResult:
+            from daimon.core.door_selection import PRIVATE_DRAFT
+
             assert snapshot is not None
             denied = ToolConfirmationResult(
                 allow=False, deny_message="You can't use this tool here."
             )
-            if admission.private_dm_id is not None or (
+            settings = deps.settings
+            private = admission.private_dm_id is not None or (
                 admission.grant is not None and admission.grant.is_dm
+            )
+            if (
+                settings is not None
+                and (call.tool_name != PRIVATE_DRAFT or not private)
+                and (declared := declared_write(settings, slot.name, call.tool_name)) is not None
             ):
+                if (
+                    room_write is None
+                    or write_owner is None
+                    or pause_pin is None
+                    or unattended
+                    or not is_public_managed_room
+                    or attempt_cancel.is_set()
+                    or cancel.is_set()
+                    or READ_BINDING_OWNER.get() is not current_execution_flags.get()
+                    or current_execution_origin_id.get() != origin_id
+                ):
+                    return DOOR_WRITE_DENIED
+                registration, declaration = declared
+                result = await decide_room_write(
+                    call,
+                    host=room_write,
+                    settings=settings,
+                    registration=registration,
+                    declaration=declaration,
+                    sessions=deps.sessionmaker,
+                    client=deps.anthropic,
+                    scope=persistence.scope,
+                    pin=pause_pin[0],
+                    asker_user_id=pause_pin[1].author_id,
+                    owner=write_owner,
+                    snapshot=snapshot,
+                    stopped=write_stopped,
+                    turn_ends_at=turn_ends_at,
+                    clock=now,
+                )
+                if result.retire_unsent is not None:
+                    pending_writes[call.tool_use_id] = result.retire_unsent
+                return result
+            if private:
                 from daimon.core.call_place import CallPlace
                 from daimon.core.door_registration import eligible_door_registrations
                 from daimon.core.door_selection import (
-                    PRIVATE_DRAFT,
                     door_declaration,
                     private_draft_place_permits,
                 )
@@ -2350,7 +2445,7 @@ async def run_prepared_turn_impl(
 
         @contextlib.asynccontextmanager
         async def origin_grant(lease: Lease | None = None) -> AsyncIterator[None]:
-            nonlocal pause_pin, private_pause_stamped
+            nonlocal pause_pin, private_pause_stamped, write_owner
             flags = ExecutionFlags(
                 hold=admission.hold,
                 slack_turn_context_id=admission.slack_turn_context_id,
@@ -2410,6 +2505,7 @@ async def run_prepared_turn_impl(
 
                 async def watch_stop() -> None:
                     await attempt_cancel.wait()
+                    write_stopped.set()
                     start_early_revoke()
 
                 async def finish_stamped_binding() -> None:
@@ -2561,6 +2657,7 @@ async def run_prepared_turn_impl(
                                 author_id=external_user_id,
                             )
                             if stamp is not None:
+                                write_owner = lease
                                 pause_pin = (
                                     ExecutionPin(
                                         tenant_id=tenant_id,
@@ -2590,11 +2687,16 @@ async def run_prepared_turn_impl(
                                 )
                         yield
                     finally:
-                        READ_BINDING_OWNER.reset(token)
+                        write_stopped.set()
+                        try:
+                            await complete(finish_writes())
+                        finally:
+                            READ_BINDING_OWNER.reset(token)
                         if watcher is not None:
                             watcher.cancel()
                 finally:
                     pause_pin = None
+                    write_owner = None
                     private_pause_stamped = False
                     if not cleanup_started:
                         await complete(
@@ -2833,6 +2935,8 @@ async def run_prepared_turn_impl(
                     posture = door_posture(
                         posture, receivers=snapshot.receiver_bindings, decide=decide_generated
                     )
+                    if room_write is not None:
+                        posture = replace(posture, on_render=finish_writes)
                 with persistence.activate():
                     yield posture
 

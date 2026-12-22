@@ -1,3 +1,3 @@
-- **Discord thread approval cards.** When connected to a write request, the
-  card shows the proposed change where it was asked for. The requester can
-  approve or cancel it there.
+- **Approve a data change in a Discord thread.** When you mention a Claude
+  agent in an eligible room, it can show the change it proposes. Only you can
+  approve it, and the card shows whether the change was saved.

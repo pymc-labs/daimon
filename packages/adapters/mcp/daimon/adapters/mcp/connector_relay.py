@@ -32,7 +32,7 @@ from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
-from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -47,7 +47,7 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
-from daimon.core.mcp_identity import SESSION_KIND_CLAIM, parse_session_kind
+from daimon.core.mcp_identity import PRIVATE_DRAFT, SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
@@ -426,7 +426,12 @@ class ConnectorRelay:
         if hosted_receiver and connector is None:
             if method == "tools/list":
                 return _reply(request_id, {"tools": []})
-            return receiver_tool_error(request_id, REFUSE_NO_ELIGIBLE_SPACE)
+            message_text = (
+                REFUSE_WRITE_NEEDS_PERSON
+                if self._calls_declared_write(key, message, claims)
+                else REFUSE_NO_ELIGIBLE_SPACE
+            )
+            return receiver_tool_error(request_id, message_text)
         if origin is None:
             return Response(status_code=403)
         if connector is None:
@@ -468,6 +473,30 @@ class ConnectorRelay:
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
 
+    def _calls_declared_write(
+        self,
+        key: str,
+        message: Mapping[str, JsonValue],
+        claims: Mapping[str, object],
+        *,
+        room_only: bool = False,
+    ) -> bool:
+        """Whether this calls a write of a receiver that serves the caller's own workspace."""
+        if message["method"] != "tools/call" or not isinstance(
+            params := message.get("params"), dict
+        ):
+            return False
+        tool = params.get("name")
+        if not isinstance(tool, str) or (room_only and tool == PRIVATE_DRAFT):
+            return False
+        workspace = frozenset({f"{claims.get('platform')}:{claims.get('external_id')}"})
+        return any(
+            door.name == key
+            and door.workspaces == workspace
+            and dict(door.door.tools).get(tool) in ("write", "needs_a_person")
+            for door in self._settings.mcp_identity.doors
+        )
+
     async def _session_request(
         self,
         key: str,
@@ -489,10 +518,18 @@ class ConnectorRelay:
         served = served_receiver(self._settings, key)
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
-            if self._signed_door is not None and served[1].workspaces == frozenset({workspace}):
-                return await self._signed_door(
-                    SessionRequest(credential, *served, message, raw_body)
-                )
+            if served[1].workspaces == frozenset({workspace}):
+                if self._calls_declared_write(key, message, claims, room_only=True) and (
+                    self._signed_door is None
+                    or credential.session_kind != "room"
+                    or credential.hold is not None
+                    or credential.routine_execution is not None
+                ):
+                    return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
+                if self._signed_door is not None:
+                    return await self._signed_door(
+                        SessionRequest(credential, *served, message, raw_body)
+                    )
             if method == "tools/call":
                 return receiver_tool_error(request_id, REFUSED_TEXT)
         if method == "tools/list":

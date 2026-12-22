@@ -45,7 +45,7 @@ from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
 from daimon.core import host_calls
 from daimon.core.authz import Subject
-from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -1316,8 +1316,14 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
     rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
     rig.connectors = {}
     assert _result(await rig.send("tools/list")) == {"tools": []}
-    result = _result(await rig.send("tools/call", {"name": "google_mail_draft", "arguments": {}}))
-    assert result["isError"] is True and _text(result) == REFUSE_NO_ELIGIBLE_SPACE
+    result = _result(
+        await rig.send(
+            "tools/call",
+            {"name": "google_mail_draft", "arguments": {}},
+            claims=_signed_claims(rig),
+        )
+    )
+    assert result["isError"] is True and _text(result) == REFUSE_WRITE_NEEDS_PERSON
     assert not rig.signed and not rig.upstream.calls and not rig.posted
 
 
@@ -1332,7 +1338,7 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
 )
 async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str, Any]) -> None:
     # OpenAI and Gemini use the same verified provider-turn claims.
-    rig.receivers = (_receiver("data"),)
+    rig.receivers = (_receiver("data", door={"tools": [["read", "read"], ["write", "write"]]}),)
     claims = _signed_claims(rig) | changes
     relay = rig.relay()
     for method in ("initialize", "ping"):
@@ -1347,6 +1353,10 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     result = _result(called)
     assert result["isError"] is True
     assert _text(result) == REFUSE_NO_ELIGIBLE_SPACE
+    refused = _result(
+        await rig.send("tools/call", {"name": "write"}, claims=claims, key="data", relay=relay)
+    )
+    assert refused["isError"] and _text(refused) == REFUSE_WRITE_NEEDS_PERSON
     assert not rig.signed and not rig.upstream.raw_requests
 
     assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405
@@ -1370,12 +1380,46 @@ async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig
 
 
 async def test_hosted_receiver_keeps_the_agents_own_connector(rig: Rig) -> None:
-    rig.receivers = (_receiver(),)
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["write", "write"]]}),)
+    rig.policy = ToolSafetyPolicy(enabled=False)
+    rig.connectors = {_KEY: Connector(_KEY, _UP, "auto")}
     listed = _result(await rig.send("tools/list"))
     assert [tool["name"] for tool in listed["tools"]] == ["read", "write"]
-    result = _result(await rig.send("tools/call", {"name": "read"}))
+    result = _result(await rig.send("tools/call", {"name": "write", "arguments": {}}))
     assert _text(result) == "done"
-    assert rig.upstream.calls == ["read"] and not rig.signed
+    assert rig.upstream.calls == ["write"] and not rig.signed
+
+
+async def test_refused_callers_cannot_distinguish_receiver_writes(rig: Rig) -> None:
+    rig.receivers = (
+        _receiver(
+            workspaces=["discord:other"], door={"tools": [["read", "read"], ["write", "write"]]}
+        ),
+    )
+    rig.connectors = {}
+    for claims in ({}, _on_claude_claims(rig), _signed_claims(rig)):
+        read, write = [
+            await rig.send("tools/call", {"name": tool}, claims=claims)
+            for tool in ("read", "write")
+        ]
+        assert (read.status_code, read.content) == (write.status_code, write.content)
+    assert not rig.signed and not rig.upstream.calls
+
+
+async def test_a_managed_session_without_room_authority_gets_the_write_refusal(rig: Rig) -> None:
+    from daimon.core.mcp_identity import SESSION_KIND_CLAIM
+
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["write", "write"]]}),)
+    hold = {"platform": "discord", "channel_id": "channel-1", "client": False}
+    for changes in (
+        {SESSION_KIND_CLAIM: "private"},
+        {SESSION_KIND_CLAIM: "room", HOLD_CLAIM: hold},
+    ):
+        claims = _on_claude_claims(rig, **changes)
+        response = await rig.send("tools/call", {"name": "write"}, claims=claims)
+        result = _result(response)
+        assert result["isError"] and _text(result) == REFUSE_WRITE_NEEDS_PERSON
+    assert not rig.signed and not rig.loads
 
 
 async def test_claudes_list_and_call_go_to_the_declared_receiver(rig: Rig) -> None:

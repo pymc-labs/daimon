@@ -46,6 +46,7 @@ from daimon.core.mcp_auth import (
     CHAT_TOKEN_REFRESH_MARGIN,
     DoorTokenFacts,
     IssuedDoorToken,
+    SessionCredential,
     chat_token_label,
     mint_chat_mcp_token,
     mint_door_mcp_token,
@@ -1222,6 +1223,72 @@ async def _select_relay_read_slot(
             if held is not None and same_mcp_url(held, relay_url):
                 return cred
     return None
+
+
+async def mounted_room_credential(
+    client: AsyncAnthropic,
+    *,
+    vault_id: str,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    grant: str,
+    receiver: str,
+    url: str,
+    asker_user_id: str,
+    sessions: async_sessionmaker[AsyncSession],
+    scope: Scope,
+    now: dt.datetime,
+) -> SessionCredential | None:
+    """Identify the actual receiver credential without minting a twin."""
+    _require_door_scope(scope, account_id, tenant_id)
+    matches = [
+        credential
+        async for credential in list_credentials(client, vault_id, scope=scope)
+        if credential.auth.type == "static_bearer"
+        and same_mcp_url(credential.auth.mcp_server_url, url)
+    ]
+    if len(matches) != 1:
+        return None
+    metadata = matches[0].metadata or {}
+    if (
+        metadata.get("daimon_chat_identity") != str(agent_id)
+        or metadata.get("daimon_chat_session") != grant
+        or metadata.get("daimon_session_kind") != "room"
+        or metadata.get(_SESSION_RECEIVER) != receiver
+        or HOLD_METADATA_KEY in metadata
+        or execution_from_metadata(metadata) is not None
+    ):
+        return None
+    try:
+        jti = uuid.UUID(metadata.get("daimon_chat_jti", ""))
+    except ValueError:
+        return None
+    async with sessions() as db:
+        row = await get_mcp_token(db, jti=jti)
+    if (
+        row is None
+        or row.revoked_at is not None
+        or row.expires_at is None
+        or row.expires_at <= now
+        or row.kind != "agent"
+        or row.purpose != "internal"
+        or row.surface is not None
+        or row.label != receiver_session_token_label(jti)
+        or (row.tenant_id, row.account_id, row.agent_id) != (tenant_id, account_id, str(agent_id))
+    ):
+        return None
+    return SessionCredential(
+        tenant_id,
+        account_id,
+        agent_id,
+        grant,
+        None,
+        jti,
+        dt.datetime.fromtimestamp(int(row.expires_at.timestamp()), dt.UTC),
+        asker_user_id,
+        "room",
+    )
 
 
 async def mint_relay_read_token(

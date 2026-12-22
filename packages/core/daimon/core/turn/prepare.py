@@ -2105,7 +2105,12 @@ async def bind_session_impl(
                 installed_write_present,
                 recorded_door_registration,
             )
-            from daimon.core.door_selection import PRIVATE_DRAFT, door_declaration, placed_doors
+            from daimon.core.door_selection import (
+                PRIVATE_DRAFT,
+                declared_door_choice,
+                door_declaration,
+                placed_doors,
+            )
             from daimon.core.session_ports_compat import retrieve_session_record, session_scope
             from daimon_door import digest
 
@@ -2120,27 +2125,50 @@ async def bind_session_impl(
             servers_hash = hash_mcp_servers(admission.agent.mcp_servers)
             # A matching registration could already have been offered with reads alone.
             draft_hash = digest(f"{servers_hash}\n{PRIVATE_DRAFT}")
+            write_hash = f"writes:{servers_hash}"
             history = recorded.receiver_offered if recorded is not None else ()
             installed = {
                 item.name: recorded_door_registration(receiver_settings, recorded, item)
                 for item in candidates
                 if recorded is not None
             }
+            recorded_writes: set[tuple[str, str]] = (
+                {
+                    (slot.name, slot.digest)
+                    for slot in recorded.declared_receivers
+                    if any(tool != PRIVATE_DRAFT for tool in slot.writes)
+                }
+                if recorded is not None
+                else set()
+            )
+            private = private_receiver_listing(admission, thread_id)
 
             def untried(item: DoorRegistration) -> bool:
-                ordinary_offer = (item.name, item.digest, servers_hash)
-                draft_offer = (item.name, item.digest, draft_hash)
-                if installed.get(item.name) is not None:
-                    declaration = door_declaration(receiver_settings, item)
-                    return (
-                        session_id is not None
-                        and private_receiver_listing(admission, thread_id)
-                        and admission.dm_routine_relay is None
-                        and declaration is not None
-                        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
-                        and draft_offer not in history
+                key = (item.name, item.digest)
+                if installed.get(item.name) is None:
+                    return all(
+                        (*key, marker) not in history for marker in (servers_hash, draft_hash)
                     )
-                return ordinary_offer not in history and draft_offer not in history
+                if session_id is None:
+                    return False
+                declaration = door_declaration(receiver_settings, item)
+                if declaration is None:
+                    return False
+                if private:
+                    return (
+                        admission.dm_routine_relay is None
+                        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
+                        and (*key, draft_hash) not in history
+                    )
+                return (
+                    admission.hold is None
+                    and (*key, write_hash) not in history
+                    and key not in recorded_writes
+                    and any(
+                        tool != PRIVATE_DRAFT
+                        for tool in declared_door_choice(item, declaration).writes
+                    )
+                )
 
             request = _door_request(
                 deps,
@@ -2157,7 +2185,7 @@ async def bind_session_impl(
                 deps.sessionmaker,
                 request,
                 agent=admission.agent,
-                policy=deps.tool_safety,
+                policy=receiver_settings.tool_safety,
                 clock=now,
             )
             offers: list[tuple[str, str, str]] = []
@@ -2165,9 +2193,11 @@ async def bind_session_impl(
             for choice in choices:
                 item = choice.registration
                 bound = installed.get(item.name)
-                draft = PRIVATE_DRAFT in choice.writes
+                draft = private and PRIVATE_DRAFT in choice.writes
+                writes = tuple(tool for tool in choice.writes if tool != PRIVATE_DRAFT)
                 if bound is not None:
-                    if not draft:
+                    tools = (PRIVATE_DRAFT,) if draft else writes
+                    if not tools:
                         continue
                     assert session_id is not None
                     declaration = door_declaration(receiver_settings, item)
@@ -2186,9 +2216,15 @@ async def bind_session_impl(
                         except (anthropic_pkg.AnthropicError, TimeoutError):
                             # Missing inspection evidence cannot justify replacing a working chat.
                             return ()
-                    if installed_write_present(native, declaration, bound, PRIVATE_DRAFT):
+                    if any(
+                        installed_write_present(native, declaration, bound, tool) for tool in tools
+                    ):
                         continue
-                offers.append((item.name, item.digest, draft_hash if draft else servers_hash))
+                key = (item.name, item.digest)
+                if bound is None or draft:
+                    offers.append((*key, draft_hash if draft else servers_hash))
+                if request.caller.kind == "channel" and writes:
+                    offers.append((*key, write_hash))
             return tuple(offers)
 
         # `SessionOps` is built here rather than at import time so that

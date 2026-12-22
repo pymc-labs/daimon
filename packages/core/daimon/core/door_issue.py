@@ -18,7 +18,7 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_approval import Decision, run_id
+from daimon.core.door_approval import WRITE_CHECK_FIRST, Decision, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import (
     memory_access_permitted,
@@ -91,10 +91,17 @@ __all__ = ["IssuedApproval", "issue_approval", "session_write_execution", "write
 log = structlog.get_logger(__name__)
 
 
+type CardEvent = write_proofs.Post | write_proofs.EnableAck | write_proofs.Press
+type ApplyCardEvent = Callable[
+    [Callable[[write_proofs.CompareAuthority], CardEvent]], Awaitable[write_proofs.Result]
+]
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class IssuedApproval:
     row: WriteProofRow
     approval: ThreadApproval | None
+    apply_live: ApplyCardEvent | None = None
 
 
 class WriteAuthorityRefused(Exception):
@@ -103,9 +110,9 @@ class WriteAuthorityRefused(Exception):
         super().__init__(reason)
 
 
-def _refuse(reason: str) -> Refusal:
+def _refuse(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refusal:
     log.info("door.approval_refused", reason=reason)
-    return Refusal(REFUSE_WRITE_NEEDS_PERSON, "")
+    return Refusal(message, "")
 
 
 def session_write_execution(
@@ -401,7 +408,12 @@ async def _issue(
         confirm=confirm,
     )
     row = result.row
-    if row is not None and result.outcome is write_proofs.Outcome.REPLAYED:
+    if result.outcome is write_proofs.Outcome.UNCONFIRMED:
+        return _refuse("unconfirmed", WRITE_CHECK_FIRST)
+    if row is not None and result.outcome in (
+        write_proofs.Outcome.REPLAYED,
+        write_proofs.Outcome.ALREADY_DONE,
+    ):
         return IssuedApproval(row, None)
     if row is None or result.outcome is not write_proofs.Outcome.ISSUED:
         return _refuse("store_refused")
@@ -411,7 +423,39 @@ async def _issue(
     approval = render_stored_approval(row, server=server, facts=display)
     if isinstance(approval, Refusal):
         return _refuse("card_unshowable")
-    return IssuedApproval(row, approval)
+
+    async def apply_live(
+        event: Callable[[write_proofs.CompareAuthority], CardEvent],
+    ) -> write_proofs.Result:
+        # A person may press well after posting. Take fresh evidence for the
+        # same subject and lease before the event's locked comparison.
+        ready_by = min(loop.time() + FACTS_WAIT_S, turn_ends_at)
+        try:
+            async with asyncio.timeout_at(ready_by):
+                observe, confirm = await write_comparison(
+                    target,
+                    settings=settings,
+                    discord=discord,
+                    client=client,
+                    policy=policy,
+                    deadline=ready_by,
+                    turn_ends_at=turn_ends_at,
+                )
+            return await run_proof_transaction(
+                sessions,
+                pin=pin,
+                owner=owner,
+                run=target.run,
+                deadline=ready_by,
+                build=event,
+                observe=observe,
+                confirm=confirm,
+            )
+        except (ReadRefused, AdmissionDenied, WriteAuthorityRefused) as refused:
+            log.info("door.approval_refused", reason=refused.reason)
+            raise ExecutionRefused("changed") from refused
+
+    return IssuedApproval(row, approval, apply_live)
 
 
 @dataclass(frozen=True, repr=False)

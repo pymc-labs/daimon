@@ -45,7 +45,9 @@ from daimon.core.place_decision import (
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
+from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
+from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
 from pydantic import BaseModel, TypeAdapter
@@ -63,6 +65,7 @@ class DoorRequest:
     candidates: tuple[DoorRegistration, ...]
     caller: CallPlace
     run_account: uuid.UUID | None = None
+    room_writes: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,21 +489,31 @@ async def placed_doors(
         reads = tuple(
             tool for tool in declared.reads if _read_permitted(decision, policy, name, tool)
         )
-        writes = tuple(
-            tool
-            for tool in declared.writes
-            if write_may_be_asked(
-                declaration,
-                caller=request.caller,
-                tool=tool,
-                policy=policy,
-                restrictions=decision.restrictions,
-            )
+        writes = (
+            _room_writes(request.caller, declared, declaration, policy, decision.restrictions)
+            if request.room_writes
+            else ()
         )
-        # The relay serves no write yet, so a write alone would install a dead connection.
+        # A receiver must already be available for reads before offering approvals.
         if reads:
             choices.append(DoorChoice(registration, reads, writes))
     return tuple(choices)
+
+
+def _room_writes(
+    caller: CallPlace,
+    choice: DoorChoice,
+    declaration: DoorServer,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+) -> tuple[str, ...]:
+    return tuple(
+        tool
+        for tool in choice.writes
+        if write_may_be_asked(
+            declaration, caller=caller, tool=tool, policy=policy, restrictions=restrictions
+        )
+    )
 
 
 PERSONAL_GOOGLE_TOOLS: Final = frozenset(
@@ -517,15 +530,18 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
 )
 
 
-async def listed_reads(
+async def listed_session_tools(
     sessions: async_sessionmaker[AsyncSession],
     *,
     declaration: DoorServer,
     credential: SessionCredential,
     registration: DoorRegistration,
     policy: ToolSafetyPolicy,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
+    room: ThreadSessionRow | str | None = None
+    origin: TurnOriginRow | str = "missing"
     async with read_only_snapshot(sessions) as db:
         thread_id = await thread_id_for_chat_grant(
             db,
@@ -533,6 +549,27 @@ async def listed_reads(
             account_id=credential.account_id,
             grant=credential.grant,
         )
+        if (
+            credential.session_kind == "room"
+            and credential.hold is None
+            and credential.routine_execution is None
+            and thread_id is not None
+        ):
+            room = await read_execution_mapping(
+                db,
+                tenant_id=credential.tenant_id,
+                account_id=credential.account_id,
+                thread_id=thread_id,
+                lock=False,
+            )
+            if isinstance(room, ThreadSessionRow):
+                origin = await read_execution_origin(
+                    db,
+                    tenant_id=credential.tenant_id,
+                    account_id=credential.account_id,
+                    grant=credential.grant,
+                    lock="none",
+                )
     kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
     private = kind == "private" and credential.routine_execution is None
     reads = tuple(
@@ -565,6 +602,70 @@ async def listed_reads(
         # and the provider pause and call check rules for the executing agent too.
         if await private_draft_place_permits(sessions, caller, registration, agent_id=""):
             return (*reads, PRIVATE_DRAFT)
+    if (
+        reads
+        and isinstance(room, ThreadSessionRow)
+        and (
+            origin == "missing"
+            or isinstance(origin, TurnOriginRow)
+            and origin.direct_mention_message_id is not None
+            and origin.thread_id == room.thread_id
+            and origin.public_thread
+            and origin.attended
+            and origin.human_invocation
+            and origin.helper_of is None
+            and not origin.shared_channel
+            and not origin.sender_foreign
+        )
+        and room.place is not None
+        and room.place.public_thread
+        and room.ma_agent_id is not None
+        and credential.agent_id
+        == derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=room.ma_agent_id)
+        and (snapshot := room.effective_config) is not None
+        and snapshot.agent_name in declaration.agents
+        and snapshot.chat_session_id == credential.grant
+        and snapshot.mcp_hold is None
+        and snapshot.memory_scope is None
+        and (
+            slot := next(
+                (
+                    slot
+                    for slot in snapshot.declared_receivers
+                    if (slot.name, slot.digest) == (registration.name, registration.digest)
+                ),
+                None,
+            )
+        )
+        is not None
+        and slot.writes
+    ):
+        caller = CallPlace(
+            room.tenant_id,
+            "turn",
+            "discord",
+            "channel",
+            credential.account_id,
+            credential.asker_user_id,
+            room.place.channel_id,
+            room.thread_id,
+            public_thread=True,
+            attended=True,
+        )
+        placement = await decide_operation(
+            sessions,
+            caller,
+            Operation(room.ma_agent_id, registration.name, registration.local_url, listing=True),
+            clock=clock,
+        )
+        if door_space_allows(placement, registration.name):
+            return reads + _room_writes(
+                caller,
+                declared_door_choice(registration, declaration).subset(slot.writes),
+                declaration,
+                policy,
+                placement.restrictions,
+            )
     return reads
 
 

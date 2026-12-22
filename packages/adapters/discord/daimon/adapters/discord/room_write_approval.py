@@ -15,7 +15,7 @@ from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_execution import ExecutionRefused, Sessions
-from daimon.core.door_issue import IssuedApproval
+from daimon.core.door_issue import ApplyCardEvent, IssuedApproval
 from daimon.core.door_write_face import Card, Facts, Notice, Quote, Requester, render_write_face
 from daimon.core.posted_controls.lifecycle import edit_card_within, queue_card_edit
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
@@ -43,11 +43,6 @@ _EDIT_BUDGET_S = 2.0
 # Leave space in Discord's 4,000-unit message budget for the notice and its timestamp.
 _PAGE_UNITS = 3400
 _MAX_PAGES = 6
-
-type LiveEvent = proofs.Post | proofs.EnableAck | proofs.Press
-type ApplyLive = Callable[
-    [Callable[[proofs.CompareAuthority], LiveEvent]], Awaitable[proofs.Result]
-]
 
 
 class _Unshowable(ValueError):
@@ -221,7 +216,12 @@ def _stored_notice(row: WriteProofRow, server: DoorServer, pending: Card) -> Not
     # Use the name that was actually shown, even if the requester's display name changed.
     requester = next(line.value for line in pending.lines if line.label == "Requester")
     name = requester.rows[0].removeprefix("┃ ")
-    if row.status == "retired" and row.claimed_at is None and row.unconfirmed_at is None:
+    never_sent = row.status == "retired" and row.claimed_at is None and row.unconfirmed_at is None
+    if never_sent or (
+        row.status == "failed"
+        and row.receipt is not None
+        and row.receipt.reason == proofs.WriteResolution.SUPPRESSED
+    ):
         return Notice("Nothing changed.", "Ask again if you still want this.")
     status = "unconfirmed" if row.status == "retired" else row.status
     face = render_write_face(
@@ -343,15 +343,24 @@ async def _show_notice(
     )
 
 
+async def _wait_for_poll() -> None:
+    await asyncio.sleep(2)
+
+
 class RoomWriteApprovals:
     """One registry per Discord process, shared by its turn and interaction routes."""
 
     def __init__(
-        self, *, timeout_at: Callable[[float], asyncio.Timeout] = asyncio.timeout_at
+        self,
+        *,
+        timeout_at: Callable[[float], asyncio.Timeout] = asyncio.timeout_at,
+        wait_for_poll: Callable[[], Awaitable[None]] = _wait_for_poll,
     ) -> None:
         self._timeout_at = timeout_at
+        self._wait_for_poll = wait_for_poll
         self._running: set[UUID] = set()
         self._waiters: dict[UUID, _Waiter] = {}
+        self._refreshing: dict[UUID, asyncio.Task[None]] = {}
 
     async def handle_press(self, interaction: discord.Interaction) -> bool:
         """Handle this card's controls, even if this process has no matching turn."""
@@ -395,7 +404,7 @@ class RoomWriteApprovals:
         server: DoorServer,
         thread: discord.Thread,
         sessions: Sessions,
-        apply_live: ApplyLive,
+        apply_live: ApplyCardEvent,
         stopped: asyncio.Event,
         db_clock: Clock = database_clock,
     ) -> ToolConfirmationResult:
@@ -440,8 +449,56 @@ class RoomWriteApprovals:
                     await _show_notice(message, posted_page, row.id, closed, server, card)
             return closed
 
+        async def refresh_settlement(last: WriteProofRow) -> None:
+            # Relay settlement and its recovery sweep can run in other processes.
+            # Only a still-open or unknown claim needs to be watched.
+            async with asyncio.timeout(90):
+                while last.status in ("claimed", "unconfirmed"):
+                    await self._wait_for_poll()
+                    try:
+                        async with sessions() as db:
+                            latest = await proofs.read_card_proof(
+                                db, tenant=row.tenant_id, run=row.run_id, proof=row.id
+                            )
+                    except Exception as error:
+                        if not is_database_io_failure(error):
+                            raise
+                        continue
+                    if latest is None:
+                        return
+                    if latest.status != last.status and message is not None:
+                        await _show_notice(message, posted_page, row.id, latest, server, card)
+                    last = latest
+
+        def refresh_finished(task: asyncio.Task[None]) -> None:
+            self._refreshing.pop(row.id, None)
+            if (
+                not task.cancelled()
+                and (error := task.exception()) is not None
+                and not isinstance(error, TimeoutError)
+            ):
+                log.warning("door.approval_notice_read_failed", error_type=type(error).__name__)
+
+        retired = False
+        retirement_lock = asyncio.Lock()
+
         async def retire_unsent() -> None:
-            await close_unsent()
+            nonlocal retired
+            async with retirement_lock:
+                if retired:
+                    return
+                closed = await close_unsent()
+                retired = closed is not None
+                if (
+                    closed is not None
+                    and closed.status in ("claimed", "unconfirmed")
+                    and row.id not in self._refreshing
+                ):
+                    task = asyncio.create_task(
+                        refresh_settlement(closed), name="door.approval_notice"
+                    )
+                    self._refreshing[row.id] = task
+                    task.add_done_callback(refresh_finished)
 
         try:
             try:
@@ -566,6 +623,10 @@ class RoomWriteApprovals:
                     except asyncio.CancelledError:
                         continue
                 cleanup.result()
+            raise
+        except Exception:
+            self._waiters.pop(row.id, None)
+            await retire_unsent()
             raise
         finally:
             self._waiters.pop(row.id, None)

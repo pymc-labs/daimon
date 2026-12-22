@@ -1316,6 +1316,8 @@ async def _pump(
         # every finalizer proceeds to its `on_terminal_*` call regardless,
         # so a render failure can never change the turn's own outcome.
         try:
+            if isinstance(tool_confirmation, PolicyApproval) and tool_confirmation.on_render:
+                await tool_confirmation.on_render(state)
             await lifecycle.on_render(state)
         except Exception as err:
             renders_failed_cell[0] += 1

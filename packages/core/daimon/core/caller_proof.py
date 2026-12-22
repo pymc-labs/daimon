@@ -13,6 +13,7 @@ from typing import Literal
 
 from daimon.core import call_place, caller
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
+from daimon.core.door_approval import REFUSE_WRITE_NEEDS_PERSON as REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.stores.domain import TurnOriginRow
@@ -36,7 +37,6 @@ REFUSE_UNCONFIRMED_OWNER_DEFINITION = (
 )
 REFUSE_FOREIGN_RUN_PERSONAL_GOOGLE = "This run can’t use your personal Google account."
 REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE = "I can’t use personal Google data in this run."
-REFUSE_WRITE_NEEDS_PERSON = "Nothing changed. A person needs to request and confirm this in chat."
 
 
 @dataclass(frozen=True, slots=True)

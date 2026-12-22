@@ -698,12 +698,14 @@ async def buffer_door_reply(
             assert isinstance(result, dict)
             catalogue = _catalogue_evidence(result)
             names = reads if listed_names is None else reads.intersection(listed_names)
-            if (
-                listed_names is not None
-                and PRIVATE_DRAFT in listed_names
-                and dict(server.door.tools).get(PRIVATE_DRAFT) == "write"
-            ):
-                names = names | {PRIVATE_DRAFT}
+            if listed_names is not None:
+                names |= frozenset(
+                    name
+                    for name, kind in server.door.tools
+                    if kind != "read"
+                    and name in listed_names
+                    and (name == PRIVATE_DRAFT or server.door.public_card(name))
+                )
             _catalogue(result, names)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
