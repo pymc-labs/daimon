@@ -64,8 +64,8 @@ _BEFORE: Final = r"(?<![\w./:@#?=&%~+\-])"
 _AFTER: Final = r"(?![\w\-]|[./:@]\w)"
 """Not followed by more of a name (`acme_send.v2`, `acme_send-x`)."""
 _SEPARATOR: Final = r"(?:/|\.|:|__)"
-_URL: Final = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>"`|]*(?<!')""")
-"""A pipe ends the URL at a table cell, and a final apostrophe closes a quote."""
+_URL: Final = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://(?:[^\s<>"'`|]|'(?=\w))*""")
+"""A pipe ends the URL at a table cell. An apostrophe belongs to it only before more of a word."""
 _EMAIL_LOCAL: Final = r"[\w.!#$%&'*+/=?^`{}~\-]"
 _EMAIL: Final = re.compile(rf"(?<!{_EMAIL_LOCAL}){_EMAIL_LOCAL}+@[\w-]+(?:\.[\w-]+)+")
 

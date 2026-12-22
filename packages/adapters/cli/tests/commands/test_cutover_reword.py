@@ -105,6 +105,7 @@ def test_a_name_inside_another_reference_or_an_ordinary_word_stays(text: str) ->
             "Open 'https://example.test/acme_send' then acme_send",
             "Open 'https://example.test/acme_send' then new_send",
         ),
+        ("['https://example.test/a','acme_send']", "['https://example.test/a','new_send']"),
         ("'acme_send'", "'new_send'"),
         (
             "Mail acme_send+weekly@example.test acme_send",
@@ -120,6 +121,7 @@ def test_a_name_inside_another_reference_or_an_ordinary_word_stays(text: str) ->
         "apostrophe-in-url",
         "table-cells",
         "quoted-url",
+        "quoted-list",
         "quoted-tool",
         "after-email",
         "after-url",
