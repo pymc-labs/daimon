@@ -768,12 +768,16 @@ async def mark_dead(
     *,
     id: _uuid.UUID,
 ) -> None:
-    """Mark a mapping row as dead (session expired or recreated).
+    """Mark a live mapping row as dead (session expired or recreated).
 
-    The row is retained in the table as an audit trail; it will be excluded
-    from future get_live_thread_session lookups.
+    A replacement or fresh start may have already ended it. Keep that status
+    in the audit trail, even if the change committed while this update waited.
     """
-    await session.execute(update(ThreadSession).where(ThreadSession.id == id).values(status="dead"))
+    await session.execute(
+        update(ThreadSession)
+        .where(ThreadSession.id == id, ThreadSession.status == "live")
+        .values(status="dead")
+    )
     await session.flush()
 
 

@@ -2,23 +2,29 @@
 
 import asyncio
 import uuid
-from dataclasses import asdict
-from datetime import UTC, datetime
+from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import ModuleType
 
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEvent
-from daimon.core._models import TurnOutcome
-from daimon.core.stores.turn_outcomes import list_for_tenant, record
+from daimon.core._models import ThreadSession, TurnOutcome
+from daimon.core.stores.thread_session_lineage import mark_superseded
+from daimon.core.stores.thread_sessions import create_thread_session, mark_dead
+from daimon.core.stores.turn_outcomes import OutcomeRecord, list_for_tenant, record
 from daimon.core.turn.outcomes import TurnObservation, drain_outcomes, observe_turn, record_refusal
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_compat import event_observation
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.usage import UsageObservation
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from sqlalchemy import insert, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
+
+from ..conftest import wait_for_origin_lock
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams", "scheduler", "headless"])
@@ -79,6 +85,134 @@ async def test_database_failure_is_logged_without_error_message_and_turn_does_no
         await drain_outcomes()
     assert any(log["event"] == "turn.outcome_write_failed" for log in logs)
     assert "PRIVATE VALUE" not in str(logs)
+
+
+@pytest.mark.parametrize("blocked_write", ["outcome_insert", "last_turn_at"])
+async def test_ceiling_outcome_replays_once_after_a_lock_timeout(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_write: str,
+) -> None:
+    import daimon.core.turn.outcomes as outcomes
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session)
+        mapping = ThreadSession(
+            tenant_id=tenant.id, platform="discord", thread_id="thread", ma_session_id="session"
+        )
+        session.add(mapping)
+    observation = TurnObservation(sm, tenant.id, "discord", session_id="session")
+    attempts: list[OutcomeRecord] = []
+    lock_failures: list[str | None] = []
+    monkeypatch.setattr(outcomes, "_WRITE_LOCK_TIMEOUT_MS", 1)
+
+    async with sm() as blocker, asyncio.timeout(30):
+        if blocked_write == "outcome_insert":
+            # An uncommitted outcome with the same ID makes the unique-index check wait.
+            await blocker.execute(
+                insert(TurnOutcome).values(
+                    id=observation.id,
+                    tenant_id=tenant.id,
+                    platform="discord",
+                    origin="chat",
+                    reason=TerminationReason.CEILING,
+                    started_at=observation.started_at,
+                    ended_at=observation.started_at,
+                    duration_ms=0,
+                    recovered=False,
+                    release="test",
+                    usage_refs=[],
+                )
+            )
+        else:
+            await blocker.execute(
+                select(ThreadSession.id).where(ThreadSession.id == mapping.id).with_for_update()
+            )
+
+        async def record_then_release(session: AsyncSession, outcome: OutcomeRecord) -> None:
+            attempts.append(outcome)
+            # PostgreSQL cancels the blocked statement. Release only after the actual
+            # lock error, so the first attempt can never win the race with this test.
+            try:
+                await record(session, outcome)
+            except DBAPIError as exc:
+                lock_failures.append(getattr(exc.orig, "sqlstate", None))
+                await blocker.rollback()
+                raise
+
+        monkeypatch.setattr(outcomes, "record", record_then_release)
+        observation.finish(reason=TerminationReason.CEILING)
+        await drain_outcomes()
+
+    assert lock_failures == ["55P03"]
+    assert len(attempts) == 2 and attempts[0] is attempts[1]
+    outcome = attempts[0]
+    assert outcome.reason == TerminationReason.CEILING
+    async with sm.begin() as session:
+        assert await list_for_tenant(session, tenant.id) == [outcome]
+        # A committed ID is already recorded, even if a duplicate arrives with a
+        # different end time. The retention clock must still describe the saved turn.
+        await record(session, replace(outcome, ended_at=outcome.ended_at + timedelta(days=1)))
+        assert await list_for_tenant(session, tenant.id) == [outcome]
+        assert (
+            await session.scalar(
+                select(ThreadSession.last_turn_at).where(ThreadSession.id == mapping.id)
+            )
+            == outcome.ended_at
+        )
+
+
+async def test_delayed_retirement_keeps_a_superseded_mapping(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        original = await create_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread",
+            account_id=account.id,
+            ma_session_id="original",
+        )
+
+    async with sm() as blocker, sm() as writer, asyncio.timeout(30):
+        await blocker.execute(
+            select(ThreadSession.id).where(ThreadSession.id == original.id).with_for_update()
+        )
+        blocker_pid = (await blocker.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        writer_pid = (await writer.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        retirement = asyncio.create_task(mark_dead(writer, id=original.id))
+        try:
+            await wait_for_origin_lock(sm, blocker=blocker_pid, waiter=writer_pid)
+            successor = await create_thread_session(
+                blocker,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread",
+                account_id=account.id,
+                ma_session_id="successor",
+                predecessor_id=original.id,
+            )
+            await mark_superseded(blocker, id=original.id, replaced_by_id=successor.id)
+            await blocker.commit()
+            await retirement
+            await writer.commit()
+        finally:
+            if not retirement.done():
+                retirement.cancel()
+                await asyncio.gather(retirement, return_exceptions=True)
+
+    async with sm() as session:
+        prior = await session.get(ThreadSession, original.id)
+        current = await session.get(ThreadSession, successor.id)
+        assert prior is not None and prior.status == "superseded"
+        assert prior.replaced_by_id == successor.id
+        assert current is not None and current.status == "live"
 
 
 async def test_error_between_pipeline_stages_is_recorded(

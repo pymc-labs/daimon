@@ -42,6 +42,8 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.usage import UsageObservation
 from mux.profiles import MANAGED_AGENTS, accounting_mode_for
 from pydantic import JsonValue
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -50,6 +52,7 @@ _MAX_PENDING = 256
 # The writer is detached from the turn, so a short checkout burst can be
 # tolerated without delaying the user. Keep a bound for a wedged database.
 _WRITE_TIMEOUT_S = 10.0
+_WRITE_LOCK_TIMEOUT_MS = 4000
 current_outcome: ContextVar[TurnObservation | None] = ContextVar("turn_outcome", default=None)
 
 
@@ -60,8 +63,20 @@ async def _write(sm: async_sessionmaker[AsyncSession], row: OutcomeRecord) -> No
         if isinstance(bind, AsyncConnection):
             sm = async_sessionmaker(bind.engine, expire_on_commit=False)
         async with asyncio.timeout(_WRITE_TIMEOUT_S):
-            async with sm() as session, session.begin():
-                await record(session, row)
+            for attempt in range(2):
+                try:
+                    async with sm.begin() as session:
+                        await session.execute(
+                            text("SELECT set_config('lock_timeout', :timeout, true)"),
+                            {"timeout": f"{_WRITE_LOCK_TIMEOUT_MS}ms"},
+                        )
+                        await record(session, row)
+                    return
+                except DBAPIError as exc:
+                    if attempt or getattr(exc.orig, "sqlstate", None) != "55P03":
+                        raise
+                    # PostgreSQL rejected the transaction on a lock timeout.
+                    # Replay the same frozen row in a fresh transaction.
     except Exception as exc:
         # Never log DB exception strings: SQL parameters can contain identifiers.
         log.warning(
