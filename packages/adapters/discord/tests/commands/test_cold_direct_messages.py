@@ -429,22 +429,64 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
         shown.stop()
 
 
-async def test_revoked_active_conversation_never_discovers_other_tenant(
-    db_session_factory, monkeypatch
+@pytest.mark.parametrize("membership", [False, None], ids=["revoked", "unavailable"])
+async def test_unavailable_or_revoked_active_conversation_never_discovers_other_tenant(
+    db_session_factory, monkeypatch, membership
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     # Start directly in the first tenant, then remove its membership.
     original = module.list_tenants_by_platform
     monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=[tenants[0]]))
     await cog.on_message(message())
     first = await conversation(db_session_factory)
     monkeypatch.setattr(module, "list_tenants_by_platform", original)
-    fetch.return_value = Membership(is_member=False)
+    fetch.return_value = Membership(is_member=membership)
     msg = message(102)
     await cog.on_message(msg)
-    msg.channel.send.assert_not_awaited()
+    if membership is None:
+        msg.channel.send.assert_awaited_once()
+        assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+    else:
+        msg.channel.send.assert_not_awaited()
     assert reply.await_count == 1
     assert (await conversation(db_session_factory)).scope_id == first.scope_id
+
+
+async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
+    db_session_factory, monkeypatch
+):
+    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
+    await cog.on_message(message())
+    row = await conversation(db_session_factory)
+    admission = SimpleNamespace(
+        grant=private_reply(row).grant,
+        backend_revision=None,
+        agent=SimpleNamespace(name="private-0", model=SimpleNamespace(id="claude-test")),
+        shown=lambda *_args, **_kwargs: False,
+        display_name=lambda fallback: fallback,
+        answer_message_cap=5,
+        is_admin=False,
+        budget_channel_id=None,
+    )
+    cards = []
+
+    async def refuse(*_args, card_for, **_kwargs):
+        card = card_for(row)(admission, asyncio.Event())
+        cards.append(card)
+        await card.post_initial()
+        raise AdmissionDenied(reason="membership_unavailable")
+
+    reply.side_effect = refuse
+    asked = message(102)
+    await cog.on_message(asked)
+
+    asked.channel.send.assert_awaited_once()
+    assert cards[0].ended
+    edited = asked.channel.send.return_value.edit
+    edited.assert_awaited_once()
+    assert "Try again in a minute." in sent_text(edited.await_args)
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):

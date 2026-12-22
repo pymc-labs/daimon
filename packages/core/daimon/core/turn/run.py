@@ -126,6 +126,7 @@ from daimon.core.turn.approvals import (
     unattended_decider,
 )
 from daimon.core.turn.binding import prepared_persistence
+from daimon.core.turn.bookkeeping import release_turn_markers
 from daimon.core.turn.ceiling import (
     ceiling_error,
     current_turn_deadline,
@@ -545,6 +546,9 @@ class _DeferredFailureLifecycle:
 
     async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
         self._held = (state, err)
+
+    def discard_held_failure(self) -> None:
+        self._held = None
 
     async def on_sse_event(self, event: RawMessageStreamEvent) -> None:
         await self.inner.on_sse_event(event)
@@ -3263,12 +3267,16 @@ async def run_prepared_turn_impl(
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                first_attempt.discard_held_failure()
                 if (observation := current_outcome.get()) is not None:
                     observation.finish(error=exc)
-                await first_attempt.on_terminal_failure(
-                    replace(state, termination=TerminationReason.ADMISSION_DENIED), exc
-                )
-                await first_attempt.flush_held_failure()
+                replacement_id = active_mapping_id_cell[0]
+                if recovered_cell[0] and replacement_id is not None and active_turn_message_id:
+                    await release_turn_markers(
+                        deps.sessionmaker,
+                        deps.running_turns,
+                        {replacement_id: active_turn_message_id},
+                    )
                 raise
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)

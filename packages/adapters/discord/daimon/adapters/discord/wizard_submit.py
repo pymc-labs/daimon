@@ -322,12 +322,14 @@ class WizardSubmitButton(
 
 
 async def _render_wizard_turn_error(
+    bot: DaimonBot,
     interaction: discord.Interaction[commands.Bot],
     *,
     tenant_id: uuid.UUID,
     rid: str,
     exc: Exception,
     post_state: ProtectionState,
+    end_card: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
     """Sentry-tag + post a rendered error for a turn failure caught in
     `run_wizard_submit_turn`. Mirrors `bot.py`'s `_render_turn_error`.
@@ -339,16 +341,24 @@ async def _render_wizard_turn_error(
     the channel from a function parameter, which is always bound, sidesteps
     that without a runtime-meaningless `assert`.
     """
-    with sentry_sdk.new_scope() as scope:
-        scope.set_tag("rid", rid)
-        scope.set_tag("tenant_id", str(tenant_id))
-        scope.set_tag(
-            "guild_id", str(interaction.guild_id) if interaction.guild_id is not None else ""
-        )
-        sentry_sdk.capture_exception(exc)
-    if not post_state.may_post:
-        return
-    error_text = render_error(exc, request_id=rid)
+    if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+        if not post_state.may_post:
+            return
+        error_text = admission_refusal_message(exc.reason, bot.runtime.settings)
+        if end_card is not None:
+            await end_card(error_text)
+            return
+    else:
+        with sentry_sdk.new_scope() as scope:
+            scope.set_tag("rid", rid)
+            scope.set_tag("tenant_id", str(tenant_id))
+            scope.set_tag(
+                "guild_id", str(interaction.guild_id) if interaction.guild_id is not None else ""
+            )
+            sentry_sdk.capture_exception(exc)
+        if not post_state.may_post:
+            return
+        error_text = render_error(exc, request_id=rid)
     channel = interaction.channel
     if channel is None or not isinstance(channel, discord.abc.Messageable):
         return
@@ -410,6 +420,7 @@ async def run_wizard_submit_turn_observed(
     rid = generate_request_id()
     structlog.contextvars.bind_contextvars(rid=rid)
     ticket: TurnTicket | None = None
+    end_refused_card: Callable[[str], Awaitable[None]] | None = None
     # Nothing is posted -- not even an error -- until the channel is known to
     # be one the agent may post in.
     post_state = ProtectionState.UNKNOWN
@@ -686,21 +697,28 @@ async def run_wizard_submit_turn_observed(
             owner_key=bot.runtime.owner_key,
         )
         bot._track_live_turn_card(turn_card_intent.id)  # pyright: ignore[reportPrivateUsage]
+        lifecycle_holder: list[DiscordTurnLifecycle] = [lifecycle]
 
         async def _end_card(text: str, *, title: str | None = None) -> None:
             """Collapse the card of a turn that never ran, and retire its intent."""
-            ended = notice_card(text, title=title)
-            if lifecycle.message_ref is not None:
-                await _edit_message(lifecycle.message_ref, **card_edit(ended))
+            current = lifecycle_holder[0]
+            if current.message_ref is not None:
+                if title is None:
+                    await current.end_card(text)
+                else:
+                    await _edit_message(
+                        current.message_ref, **card_edit(notice_card(text, title=title))
+                    )
             else:
-                await channel.send(view=ended)
+                await channel.send(view=notice_card(text, title=title))
             await retire_terminal_turn_card(
                 bot.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
-                expected_message_id=lifecycle.card_message_id,
-                no_post_confirmed=not lifecycle.first_post_attempted,
+                expected_message_id=current.card_message_id,
+                no_post_confirmed=not current.first_post_attempted,
             )
 
+        end_refused_card = _end_card
         # Over a cap the turn waits here, behind its card, before it binds a
         # session: preparation never runs outside the caps.
         slot = await wait_for_ticket(
@@ -745,8 +763,9 @@ async def run_wizard_submit_turn_observed(
                 reuse_existing=True,
                 deadline=turn_deadline_at,
             )
-        except Exception:
-            await _end_card(QUEUE_TIMED_OUT_TEXT)
+        except Exception as exc:
+            if not (isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable"):
+                await _end_card(QUEUE_TIMED_OUT_TEXT)
             raise
 
         _log.info(
@@ -760,8 +779,6 @@ async def run_wizard_submit_turn_observed(
         # completed the turn -- recovery_lifecycle rebuilds a fresh one
         # against a recreated session, and the watermark write below must
         # read final_message_id off THAT lifecycle, not the pre-recovery one.
-        lifecycle_holder: list[DiscordTurnLifecycle] = [lifecycle]
-
         async def _reseed_user_message() -> str:
             """The answer block IS the full message -- re-seeding a
             dead-session recovery cycle sends the same block again."""
@@ -900,15 +917,24 @@ async def run_wizard_submit_turn_observed(
                     )
                     await wm_session.commit()
     except (DaimonError, _anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
-        _log.warning(
-            "wizard_submit.turn_failed",
-            error=str(exc),
-            short_id=row.id,
-            causes=backend_refusal_causes(exc),
-        )
+        if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+            _log.info("wizard_submit.skipped.membership_unavailable", short_id=row.id)
+        else:
+            _log.warning(
+                "wizard_submit.turn_failed",
+                error=str(exc),
+                short_id=row.id,
+                causes=backend_refusal_causes(exc),
+            )
         finish_with_error(exc)
         await _render_wizard_turn_error(
-            interaction, tenant_id=row.tenant_id, rid=rid, exc=exc, post_state=post_state
+            bot,
+            interaction,
+            tenant_id=row.tenant_id,
+            rid=rid,
+            exc=exc,
+            post_state=post_state,
+            end_card=end_refused_card,
         )
     except Exception as exc:
         # background-task adapter boundary (see module docstring); nothing above this task will
@@ -916,7 +942,7 @@ async def run_wizard_submit_turn_observed(
         _log.exception("wizard_submit.turn_failed_unexpected", error=str(exc), short_id=row.id)
         finish_with_error(exc)
         await _render_wizard_turn_error(
-            interaction, tenant_id=row.tenant_id, rid=rid, exc=exc, post_state=post_state
+            bot, interaction, tenant_id=row.tenant_id, rid=rid, exc=exc, post_state=post_state
         )
     finally:
         if ticket is not None:

@@ -5359,6 +5359,7 @@ class DaimonBot(commands.Bot):
 
         outcome: RunOutcome | None = None
         archive_after = False
+        discarded_for_retry = False
         watch.phase = "running"
         try:
             async with contextlib.AsyncExitStack() as running_origin:
@@ -5432,6 +5433,12 @@ class DaimonBot(commands.Bot):
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
                 archive_after = await self._archive_requested(origin.id)
+        except AdmissionDenied as exc:
+            if exc.reason == "membership_unavailable":
+                await lifecycle_holder[0].discard_for_retry()
+                discarded_for_retry = True
+                surface.end_card = None
+            raise
         finally:
             await self._interrupt_stopped_turn(
                 thread.id,
@@ -5445,7 +5452,9 @@ class DaimonBot(commands.Bot):
                 self.runtime.turn_deps.running_turns,
                 {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i},
             )
-            if outcome is not None and not lifecycle_holder[0].card_discard_failed:
+            if (outcome is not None or discarded_for_retry) and not lifecycle_holder[
+                0
+            ].card_discard_failed:
                 await retire_terminal_turn_card(
                     self.runtime.sessionmaker,
                     intent_id=turn_card_intent.id,

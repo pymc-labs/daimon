@@ -4963,7 +4963,7 @@ async def _role_gated_fire(
     fetch: Callable[..., Awaitable[object]] | None,
     *,
     send_dm: _SentDms | None = None,
-    gated_name: str = "daimon",
+    gated_name: str | None = "daimon",
     ran_agent_name: str = "daimon",
     fires: int = 1,
 ) -> tuple[RoutineRow, dict[str, object]]:
@@ -4976,7 +4976,11 @@ async def _role_gated_fire(
         monkeypatch,
         destination=None,
         agent_posts_to=None,
-        policy=TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))}),
+        policy=(
+            TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))})
+            if gated_name is not None
+            else TenantAccessPolicy(invoker_role_ids=("123",))
+        ),
         membership_resolver=CachedMembershipResolver(fetch) if fetch is not None else None,  # type: ignore[arg-type]
         send_dm=send_dm,
         ran_agent_name=ran_agent_name,
@@ -5214,15 +5218,19 @@ async def test_routine_refuses_a_non_member_without_pausing(
     assert not rest.sent
 
 
-async def test_routine_role_gated_agent_retries_when_membership_is_unreadable(
+@pytest.mark.parametrize("gated_name", ["daimon", None], ids=["agent-role", "workspace-role"])
+async def test_routine_role_gate_retries_when_membership_is_unreadable(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    gated_name: str | None,
 ) -> None:
     async def fetch(*_args: object) -> object:
         raise RuntimeError("discord down")
 
-    after, seen = await _role_gated_fire(db_session, db_session_factory, monkeypatch, fetch)
+    after, seen = await _role_gated_fire(
+        db_session, db_session_factory, monkeypatch, fetch, gated_name=gated_name
+    )
     assert not seen
     assert after.last_error == "membership_unavailable"
 

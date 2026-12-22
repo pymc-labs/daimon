@@ -78,7 +78,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_K
 from daimon.core.dm_access import DmAgent, DmGroups, lookup_dm_groups, permits_dm
 from daimon.core.errors import DaimonError
 from daimon.core.membership import MembershipResolver
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.native_admins import AdminCaller, load_live_subject
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.scope import DeploymentDefault, ScopeContext
@@ -106,6 +106,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_origins import thread_requester_accounts
 from daimon.core.turn.agent_notices import HANDED_OVER_NOTICE
 from daimon.core.turn.invocation import human_invocation
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -491,6 +492,10 @@ async def hand_over_thread(
             )
         decision, kind = decide(True), "owner"
     if isinstance(decision, HandoffRefused):
+        if target_roles and decision.reason == "invoker_not_allowed":
+            refusal = membership_refusal(subject, principal_platform=platform)
+            if refusal == "membership_unavailable":
+                decision = HandoffRefused(reason=refusal, destination_name=destination.name)
         raise ThreadHandoffRefused(decision)
     if in_dm and not await permits_dm(
         session,
@@ -502,8 +507,12 @@ async def hand_over_thread(
         subject=dm_subject,
         groups=dm_groups,
     ):
+        refusal = membership_refusal(dm_subject, principal_platform=platform)
         raise ThreadHandoffRefused(
-            HandoffRefused(reason="dm_not_allowed", destination_name=destination.name)
+            HandoffRefused(
+                reason=refusal if refusal == "membership_unavailable" else "dm_not_allowed",
+                destination_name=destination.name,
+            )
         )
     moved = await upsert_responder_binding(
         session,
@@ -558,6 +567,9 @@ def destination_may_read(
 
 def render_handoff_refused(refusal: HandoffRefused, *, channel: str) -> str:
     """Person-facing copy for a refused switch. Nothing was changed in every case."""
+    if refusal.reason == "membership_unavailable":
+        text = admission_refusal_text(refusal.reason, RefusalNouns.for_caller(None))
+        return f"{text} Nothing was changed."
     name = refusal.destination_name
     reasons: dict[str, str] = {
         "setup_thread": "This is a setup conversation, so it always answers as Daimon.",

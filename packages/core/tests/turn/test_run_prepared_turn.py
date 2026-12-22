@@ -43,6 +43,7 @@ from daimon.core.stores.domain import ThreadSessionRow
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     get_thread_session_by_id,
+    mark_turn_active,
 )
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import Admission
@@ -1471,12 +1472,10 @@ async def test_recovered_turn_never_shows_the_user_a_failure(
     )
 
 
-@pytest.mark.parametrize("membership_unavailable", [False, True])
-async def test_recovery_reports_why_it_could_not_continue(
+async def test_a_failed_recovery_tells_the_caller_recovery_failed(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
-    membership_unavailable: bool,
 ) -> None:
     """When replacing the dead session raises, the held failure is replayed as
     `recovery_failed`, not the first attempt's upstream error: that one would
@@ -1493,16 +1492,8 @@ async def test_recovery_reports_why_it_could_not_continue(
     )
     await db_session.commit()
 
-    from daimon.core.turn.errors import AdmissionDenied
-
-    error = (
-        AdmissionDenied(reason="membership_unavailable")
-        if membership_unavailable
-        else RuntimeError("replacement failed")
-    )
-
     async def _replacement_fails(*_args: object, **_kwargs: object) -> NoReturn:
-        raise error
+        raise RuntimeError("replacement failed")
 
     monkeypatch.setattr(run_module, "_replace_dead_session", _replacement_fails)
     router = _router(session_bodies=[], dead_session_ids={"sess_old"})
@@ -1520,7 +1511,7 @@ async def test_recovery_reports_why_it_could_not_continue(
     )
     caller_lifecycle = RecordingLifecycle()
 
-    with pytest.raises(type(error)):
+    with pytest.raises(RuntimeError, match="replacement failed"):
         await run_prepared(
             deps,
             prepared,
@@ -1530,12 +1521,119 @@ async def test_recovery_reports_why_it_could_not_continue(
         )
 
     assert len(caller_lifecycle.terminal_failures) == 1
-    state, shown_error = caller_lifecycle.terminal_failures[0]
-    if membership_unavailable:
-        assert state.termination is TerminationReason.ADMISSION_DENIED
-        assert shown_error is error
-    else:
-        assert state.termination is TerminationReason.RECOVERY_FAILED
+    assert caller_lifecycle.terminal_failures[0][0].termination is TerminationReason.RECOVERY_FAILED
+
+
+@pytest.mark.parametrize("checkpoint", ["before-replacement", "after-replacement"])
+async def test_recovery_membership_refusal_leaves_the_notice_to_the_caller(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
+) -> None:
+    from daimon.core.turn.bookkeeping import release_turn_markers
+    from daimon.core.turn.errors import AdmissionDenied
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    thread_id = "thread-membership-recovery"
+    message_id = "900"
+    row = await make_thread_session(
+        db_session,
+        tenant=tenant,
+        account=account,
+        platform="discord",
+        thread_id=thread_id,
+        ma_session_id="sess_old",
+    )
+    await mark_turn_active(
+        db_session, id=row.id, active_turn_message_id=message_id, now=datetime.now(UTC)
+    )
+    await db_session.commit()
+    session_bodies: list[dict[str, object]] = []
+    sent_batches: list[tuple[str, list[dict[str, object]]]] = []
+    deps = _deps(
+        sessionmaker=db_session_factory,
+        router=_router(
+            session_bodies=session_bodies,
+            dead_session_ids={"sess_old"},
+            sent_batches=sent_batches,
+        ),
+    )
+    admission = _admission(
+        account_id=account.id,
+        agent=ma_agent(id="ag_1", tenant_id=tenant.id),
+        env=ma_environment(id="env_1", tenant_id=tenant.id),
+    )
+    initial = RecordingLifecycle()
+    replacement = RecordingLifecycle()
+    adopting = False
+
+    def recovery_lifecycle(_cancel: asyncio.Event) -> RecordingLifecycle:
+        nonlocal adopting
+        adopting = True
+        return replacement
+
+    real_decide = run_module.decide_before_send
+
+    def decide(*args, **kwargs):
+        check = real_decide(*args, **kwargs)
+
+        async def send() -> None:
+            if adopting:
+                raise AdmissionDenied(reason="membership_unavailable")
+            await check()
+
+        return send
+
+    async def unavailable(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AdmissionDenied(reason="membership_unavailable")
+
+    def prepared(mapping: ThreadSessionRow) -> PreparedTurn:
+        return _prepared_turn(
+            deps=deps,
+            admission=admission,
+            tenant_id=tenant.id,
+            external_user_id="user-1",
+            ma_session_id=mapping.ma_session_id,
+            mapping_id=mapping.id,
+            session_account_id=account.id,
+        )
+
+    with monkeypatch.context() as outage:
+        if checkpoint == "before-replacement":
+            outage.setattr(run_module, "reauthorize", unavailable)
+        else:
+            outage.setattr(run_module, "decide_before_send", decide)
+        with pytest.raises(AdmissionDenied, match="membership_unavailable"):
+            await run_prepared(
+                deps,
+                prepared(row),
+                tenant_id=tenant.id,
+                thread_id=thread_id,
+                lifecycle=initial,
+                recovery_lifecycle=recovery_lifecycle,
+                active_turn_message_id=message_id,
+            )
+    assert initial.terminal_failures == replacement.terminal_failures == []
+    assert not sent_batches, "the refused recovery never sent a message to the agent"
+    assert adopting == (checkpoint == "after-replacement")
+
+    # The caller releases its original marker. An adopted replacement has to be
+    # released by core, since the caller did not get a replacement mapping back.
+    await release_turn_markers(db_session_factory, deps.running_turns, {row.id: message_id})
+    async with db_session_factory() as session:
+        live = await get_live_thread_session(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            thread_id=thread_id,
+        )
+    assert live is not None and live.active_turn_message_id is None
+    assert (live.id != row.id) == adopting
+    result = await run_prepared(deps, prepared(live), tenant_id=tenant.id, thread_id=thread_id)
+    assert result.state.error is None and len(sent_batches) == 1
 
 
 async def test_unrecovered_failure_is_still_delivered_to_the_caller(

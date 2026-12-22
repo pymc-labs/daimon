@@ -131,7 +131,11 @@ from daimon.core.ma_resolver import (
 )
 from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.membership import MembershipResolver
-from daimon.core.membership_subject import resolve_subject, resolve_subject_authority
+from daimon.core.membership_subject import (
+    membership_refusal,
+    resolve_subject,
+    resolve_subject_authority,
+)
 from daimon.core.outside_access import (
     KEEP_GITHUB,
     GithubAccess,
@@ -1431,11 +1435,7 @@ async def _admit_gates(
             )
             and subject.verified_membership is not True
         ):
-            raise AdmissionDenied(
-                reason="membership_unavailable"
-                if subject.verified_membership is None
-                else "invoker_not_allowed"
-            )
+            raise AdmissionDenied(reason=membership_refusal(subject))
         if hold is not None:
             subject = replace(subject, is_admin=False, client=client)
         turn_place = build_turn_place(
@@ -1949,6 +1949,11 @@ async def _admit_gates(
             user_id=external_user_id,
             require_fresh=True,
         )
+        refusal = membership_refusal(
+            subject, principal_platform=principal_platform if platform == "web" else platform
+        )
+        if refusal == "membership_unavailable":
+            raise AdmissionDenied(reason=refusal)
         if hold is not None:
             subject = replace(subject, is_admin=False, client=hold.client)
         grant = replace(grant, subject=subject)
@@ -3090,10 +3095,13 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
             or bool(agent_invoker_roles(policy, grant.agent.names)),
         )
         if subject.verified_membership is not True:
+            principal_platform = (
+                admission.request.principal_platform
+                if grant.platform == "web" and admission.request is not None
+                else grant.platform
+            )
             raise AdmissionDenied(
-                reason="membership_unavailable"
-                if subject.verified_membership is None and grant.platform in ("discord", "web")
-                else "invoker_not_allowed"
+                reason=membership_refusal(subject, principal_platform=principal_platform)
             )
         if grant.hold is not None:
             subject = replace(subject, is_admin=False, client=grant.hold.client)

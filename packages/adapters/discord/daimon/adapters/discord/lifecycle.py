@@ -1495,6 +1495,12 @@ class DiscordTurnLifecycle(OutputGate):
             self._cancel_view.stop()
         self._mark_ended()
 
+    async def discard_for_retry(self) -> None:
+        """Close a wake's progress and remove its pending card before it is offered again."""
+        await self._settle_progress()
+        await self.on_output_refused()
+        await self._discard_card()
+
     async def on_terminal_success(self, state: TurnState) -> None:
         self._discord_mark = None  # only the terminal sends and edits close the window
         try:
