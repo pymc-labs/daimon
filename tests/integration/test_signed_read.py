@@ -262,6 +262,8 @@ class World:
         other_servers=(),
         dm=False,
         guest=False,
+        before_request=None,
+        workspace=GUILD,
     ):
         if legacy:
             from daimon.core.turn import prepare
@@ -276,7 +278,7 @@ class World:
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
-            workspaces=[f"discord:{GUILD}"],
+            workspaces=[f"discord:{workspace}"],
             agents=list(agents),
             door={"tools": [[name, "read"] for name in reads]},
             other_servers=other_servers,
@@ -287,7 +289,7 @@ class World:
         )
         settings = self.settings if declared else self.undeclared
         self.transport.extra_handlers.extend((self._observe, self.vaults.handler))
-        self.transport.before_request = self._provider_connects
+        self.transport.before_request = before_request or self._provider_connects
         self.room, self.admission = await _admitted_room(
             self.sessions, self.transport, attended=attended, management=management, guest=guest
         )
@@ -1122,6 +1124,453 @@ async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(wo
     assert successor.snapshot.receiver_bindings
     assert (await world.bind()).mapping_id == successor.mapping_id
     assert len(world.creates) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "read",
+        "stored",
+        "undeclared",
+        "other-agent",
+        "other-server",
+        "endpoint-collision",
+        "implicit",
+        "missing",
+        "refresh-failed",
+        "refresh-raised",
+        "timeout",
+        "stop",
+        "edit-before",
+        "edit-during",
+        "edit-after",
+        "wrong-parent",
+        "external",
+        "found",
+        "adopted",
+        "foreign",
+        "queued",
+        "replay",
+        "webhook",
+        "bot",
+    ],
+)
+async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import discord
+    from daimon.adapters.discord import bot as discord_bot
+    from daimon.adapters.discord.bot import DaimonBot
+    from daimon.adapters.discord.views import CancelView
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import tenant_ledger
+    from daimon.core.stores.domain import SessionPlace
+    from daimon.core.stores.tenants import set_provision_status
+    from daimon.core.stores.thread_sessions import list_live_thread_sessions
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.discord_builders import discord_runtime
+    from daimon.testing.discord_ingress import IngressHTTP
+    from daimon.testing.turn_fakes import read_running_origin
+
+    from packages.adapters.discord.tests.test_gateway_ingress import payload
+    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, SMALL, TEAM, VR
+
+    class OpeningHTTP(IngressHTTP):
+        async def get_guild(self, guild_id, *, with_counts=True):
+            assert str(guild_id) == GUILD
+            return guild_data
+
+        async def get_member(self, guild_id, member_id):
+            assert str(guild_id) == GUILD
+            member = world.discord.member(str(member_id))
+            return {
+                **event["member"],
+                **member,
+                "user": {**event["author"], **member["user"], "bot": case == "bot"},
+            }
+
+        async def get_channel(self, channel_id):
+            (opened,) = self.creations
+            assert opened.thread_id == str(channel_id)
+            return json.loads(opened.response_json)
+
+        async def close(self):
+            pass
+
+    class OpeningBot(DaimonBot):
+        tasks = ()
+
+        def _schedule_event(self, coro, event_name, *args, **kwargs):
+            task = super()._schedule_event(coro, event_name, *args, **kwargs)
+            self.tasks += (task,)
+            return task
+
+        async def on_error(self, event_method, *args, **kwargs):
+            raise
+
+    answer = "I can answer in this thread."
+    observed = []
+    reads_before_session = []
+    refresh_entered = asyncio.Event()
+    release_refresh = asyncio.Event()
+    refused = {"refresh-failed", "refresh-raised", "timeout"}
+    successful = {"read", "stored"}
+    reused_thread = case in {"found", "adopted"}
+
+    def edit_message():
+        bot.dispatch(
+            "raw_message_edit",
+            SimpleNamespace(guild_id=int(GUILD), message_id=int(MESSAGE), data={}),
+        )
+
+    async def on_discord_thread_list(request):
+        if case == "refresh-failed":
+            return httpx.Response(403, json={"code": 50001})
+        if case == "refresh-raised":
+            raise RuntimeError("Discord transport failed unexpectedly")
+        if case == "edit-during":
+            edit_message()
+        if case in {"stop", "timeout"}:
+            refresh_entered.set()
+            await release_refresh.wait()
+        return None
+
+    async def read_connector():
+        if case in successful:
+            world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+        world.reads.append(await world.at_relay(relay.CALL))
+
+    async def provider(request):
+        await world._provider_connects(request)
+        if request.method == "GET" and request.url.path.endswith("/events/stream"):
+            session_id = request.url.path.split("/")[3]
+            world.transport.state.stream_scripts[session_id] = [
+                session_turn_sse(
+                    make_agent_message(event_id="sevt_opening_answer", text=answer),
+                    make_status_idle(event_id="sevt_opening_done", stop_reason=make_end_turn()),
+                )
+            ]
+        if request.method != "POST":
+            return
+        if request.url.path == "/v1/sessions":
+            reads_before_session.append(world.discord.server.reads["threads"])
+            if case == "edit-after":
+                edit_message()
+            return
+        if not request.url.path.endswith("/events"):
+            return
+        events = json.loads(request.content)["events"]
+        if not any(event["type"] == "user.message" for event in events):
+            return
+
+        # The provider has the first question. The origin and lease must already
+        # be visible to a receiver on another connection.
+        origin = await read_running_origin(world.sessions, world.room.tenant_id, "discord")
+        async with world.sessions() as db:
+            row = await get_live_thread_session(
+                db,
+                tenant_id=world.room.tenant_id,
+                platform="discord",
+                thread_id=MESSAGE,
+                account_id=world.room.caller.person,
+            )
+        observed.append((origin, row, request.url.path))
+        if world.shared_auth is None and case not in refused:
+            return
+
+        # Change only Discord's live answer, after the provider configuration
+        # and the session mapping have been committed.
+        if case == "wrong-parent":
+            opened = next(t for t in world.discord.server.threads if t["id"] == MESSAGE)
+            opened["parent_id"] = SMALL
+        elif case == "external":
+            world.discord.channel(GENERAL)["permission_overwrites"].append(
+                {"type": 1, "id": NONVIEWER, "allow": str(VR), "deny": "0"}
+            )
+        await asyncio.create_task(read_connector(), context=Context())
+
+    def resources(request):
+        if request.url.path.startswith("/v1/environments"):
+            env = ma_environment(name="default", tenant_id=world.room.tenant_id)
+            data = env.model_dump(mode="json")
+            if request.url.path == "/v1/environments":
+                return list_response([data])
+            if request.url.path == f"/v1/environments/{env.id}":
+                return httpx.Response(200, json=data)
+        raise NotHandled
+
+    world.transport.extra_handlers.append(resources)
+    await world.start(
+        declared=case != "undeclared",
+        agents=("other",) if case == "other-agent" else ("reader",),
+        management=True,
+        legacy=False,
+        before_request=provider,
+        workspace="42" if case == "other-server" else GUILD,
+        other_servers=(
+            ({"name": "other", "url": world.wire.url, "issuer": "example", "audience": "other"},)
+            if case == "endpoint-collision"
+            else ()
+        ),
+    )
+    world.discord.server.hooks["threads"] = on_discord_thread_list
+    if case == "timeout":
+        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", 0.1)
+    tenant_id = world.room.tenant_id
+    await set_provision_status(world.sessions, tenant_id=tenant_id, status="ready")
+    async with world.sessions.begin() as db:
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=tenant_id,
+            delta_usd=Decimal("10"),
+            reason="trial",
+            idempotency_key="opening-credit",
+        )
+        if case == "stored":
+            now = datetime.now(UTC)
+            raw = world.room.raw
+            thread = next(channel for channel in raw.channels if channel.id == THREAD)
+            raw = replace(raw, channels=(*raw.channels, replace(thread, id=MESSAGE)))
+            generation = await audience_facts.publish_facts(
+                db,
+                tenant_id=tenant_id,
+                rooms=world.room.rows | {MESSAGE: world.room.rows[THREAD]},
+                now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )
+            await discord_raw_facts.replace_raw_facts(
+                db, tenant_id=tenant_id, facts=raw, generation=generation, now=now
+            )
+
+    settings = world.deps.settings
+    settings.features.update({"thread_naming": "off", "status_reactions": "off"})
+    settings.discord.max_concurrent_turns_per_tenant = 1
+    if case == "bot":
+        settings.discord.qa_bot_user_ids = (ASKER,)
+    default = DeploymentDefault(agent_name="reader", environment_name="default")
+    deps = replace(world.deps, deployment_default=default)
+    runtime = discord_runtime(
+        settings=settings,
+        sessionmaker=world.sessions,
+        anthropic=deps.anthropic,
+        deployment_default=default,
+        resolver_cache=deps.resolver_cache,
+        turn_deps=deps,
+    )
+    http = OpeningHTTP(evidence_id="opening", parent_channel_id=int(GENERAL))
+    bot = OpeningBot(runtime=runtime, intents=discord.Intents.none(), http_client=http)
+    try:
+        await bot._async_setup_hook()
+        state = bot._connection
+        event = payload(int(MESSAGE), "Read the total", channel_id=int(GENERAL))
+        bot_user = {**event["mentions"][0], "id": BOT}
+        state.user = discord.ClientUser(state=state, data=bot_user)
+        roles = [
+            {
+                "id": role,
+                "name": role,
+                "permissions": str(bits),
+                "position": position,
+                "color": 0,
+                "hoist": False,
+                "managed": False,
+                "mentionable": False,
+            }
+            for position, (role, bits) in enumerate(world.room.raw.roles.items())
+        ]
+        guild_data = {
+            "name": "Company",
+            "emojis": [],
+            "features": [],
+            "id": GUILD,
+            "owner_id": world.room.raw.owner_id,
+            "roles": roles,
+        }
+        guild = discord.Guild(state=state, data=guild_data)
+        state._add_guild(guild)
+        channel = discord.TextChannel(
+            state=state,
+            guild=guild,
+            data={**world.discord.channel(GENERAL), "position": 0},
+        )
+        guild._add_channel(channel)
+        http.guild_id, http.bot_user_id = int(GUILD), int(BOT)
+        if case == "foreign":
+            http.bot_user_id = int(NONVIEWER)
+
+        # The REST creation succeeds before the gateway's THREAD_CREATE.
+        def created(data):
+            if case == "found":
+                guild._add_thread(discord.Thread(guild=guild, state=state, data=data))
+            if case == "edit-before":
+                edit_message()
+            if case != "missing":
+                world.discord.server.threads.append(
+                    {
+                        "id": data["id"],
+                        "parent_id": data["parent_id"],
+                        "name": data["name"],
+                        "type": data["type"],
+                        "thread_metadata": {"archived": False},
+                    }
+                )
+
+        http.connection_state = SimpleNamespace(parse_thread_create=created)
+        assert all(t["id"] != MESSAGE for t in world.discord.server.threads)
+        event.update(
+            guild_id=GUILD,
+            author={**event["author"], "id": ASKER, "bot": case in {"bot", "webhook"}},
+            mentions=[bot_user],
+            content="Read the total" if case == "implicit" else f"<@{BOT}> Read the total",
+        )
+        if case == "webhook":
+            event["webhook_id"] = NONVIEWER
+        event["member"]["roles"] = [TEAM]
+        http.history[int(GENERAL)].append(event.copy())
+        if reused_thread:
+            await http.start_thread_with_message(
+                int(GENERAL), int(MESSAGE), name="Existing", auto_archive_duration=1440
+            )
+        bot.dispatch("connect")
+        if case == "replay":
+            await bot.on_message(
+                discord.Message(state=state, channel=channel, data=event), startup_replay=True
+            )
+        else:
+            blocker = bot.turn_queue.admit(tenant_id, cap=1) if case == "queued" else None
+            try:
+                state.parse_message_create(event)
+                if blocker is not None:
+                    async with asyncio.timeout(3):
+                        await http.first_post.wait()
+                    blocker.release()
+                if case in {"stop", "timeout"}:
+                    async with asyncio.timeout(3):
+                        await refresh_entered.wait()
+                    another_waiter = asyncio.create_task(bot._audience_sync.reconcile(guild))
+                    if case == "stop":
+                        (stop_button,) = [
+                            item
+                            for items in state._view_store._views.values()
+                            for item in items.values()
+                            if isinstance(item.view, CancelView) and item is item.view.cancel_button
+                        ]
+                        interaction = SimpleNamespace(
+                            user=discord.Object(id=int(ASKER)),
+                            response=SimpleNamespace(edit_message=AsyncMock()),
+                        )
+                        assert await stop_button.view.interaction_check(interaction)
+                        await stop_button.callback(interaction)
+                        interaction.response.edit_message.assert_awaited_once()
+                # The turn must leave the refresh wait with Discord still blocked.
+                async with asyncio.timeout(3):
+                    await asyncio.gather(*bot.tasks)
+            finally:
+                if blocker is not None:
+                    blocker.release()
+
+        if case in {"stop", "timeout"}:
+            async with world.sessions() as db:
+                facts = await audience_facts.list_channel_facts(db, tenant_id=tenant_id)
+            assert all(row.channel_id != MESSAGE for row in facts)
+            assert not another_waiter.done()
+            release_refresh.set()
+            async with asyncio.timeout(3):
+                assert await another_waiter
+            async with world.sessions() as db:
+                facts = await audience_facts.list_channel_facts(db, tenant_id=tenant_id)
+            assert any(row.channel_id == MESSAGE and row.public_thread for row in facts)
+    finally:
+        release_refresh.set()
+        await bot._audience_sync.settle()
+        await drain_outcomes()
+        await bot.close()
+
+    if case == "webhook":
+        assert not http.creations and not http.posts and not world.creates and not observed
+        async with world.sessions() as db:
+            assert not await list_live_thread_sessions(
+                db, tenant_id=tenant_id, platform="discord", thread_id=MESSAGE
+            )
+        return
+
+    (creation,) = http.creations
+    assert (creation.channel_id, creation.message_id, creation.thread_id) == (
+        GENERAL,
+        MESSAGE,
+        MESSAGE,
+    )
+    (body,) = world.creates
+    if case == "stop":
+        assert not observed and world.shared_auth is None
+        return
+    ((origin, row, path),) = observed
+    assert row is not None and row.effective_config is not None
+    assert path == f"/v1/sessions/{row.ma_session_id}/events"
+    assert row.account_id == origin.account_id == world.room.caller.person
+    assert row.ma_agent_id == origin.responder_ma_agent_id == AGENT
+    assert origin.platform_channel_id == origin.parent_channel_id == GENERAL
+    assert origin.platform_message_id == origin.thread_id == MESSAGE
+    assert origin.public_thread and origin.attended
+    assert any(answer in post.message.payload_json for post in http.posts)
+    snapshot = row.effective_config
+
+    if case == "endpoint-collision":
+        assert world.discord.server.reads["threads"] == 0
+
+    if case not in successful | {"edit-after", "wrong-parent", "external"}:
+        assert not snapshot.has_declared_receiver
+        assert world.shared_auth is None and not world.wire.posts
+        if case != "missing":
+            assert origin.direct_mention_message_id is None
+        if case in refused:
+            ((status, content),) = world.reads
+            assert status == 200 and json.loads(content)["result"]["isError"]
+        else:
+            assert not world.reads
+        if case not in refused | {"missing", "edit-during"}:
+            assert reads_before_session == [0]
+        assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["daimon-mcp"]
+        return
+
+    if case == "stored":
+        assert reads_before_session == [0]
+    assert snapshot.has_declared_receiver, "the opening channel mention lost its receiver"
+    (slot,) = snapshot.declared_receivers
+    credential = world.shared_auth
+    assert credential is not None
+    assert credential["mcp_server_url"] == slot.local_url == f"https://app.example{relay.RELAY}"
+    assert body["vault_ids"] == [snapshot.receiver_vault_id, snapshot.vault_id]
+    assert body["agent"]["tools"][-1]["mcp_server_name"] == "tools"
+    assert row.place == SessionPlace("discord", GENERAL, MESSAGE, True)
+    assert world.discovered[3][1] == 200
+    ((status, content),) = world.reads
+
+    if case == "edit-after":
+        assert origin.direct_mention_message_id is None
+        assert status == 200
+        assert json.loads(content)["result"] == {
+            "isError": True,
+            "content": [{"type": "text", "text": json.loads(relay.MENTION)["error"]["message"]}],
+        }
+        return
+
+    assert origin.direct_mention_message_id == MESSAGE
+    assert origin.lease_holder and origin.lease_fence > 0
+    if case in {"wrong-parent", "external"}:
+        assert status == 200
+        assert json.loads(content)["result"]["isError"] is True
+        assert all(call is None for _, _, call in world.wire.calls)
+        return
+
+    assert (status, content) == (200, relay.PROJECTED)
+    call = world.wire.calls[-1][2]
+    assert call is not None
+    place = call.document.place
+    assert (place.room, place.thread) == (GENERAL, MESSAGE)
+    assert place.all_readers_internal
+    assert [(space.name, space.standing) for space in place.spaces] == [("north", "member")]
 
 
 CATALOGUE = (

@@ -352,10 +352,26 @@ def report_receiver_name_conflict(
     )
 
 
-def _agent_doors(
-    settings: Settings, candidates: Collection[DoorRegistration], agent: BetaManagedAgentsAgent
+def _receiver_declared_for(
+    declaration: DoorServer, *, agent_name: str, workspace: str | None = None
+) -> bool:
+    """Whether a declared receiver offers reads to this agent in the given workspace."""
+    return (
+        declaration.channel_scoped is False
+        and any(kind == "read" for _, kind in declaration.door.tools)
+        and agent_name in declaration.agents
+        and (workspace is None or declaration.workspaces == frozenset({workspace}))
+    )
+
+
+def eligible_agent_doors(
+    settings: Settings,
+    agent: BetaManagedAgentsAgent,
+    *,
+    candidates: Collection[DoorRegistration] | None = None,
+    workspace: str | None = None,
 ) -> list[tuple[DoorRegistration, DoorServer]]:
-    """The candidates this agent may ever read, before any question of place."""
+    """The eligible registrations this agent may read, before checking the room."""
     eligible = eligible_door_registrations(settings)
     declarations = {door.name: door for door in settings.mcp_identity.doors}
     public_url = settings.mcp.public_url
@@ -377,10 +393,12 @@ def _agent_doors(
     return [
         (registration, declaration)
         for registration in eligible
-        if registration in candidates
-        and (declaration := declarations[registration.name]).channel_scoped is False
-        and any(kind == "read" for _, kind in declaration.door.tools)
-        and agent.name in declaration.agents
+        if (candidates is None or registration in candidates)
+        and _receiver_declared_for(
+            declaration := declarations[registration.name],
+            agent_name=agent.name,
+            workspace=workspace,
+        )
     ]
 
 
@@ -395,7 +413,7 @@ async def placed_doors(
     private_listing = _private_catalogue_caller(request.caller)
     if not request.candidates or not (_personal_caller(request.caller) or private_listing):
         return ()
-    requested = _agent_doors(request.settings, request.candidates, agent)
+    requested = eligible_agent_doors(request.settings, agent, candidates=request.candidates)
     if private_listing and requested:
         from daimon.core.stores.tenants import get_tenant
 
@@ -839,9 +857,11 @@ async def select_door_mount(
         or not _nonblank(identity.external_id)
     ):
         return ()
-    workspace = frozenset({f"{identity.platform}:{identity.external_id}"})
+    workspace = f"{identity.platform}:{identity.external_id}"
     applicable = tuple(
-        choice for name, choice in selected.items() if declarations[name].workspaces == workspace
+        choice
+        for name, choice in selected.items()
+        if _receiver_declared_for(declarations[name], agent_name=agent.name, workspace=workspace)
     )
     if not applicable:
         return ()
