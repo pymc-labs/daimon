@@ -173,7 +173,8 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
 ) -> None:
     first = await seed(db_session, due=NOW - timedelta(minutes=2))
     pending = await seed(db_session, due=NOW - timedelta(minutes=1))
-    dispatcher = RoutineDispatcher(1, clock=lambda: NOW)
+    finish = datetime(2026, 9, 28, 12, 1, 59, 500_000, tzinfo=UTC)
+    dispatcher = RoutineDispatcher(1, clock=lambda: finish)
     started, release = asyncio.Event(), asyncio.Event()
     cleanup_started, cleanup_finished = asyncio.Event(), asyncio.Event()
     fired = []
@@ -227,6 +228,7 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
         assert stopped is not None and stopped.last_error == "scheduler_shutdown", (
             "a started fire is a failure and never runs again"
         )
+        assert stopped.next_fire_at == datetime(2026, 9, 28, 12, 2, tzinfo=UTC)
         async with db_session_factory() as session:
             cancelled = await get_routine(session, waiting.id, tenant_id=waiting.tenant_id)
         assert cancelled is not None and cancelled.last_error is None, "no error for a waiter"
@@ -357,16 +359,26 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
     assert "scheduler.interrupted_completion_unconfirmed" not in events
 
 
+@pytest.mark.parametrize(
+    ("finish", "next_minute"),
+    [("12:02:59.500000", 3), ("12:03:00", 4), ("12:03:00.500000", 4)],
+    ids=["before", "on", "after"],
+)
 async def test_slots_due_between_ticks_are_skipped_when_fire_completes(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    finish: str,
+    next_minute: int,
 ) -> None:
     routine = await seed(db_session, due=NOW - timedelta(minutes=1), policy="run-once")
-    finished_at = NOW + timedelta(minutes=3)
+    finished_at = datetime.fromisoformat(f"2026-09-28T{finish}+00:00")
     dispatcher = RoutineDispatcher(1, clock=lambda: finished_at)
     fired = []
 
     async def fire(row: RoutineRow) -> None:
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_completed"
         fired.append(row.id)
 
     await _run_one_tick(
@@ -387,6 +399,7 @@ async def test_slots_due_between_ticks_are_skipped_when_fire_completes(
     assert row is not None and row.last_skip_reason == "in_flight"
     assert row.last_skipped_from == NOW + timedelta(minutes=1)
     assert row.last_skipped_until == finished_at
+    assert row.next_fire_at == datetime(2026, 9, 28, 12, next_minute, tzinfo=UTC)
     await dispatcher.close()
 
 
