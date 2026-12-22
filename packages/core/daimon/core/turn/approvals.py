@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon_door import ToolKind
+    from mux.state.lease import Lease
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -522,6 +523,36 @@ def door_posture(
     return PolicyApproval(decide=decide_call, observe=posture.observe)
 
 
+async def read_pause_stamp(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    origin_id: uuid.UUID,
+    binding: tuple[str, str, int],
+    lease: Lease,
+    message_id: str,
+    author_id: str,
+) -> ReadStamp | None:
+    """Capture the committed invocation without risking the ordinary execution grant."""
+    from daimon.core.stores.turn_origins import read_stamp_in
+
+    try:
+        async with sessions() as db:
+            stamp = await read_stamp_in(db, origin_id=origin_id, grant=binding[0], lease=lease)
+    except Exception as error:
+        log.warning("turn.door_stamp_unavailable", error_type=type(error).__name__)
+        return None
+
+    if (
+        stamp is None
+        or stamp.origin_id != origin_id
+        or stamp.message_id != message_id
+        or stamp.author_id != author_id
+        or (stamp.grant, stamp.holder, stamp.fence) != binding
+    ):
+        return None
+    return stamp
+
+
 async def decide_door_pause(
     call: ToolCall,
     slot: DoorSlot,
@@ -590,6 +621,8 @@ async def decide_door_pause(
         ):
             return _DOOR_ACCESS
 
+        # Compare the execution after the provider request, which can outlast a relink.
+        live = await read_session()
         async with sessions() as db:
             facts = await stamped_execution_in(db, execution, stamp)
         current = facts.mapping.effective_config
@@ -604,7 +637,6 @@ async def decide_door_pause(
         ):
             return _DOOR_ACCESS
 
-        live = await read_session()
         if (
             live.archived_at is not None
             or not effective_session_matches(live, facts)

@@ -121,6 +121,7 @@ from daimon.core.turn.approvals import (
     chat_tool_confirmation,
     decide_door_pause,
     door_posture,
+    read_pause_stamp,
     skill_update_lookup,
     unattended_decider,
 )
@@ -133,7 +134,6 @@ from daimon.core.turn.ceiling import (
 )
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.driver import (
-    CLEANUP_BUDGET_S,
     READ_BINDING_OWNER,
     SEND_ATTEMPTED,
     SEND_CLAIM,
@@ -146,6 +146,7 @@ from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnIO, turn_io
 from daimon.core.turn.lifecycle import (
+    CLEANUP_BUDGET_S,
     Acknowledgment,
     InterruptSource,
     ReconnectReason,
@@ -825,6 +826,16 @@ class _Replacement:
     """The block naming the skills it loads instead (`CreatedSession.skill_notice`)."""
     snapshot: SessionSnapshot | None = None
     """The adopted mapping's configuration or the newly created session's snapshot."""
+
+    def can_carry_read_stamp(self, *, superseded: bool, sent: list[bool] | None) -> bool:
+        """Only a reauthorized adoption before any possible delivery can carry the mention."""
+        return (
+            superseded
+            and self.adopted
+            and self.admission is not None
+            and sent is not None
+            and not sent
+        )
 
 
 _ORPHAN_ARCHIVE_TIMEOUT_S = 5.0
@@ -2162,7 +2173,6 @@ async def run_prepared_turn_impl(
     ) -> AsyncIterator[ToolConfirmation]:
         from daimon.core.door_execution import ExecutionPin
         from daimon.core.stores.domain import ReadStamp
-        from daimon.core.stores.turn_origins import read_stamp_in
 
         origin_id = current_origin_id.get()
         pause_pin: tuple[ExecutionPin, ReadStamp] | None = None
@@ -2364,8 +2374,32 @@ async def run_prepared_turn_impl(
                             ),
                             mention_check=mention_check,
                         )
+                        if stamped_binding is not None and (
+                            attempt_cancel.is_set() or cancel.is_set()
+                        ):
+                            # The bounded task owns the transaction through commit or rollback.
+                            stopping_transaction = transaction.pop_all()
+
+                            async def clear_before_commit() -> None:
+                                async with stopping_transaction:
+                                    await clear_binding(db)
+
+                            cleanup_started = True
+                            await complete(finalize_stamped_binding(clear_before_commit()))
+                    if stamped_binding is None or cleanup_started:
+                        yield
+                        return
+
+                    token = READ_BINDING_OWNER.set(flags)
+                    try:
+                        if attempt_cancel.is_set() or cancel.is_set():
+                            start_early_revoke()
+                        else:
+                            watcher = asyncio.create_task(
+                                watch_stop(), name="turn.read_binding_stop_watch"
+                            )
                         if (
-                            stamped_binding is not None
+                            watcher is not None
                             and expected_message_id is not None
                             and lease is not None
                             and mapping_id is not None
@@ -2379,18 +2413,15 @@ async def run_prepared_turn_impl(
                             and platform == "discord"
                             and origin == "chat"
                         ):
-                            stamp = await read_stamp_in(
-                                db,
+                            stamp = await read_pause_stamp(
+                                deps.sessionmaker,
                                 origin_id=origin_id,
-                                grant=stamped_binding[0],
+                                binding=stamped_binding,
                                 lease=lease,
+                                message_id=expected_message_id,
+                                author_id=external_user_id,
                             )
-                            if (
-                                stamp is not None
-                                and stamp.message_id == expected_message_id
-                                and stamp.author_id == external_user_id
-                                and (stamp.grant, stamp.holder, stamp.fence) == stamped_binding
-                            ):
+                            if stamp is not None:
                                 pause_pin = (
                                     ExecutionPin(
                                         tenant_id=tenant_id,
@@ -2418,34 +2449,11 @@ async def run_prepared_turn_impl(
                                     ),
                                     stamp,
                                 )
-                        if stamped_binding is not None and (
-                            attempt_cancel.is_set() or cancel.is_set()
-                        ):
-                            # The bounded task owns the transaction through commit or rollback.
-                            stopping_transaction = transaction.pop_all()
-
-                            async def clear_before_commit() -> None:
-                                async with stopping_transaction:
-                                    await clear_binding(db)
-
-                            cleanup_started = True
-                            await complete(finalize_stamped_binding(clear_before_commit()))
-                    if stamped_binding is None or cleanup_started:
                         yield
-                    else:
-                        token = READ_BINDING_OWNER.set(flags)
-                        try:
-                            if attempt_cancel.is_set() or cancel.is_set():
-                                start_early_revoke()
-                            else:
-                                watcher = asyncio.create_task(
-                                    watch_stop(), name="turn.read_binding_stop_watch"
-                                )
-                            yield
-                        finally:
-                            READ_BINDING_OWNER.reset(token)
-                            if watcher is not None:
-                                watcher.cancel()
+                    finally:
+                        READ_BINDING_OWNER.reset(token)
+                        if watcher is not None:
+                            watcher.cancel()
                 finally:
                     pause_pin = None
                     if not cleanup_started:
@@ -3174,12 +3182,8 @@ async def run_prepared_turn_impl(
                     new_mapping_id,
                     snapshot=recovery.snapshot,
                     attempt_cancel=fresh_cancel,
-                    allow_read_stamp=(
-                        superseded is not None
-                        and recovery.adopted
-                        and recovery.admission is not None
-                        and sent is not None
-                        and not sent
+                    allow_read_stamp=recovery.can_carry_read_stamp(
+                        superseded=superseded is not None, sent=sent
                     ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
