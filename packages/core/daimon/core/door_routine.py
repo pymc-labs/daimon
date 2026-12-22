@@ -9,7 +9,7 @@ from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
-from daimon.core.authz import Place, Surface, build_agent_ref, build_subject
+from daimon.core.authz import Place, Surface, build_agent_ref
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
@@ -49,6 +49,7 @@ from daimon.core.door_selection import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential, confirm_door_token_in, session_door_facts
+from daimon.core.membership_subject import live_member_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.routine_approval import revision_now
@@ -327,23 +328,11 @@ async def decide_routine_read(
         )
         if loop.time() >= deadline:
             raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        member = next(
-            (
-                member
-                for member in scope.live.snapshot.members
-                if member.user_id == current_routine.created_by_user_id and not member.is_bot
-            ),
-            None,
+        subject = live_member_subject(
+            scope.live.snapshot.members, current_routine.created_by_user_id
         )
-        if member is None:
+        if subject is None:
             raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        subject = build_subject(
-            is_admin=False,
-            platform_user_id=member.user_id,
-            role_ids=tuple(member.role_ids),
-            verified_membership=True,
-            membership_fresh=True,
-        )
         require_run_agent(
             policy,
             AdmissionGrant(
