@@ -680,6 +680,7 @@ class _TurnFailureSurface:
 
     thread: discord.Thread | None = None
     end_card: Callable[[str], Awaitable[None]] | None = None
+    discard_card_for_retry: Callable[[], Awaitable[None]] | None = None
     #: The Private answer this turn may offer (`audience_hold` `on` or `shadow` only).
     private_offer: PrivateOffer | None = None
     #: Whether gate A refused an output of this turn (its audience latch failed).
@@ -4931,6 +4932,15 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Turn a failed continuation's still-pending card into plain copy; never raises."""
 
+        if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+            if surface.discard_card_for_retry is not None:
+                try:
+                    await surface.discard_card_for_retry()
+                except Exception as card_exc:
+                    log.warning(
+                        "continuation.retry_card_cleanup_failed", error_type=type(card_exc).__name__
+                    )
+            return
         if surface.end_card is None or (
             surface.thread is not None and self._thread_stops.get(surface.thread.id) is not None
         ):
@@ -5129,9 +5139,42 @@ class DaimonBot(commands.Bot):
             if live_role is not role or set(member_role_ids(member)) != set(_role_ids):
                 raise AdmissionDenied(reason="invoker_not_allowed")
 
+        # A wake refused before its send is tried again without a visible card.
+        # Once the agent produces activity, the first post owns the usual marker.
+        session_account_id = admission.account_id
+        defer_initial = self.runtime.turn_deps.membership_resolver is not None
+        deferred_markers: dict[uuid.UUID, str] = {}
+        record_deferred_post: Callable[[discord.Message], Awaitable[None]] | None = None
+
         def _make_lifecycle(
             turn_id: uuid.UUID, on_first_post: Callable[[discord.Message], Awaitable[None]]
         ) -> DiscordTurnLifecycle:
+            nonlocal record_deferred_post
+
+            async def _record_deferred_post(message: discord.Message) -> None:
+                await on_first_post(message)
+                async with self.runtime.sessionmaker.begin() as session:
+                    current = await get_live_thread_session(
+                        session,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        thread_id=row.thread_id,
+                        account_id=session_account_id,
+                    )
+                    if current is None:
+                        return
+                    await mark_turn_active(
+                        session,
+                        id=current.id,
+                        active_turn_message_id=str(message.id),
+                        now=datetime.now(UTC),
+                        owner_key=self.runtime.owner_key,
+                        deadline=turn_deadline_at,
+                    )
+                    deferred_markers[current.id] = str(message.id)
+
+            if defer_initial:
+                record_deferred_post = _record_deferred_post
             lifecycle = DiscordTurnLifecycle(
                 sessionmaker=self.runtime.sessionmaker,
                 alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
@@ -5162,7 +5205,8 @@ class DaimonBot(commands.Bot):
                     turn_id=turn_id,
                 ),
                 unprompted=False,
-                on_first_post=on_first_post,
+                defer_initial=defer_initial,
+                on_first_post=record_deferred_post or on_first_post,
                 on_replacement=lambda msg: recorder.message(
                     thread, msg, turn_card_intent_id=turn_id
                 ),
@@ -5203,6 +5247,19 @@ class DaimonBot(commands.Bot):
 
         surface.end_card = _end_card_with_error
 
+        async def _discard_card_for_retry() -> None:
+            current = lifecycle_holder[0]
+            await current.discard_for_retry()
+            if not current.card_discard_failed:
+                await retire_terminal_turn_card(
+                    self.runtime.sessionmaker,
+                    intent_id=turn_card_intent.id,
+                    expected_message_id=current.card_message_id,
+                    no_post_confirmed=not current.first_post_attempted,
+                )
+
+        surface.discard_card_for_retry = _discard_card_for_retry
+
         origin_context = turn_origin(
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
@@ -5224,7 +5281,6 @@ class DaimonBot(commands.Bot):
         )
         prepared_origin = None
 
-        session_account_id = admission.account_id
         prepared = await bind_session(
             self.runtime.turn_deps,
             admission,
@@ -5314,6 +5370,7 @@ class DaimonBot(commands.Bot):
             self._typed_stops.watch(
                 thread.id, requester_id=int(row.requester_external_user_id), cancel=cancel_event
             )
+            adopted_card = lifecycle.release_message_ref()
             new_lifecycle = DiscordTurnLifecycle(
                 sessionmaker=self.runtime.sessionmaker,
                 alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
@@ -5345,9 +5402,11 @@ class DaimonBot(commands.Bot):
                     cancel=cancel_event,
                     turn_id=turn_card_intent.id,
                 ),
-                adopt_message_ref=lifecycle.release_message_ref(),
+                adopt_message_ref=adopted_card,
                 adopt_pending_progress=lifecycle,
                 unprompted=False,
+                defer_initial=defer_initial,
+                on_first_post=record_deferred_post if adopted_card is None else None,
                 on_replacement=lambda msg: recorder.message(
                     thread, msg, turn_card_intent_id=turn_card_intent.id
                 ),
@@ -5359,7 +5418,6 @@ class DaimonBot(commands.Bot):
 
         outcome: RunOutcome | None = None
         archive_after = False
-        discarded_for_retry = False
         watch.phase = "running"
         try:
             async with contextlib.AsyncExitStack() as running_origin:
@@ -5433,12 +5491,6 @@ class DaimonBot(commands.Bot):
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
                 archive_after = await self._archive_requested(origin.id)
-        except AdmissionDenied as exc:
-            if exc.reason == "membership_unavailable":
-                await lifecycle_holder[0].discard_for_retry()
-                discarded_for_retry = True
-                surface.end_card = None
-            raise
         finally:
             await self._interrupt_stopped_turn(
                 thread.id,
@@ -5450,11 +5502,10 @@ class DaimonBot(commands.Bot):
             await release_turn_markers(
                 self.runtime.sessionmaker,
                 self.runtime.turn_deps.running_turns,
-                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i},
+                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i}
+                | deferred_markers,
             )
-            if (outcome is not None or discarded_for_retry) and not lifecycle_holder[
-                0
-            ].card_discard_failed:
+            if outcome is not None and not lifecycle_holder[0].card_discard_failed:
                 await retire_terminal_turn_card(
                     self.runtime.sessionmaker,
                     intent_id=turn_card_intent.id,

@@ -377,7 +377,8 @@ async def _run_continuation(
     guild: MagicMock | None = None,
     prior_role: Role | None = None,
     target_ma_agent_id: str = "ag_test",
-    membership_refused_at_send: bool = False,
+    membership_refusal_at: str | None = None,
+    show_progress: bool = False,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
@@ -422,6 +423,7 @@ async def _run_continuation(
     decision = ContinuationDecision(action="dispatch", seed_user_message="finish the migration")
 
     row = row.model_copy(update={"attended": attended})
+    progress_mapping_id: uuid.UUID | None = None
 
     with (
         patch(
@@ -438,6 +440,10 @@ async def _run_continuation(
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
         bind.return_value = _make_prepared_turn(account_id=account.id)
+        if membership_refusal_at == "bind":
+            from daimon.core.turn.errors import AdmissionDenied
+
+            bind.side_effect = AdmissionDenied(reason="membership_unavailable")
         run_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id="sess_test",
@@ -446,9 +452,14 @@ async def _run_continuation(
         )
 
         async def check_origin(*args, **kwargs):
+            nonlocal progress_mapping_id
+
+            from daimon.core.stores.thread_sessions import get_thread_session_by_id
             from daimon.core.stores.turn_origins import get_active_origin
             from daimon.core.turn.errors import AdmissionDenied
+            from daimon.core.turn.state import TextBlock
             from daimon.core.turn_origin import current_origin_id
+            from daimon.testing.factories import make_thread_session
 
             origin_id = current_origin_id.get()
             assert origin_id is not None
@@ -483,12 +494,35 @@ async def _run_continuation(
             assert (origin.direct_mention_message_id, origin.lease_holder) == (None, None), (
                 "a continuation has no gateway evidence or lease holder for a read"
             )
-            if membership_refused_at_send:
+            if membership_refusal_at == "send":
                 raise AdmissionDenied(reason="membership_unavailable")
+            if show_progress:
+                lifecycle = kwargs["lifecycle"]
+                await lifecycle.on_render(TurnState())
+                thread.send.assert_not_awaited()
+                async with db_session_factory.begin() as session:
+                    principal_account = await get_account(session, principal.account_id)
+                    assert principal_account is not None
+                    mapping = await make_thread_session(
+                        session,
+                        tenant=tenant,
+                        account=principal_account,
+                        platform="discord",
+                        thread_id=row.thread_id,
+                        ma_session_id="sess_test",
+                    )
+                progress_mapping_id = mapping.id
+                await lifecycle.on_render(
+                    TurnState(content=[TextBlock(kind="text", text="Working")])
+                )
+                thread.send.assert_awaited_once()
+                async with db_session_factory() as session:
+                    active = await get_thread_session_by_id(session, id=mapping.id)
+                assert active is not None and active.active_turn_message_id == "42"
             return run_turn.return_value
 
         run_turn.side_effect = check_origin
-        if membership_refused_at_send:
+        if membership_refusal_at is not None:
             from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
             from daimon.core.turn.errors import AdmissionDenied
 
@@ -496,9 +530,7 @@ async def _run_continuation(
                 await bot._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
                     row, decision, thread=thread, tenant_id=tenant.id, guild_id=workspace_id
                 )
-            thread.send.assert_awaited_once()
-            thread.send.return_value.edit.assert_not_awaited()
-            thread.send.return_value.delete.assert_awaited_once()
+            thread.send.assert_not_awaited()
             async with db_session_factory() as session:
                 assert not await list_recoverable_turn_card_intents(session, platform="discord")
             return "", tenant.id
@@ -514,6 +546,11 @@ async def _run_continuation(
         intent = await get_turn_card_intent(
             session, id=run_turn.await_args.kwargs["turn_card_intent_id"]
         )
+        if progress_mapping_id is not None:
+            from daimon.core.stores.thread_sessions import get_thread_session_by_id
+
+            finished = await get_thread_session_by_id(session, id=progress_mapping_id)
+            assert finished is not None and finished.active_turn_message_id is None
     assert intent is not None
     assert (intent.tenant_id, intent.platform, intent.channel_id, intent.thread_id) == (
         tenant.id,
@@ -530,14 +567,29 @@ async def _run_continuation(
     return user_message, tenant.id
 
 
+@pytest.mark.parametrize("phase", ["bind", "send"])
 async def test_continuation_membership_retry_leaves_no_card_or_notice(
     db_session_factory: async_sessionmaker[AsyncSession],
+    phase: str,
 ) -> None:
     await _run_continuation(
         db_session_factory,
         workspace_id="710000178",
         reason="task_handoff",
-        membership_refused_at_send=True,
+        guild=_make_guild(member=_make_member(admin=False)),
+        membership_refusal_at=phase,
+    )
+
+
+async def test_continuation_records_and_releases_a_marker_when_progress_is_posted(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _run_continuation(
+        db_session_factory,
+        workspace_id="710000179",
+        reason="task_handoff",
+        guild=_make_guild(member=_make_member(admin=False)),
+        show_progress=True,
     )
 
 
