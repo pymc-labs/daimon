@@ -66,8 +66,8 @@ def next_slot(trigger: ScheduleTrigger, after: datetime) -> datetime | None:
             return slot
         target = 0 if week < 0 else week + trigger.every_weeks - week % trigger.every_weeks
         start = datetime.combine(first + timedelta(weeks=target), time(), tzinfo=tz)
-        # Two seconds: `next_slot_at_or_after` adds one itself, and a slot at midnight counts.
-        before = start.astimezone(UTC) - timedelta(seconds=2)
+        # A slot at local Monday midnight counts.
+        before = start.astimezone(UTC) - timedelta(seconds=1)
         slot = next_slot_at_or_after(trigger.cron or "", zone, before)
     return None
 

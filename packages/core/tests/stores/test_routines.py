@@ -13,7 +13,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from daimon.core._models import Tenant
-from daimon.core.cron import next_slot_at_or_after
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.stores.routines import (
     advance_stale,
@@ -257,10 +256,9 @@ async def test_routine_persists_across_session_reopen(
 async def test_claim_due_fireable_picks_routine_in_window(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
-    now = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
-    row = await new_routine(
-        db_session, tenant_id, trigger_message="m", next_fire_at=now - timedelta(minutes=1)
-    )
+    now = datetime(2026, 5, 8, 11, 59, 59, 500_000, tzinfo=UTC)
+    due = datetime(2026, 5, 8, 11, 59, tzinfo=UTC)
+    row = await new_routine(db_session, tenant_id, trigger_message="m", next_fire_at=due)
     claimed = await claim_due_fireable(db_session, now=now, max_age=timedelta(minutes=15), limit=20)
     assert len(claimed) == 1, "routine due within window must be claimed"
     assert claimed[0].id == row.id, "claimed routine id must match"
@@ -268,11 +266,10 @@ async def test_claim_due_fireable_picks_routine_in_window(
     # After claim, step 2 must have recomputed next_fire_at to a future slot.
     after_claim = await get_routine(db_session, row.id, tenant_id=tenant_id)
     assert after_claim is not None
-    assert after_claim.next_fire_at is not None, "step 2 recompute must repopulate next_fire_at"
-    assert after_claim.next_fire_at > now, "recomputed next_fire_at must be in the future"
+    assert after_claim.next_fire_at == datetime(2026, 5, 8, 12, tzinfo=UTC)
     assert after_claim.last_fired_at == now, "claim must stamp last_fired_at"
-    assert claimed[0].last_fired_slot == now - timedelta(minutes=1)
-    assert after_claim.last_fired_slot == now - timedelta(minutes=1)
+    assert claimed[0].last_fired_slot == due
+    assert after_claim.last_fired_slot == due
 
 
 @pytest.mark.fresh_schema
@@ -355,15 +352,14 @@ async def test_claim_excludes_too_old_or_future(
 async def test_advance_stale_recovers_orphans(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
-    now = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 5, 8, 11, 59, 59, 500_000, tzinfo=UTC)
     orphan = await new_routine(db_session, tenant_id, trigger_message="orphan", next_fire_at=None)
     touched = await advance_stale(db_session, now=now, max_age=timedelta(minutes=15), limit=200)
     assert touched == 1, "advance_stale must touch the one orphan"
 
     after = await get_routine(db_session, orphan.id, tenant_id=tenant_id)
     assert after is not None
-    assert after.next_fire_at is not None, "orphan recovery must populate next_fire_at"
-    assert after.next_fire_at > now, "recovered next_fire_at must be in the future"
+    assert after.next_fire_at == datetime(2026, 5, 8, 12, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -508,8 +504,16 @@ async def test_pause_routine_idempotent_on_already_paused(
     assert paused.next_fire_at is None, "no-op must keep next_fire_at NULL"
 
 
+@pytest.mark.parametrize(
+    ("time", "next_minute"),
+    [("11:59:59.500000", 0), ("12:00:00", 5), ("12:00:00.500000", 5)],
+    ids=["before", "on", "after"],
+)
 async def test_resume_routine_recomputes_next_fire_at(
-    db_session: AsyncSession, tenant_id: uuid.UUID
+    db_session: AsyncSession,
+    tenant_id: uuid.UUID,
+    time: str,
+    next_minute: int,
 ) -> None:
     row = await new_routine(
         db_session,
@@ -519,14 +523,11 @@ async def test_resume_routine_recomputes_next_fire_at(
         enabled=False,
         next_fire_at=None,
     )
-    now = datetime(2026, 5, 14, 12, 0, 0, tzinfo=UTC)
+    now = datetime.fromisoformat(f"2026-05-14T{time}+00:00")
     resumed = await resume_routine(db_session, row.id, tenant_id=tenant_id, now=now)
     assert resumed is not None, "resume_routine must return the updated row"
     assert resumed.enabled is True, "resume_routine must set enabled=True"
-    expected_next = next_slot_at_or_after("*/5 * * * *", "UTC", now)
-    assert resumed.next_fire_at == expected_next, (
-        "resume_routine must stamp next_fire_at to the recomputed cron slot"
-    )
+    assert resumed.next_fire_at == datetime(2026, 5, 14, 12, next_minute, tzinfo=UTC)
 
 
 async def test_resume_routine_unknown_id_returns_none(

@@ -7,7 +7,7 @@ imports the stores, and the stores need next-slot computation.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from croniter import (
@@ -16,13 +16,9 @@ from croniter import (
 
 
 def next_slot_at_or_after(cron_expr: str, tz: str, after: datetime) -> datetime:
-    """First cron slot strictly > `after`, evaluated in IANA tz. Returns UTC.
-
-    +1s on the input avoids landing on `after` itself; croniter `get_next`
-    precision around second boundaries is fuzzy.
-    """
+    """First cron slot strictly > `after`, evaluated in IANA tz. Returns UTC."""
     after_utc = after.astimezone(UTC)
-    base = (after_utc + timedelta(seconds=1)).astimezone(ZoneInfo(tz))
+    base = after_utc.astimezone(ZoneInfo(tz))
     nxt_local: datetime = croniter(cron_expr, base).get_next(datetime)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # croniter untyped
     if nxt_local.tzinfo is None:
         nxt_local = nxt_local.replace(tzinfo=ZoneInfo(tz))
