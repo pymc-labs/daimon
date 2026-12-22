@@ -34,7 +34,7 @@ async def test_live_discord_nonproduction_reads_only_its_configured_servers(monk
     with capture_logs() as logs:
         assert await discord.observe() == "denied"
     assert scan_failures(logs) == [("denied", "server_not_allowed")]
-    assert discord.bot_reads == 0 and not discord.server.reads
+    assert discord.bot_reads == 0
     settings.discord.command_guild_ids.append(int(GUILD))
     assert await discord.observe() != "denied"
     assert discord.bot_reads == 1

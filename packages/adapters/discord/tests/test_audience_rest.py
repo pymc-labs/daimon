@@ -393,6 +393,12 @@ async def test_an_exhausted_bucket_cools_its_route_before_the_next_request(
     assert waits == [0.03]
 
 
+def _signed_result(found):
+    if isinstance(found, ValidatedScan):
+        return found.scan_facts, found.bot_user_id
+    return found
+
+
 def _signed_payloads() -> dict[str, Any]:
     return _payloads(fake.RestServer())
 
@@ -416,7 +422,7 @@ def test_signed_scan_ignores_age_fields(value):
             channel["nsfw"] = value
     before = copy.deepcopy(payloads)
     found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
-    assert found == ValidatedScan(ScanFacts({"1": "8"}, ()), "40")
+    assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
     assert payloads == before
 
 
@@ -611,20 +617,16 @@ def test_signed_validation_binds_bot_categories_and_complete_pages(change, reaso
         [],
     ]
     before = copy.deepcopy(payloads)
-    assert validate_rest_payloads(guild_id, **payloads) == ValidatedScan(
-        ScanFacts({"1": "8"}, ()),
-        "40",
+    found = validate_rest_payloads(guild_id, **payloads)
+    assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
+    assert found.snapshot == snapshot_from_payloads(
+        guild_id,
+        now=NOW,
+        **{k: v for k, v in payloads.items() if k not in {"now", "bot_user_id"}},
     )
-    assert (
-        snapshot_from_payloads(
-            guild_id,
-            now=NOW,
-            **{k: v for k, v in payloads.items() if k not in {"now", "bot_user_id"}},
-        )
-        .channels[0]
-        .parent_id
-        is None
-    ), "the ordinary snapshot continues to ignore channel categories"
+    assert found.snapshot.channels[0].parent_id is None, (
+        "the ordinary snapshot continues to ignore channel categories"
+    )
     assert payloads == before, "the reader's payloads are unchanged"
     payloads["member_pages"].pop()
     assert validate_rest_payloads(guild_id, **payloads) == ValidationError(
@@ -689,19 +691,21 @@ async def test_on_parsed_preserves_ordinary_result_and_failures(observer_error):
         )
         before = copy.deepcopy(payloads)
         expected = (
-            ValidatedScan(ScanFacts({}, ()), "40")
+            (ScanFacts({}, ()), "40")
             if scan.guild_id == str(fake.GUILD)
             else ValidationError("overwrite_role_unresolved")
         )
         assert (
-            validate_rest_payloads(
-                scan.guild_id,
-                guild=scan.guild,
-                channels=scan.channels,
-                threads=scan.threads,
-                member_pages=scan.member_pages,
-                bot_user_id=str(fake.BOT),
-                now=now,
+            _signed_result(
+                validate_rest_payloads(
+                    scan.guild_id,
+                    guild=scan.guild,
+                    channels=scan.channels,
+                    threads=scan.threads,
+                    member_pages=scan.member_pages,
+                    bot_user_id=str(fake.BOT),
+                    now=now,
+                )
             )
             == expected
         ), "signed validation runs separately on the captured payload"
@@ -824,7 +828,7 @@ def test_signed_scan_normalizes_guild_evidence(features, expected):
     if isinstance(expected, str):
         assert found == ValidationError(expected)
     else:
-        assert found == ValidatedScan(ScanFacts({}, expected), "40")
+        assert _signed_result(found) == (ScanFacts({}, expected), "40")
 
 
 @pytest.mark.parametrize(
@@ -847,6 +851,6 @@ def test_signed_scan_checks_thread_parent_kind(kind, parent_kind, expected):
     payloads["channels"].reverse()
     found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
     if expected is None:
-        assert found == ValidatedScan(ScanFacts({"1": "8"}, ()), "40")
+        assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
     else:
         assert found == ValidationError(expected)

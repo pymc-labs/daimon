@@ -148,7 +148,7 @@ from daimon.core.channel_audience import requester_standing
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import drain_budget_notices, run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
-from daimon.core.config import Settings, env_dm_policy
+from daimon.core.config import Settings, env_dm_policy, serves_discord_guild
 from daimon.core.continuity.continuation import (
     ContinuationDecision,
     check_wake_responder,
@@ -2442,10 +2442,7 @@ class DaimonBot(commands.Bot):
         direct-message cog then answers only through a tenant `allows_tenant`
         accepts, so a lane bot still serves no one outside its guilds.
         """
-        if not self._non_production or guild_id is None:
-            return True
-        settings = self.runtime.settings.discord
-        return settings is not None and guild_id in settings.command_guild_ids
+        return guild_id is None or serves_discord_guild(self.runtime.settings, guild_id)
 
     def allows_tenant(self, tenant: TenantRow | None) -> bool:
         """Whether a DM may be answered through `tenant`, whose external id is its guild."""
