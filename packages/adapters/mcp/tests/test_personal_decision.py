@@ -904,7 +904,12 @@ async def test_live_discord_private_admission(
 
 @pytest.mark.parametrize(
     ("change", "reason"),
-    [("relink", "link"), ("other-joined", None), ("own-row-gone", "membership")],
+    [
+        ("relink", "link"),
+        ("other-joined", None),
+        ("own-row-gone", "membership"),
+        ("own-roles", "invalid"),
+    ],
 )
 async def test_live_discord_local_change_after_snapshot(
     certified_room, pinned_identity, monkeypatch, change, reason
@@ -932,6 +937,12 @@ async def test_live_discord_local_change_after_snapshot(
         await room.write(
             "INSERT INTO workspace_members (tenant_id, platform_user_id, role_ids) "
             "VALUES (:tenant, '750000000000000003', '{}')"
+        )
+    elif change == "own-roles":
+        await room.write(
+            "UPDATE workspace_members SET role_ids='{}' "
+            "WHERE tenant_id=:tenant AND platform_user_id=:asker",
+            asker=identity.platform_user_id,
         )
     else:
         await room.write(
