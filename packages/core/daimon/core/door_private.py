@@ -27,6 +27,7 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.external_ids import PersonalEmailUnreadable
+from daimon.core.stores.spaces import named_space_id
 from daimon_door import Document, History, LiveCaller, Person, Placed, Read, Space, UnattendedCaller
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -113,6 +114,12 @@ async def private_read_scope(
                 )
                 if not attached:
                     return _NO_SPACE
+                stored = calculation.workspace.named
+                if any(
+                    stored.get(space.name) != named_space_id(place.tenant_id, space.name)
+                    for space in attached
+                ):
+                    return _UNAVAILABLE
                 history = private_history(calculation, publication, bot, checked_at)
                 if isinstance(history, str):
                     return _UNAVAILABLE

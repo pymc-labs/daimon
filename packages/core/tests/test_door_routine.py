@@ -197,7 +197,19 @@ def _guild(room: CertifiedRoom, ready_by: float, state: str) -> LiveGuild:
 
 
 @pytest.mark.parametrize(
-    "state", ["valid", "mixed", "guest", "absent", "bot", "unavailable", "expired", "contradictory"]
+    "state",
+    [
+        "valid",
+        "mixed",
+        "guest",
+        "absent",
+        "bot",
+        "unavailable",
+        "expired",
+        "contradictory",
+        "missing Space",
+        "wrong Space id",
+    ],
 )
 async def test_private_document_and_refusals(certified_room: CertifiedRoom, state: str) -> None:
     room = certified_room
@@ -226,6 +238,12 @@ async def test_private_document_and_refusals(certified_room: CertifiedRoom, stat
     )
     if state == "contradictory":
         await _tie_address(room, platform_user_id=OTHER)
+    if state == "missing Space":
+        await room.write("DELETE FROM spaces WHERE tenant_id=:tenant AND label='member'")
+    if state == "wrong Space id":
+        await room.write(
+            "UPDATE spaces SET id=:id WHERE tenant_id=:tenant AND label='member'", id=uuid4()
+        )
 
     with capture_logs() as logs:
         result = await private_read_scope(
@@ -240,7 +258,7 @@ async def test_private_document_and_refusals(certified_room: CertifiedRoom, stat
     discord.read.assert_awaited_once_with(
         tenant_id=room.tenant_id, guild_id=GUILD, ready_by=ready_by
     )
-    if state in ("unavailable", "expired"):
+    if state in ("unavailable", "expired", "missing Space", "wrong Space id"):
         assert result == CallerRefused(
             "discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
         )
