@@ -1135,7 +1135,7 @@ async def _prepare_session_for_turn_locked(
             receiver_offer is not None
             and not isinstance(decision, ReplaceSession)
             and recorded is not None
-            and await receiver_offer(admission, recorded)
+            and await receiver_offer(admission, recorded, row.ma_session_id)
         ):
             receiver_replacement = True
             reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons

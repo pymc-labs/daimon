@@ -19,6 +19,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_UNVERIFIED_PRIVATE_CHAT,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+    REFUSE_WRITE_NEEDS_PERSON,
     CallerProof,
     CallerRefused,
     RoutineEvidence,
@@ -27,8 +28,10 @@ from daimon.core.caller_proof import (
 from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_comparison import (
     installed_read_present,
+    installed_write_present,
     ordinary_connections_clear,
     private_memory_access_permitted,
     private_session_matches,
@@ -54,10 +57,12 @@ from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import room_read_document, room_read_scope, routine_thread_parent
 from daimon.core.door_selection import (
     PERSONAL_GOOGLE_TOOLS,
+    PRIVATE_DRAFT,
     declared_door_choice,
     door_connections,
     door_declaration,
     operator_permits_door_read,
+    private_draft_permitted,
     saved_agent_matches,
 )
 from daimon.core.fire.admit import routine_agent_decision
@@ -92,7 +97,7 @@ from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.admission import AdmissionGrant, require_run_agent
-from daimon_door import Document, JsonValue, document_text
+from daimon_door import Document, GateOff, JsonValue, Read, document_text
 from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -105,6 +110,7 @@ class PrivateReadDecision:
     document_bytes: bytes
     deadline: float
     confirm_release: Callable[[float], Awaitable[float]] | None = field(default=None, repr=False)
+    signed_arguments: str | None = field(default=None, repr=False)
 
 
 async def gather_routine_evidence(
@@ -237,6 +243,7 @@ async def decide_private_read(
     """Check a live or routine read with the private session's committed execution."""
     tenant_id = credential.tenant_id
     claim = credential.routine_execution
+    draft = tool_name == PRIVATE_DRAFT
     personal_google = tool_name in PERSONAL_GOOGLE_TOOLS
     unverified = (
         REFUSE_UNVERIFIED_PRIVATE_CHAT if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
@@ -260,6 +267,13 @@ async def decide_private_read(
     declaration = door_declaration(settings, registration)
     if declaration is None or declaration.channel_scoped is not False:
         raise ReadRefused("access")
+    kind = dict(declaration.door.tools).get(tool_name)
+    if kind is None:
+        raise ReadRefused("access")
+    if (draft and kind != "write") or (not draft and kind != "read"):
+        raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+    if draft and not private_draft_permitted(settings.tool_safety, server=registration.name):
+        raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
     assert declaration.workspaces is not None
     (workspace,) = declaration.workspaces
     platform, _, guild_id = workspace.partition(":")
@@ -365,7 +379,8 @@ async def decide_private_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if not private_session_matches(provider_session, pin, mapping) or not installed_read_present(
+    installed_tool_present = installed_write_present if draft else installed_read_present
+    if not private_session_matches(provider_session, pin, mapping) or not installed_tool_present(
         provider_session,
         declaration,
         installed,
@@ -379,6 +394,9 @@ async def decide_private_read(
     if claim is None and not relay_scope_clear(settings, snapshot, saved, provider_session):
         raise ReadRefused("access")
 
+    draft_operation = (
+        Operation(agent_id, registration.name, registration.local_url, tool_name) if draft else None
+    )
     scope = await private_read_scope(
         sessions,
         discord=discord,
@@ -386,12 +404,18 @@ async def decide_private_read(
         guild_id=guild_id,
         server=registration.name,
         ready_by=ready_by,
+        check_draft_rules=draft,
     )
     if isinstance(scope, CallerRefused):
         raise ReadRefused("access", scope.message)
 
     if personal_google and (scope.person.email is None or scope.person.email_how != "imported"):
         raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
+
+    try:
+        exact = prepare_arguments(registration.name, tool_name, arguments_json) if draft else None
+    except ValueError:
+        raise ReadRefused("invalid") from None
 
     async def confirm(by: float) -> float:
         async with sessions.begin() as db:
@@ -511,7 +535,14 @@ async def decide_private_read(
         )
         if not private_memory_access_permitted(provider_session, pin, mapping, current):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
-        if not operator_permits_door_read(
+        if draft_operation is not None:
+            assert scope.calculation is not None
+            restrictions = await scope.calculation.restrictions_in(db, draft_operation)
+            if not private_draft_permitted(
+                settings.tool_safety, server=registration.name, restrictions=restrictions
+            ):
+                raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+        elif not operator_permits_door_read(
             settings.tool_safety,
             server=registration.name,
             tool=tool_name,
@@ -525,14 +556,15 @@ async def decide_private_read(
     async def confirm_release(by: float) -> float:
         return await confirm(min(deadline, by))
 
-    document = private_read_document(scope)
+    document = private_read_document(scope, GateOff("rule", exact.op) if exact else Read())
     return PrivateReadDecision(
         tool_name,
         arguments_json,
         document,
         document_text(document).encode("utf-8"),
         deadline,
-        confirm_release if claim is None else None,
+        confirm_release=confirm_release if claim is None and not draft else None,
+        signed_arguments=exact.ordered if exact else None,
     )
 
 

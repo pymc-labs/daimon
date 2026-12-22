@@ -307,7 +307,9 @@ class Rig:
             )
 
 
-async def _make_rig(sessions: async_sessionmaker[AsyncSession], *, attended: bool) -> Rig:
+async def _make_rig(
+    sessions: async_sessionmaker[AsyncSession], *, attended: bool, private: bool = False
+) -> Rig:
     now = dt.datetime.now(dt.UTC)
     grant = f"grant-{uuid.uuid4()}"
     async with sessions.begin() as session:
@@ -322,7 +324,7 @@ async def _make_rig(sessions: async_sessionmaker[AsyncSession], *, attended: boo
             account_id=account.id,
             platform="discord",
             parent_channel_id="channel-1",
-            thread_id="thread-1",
+            thread_id="dm:private" if private else "thread-1",
             responder_ma_agent_id=_MA_AGENT,
             responder_name="Researcher",
             configuration_target_ma_agent_id=None,
@@ -1307,6 +1309,16 @@ async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
             ]
         )
     assert seen[0] == seen[1] and not rig.signed
+
+
+async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_sessionmaker):
+    rig = await _make_rig(committing_sessionmaker, attended=True, private=True)
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
+    rig.connectors = {}
+    assert _result(await rig.send("tools/list")) == {"tools": []}
+    result = _result(await rig.send("tools/call", {"name": "google_mail_draft", "arguments": {}}))
+    assert result["isError"] is True and _text(result) == REFUSE_NO_ELIGIBLE_SPACE
+    assert not rig.signed and not rig.upstream.calls and not rig.posted
 
 
 @pytest.mark.parametrize(

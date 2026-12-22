@@ -38,7 +38,17 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_as
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
 from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
-from daimon_door import CardWrite, Document, Read, digest, document_text, key_id
+from daimon_door import (
+    CardWrite,
+    Document,
+    GateOff,
+    LiveCaller,
+    Placed,
+    Read,
+    digest,
+    document_text,
+    key_id,
+)
 
 if TYPE_CHECKING:
     from daimon.core.config import DoorServer, McpIdentitySettings, Settings
@@ -51,6 +61,7 @@ type SessionKind = Literal["private", "room"]
 
 SESSION_KIND_CLAIM: Final = "session_kind"
 RECEIVER_SESSION_CLAIM: Final = "daimon_session_receiver"
+PRIVATE_DRAFT: Final = "google_mail_draft"
 
 
 def session_kind_for_thread(thread_id: str) -> SessionKind:
@@ -800,9 +811,29 @@ class IdentitySigner:
             return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
 
         def encode_door(
-            server: DoorServer, workspace: str, now: datetime, document: Document | None
+            server: DoorServer,
+            workspace: str,
+            now: datetime,
+            document: Document | None,
+            *,
+            draft_arguments: str | None = None,
         ) -> tuple[str, str | None, str]:
-            if document is not None and not isinstance(document.operation, Read):
+            draft = (
+                draft_arguments is not None
+                and document is not None
+                and isinstance(document.operation, GateOff)
+                and document.operation.by == "rule"
+                and isinstance(document.caller, LiveCaller)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and dict(server.door.tools).get(PRIVATE_DRAFT) == "write"
+                and document.operation.op
+                == digest(f"{server.name}\n{PRIVATE_DRAFT}\n{draft_arguments}")
+            )
+            if (draft_arguments is not None and not draft) or (
+                document is not None and not (isinstance(document.operation, Read) or draft)
+            ):
                 raise ReservedAudience("receiver registration differs")
             return encode_document(server, workspace, now, document)
 

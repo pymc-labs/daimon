@@ -340,6 +340,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
                     "tools": (
                         ("read", "read"),
                         ("write", "write"),
+                        ("google_mail_draft", "write"),
                         *((name, "read") for name in personal),
                     )
                 }
@@ -364,12 +365,13 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
                 effective_config=setup.snapshot,
                 created_at=setup.mapping.created_at + timedelta(seconds=1),
             )
-    expected = ("read", *personal) if private else ("read",)
+    expected = ("read", *personal, "google_mail_draft") if private else ("read",)
     assert (
         await listed_reads(
             setup.sessions,
             declaration=declaration,
             credential=credential,
+            registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
         )
         == expected
@@ -380,6 +382,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
             setup.sessions,
             declaration=declaration,
             credential=credential,
+            registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
         )
         == expected
