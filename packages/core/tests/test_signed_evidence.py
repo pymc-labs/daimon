@@ -76,12 +76,13 @@ from daimon.core.stores.discord_signed_evidence import (
     ProofConfirmation,
     ProofReadRefusal,
 )
+from daimon.core.stores.external_ids import ExternalId, link
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
-from daimon_door import digest
+from daimon_door import Document, Person, digest
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -292,6 +293,43 @@ async def _policy(
     return revision
 
 
+async def _set_spaces(room: CertifiedRoom, spaces: dict, **overrides: object) -> int:
+    async with room.sessions.begin() as writer:
+        revision = await set_access_policy(
+            writer,
+            tenant_id=room.tenant_id,
+            policy=TenantAccessPolicy.model_validate(
+                {**from_yaml_spaces(spaces), "internal_role_ids": (TEAM,), **overrides}
+            ),
+        )
+        await put_named_spaces(
+            writer,
+            tenant_id=room.tenant_id,
+            rooms={name: tuple(spec.get("rooms", ())) for name, spec in spaces.items()},
+        )
+    return revision
+
+
+async def _tie_address(
+    room: CertifiedRoom, *, account_id: UUID | None = None, **changes: object
+) -> None:
+    """Tie an address to the room's asker as the operator's import does, except for `changes`."""
+    fields = {
+        "kind": "email",
+        "value": "reader@example.test",
+        "how": "imported",
+        "platform": "discord",
+        "platform_user_id": ASKER,
+    }
+    async with room.sessions.begin() as writer:
+        await link(
+            writer,
+            tenant_id=room.tenant_id,
+            account_id=account_id or room.caller.person,
+            tie=ExternalId(**(fields | changes)),
+        )
+
+
 async def _install(sessions: Sessions, owner_key: int, raw: RawFacts) -> CertifiedRoom:
     async with sessions.begin() as writer:
         tenant = await make_tenant(writer, workspace_id=raw.guild_id)
@@ -448,9 +486,11 @@ async def test_committed_room_is_independently_consumable(
         "category_id": CATEGORY,
         "receiver": "tools",
         "asker_id": ASKER,
+        "person": Person(str(room.caller.person)),
         "asker_standing": "member",
         "asker_platform_admin": False,
         "space_name": "north",
+        "settings_json": "{}",
         "room_claim": "team",
         "viewers": (
             SignedViewer(ASKER, (TEAM,)),
@@ -1976,6 +2016,51 @@ async def test_stored_policy_identity_and_detachment(certified_room: CertifiedRo
     assert (await room.candidate()).facts.policy.spaces["north"]["rooms"] == [GENERAL, SMALL]
 
 
+async def test_settings_and_address_are_the_decisions_own(certified_room: CertifiedRoom) -> None:
+    """Both come from the snapshot the permission came from, and nothing changes them after."""
+    from daimon.core.door_comparison import read_document_for
+
+    room = certified_room
+
+    async def change(name: str) -> None:
+        north = {
+            "member_roles": [TEAM],
+            "rooms": [GENERAL, SMALL],
+            "mcp_servers": {"tools": {"folders": [name]}},
+        }
+        await _set_spaces(room, {"north": north})
+        await _tie_address(room, value=f"{name}@example.test")
+
+    def shown(document: Document) -> tuple[object, ...]:
+        (space,) = document.place.spaces
+        person = document.caller.person
+        return space.name, space.standing, space.settings, person.email, person.email_how
+
+    await change("before")
+    async with room.snapshot() as reader:
+        await reader.execute(text("SELECT id FROM tenants"))
+        await change("after")
+        decided = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
+    assert isinstance(decided, EvidenceCandidate), decided
+    decided.facts.policy.spaces["north"]["mcp_servers"]["tools"]["folders"].append("added")
+    async with room.outer() as outer:
+        evidence = await confirm_signed_evidence(outer, candidate=decided)
+    assert isinstance(evidence, SignedEvidence), evidence
+    before = ("north", "member", {"folders": ["before"]}, "before@example.test", "imported")
+    document = read_document_for(evidence)
+    assert shown(document) == before
+    document.place.spaces[0].settings["folders"].append("added")
+    assert shown(read_document_for(evidence)) == before
+    assert "before" not in repr((decided, evidence, document))
+
+    fresh = await room.candidate()
+    async with room.outer() as outer:
+        evidence = await confirm_signed_evidence(outer, candidate=fresh)
+    assert isinstance(evidence, SignedEvidence), evidence
+    after = ("north", "member", {"folders": ["after"]}, "after@example.test", "imported")
+    assert shown(read_document_for(evidence)) == after
+
+
 async def _lock(session: AsyncSession, key: int, *, shared: bool = False) -> None:
     statement = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
     await session.execute(text(f"SELECT {statement}(:key)"), {"key": key})
@@ -2635,6 +2720,7 @@ async def test_freeze_and_least_privilege(certified_room: CertifiedRoom) -> None
         "spaces",
         "space_rooms",
         "agent_tool_rules",
+        "account_external_ids",
     )
     created = False
     try:

@@ -6,12 +6,13 @@ import asyncio
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Final, Literal, TypeGuard, cast
 from uuid import UUID
 
+import structlog
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import PUBLIC_THREAD_TYPES
 from daimon.core.call_place import CallPlace
@@ -28,6 +29,7 @@ from daimon.core.channel_visibility import (
 from daimon.core.config import Settings
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import LiveGuild
+from daimon.core.door_document import document_person
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import door_declaration, write_may_be_asked
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -75,12 +77,16 @@ from daimon.core.stores.discord_signed_evidence import (
     mirror_matches,
     read_proof_in,
 )
+from daimon.core.stores.external_ids import PersonalEmailUnreadable
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import list_synced
 from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon_door import Person
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 type EvidenceReason = Literal[
     "synchronizing",
@@ -116,15 +122,17 @@ class _RoomEvidence:
     category_id: str
     receiver: str
     asker_id: str
+    person: Person
     asker_standing: Literal["member"]
     asker_platform_admin: bool
     space_name: str
+    settings_json: str = field(repr=False)
     room_claim: Literal["team", "narrow"]
     viewers: tuple[SignedViewer, ...]
     history: History
     room: ChannelPermissions
     restrictions: tuple[Restriction, ...]
-    policy: TenantAccessPolicy
+    policy: TenantAccessPolicy = field(repr=False)
     policy_rev: int
     policy_digest: str
     generation: int | None
@@ -823,6 +831,9 @@ async def _room_evidence_in(
         or found.standing != "member"
     ):
         return EvidenceRefused("space_denied")
+    (opened,) = calculation.open_spaces(operation.server)
+    if opened.settings is None:
+        return EvidenceRefused("space_denied")
     room_claim = signed_room_of(found)
     if room_claim not in ("team", "narrow"):
         return EvidenceRefused("space_denied")
@@ -873,6 +884,21 @@ async def _room_evidence_in(
     if deadline is None:
         return EvidenceRefused("unavailable")
     asker_platform_admin = certified_platform_admin(members_by_id[asker_id], raw=raw.facts)
+    try:
+        person = await document_person(
+            session,
+            tenant_id=evidence.tenant_id,
+            account_id=caller.person,
+            platform_user_id=asker_id,
+        )
+    except PersonalEmailUnreadable:
+        # It names nobody, and a read that needs no address goes on without one.
+        log.warning(
+            "door.address_contradictory",
+            workspace_id=evidence.guild_id,
+            account_id=str(caller.person),
+        )
+        person = Person(str(caller.person))
     return EvidenceCandidate(
         _RoomEvidence(
             evidence.tenant_id,
@@ -883,9 +909,11 @@ async def _room_evidence_in(
             category_id,
             operation.server,
             asker_id,
+            person,
             "member",
             asker_platform_admin,
             space_name,
+            opened.settings,
             room_claim,
             tuple(viewers),
             history,

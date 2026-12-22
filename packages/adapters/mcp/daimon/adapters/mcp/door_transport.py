@@ -49,7 +49,7 @@ class BufferedDoorReply:
     status: int
     answer: dict[str, JsonValue] | None = None
     call_id_digest: str | None = None
-    audience: str | None = None
+    audience: str | None = field(default=None, repr=False)
     catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
 
 

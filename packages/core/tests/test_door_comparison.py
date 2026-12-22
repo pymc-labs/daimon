@@ -2047,7 +2047,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
     evidence = replace(evidence, history=replace(evidence.history, closed_threads=(closed,)))
     expected = Document(
         "tools",
-        LiveCaller(Person("00000000-0000-0000-0000-000000000002")),
+        LiveCaller(Person(str(certified_room.caller.person))),
         Read(),
         Placed(
             "space",
@@ -2061,7 +2061,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
             all_readers_internal=True,
         ),
     )
-    result = read_document_for(UUID(int=2), evidence)
+    result = read_document_for(evidence)
     encoded = document_text(result)
     assert (
         '"history":{"closed_threads":["discord:700000000000000001:720000000000000099"],'
@@ -2088,4 +2088,4 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
         assert all(role not in encoded for role in viewer.role_ids)
     assert isinstance(candidate, EvidenceCandidate)
     with pytest.raises(TypeError, match="^confirmed receiver evidence required$"):
-        read_document_for(UUID(int=2), candidate)
+        read_document_for(candidate)

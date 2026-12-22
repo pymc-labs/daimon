@@ -304,6 +304,14 @@ def test_each_kind_of_document_is_read_whole() -> None:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
 
 
+def test_printing_a_document_shows_neither_the_address_nor_a_spaces_settings() -> None:
+    person = Person(ACCOUNT, "reader@example.com", "imported")
+    place = Placed("space", "room-1", None, 1, (Space("north", "member", {"folder": "f-1"}),))
+    printed = repr(Document("tools", LiveCaller(person), Read(), place))
+    assert ACCOUNT in printed and "north" in printed
+    assert "reader@example.com" not in printed and "f-1" not in printed
+
+
 @pytest.mark.parametrize(
     ("email", "how"),
     [(None, None), ("ana@example.test", "imported")],

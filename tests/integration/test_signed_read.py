@@ -65,9 +65,13 @@ from packages.core.tests.test_signed_evidence import (
     ASKER,
     GENERAL,
     GUILD,
+    SMALL,
+    TEAM,
     THREAD,
     _install,
     _publication,
+    _set_spaces,
+    _tie_address,
 )
 from packages.core.tests.turn.conftest import (
     make_agent_message,
@@ -665,6 +669,19 @@ INITIALIZE = {
 async def test_the_relay_address_answers_as_the_mount_does(world):
     """The key test: one person, agent and place, asked through both routes in one turn."""
     await world.start(management=True)
+    north = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
+    await _set_spaces(
+        world.room,
+        {
+            "south": {"member_roles": [TEAM], "mcp_servers": {"tools": {"meetings": ["south"]}}},
+            "north": {
+                "member_roles": [TEAM],
+                "rooms": [GENERAL, SMALL],
+                "mcp_servers": {"another": {"key": "other"}, "tools": north},
+            },
+        },
+    )
+    await _tie_address(world.room, value="zq.reader.77@example.test")
     seen = {}
 
     async def list_while_creating():
@@ -687,8 +704,9 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
         assert world.ordinary[-1] not in repr(logs)
 
     world.while_creating, world.while_running = list_while_creating, ask_the_relay
-    prepared = await world.bind()
-    await world.ask(prepared)  # It also reads through the mount, after the relay.
+    with capture_logs() as logs:
+        prepared = await world.bind()
+        await world.ask(prepared)  # It also reads through the mount, after the relay.
 
     assert seen == {
         "creating": (200, LISTED),
@@ -705,6 +723,12 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
     (by_session, _, first), (by_mount, _, second) = world.wire.calls[-2:]
     assert by_session == by_mount, "the same arguments and byte-identical audience document"
     assert first.document == second.document
+    person, (space,) = first.document.caller.person, first.document.place.spaces
+    assert (person.email, person.email_how) == ("zq.reader.77@example.test", "imported")
+    assert (space.name, space.standing, space.settings) == ("north", "member", north)
+    # Neither the log, the model's side of the conversation nor the answer repeats the address.
+    for elsewhere in (logs, world.creates, world.transport.state.sent_batches, seen):
+        assert "zq.reader" not in repr(elsewhere)
     assert list(by_session["params"]["_meta"]) == ["daimon/audience"]
 
 

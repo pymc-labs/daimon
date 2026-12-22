@@ -37,6 +37,7 @@ from daimon.core.config import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import LiveGuild
+from daimon.core.door_document import document_person, member_space
 from daimon.core.door_registration import (
     DoorRegistration,
     PersonalRegistration,
@@ -75,7 +76,7 @@ from daimon.core.spaces import SpaceSpec, spaces_of
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.discord_raw_facts import Member
 from daimon.core.stores.discord_signed_evidence import StoredProof
-from daimon.core.stores.external_ids import PersonalEmailUnreadable, personal_email
+from daimon.core.stores.external_ids import PersonalEmailUnreadable
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon.core.stores.personal_evidence import (
     PersonalObservation,
@@ -569,13 +570,6 @@ def _build_document(scope: PersonalScope) -> Document:
     if type(scope.policy_rev) is not int or scope.policy_rev < 0:
         raise ValueError("invalid policy revision")
 
-    spaces: list[Space] = []
-    for item in scope.spaces:
-        settings = strict_json(item.settings_json)
-        if type(settings) is not dict:
-            raise ValueError("personal settings must be an object")
-        spaces.append(Space(item.name, "member", settings))
-
     return Document(
         scope.registration.registration.name,
         PersonalCaller(scope.person),
@@ -585,7 +579,7 @@ def _build_document(scope: PersonalScope) -> Document:
             room=None,
             thread=None,
             policy_rev=scope.policy_rev,
-            spaces=tuple(spaces),
+            spaces=tuple(member_space(item.name, item.settings_json) for item in scope.spaces),
             history=scope.history,
             all_readers_internal=False,
             reader_emails=None,
@@ -1017,25 +1011,17 @@ def _scope_config(value: JsonValue, tenant: UUID) -> TenantConfigRow | None:
 def _freeze_spaces(
     attachments: tuple[str, ...],
     selected: str,
-    specs: Mapping[str, SpaceSpec],
+    calculation: PlaceCalculation,
     domain: _SpaceDomain,
 ) -> tuple[PersonalSpace, ...]:
-    spaces_found: list[PersonalSpace] = []
-    for name in attachments:
-        spec = specs[name]
-        if set(spec.mcp_servers) != set(spec.server_settings):
-            raise ValueError("incomplete server settings")
-        block = spec.server_settings[selected]
-        _check_json(block)
-        settings_json = _json_text(block)
-        decoded = strict_json(settings_json.encode("utf-8").decode("utf-8"))
-        if type(decoded) is not dict:
-            raise ValueError("invalid server settings object")
-        space = Space(name, "member", decoded)
-        if _json_text(space.settings) != settings_json:
-            raise ValueError("server settings changed")
-        spaces_found.append(PersonalSpace(domain.named[name], name, settings_json))
-    return tuple(spaces_found)
+    found = tuple(
+        PersonalSpace(domain.named[space.name], space.name, space.settings)
+        for space in calculation.open_spaces(selected)
+        if space.name in attachments and space.settings is not None
+    )
+    if len(found) != len(attachments):
+        raise ValueError("incomplete server settings")
+    return tuple(sorted(found, key=lambda space: attachments.index(space.name)))
 
 
 def _history_keys(history: PlacementHistory, prefix: str, *, intersected: bool) -> None:
@@ -1292,7 +1278,7 @@ async def calculate_personal_evidence(
             )
         ):
             return "invalid"
-        member_spaces = _freeze_spaces(attachments, selected.registration.name, specs, domain)
+        member_spaces = _freeze_spaces(attachments, selected.registration.name, calculation, domain)
         history_result = _private_history(calculation, publication, bot, base.snapshot.checked_at)
         if isinstance(history_result, str):
             return history_result
@@ -1304,20 +1290,14 @@ async def calculate_personal_evidence(
             raise
         return "invalid"
     try:
-        email = await personal_email(
+        person = await document_person(
             session,
             tenant_id=identity.tenant_id,
             account_id=identity.account_id,
             platform_user_id=identity.platform_user_id,
         )
-    except PersonalEmailUnreadable as error:
-        if is_database_io_failure(error):
-            raise
+    except PersonalEmailUnreadable:
         return "unavailable"
-    try:
-        person = Person(str(identity.account_id), email, None if email is None else "imported")
-    except _DATA_ERRORS:
-        return "invalid" if email is None else "unavailable"
 
     scope = PersonalScope(
         identity,
@@ -1342,7 +1322,7 @@ async def calculate_personal_evidence(
         or not observation.web_people_eligible
         or not observation.caller_present
         or not observation.marker_present
-        or (email is not None and observation.competing_holder)
+        or (person.email is not None and observation.competing_holder)
         or not switch_on
     ):
         return "invalid"
