@@ -605,6 +605,25 @@ async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin | L
         raise ExecutionRefused("cancelled")
 
 
+async def require_write_dispatch(session: AsyncSession, *, pin: ExecutionPin) -> None:
+    """Check both forms of Stop on the first-send guard's transaction."""
+    origin = await read_execution_origin(
+        session,
+        tenant_id=pin.tenant_id,
+        account_id=pin.account_id,
+        grant=pin.grant,
+        lock="none",
+    )
+    if isinstance(origin, str) or (
+        origin.id,
+        origin.direct_mention_message_id,
+        origin.lease_holder,
+        origin.lease_fence,
+    ) != (pin.origin_id, pin.message_id, pin.holder, pin.fence):
+        raise ExecutionRefused("changed")
+    await _require_not_cancelled(session, pin=pin)
+
+
 @dataclass(frozen=True)
 class _OwnedTransaction:
     db: AsyncSession

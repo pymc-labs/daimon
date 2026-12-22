@@ -8,7 +8,7 @@ import re
 import selectors
 import socket
 import ssl
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Protocol, cast
@@ -185,7 +185,12 @@ def _writable(tls: ssl.SSLSocket, fd: int) -> bool:
 
 
 @asynccontextmanager
-async def _guard(engine: AsyncEngine, claim: WriteProofRow, deadline: float) -> AsyncIterator[None]:
+async def _guard(
+    engine: AsyncEngine,
+    claim: WriteProofRow,
+    deadline: float,
+    before_send: Callable[[AsyncSession], Awaitable[None]],
+) -> AsyncIterator[None]:
     async with engine.connect() as conn:
         _check(deadline)
         proxy = await conn.get_raw_connection()
@@ -239,6 +244,7 @@ async def _guard(engine: AsyncEngine, claim: WriteProofRow, deadline: float) -> 
             now = await mux_state.database_clock(session)
             if not now < row.claimed_at + _DISPATCH:
                 raise ValueError(_INVALID)
+            await before_send(session)
             if (
                 conn.closed
                 or conn.invalidated
@@ -440,6 +446,7 @@ async def exchange_write(
     dispatch_deadline: float,
     request_deadline: float,
     consume: Callable[[], bool],
+    before_send: Callable[[AsyncSession], Awaitable[None]],
 ) -> tuple[int, str, bool, bytes]:
     """Attempt one prepared request. The caller owns the original single-use right."""
     attempted = False
@@ -485,7 +492,7 @@ async def exchange_write(
                 if tls.selected_alpn_protocol() not in (None, "http/1.1"):
                     raise ValueError(_INVALID)
                 fd = tls.fileno()
-                async with _guard(engine, claim, first_deadline):
+                async with _guard(engine, claim, first_deadline, before_send):
                     if not _writable(tls, fd):
                         raise ValueError(_INVALID)
                     _check(first_deadline)

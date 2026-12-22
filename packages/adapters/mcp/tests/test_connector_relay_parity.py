@@ -1375,6 +1375,7 @@ async def test_claudes_list_and_call_go_to_the_declared_receiver(rig: Rig) -> No
             assert _result(await rig.send(method, claims=claims)) == {"signed": True}
             sent = rig.signed.pop()
             assert (sent.declaration.name, sent.body["method"]) == (_KEY, method) and not rig.signed
+            assert sent.raw_body == httpx.Response(200, json=sent.body).content
             credential = sent.credential
             assert (credential.tenant_id, credential.account_id, credential.agent_id) == (
                 rig.tenant_id,

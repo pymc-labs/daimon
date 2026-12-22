@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from traceback import walk_tb
 from typing import Literal, assert_never, cast
@@ -19,6 +19,7 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
     InternalClientError,
     PostgresError,
 )
+from daimon.adapters.mcp.door_send import send_approved_write
 from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     DoorRequest,
@@ -370,6 +371,7 @@ class SessionRequest:
     registration: DoorRegistration
     declaration: DoorServer
     body: dict[str, JsonValue]
+    raw_body: bytes | None = field(default=None, repr=False)
 
     def admitted(self) -> DoorRequest:
         return DoorRequest(normalize_door_body(self.body), PROTOCOL_VERSION)
@@ -468,6 +470,33 @@ def build_door_handler(
                         return refuse(503, "receiver_not_ready")
                     registration, declaration = served
                 server = declaration.name
+
+                if by_session and request.body["method"] == "tools/call":
+                    params = request.body.get("params")
+                    tool = params.get("name") if isinstance(params, dict) else None
+                    if isinstance(tool, str) and dict(declaration.door.tools).get(tool) in (
+                        "write",
+                        "needs_a_person",
+                    ):
+                        # The write transport owns the request deadline and classifies
+                        # timeouts after the first send as an unknown outcome.
+                        timeout.reschedule(None)
+                        request_id = request.body["id"]
+                        result = await send_approved_write(
+                            sessions,
+                            settings=settings,
+                            discord=discord,
+                            signer=signer,
+                            client=client,
+                            credential=request.credential,
+                            registration=registration,
+                            raw_body=request.raw_body,
+                            request_id=request_id,
+                            tool=tool,
+                            now=utc_now(),
+                            deadline=request_deadline,
+                        )
+                        return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
 
                 configured_secret = settings.mcp.jwt_secret
                 if configured_secret is None or server not in signer.door_names:

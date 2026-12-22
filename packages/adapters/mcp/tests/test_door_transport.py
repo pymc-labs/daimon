@@ -1653,3 +1653,18 @@ async def test_invalid_embedded_resource_refuses_complete_answer(payload):
 def test_invalid_content_block_refuses_complete_answer(block):
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         _direct_answer("tools/call", _result({"content": [PUBLIC_BLOCKS[0], block]}))
+
+
+def test_receiver_signs_only_card_writes_on_the_approved_write_path() -> None:
+    from daimon_door import CardWrite, document_text
+
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
+    )
+    document = replace(DOCUMENT, operation=CardWrite("proof", _sha256("rewrite")))
+    with pytest.raises(ReservedAudience):
+        signer.door_token(REGISTRATION, "discord:19", NOW, document)
+    token, audience, _ = signer.approved_write_token(REGISTRATION, "discord:19", NOW, document)
+    assert token and audience == document_text(document)
+    with pytest.raises(ReservedAudience):
+        signer.approved_write_token(REGISTRATION, "discord:19", NOW, DOCUMENT)

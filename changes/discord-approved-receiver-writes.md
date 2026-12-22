@@ -1,0 +1,1 @@
+- **Approved Discord room changes run once.** Daimon checks the room’s permissions again before sending the approved change. Stop prevents a send that has yet to start. If the receiver’s reply is lost, Daimon says it could not confirm whether the change was saved.

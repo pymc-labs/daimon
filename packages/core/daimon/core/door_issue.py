@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from math import isfinite
@@ -34,6 +34,7 @@ from daimon.core.door_decision import ReadRefused, fetch_provider_records
 from daimon.core.door_execution import (
     ExecutionFacts,
     ExecutionRefused,
+    ProofComparison,
     ReadPin,
     Sessions,
     identify_read,
@@ -49,13 +50,18 @@ from daimon.core.door_write_face import (
     render_stored_approval,
     render_write_face,
 )
-from daimon.core.mcp_auth import SessionCredential, confirm_door_token_in, session_door_facts
+from daimon.core.mcp_auth import (
+    DoorTokenFacts,
+    SessionCredential,
+    confirm_door_token_in,
+    session_door_facts,
+)
 from daimon.core.place_decision import Operation
-from daimon.core.session_snapshot import canonical_json
+from daimon.core.session_snapshot import SessionSnapshot, canonical_json
 from daimon.core.signed_evidence import (
     EvidenceCandidate,
-    EvidenceReason,
     EvidenceRefused,
+    SignedEvidence,
     confirm_signed_evidence,
     signed_write_evidence_in,
 )
@@ -80,7 +86,7 @@ from mux.state.lease import Lease
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
-__all__ = ["IssuedApproval", "issue_approval"]
+__all__ = ["IssuedApproval", "issue_approval", "session_write_execution", "write_subject"]
 
 log = structlog.get_logger(__name__)
 
@@ -91,8 +97,8 @@ class IssuedApproval:
     approval: ThreadApproval | None
 
 
-class _RoomRefused(Exception):
-    def __init__(self, reason: EvidenceReason) -> None:
+class WriteAuthorityRefused(Exception):
+    def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
 
@@ -102,7 +108,7 @@ def _refuse(reason: str) -> Refusal:
     return Refusal(REFUSE_WRITE_NEEDS_PERSON, "")
 
 
-def _session_write_execution(
+def session_write_execution(
     current: ExecutionFacts, credential: SessionCredential
 ) -> ProofExecution:
     # The execution boundary has already matched the provider binding, lease,
@@ -175,7 +181,7 @@ def _session_write_execution(
     )
 
 
-def _subject(
+def write_subject(
     pin: ReadPin,
     execution: ProofExecution,
     registration: DoorRegistration,
@@ -282,7 +288,7 @@ async def issue_approval(
             if isinstance(result, IssuedApproval) and turn_ends_at <= loop.time():
                 raise ExecutionRefused("expired")
             return result
-    except (ExecutionRefused, ReadRefused, AdmissionDenied, _RoomRefused) as refused:
+    except (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused) as refused:
         return _refuse("expired" if turn_ends_at <= loop.time() else refused.reason)
     except TimeoutError:
         return _refuse("expired" if turn_ends_at <= loop.time() else "unavailable")
@@ -313,49 +319,21 @@ async def _issue(
     tool = call.tool_name
     if call.server_name != registration.name or call.permission not in (None, "ask"):
         return _refuse("policy_denied")
-    server = door_declaration(settings, registration)
-    if (
-        server is None
-        or server.channel_scoped is not False
-        or tool not in declared_door_choice(registration, server).writes
-        or server.workspaces is None
-        or len(server.workspaces) != 1
-        or not (workspace := next(iter(server.workspaces))).startswith("discord:")
-    ):
-        return _refuse("policy_denied")
-    guild_id = workspace.removeprefix("discord:")
     arguments = prepare_arguments(registration.name, tool, call.input)
     loop = asyncio.get_running_loop()
-
     async with read_only_snapshot(sessions) as db:
-        pin, original = await identify_read(db, facts=credential)
-        p = pin.execution
-        if p.origin_id != origin_id or p.agent_name not in server.agents:
-            raise ExecutionRefused("changed")
-        execution = _session_write_execution(original, credential)
-        snapshot = original.mapping.effective_config
-        seals = original.mapping.seal_ids
-        if snapshot is None or seals is None or not snapshot.declared_receivers:
-            raise ExecutionRefused("changed")
-        installed = recorded_door_registration(settings, snapshot, registration)
-        if installed is None:
-            raise ExecutionRefused("changed")
-        facts = await session_door_facts(
+        target = await identify_write(
             db,
             settings=settings,
             registration=registration,
             credential=credential,
-            agent_name=p.agent_name,
-            session_key=p.mapping_id,
-            seal_ids=frozenset(seals),
+            tool=tool,
+            arguments=arguments,
+            origin_id=origin_id,
         )
-        if (
-            facts is None
-            or not same_installation(original.mapping, original.mapping)
-            or not unheld_installation(facts.authority, original.origin, snapshot)
-        ):
-            raise ExecutionRefused("changed")
-
+        pin, server = target.pin, target.server
+        p = pin.execution
+        execution = target.subject.evidence.execution
         author_id = pin.stamp.author_id
         expires_at = int(execution.recovery_deadline.timestamp())
         display = _showable_facts(
@@ -381,7 +359,157 @@ async def _issue(
     if display is None:
         return _refuse("card_unshowable")
 
-    subject = _subject(pin, execution, installed, server, guild_id, tool, arguments)
+    observe, confirm = await write_comparison(
+        target,
+        settings=settings,
+        discord=discord,
+        client=client,
+        policy=policy,
+        deadline=deadline,
+        turn_ends_at=turn_ends_at,
+    )
+
+    async with read_only_snapshot(sessions) as db:
+        now = await mux_state.database_clock(db)
+
+    def build(compare: write_proofs.CompareAuthority) -> write_proofs.Issue:
+        # Retries can extend row expiry past turn end. Only the running turn can take a press.
+        timeout = min(
+            timedelta(seconds=min(policy.confirmation_timeout_s, turn_ends_at - loop.time())),
+            execution.recovery_deadline - now,
+            credential.expires_at - now,
+        )
+        if timeout <= timedelta(0):
+            raise ExecutionRefused("expired")
+        return write_proofs.Issue(
+            target.subject,
+            call.tool_use_id,
+            Decision.ASK,
+            timeout,
+            arguments.ordered.encode(),
+            compare=compare,
+        )
+
+    result = await run_proof_transaction(
+        sessions,
+        pin=pin,
+        owner=owner,
+        run=target.run,
+        deadline=deadline,
+        build=build,
+        observe=observe,
+        confirm=confirm,
+    )
+    row = result.row
+    if row is not None and result.outcome is write_proofs.Outcome.REPLAYED:
+        return IssuedApproval(row, None)
+    if row is None or result.outcome is not write_proofs.Outcome.ISSUED:
+        return _refuse("store_refused")
+
+    # A lost commit acknowledgement can leave a pending row counting against the request
+    # until it expires.
+    approval = render_stored_approval(row, server=server, facts=display)
+    if isinstance(approval, Refusal):
+        return _refuse("card_unshowable")
+    return IssuedApproval(row, approval)
+
+
+@dataclass(frozen=True, repr=False)
+class WriteIdentity:
+    pin: ReadPin
+    original: ExecutionFacts
+    credential: SessionCredential
+    server: DoorServer
+    registration: DoorRegistration
+    installed: DoorRegistration
+    snapshot: SessionSnapshot
+    facts: DoorTokenFacts
+    subject: write_proofs.Subject
+
+    @property
+    def run(self) -> UUID:
+        p = self.pin.execution
+        guild_id = self.subject.evidence.source.guild_id
+        return run_id(p.tenant_id, guild_id, p.parent_id, p.thread_id, p.message_id)
+
+
+async def identify_write(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    credential: SessionCredential,
+    tool: str,
+    arguments: ExactArguments,
+    origin_id: UUID | None = None,
+) -> WriteIdentity:
+    server = door_declaration(settings, registration)
+    if (
+        server is None
+        or server.channel_scoped is not False
+        or tool not in declared_door_choice(registration, server).writes
+        or server.workspaces is None
+        or len(server.workspaces) != 1
+        or not (workspace := next(iter(server.workspaces))).startswith("discord:")
+    ):
+        raise WriteAuthorityRefused("policy_denied")
+    guild_id = workspace.removeprefix("discord:")
+    pin, original = await identify_read(db, facts=credential)
+    p = pin.execution
+    if p.agent_name not in server.agents or (origin_id is not None and p.origin_id != origin_id):
+        raise ExecutionRefused("changed")
+    execution = session_write_execution(original, credential)
+    snapshot = original.mapping.effective_config
+    seals = original.mapping.seal_ids
+    if snapshot is None or seals is None or not snapshot.declared_receivers:
+        raise ExecutionRefused("changed")
+    installed = recorded_door_registration(settings, snapshot, registration)
+    if installed is None:
+        raise ExecutionRefused("changed")
+    facts = await session_door_facts(
+        db,
+        settings=settings,
+        registration=registration,
+        credential=credential,
+        agent_name=p.agent_name,
+        session_key=p.mapping_id,
+        seal_ids=frozenset(seals),
+    )
+    if (
+        facts is None
+        or not same_installation(original.mapping, original.mapping)
+        or not unheld_installation(facts.authority, original.origin, snapshot)
+    ):
+        raise ExecutionRefused("changed")
+
+    subject = write_subject(pin, execution, installed, server, guild_id, tool, arguments)
+    return WriteIdentity(
+        pin, original, credential, server, registration, installed, snapshot, facts, subject
+    )
+
+
+async def write_comparison(
+    target: WriteIdentity,
+    *,
+    settings: Settings,
+    discord: DiscordAdmission,
+    client: AsyncAnthropic,
+    policy: ToolSafetyPolicy,
+    deadline: float,
+    turn_ends_at: float,
+    on_confirm: Callable[[SignedEvidence, float], None] | None = None,
+) -> tuple[
+    Callable[[AsyncSession, ExecutionFacts], Awaitable[EvidenceCandidate]],
+    ProofComparison[EvidenceCandidate],
+]:
+    """Collect live inputs once and compare them again inside Issue or Claim."""
+    pin, original, credential = target.pin, target.original, target.credential
+    server, registration, installed = target.server, target.registration, target.installed
+    snapshot, facts, subject = target.snapshot, target.facts, target.subject
+    execution = subject.evidence.execution
+    guild_id = subject.evidence.source.guild_id
+    tool, p = subject.tool, pin.execution
+    loop = asyncio.get_running_loop()
     choice = declared_door_choice(installed, server)
     saved, provider_session = await fetch_provider_records(
         client, pin, server, installed, tool, original, write=True
@@ -398,28 +526,7 @@ async def _issue(
     if turn_ends_at <= loop.time():
         raise ExecutionRefused("expired")
     if isinstance(live, str):
-        return _refuse(live)
-
-    async with read_only_snapshot(sessions) as db:
-        now = await mux_state.database_clock(db)
-
-    def build(compare: write_proofs.CompareAuthority) -> write_proofs.Issue:
-        # Retries can extend row expiry past turn end. Only the running turn can take a press.
-        timeout = min(
-            timedelta(seconds=min(policy.confirmation_timeout_s, turn_ends_at - loop.time())),
-            execution.recovery_deadline - now,
-            credential.expires_at - now,
-        )
-        if timeout <= timedelta(0):
-            raise ExecutionRefused("expired")
-        return write_proofs.Issue(
-            subject,
-            call.tool_use_id,
-            Decision.ASK,
-            timeout,
-            arguments.ordered.encode(),
-            compare=compare,
-        )
+        raise WriteAuthorityRefused(live)
 
     operation = Operation(p.ma_agent_id, registration.name, registration.local_url, tool)
 
@@ -443,7 +550,7 @@ async def _issue(
             live=live,
         )
         if isinstance(candidate, EvidenceRefused):
-            raise _RoomRefused(candidate.reason)
+            raise WriteAuthorityRefused(candidate.reason)
         connections = await door_connections(
             db, tenant_id=p.tenant_id, agent_id=p.agent_id, account_id=p.account_id
         )
@@ -463,8 +570,8 @@ async def _issue(
             raise ExecutionRefused("expired")
         evidence = await confirm_signed_evidence(db, candidate=candidate)
         if isinstance(evidence, EvidenceRefused):
-            raise _RoomRefused(evidence.reason)
-        if _session_write_execution(current, credential) != execution:
+            raise WriteAuthorityRefused(evidence.reason)
+        if session_write_execution(current, credential) != execution:
             raise ExecutionRefused("changed")
         require_current_permission(current.origin, evidence, saved)
         agent = build_agent_ref(saved.name, saved.metadata, p.agent_name)
@@ -483,29 +590,9 @@ async def _issue(
             raise ExecutionRefused("changed")
         authority = write_proofs.Live(current.origin.expires_at, current.lease.expires_at)
         matching = {key: authority for key, stored in records.items() if stored == subject}
-        return write_proofs.LockedAuthority(authority, matching), min(
-            credential_deadline, evidence.deadline, turn_ends_at
-        )
+        cutoff = min(credential_deadline, evidence.deadline, turn_ends_at)
+        if on_confirm is not None:
+            on_confirm(evidence, cutoff)
+        return write_proofs.LockedAuthority(authority, matching), cutoff
 
-    result = await run_proof_transaction(
-        sessions,
-        pin=pin,
-        owner=owner,
-        run=run_id(p.tenant_id, guild_id, p.parent_id, p.thread_id, p.message_id),
-        deadline=deadline,
-        build=build,
-        observe=observe,
-        confirm=confirm,
-    )
-    row = result.row
-    if row is not None and result.outcome is write_proofs.Outcome.REPLAYED:
-        return IssuedApproval(row, None)
-    if row is None or result.outcome is not write_proofs.Outcome.ISSUED:
-        return _refuse("store_refused")
-
-    # A lost commit acknowledgement can leave a pending row counting against the request
-    # until it expires.
-    approval = render_stored_approval(row, server=server, facts=display)
-    if isinstance(approval, Refusal):
-        return _refuse("card_unshowable")
-    return IssuedApproval(row, approval)
+    return observe, confirm
