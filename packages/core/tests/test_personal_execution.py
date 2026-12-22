@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from daimon.core import door_execution, session_fence_retry
 from daimon.core._models import Account, ErasedAccount, PlatformPrincipal, Tenant
@@ -488,7 +489,7 @@ async def test_personal_uncertain_commit_never_returns_or_retries(
 
     def count_acquisition(_conn, _cursor, statement, _parameters, _context, _executemany):
         nonlocal acquisitions
-        if statement == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE":
+        if statement.startswith("/* READ COMMITTED */"):
             acquisitions += 1
 
     async def lose_acknowledgement(db: AsyncSession) -> None:
@@ -842,7 +843,15 @@ async def test_interrupted_driver_call(personal_reader, monkeypatch, operation, 
                 monkeypatch.setattr(type(adapter), "_prepare", fail_statement)
             if operation in {"begin", "rollback"}:
                 await conn.rollback()
-            if operation == "commit":
+            if operation == "begin":
+                # Exercise a driver BEGIN failure without asking the owner to
+                # admit caller SQL on a replacement SQLAlchemy transaction.
+                cursor = adapter.cursor()
+                try:
+                    await greenlet_spawn(cursor.execute, "SELECT 1")
+                finally:
+                    cursor.close()
+            elif operation == "commit":
                 await conn.commit()
             else:
                 await conn.execute(text("SELECT 1"))
@@ -1008,7 +1017,8 @@ async def test_personal_child_stops_before_query(personal_reader, monkeypatch, n
         assert callable(method), f"Missing owned operation {name}"
         with monkeypatch.context() as patch:
             patch.setattr(AsyncSession, "execute", unexpected)
-            patch.setattr(door_execution, "_begin", unexpected)
+            patch.setattr(AsyncSession, "begin", unexpected)
+            patch.setattr(asyncpg.Connection, "fetchval", unexpected)
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await asyncio.create_task(method(*args))
 
@@ -1050,9 +1060,9 @@ async def test_personal_driver_restart(two_connection_reader: PersonalReader, st
         many: bool,
     ) -> None:
         statements.append(statement)
-        if statement == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE":
+        if statement.startswith("/* READ COMMITTED */"):
             connections["outer"] = connection
-        elif statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY":
+        elif statement.startswith("/* REPEATABLE READ */"):
             connections["snapshot"] = connection
 
     engine = reader.engine.sync_engine

@@ -2039,16 +2039,13 @@ async def test_erasure_and_policy_changes_serialize_with_the_decision(
         checked_out = asyncio.Event()
         waiter = None
 
-        # Capture A's actual backend, after SET TRANSACTION and before its first lock.
+        # Capture A's backend after its first statement and before its first lock.
         execute = AsyncSession.execute
 
         async def capture(db, statement, *args, **kwargs):
             nonlocal waiter
             result = await execute(db, statement, *args, **kwargs)
-            if (
-                str(statement).startswith("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                and waiter is None
-            ):
+            if str(statement).startswith("/* READ COMMITTED */") and waiter is None:
                 waiter = await db.scalar(select(func.pg_backend_pid()))
                 checked_out.set()
             return result
@@ -4425,11 +4422,117 @@ async def _restart_session(db: AsyncSession, *, assigned: bool = True) -> None:
     assert connection.get_transaction() is connection_tx and connection_tx.is_active
 
 
+@pytest.mark.parametrize("side", ["outer", "snapshot"])
+async def test_restart_during_setup(execution_api, running_execution, inspect_pool, side):
+    api = execution_api
+    async with running_execution() as run:
+        pin = (await run.identify(api)).pin
+        engine = run.sessions.kw["bind"]
+        checkouts = []
+        active, _ = inspect_pool(engine, checkout_order=checkouts)
+        interrupted = []
+        continued = []
+
+        def interrupt(connection, cursor, statement, params, context, many):
+            pid = connection.connection.driver_connection.get_server_pid()
+            if interrupted:
+                if "pg_current_xact_id" not in statement:
+                    continued.append(statement)
+                return
+            if len(checkouts) != 2 or pid != checkouts[side == "snapshot"]:
+                return
+            _restart_driver(connection)
+            interrupted.append(pid)
+
+        event.listen(engine.sync_engine, "after_cursor_execute", interrupt)
+        try:
+            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                async with run.lock(api, pin) as locked:
+                    if side == "outer":
+                        pytest.fail("A replacement acquired the execution locks")
+                    async with locked.snapshot():
+                        pytest.fail("A replacement snapshot reached the caller")
+        finally:
+            event.remove(engine.sync_engine, "after_cursor_execute", interrupt)
+
+        assert len(checkouts) == 2
+        assert interrupted == [checkouts[side == "snapshot"]]
+        assert not continued
+        assert not active
+        await _decision(run, api, pin)
+        assert not active
+
+
+async def test_chat_recheck_probe_failure(
+    execution_api, running_execution, inspect_pool, monkeypatch
+):
+    api = execution_api
+    async with running_execution() as run:
+        pin = (await run.identify(api)).pin
+        engine = run.sessions.kw["bind"]
+        active, _ = inspect_pool(engine)
+        failures = []
+        commits = []
+
+        def committed(connection):
+            commits.append(connection)
+
+        event.listen(engine.sync_engine, "commit", committed)
+        try:
+            with pytest.raises(api.ExecutionRefused, match="^unavailable$"):
+                async with run.lock(api, pin) as locked:
+                    await _snapshot(locked)
+                    await _write_marker(run, locked.outer, "must roll back")
+                    connection = await locked.outer.connection()
+                    raw = (await connection.get_raw_connection()).driver_connection
+                    fetchval = type(raw).fetchval
+
+                    async def disconnect(driver, query, *args, **kwargs):
+                        if driver is raw:
+                            failures.append(query)
+                            raise OSError("private transport failure")
+                        return await fetchval(driver, query, *args, **kwargs)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(type(raw), "fetchval", disconnect)
+                        await locked.recheck()
+                        pytest.fail("A failed ownership probe returned execution facts")
+        finally:
+            event.remove(engine.sync_engine, "commit", committed)
+
+        assert failures == ["SELECT pg_catalog.pg_current_xact_id_if_assigned()::text"]
+        assert not commits and not active
+        assert await _read_marker(run) is None
+        await _decision(run, api, pin)
+        assert not active
+
+
+async def test_top_level_id_survives_raw_savepoint_rollback(running_execution):
+    async with running_execution() as run:
+        async with run.sessions.begin() as db:
+            xid = await db.scalar(text("SELECT pg_catalog.pg_current_xact_id()::text"))
+            assert isinstance(xid, str)
+            connection = await db.connection()
+            raw = (await connection.get_raw_connection()).driver_connection
+            await raw.execute("SAVEPOINT example_marker")
+            await _write_marker(run, db, "discarded")
+            await raw.execute("ROLLBACK TO SAVEPOINT example_marker")
+            current = await raw.fetchval("SELECT pg_catalog.pg_current_xact_id_if_assigned()::text")
+            assert current == xid
+            await raw.execute("RELEASE SAVEPOINT example_marker")
+        assert await _read_marker(run) is None
+
+
 @pytest.mark.parametrize(
     "stage",
     [
         "entry",
         "outer-sql",
+        "outer-session",
+        "outer-connection",
+        "outer-autobegin",
+        "outer-session-commit",
+        "outer-connection-commit",
         "outer-during",
         "snapshot-sql",
         "snapshot-exit",
@@ -4447,7 +4550,7 @@ async def test_chat_driver_restart(execution_api, running_execution, inspect_poo
         restarted = []
 
         def interrupt(connection, cursor, statement, params, context, many):
-            if run.clock.clock_sql in statement and not restarted:
+            if statement == f"SELECT {run.clock.clock_sql}" and not restarted:
                 _restart_driver(connection)
                 restarted.append(True)
 
@@ -4461,10 +4564,42 @@ async def test_chat_driver_restart(execution_api, running_execution, inspect_poo
                             pytest.fail("A replacement lock owner admitted B")
                     finally:
                         assert not any("REPEATABLE READ" in query for _, query, _ in sql[before:])
-                elif stage == "outer-sql":
-                    await _restart_session(locked.outer)
-                    await locked.outer.scalar(text("SELECT 811"))
-                    pytest.fail("A replacement lock owner executed caller SQL")
+                elif stage in {
+                    "outer-sql",
+                    "outer-session",
+                    "outer-connection",
+                    "outer-autobegin",
+                    "outer-session-commit",
+                    "outer-connection-commit",
+                }:
+                    target = locked.outer
+                    if stage == "outer-sql":
+                        await _restart_session(target)
+                    elif stage in {"outer-connection", "outer-connection-commit"}:
+                        target = await locked.outer.connection()
+                        await target.rollback()
+                        await target.begin()
+                    else:
+                        await target.rollback()
+                        if stage != "outer-autobegin":
+                            await target.begin()
+
+                    executed = []
+
+                    def observe(connection, cursor, statement, params, context, many):
+                        if statement == "SELECT 811":
+                            executed.append(statement)
+
+                    event.listen(engine.sync_engine, "after_cursor_execute", observe)
+                    try:
+                        if stage.endswith("-commit"):
+                            await target.commit()
+                            pytest.fail("A replacement lock owner committed")
+                        await target.scalar(text("SELECT 811"))
+                        pytest.fail("A replacement lock owner executed caller SQL")
+                    finally:
+                        event.remove(engine.sync_engine, "after_cursor_execute", observe)
+                        assert not executed
                 else:
                     async with locked.snapshot() as snapshot:
                         if stage == "outer-during":

@@ -202,16 +202,8 @@ async def test_personal_evidence_is_an_owned_operation(
     assert owned_clock == ["A", "B"], "the owned operation consumes exactly one snapshot"
     assert isinstance(result, ConfirmedPersonalScope), result
     assert len({pid for pid, _ in queries}) == 2, "the owner reserved two distinct backends"
-    (a,) = (
-        pid
-        for pid, sql in queries
-        if sql == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
-    )
-    (b,) = (
-        pid
-        for pid, sql in queries
-        if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-    )
+    (a,) = (pid for pid, sql in queries if sql.startswith("/* READ COMMITTED */"))
+    (b,) = (pid for pid, sql in queries if sql.startswith("/* REPEATABLE READ */"))
     assert a != b
     assert checkouts == [a, b]
     assert engine.pool.checkedout() == 1, "only the fixture gateway is still checked out"
@@ -2577,11 +2569,7 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                 "execute",
                 lambda args, kw: (
                     args[0] is actual[0].inner
-                    and str(args[1])
-                    in {
-                        "SELECT 1",
-                        "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text",
-                    }
+                    and str(args[1]) == "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text"
                     if at == "probe"
                     else "same_acquisition" in str(args[1])
                 ),

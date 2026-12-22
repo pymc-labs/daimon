@@ -1531,6 +1531,8 @@ async def test_read_release_requires_identical_document_bytes(api, read_setup, m
         ("fresh-release", 169.0),
         ("write-equality", 119.0),
         ("commit-equality", 119.0),
+        ("credential-probe", 101.0),
+        ("evidence-probe", 119.0),
     ],
 )
 async def test_read_returns_only_the_remaining_authority(
@@ -1538,8 +1540,63 @@ async def test_read_returns_only_the_remaining_authority(
 ):
     if limit in {"before-cleanup-expiry", "at-cleanup-expiry"}:
         await _release_at_cleanup(api, read_setup, monkeypatch, expected)
+    elif limit in {"credential-probe", "evidence-probe"}:
+        await _release_at_final_probe(api, read_setup, monkeypatch, limit, expected)
     else:
         await _read_at_limit(api, read_setup, monkeypatch, limit, expected)
+
+
+async def _release_at_final_probe(api, setup, monkeypatch, limit, expected):
+    if limit == "credential-probe":
+        await _replace_first_token(setup, minted_at=_at(4) - CHAT_TOKEN_TTL)
+
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    dispatch = await _dispatch(setup, api)
+    assert dispatch.deadline == expected
+
+    engine = setup.engine.sync_engine
+    outer = None
+    armed = None
+    fired = []
+    fetchval = asyncpg.Connection.fetchval
+
+    def arm(connection):
+        nonlocal armed
+        assert connection is outer
+        armed = connection.connection.driver_connection
+
+    def observe(connection, cursor, statement, params, context, many):
+        nonlocal outer
+        if outer is None and "pg_catalog.pg_current_xact_id()" in statement:
+            outer = connection
+            event.listen(connection, "commit", arm)
+
+    async def advance(driver, query, *args, **kwargs):
+        nonlocal now
+        result = await fetchval(driver, query, *args, **kwargs)
+        if driver is armed:
+            assert query == "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text"
+            assert isinstance(result, str)
+            fired.append(limit)
+            now = expected
+        return result
+
+    setup.queue()
+    event.listen(engine, "after_cursor_execute", observe)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncpg.Connection, "fetchval", advance)
+            await _refused(setup, api, "expired", previous=dispatch)
+    finally:
+        event.remove(engine, "after_cursor_execute", observe)
+        if outer is not None:
+            event.remove(outer, "commit", arm)
+
+    assert fired == [limit]
+    assert now == expected
+    assert not setup.checkouts
+    assert await setup.stored() == (None, None)
 
 
 async def _release_at_cleanup(api, read_setup, monkeypatch, after_close):

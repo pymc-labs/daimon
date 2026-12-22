@@ -217,7 +217,7 @@ async def test_order(live, inspect_pool, monkeypatch):
             locks.append((table, query.split(" FOR ")[-1]))
             if table == "write_proofs":
                 assert "ORDER BY write_proofs.id FOR UPDATE" in query
-        elif "SET TRANSACTION" in query:
+        elif query.startswith(("/* READ COMMITTED */", "/* REPEATABLE READ */")):
             locks.append("A" if pid == a else "B")
             continue
         else:
