@@ -21,6 +21,7 @@ from daimon.core.config import (
     McpIdentitySettings,
     Settings,
     SignedIdentityServer,
+    card_refusal,
     load_settings,
     valid_door_workspace,
 )
@@ -42,7 +43,7 @@ from structlog.testing import capture_logs
 from typer.core import TyperCommand
 
 _FILE_READ = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file containing only tools and cannot_undo."
+_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
 _TOOLS = "Invalid tools. List each tool once with read, write or needs_a_person."
 _WARNINGS = "Invalid cannot_undo. List each irreversible write once."
 _STDIN = "Give the deployment choices as one JSON object on standard input."
@@ -108,6 +109,7 @@ class ToolDifferences:
     extra: tuple[str, ...]
     kinds: tuple[str, ...]
     warnings: tuple[str, ...]
+    cards: tuple[str, ...]
     order_changed: bool
 
 
@@ -164,7 +166,8 @@ def read_reviewed(data: bytes) -> DoorSettings:
         value = strict_json(data.decode("utf-8"))
     except ValueError:
         raise InvalidInput(_FILE_READ) from None
-    if not isinstance(value, dict) or set(value) != {"tools", "cannot_undo"}:
+    required = {"tools", "cannot_undo"}
+    if not isinstance(value, dict) or not required <= value.keys() <= required | {"cards"}:
         raise InvalidInput(_FILE_SHAPE)
     try:
         return DoorSettings.model_validate(value)
@@ -174,6 +177,8 @@ def read_reviewed(data: bytes) -> DoorSettings:
             raise InvalidInput(_TOOLS) from None
         if location[:1] == ("cannot_undo",):
             raise InvalidInput(_WARNINGS) from None
+        if refusal := card_refusal(error):
+            raise InvalidInput(refusal) from None
         raise
 
 
@@ -241,6 +246,7 @@ def compose_entry(
     door = {
         "tools": [[name, kind] for name, kind in reviewed.tools],
         "cannot_undo": sorted(reviewed.cannot_undo),
+        **reviewed.model_dump(mode="json", include={"cards"}),
         **{key: True for key, value in choices.items() if value is True},
     }
     element: dict[str, JsonValue] = {**outer, "door": cast("JsonValue", door)}
@@ -386,6 +392,13 @@ def registration_differences(
         extra=tuple(sorted(actual.keys() - expected.keys())),
         kinds=tuple(sorted(name for name in common if expected[name] != actual[name])),
         warnings=tuple(sorted(reviewed.cannot_undo ^ configured.cannot_undo)),
+        cards=tuple(
+            sorted(
+                name
+                for name in reviewed.cards.keys() | configured.cards.keys()
+                if reviewed.cards.get(name) != configured.cards.get(name)
+            )
+        ),
         order_changed=(expected.keys() == actual.keys() and tuple(expected) != tuple(actual)),
     )
 
@@ -410,7 +423,9 @@ def _load_deployment_settings() -> tuple[Settings, tuple[str, ...]]:
     try:
         with capture_logs() as events:
             settings = load_settings()
-    except Exception:
+    except Exception as error:
+        if isinstance(error, ValidationError) and (refusal := card_refusal(error)):
+            raise InvalidInput(f"Could not load deployment settings. {refusal}") from None
         # The settings loader can raise with private deployment values.
         raise InvalidInput(_SETTINGS) from None
     notices: list[str] = []
@@ -485,12 +500,13 @@ def _check_report(
         or differences.extra
         or differences.kinds
         or differences.warnings
+        or differences.cards
         or differences.order_changed
     ):
         count = "1 tool" if len(reviewed.tools) == 1 else f"{len(reviewed.tools)} tools"
         return (
             f"Checked {count} against the reviewed file. "
-            "All names, kinds, order and warnings match.\n"
+            "All names, kinds, order, warnings and cards match.\n"
             f"Registration digest: {registration.digest}\n"
             f"{_OTHER_RECEIVERS}\n"
             f"{_OFFLINE_LIMIT}",
@@ -518,6 +534,7 @@ def _check_report(
         f"Only in settings: {safe_names(differences.extra)}\n"
         f"Changed kinds: {safe_names(differences.kinds)}\n"
         f"Changed warnings: {safe_names(differences.warnings)}\n"
+        f"Changed cards: {safe_names(differences.cards)}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n"
         f"{_OFFLINE_LIMIT}",

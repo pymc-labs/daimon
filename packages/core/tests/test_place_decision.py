@@ -1156,6 +1156,8 @@ def _receiver_settings(
 ):
     from daimon.core.config import Settings
 
+    from .test_door_selection import REVISE
+
     def declaration(name: str) -> dict[str, object]:
         return {
             "name": name,
@@ -1167,6 +1169,7 @@ def _receiver_settings(
             "channel_scoped": scoped,
             "door": {
                 "personal_claims": personal,
+                "cards": {tool: REVISE for tool in writes},
                 "tools": [
                     ["summary", "read"],
                     ["totals", "read"],
@@ -1313,7 +1316,7 @@ async def test_receiver_selection_keeps_only_permitted_declared_reads(
     ), "declared reads still obey explicit operator effects and Space restrictions"
 
 
-_BOTH = (("summary",), ("toggl_log",))
+_BOTH = (("summary",), ("revise",))
 _READ_ONLY = (("summary",), ())
 
 
@@ -1324,7 +1327,7 @@ _READ_ONLY = (("summary",), ())
         ("allow", "allow", (), _BOTH),
         ("ask", "allow", (), _BOTH),
         ("deny", "allow", (), _READ_ONLY),
-        ("allow", "allow", ("reports/toggl_log",), _READ_ONLY),
+        ("allow", "allow", ("reports/revise",), _READ_ONLY),
         # With no permitted read the session stays ordinary, whatever the write's own rule.
         ("allow", "ask", (), None),
         ("ask", "deny", (), None),
@@ -1333,7 +1336,7 @@ _READ_ONLY = (("summary",), ())
         ("ask", "allow", ("reports/summary",), None),
     ],
 )
-async def test_time_entry_selection_requires_human_authority(
+async def test_write_selection_requires_human_authority(
     world: World,
     committing_sessionmaker: Sessions,
     exact: str | None,
@@ -1343,22 +1346,25 @@ async def test_time_entry_selection_requires_human_authority(
 ) -> None:
     from daimon.core.door_selection import DoorChoice, DoorRequest, door_pair, placed_doors
 
-    from .test_door_selection import _settings
+    from .test_door_selection import REVISE, _settings
 
-    writes = [["toggl_log", "write"], ["send_mail", "needs_a_person"], ["submit", "write"]]
+    writes = [["revise", "write"], ["send_mail", "needs_a_person"], ["submit", "write"]]
     held = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
     assert held.held == GENERAL
     caller = dataclasses.replace(held, held=None)
     policy = ToolSafetyPolicy(
         enabled=False,
         denied=denied,
-        effects={"reports/toggl_log": "read"},
+        effects={"reports/revise": "read"},
         unattended_writes=("*",),
     )
 
     async def place(caller: CallPlace, tools: list[list[str]]) -> tuple[DoorChoice, ...]:
         settings = _settings(
-            reports={"workspaces": [f"discord:{FACTS.guild_id}"], "door": {"tools": tools}}
+            reports={
+                "workspaces": [f"discord:{FACTS.guild_id}"],
+                "door": {"tools": tools, "cards": {"revise": REVISE}},
+            }
         )
         return await placed_doors(
             committing_sessionmaker,
@@ -1371,7 +1377,7 @@ async def test_time_entry_selection_requires_human_authority(
     space = named_space_id(world.tenant_id, "north")
     url = "https://host.example/mcp-identity/reports"
     async with committing_sessionmaker.begin() as writer:
-        for tool, rule in (("toggl_log", exact), ("*", wildcard)):
+        for tool, rule in (("revise", exact), ("*", wildcard)):
             if rule is not None:
                 writer.add(_rule(world.tenant_id, space, f"reports/{tool}", rule, url=url))
 

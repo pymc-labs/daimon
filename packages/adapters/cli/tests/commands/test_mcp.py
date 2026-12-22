@@ -704,7 +704,7 @@ _OFFLINE_LIMIT = (
 )
 _OTHER_RECEIVERS = "Other receivers may already have unavailable permissions or destinations.\n"
 _FILE_ERROR = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file containing only tools and cannot_undo."
+_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
 _TOOLS_ERROR = "Invalid tools. List each tool once with read, write or needs_a_person."
 _WARNINGS_ERROR = "Invalid cannot_undo. List each irreversible write once."
 _STDIN_ERROR = "Give the deployment choices as one JSON object on standard input."
@@ -833,7 +833,7 @@ def _assert_registration_refusal(result: Result, code: int, message: str) -> Non
 def _expected_check(declaration: dict[str, Any], count: str = "3 tools") -> str:
     digest = registration_digest(DoorServer.model_validate(declaration))
     return (
-        f"Checked {count} against the reviewed file. All names, kinds, order and warnings match.\n"
+        f"Checked {count} against the reviewed file. All names, kinds, order, warnings and cards match.\n"
         f"Registration digest: {digest}\n" + _OTHER_RECEIVERS + _OFFLINE_LIMIT
     )
 
@@ -844,6 +844,7 @@ def _expected_differences(
     extra: str = "[]",
     kinds: str = "[]",
     warnings: str = "[]",
+    cards: str = "[]",
     order: str = "no",
 ) -> str:
     return (
@@ -852,6 +853,7 @@ def _expected_differences(
         f"Only in settings: {extra}\n"
         f"Changed kinds: {kinds}\n"
         f"Changed warnings: {warnings}\n"
+        f"Changed cards: {cards}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n" + _OFFLINE_LIMIT
     )
@@ -923,6 +925,50 @@ def test_identity_entry_prints_one_loadable_receiver(
         + _OTHER_RECEIVERS
         + _OFFLINE_LIMIT
     )
+
+
+def test_reviewed_cards_survive_entry_and_comparison(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+) -> None:
+    words = {
+        "question": "Change this record?",
+        "button": "Change",
+        "done": "Record changed.",
+        "private": False,
+        "fields": [["name", "Name"]],
+    }
+    reviewed = _reviewed_document() | {"cards": {"change_record": words}}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    result = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    assert result.exit_code == 0, result.stderr
+    entry = json.loads(result.stdout)
+    assert entry["door"] == reviewed
+    _configure_receivers(monkeypatch, entry)
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 0
+    assert check.stdout == _expected_check(entry)
+    words["private"] = True
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 1
+    assert check.stdout == _expected_differences(cards='["change_record"]')
+    words["private"] = "withheld"
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    refusal = (
+        'The card for "change_record" is refused at "private": Input should be a valid boolean.'
+    )
+    bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    _assert_registration_refusal(bad, 2, refusal)
+    words["private"] = False
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    entry["door"]["cards"]["change_record"]["private"] = "withheld"
+    _configure_receivers(monkeypatch, entry)
+    for command in ("identity-entry", "identity-check-tools"):
+        bad = _invoke_registration(runner, command, reviewed_file, registration_env)
+        _assert_registration_refusal(bad, 2, f"Could not load deployment settings. {refusal}")
 
 
 @pytest.mark.parametrize(

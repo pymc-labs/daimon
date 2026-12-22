@@ -51,7 +51,7 @@ from daimon_door import digest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..test_door_comparison import _slot
-from ..test_door_selection import _settings
+from ..test_door_selection import REVISE, _settings
 from .conftest import (
     CancelMode,
     TurnCancelProbe,
@@ -423,8 +423,9 @@ def installed_reads():
                     ["detail", "read"],
                     ["rewrite", "write"],
                     ["publish", "needs_a_person"],
-                    ["toggl_log", "write"],
-                ]
+                    ["revise", "write"],
+                ],
+                "cards": {"revise": REVISE},
             }
         }
     )
@@ -474,7 +475,7 @@ def _event(tool_use_id, message=None):
         ("wildcard-ask", _ACCESS),
         ("wildcard-deny", _ACCESS),
         ("read-beside-write", None),
-        ("toggl_log", _ACCESS),
+        ("revise", _ACCESS),
     ],
 )
 async def test_generated_read_is_confirmed_without_ordinary_approval(
@@ -482,7 +483,7 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
 ):
     settings, slot, choice = installed_reads
     fake = FakeAnthropic()
-    tool = case if case in ("unknown", "rewrite", "publish", "toggl_log") else "summary"
+    tool = case if case in ("unknown", "rewrite", "publish", "revise") else "summary"
     (_replay_script if replayed else _script)(fake, ("tu_read", "reports", tool))
     ordinary_calls = []
     observed = []
@@ -497,8 +498,8 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
         assert not door_pair_present(
             choice, servers=(server,), tools=(toolset,), tool_name="summary"
         )
-    elif case in ("read-beside-write", "toggl_log"):
-        choice = replace(choice, writes=("toggl_log",))
+    elif case in ("read-beside-write", "revise"):
+        choice = replace(choice, writes=("revise",))
         server, toolset = door_pair(choice)
         assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name=tool)
     elif case == "changed-digest":

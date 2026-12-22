@@ -54,7 +54,7 @@ from mux.state.lease import Lease, Slot
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import BaseModel, ValidationError
 
-from .test_door_selection import ACCOUNT, NOW, TENANT, _second_receiver, _settings
+from .test_door_selection import ACCOUNT, NOW, REVISE, TENANT, _second_receiver, _settings
 from .test_mux_vault_call_sites import script
 from .test_signed_evidence import ASKER, GENERAL, GUILD, TEAM, THREAD, CertifiedRoom
 from .test_signed_evidence import certified_room as certified_room
@@ -1412,18 +1412,17 @@ def test_installed_read_requires_the_effective_generated_pair(choices):
         assert installed_read_present(malformed, declaration, registration, "summary") is False
 
 
-def test_time_entry_mixed_installation_keeps_the_read_boundary(snapshot):
-    settings = _settings(reports={"door": {"tools": [["summary", "read"], ["toggl_log", "write"]]}})
+def test_mixed_installation_keeps_the_read_boundary(snapshot):
+    tools = [["summary", "read"], ["revise", "write"]]
+    settings = _settings(reports={"door": {"tools": tools, "cards": {"revise": REVISE}}})
     (registration,) = eligible_door_registrations(settings)
     (declaration,) = settings.mcp_identity.doors
 
     # Build the provider response independently of the declaration classifier.
-    session = _with_pairs(DoorChoice(registration, ("summary", "toggl_log")))
+    session = _with_pairs(DoorChoice(registration, ("summary", "revise")))
     assert door_comparison.installed_read_present(session, declaration, registration, "summary")
-    assert not door_comparison.installed_read_present(
-        session, declaration, registration, "toggl_log"
-    )
-    assert door_comparison.installed_write_present(session, declaration, registration, "toggl_log")
+    assert not door_comparison.installed_read_present(session, declaration, registration, "revise")
+    assert door_comparison.installed_write_present(session, declaration, registration, "revise")
     assert not door_comparison.installed_write_present(
         session, declaration, registration, "summary"
     )
@@ -1432,9 +1431,9 @@ def test_time_entry_mixed_installation_keeps_the_read_boundary(snapshot):
     mount = snapshot.door_mount.model_copy(update={"slots": (_slot(registration),)})
     recorded = snapshot.model_copy(update={"door_mount": mount})
     assert door_comparison.relay_scope_clear(settings, recorded, saved, session)
-    choice = DoorChoice(registration, ("summary",), ("toggl_log",))
+    choice = DoorChoice(registration, ("summary",), ("revise",))
     connections = DoorConnections(frozenset(), frozenset())
-    for name in ("summary", "toggl_log"):
+    for name in ("summary", "revise"):
         assert door_comparison.ordinary_connections_clear(session, saved, choice, name, connections)
 
     (toolset,) = session.agent.tools
@@ -1447,7 +1446,7 @@ def test_time_entry_mixed_installation_keeps_the_read_boundary(snapshot):
         changed = toolset.model_copy(update={"configs": [read, write.model_copy(update=change)]})
         malformed = _arrays(session, tools=[changed])
         assert not door_comparison.installed_write_present(
-            malformed, declaration, registration, "toggl_log"
+            malformed, declaration, registration, "revise"
         )
         assert not door_comparison.installed_read_present(
             malformed, declaration, registration, "summary"

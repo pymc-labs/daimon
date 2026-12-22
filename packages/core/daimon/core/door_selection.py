@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, TypeGuard, cast
+from typing import TypeGuard, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
@@ -50,9 +50,6 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 )
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
-#: The declared writes a session may be offered, each only with a person's approval.
-_OFFERED_WRITES: Final = frozenset({"toggl_log"})
-
 
 @dataclass(frozen=True, slots=True)
 class DoorRequest:
@@ -95,11 +92,11 @@ def door_declaration(settings: Settings, registration: DoorRegistration) -> Door
 
 def declared_door_choice(registration: DoorRegistration, declaration: DoorServer) -> DoorChoice:
     """Every operation of this declaration that a session may be offered."""
-    tools = declaration.door.tools
+    tools, public_card = declaration.door.tools, declaration.door.public_card
     return DoorChoice(
         registration,
         tuple(name for name, kind in tools if kind == "read"),
-        tuple(name for name, kind in tools if kind != "read" and name in _OFFERED_WRITES),
+        tuple(name for name, kind in tools if kind != "read" and public_card(name)),
     )
 
 
@@ -112,12 +109,12 @@ def write_may_be_asked(
     restrictions: tuple[Restriction, ...],
 ) -> bool:
     """Whether a person may be asked to approve this write. Nothing makes it automatic."""
-    server = declaration.name
+    server, door = declaration.name, declaration.door
     rule = receiver_restriction(restrictions, server=server, tool=tool)
     decision = decide(
         reserved=True,
         verified=declaration.channel_scoped is False,
-        declared=dict(declaration.door.tools).get(tool) if tool in _OFFERED_WRITES else None,
+        declared=dict(door.tools).get(tool) if door.public_card(tool) else None,
         denied=rule == "deny"
         or operator_denied_key(policy, server_name=server, tool_name=tool) is not None,
         read_only=caller.held is not None,

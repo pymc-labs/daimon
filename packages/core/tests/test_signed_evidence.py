@@ -1869,17 +1869,20 @@ async def test_exact_receiver_restrictions(
 
 
 def _attended_write(**changes):
-    """A declared time entry beside a read, with the registration and call that match it."""
+    """An attended write beside a read, with a matching registration and call."""
     from daimon.core.door_registration import eligible_door_registrations
 
-    from .test_door_selection import _settings
+    from .test_door_selection import REVISE, _settings
 
     settings = _settings(
         reports={
             "name": "tools",
             "audience": "tools",
             "workspaces": [f"discord:{GUILD}"],
-            "door": {"tools": [["read", "read"], ["toggl_log", "write"], ["send_mail", "write"]]},
+            "door": {
+                "tools": [["read", "read"], ["revise", "write"], ["send_mail", "write"]],
+                "cards": {"revise": REVISE},
+            },
             **changes,
         }
     )
@@ -1887,7 +1890,7 @@ def _attended_write(**changes):
     return (
         settings,
         registration,
-        replace(OPERATION, server_url=registration.local_url, tool="toggl_log"),
+        replace(OPERATION, server_url=registration.local_url, tool="revise"),
     )
 
 
@@ -1922,7 +1925,7 @@ async def test_write_evidence_keeps_the_human_requirement(
     installed = _attended_write()
     _, registration, operation = installed
     space = named_space_id(room.tenant_id, "north")
-    for tool, rule in (("toggl_log", exact), ("*", wildcard)):
+    for tool, rule in (("revise", exact), ("*", wildcard)):
         await _set_tool(room, f"tools/{tool}", rule, space=space, url=registration.local_url)
 
     ordinary = await room.read(operation=operation)
@@ -1940,7 +1943,7 @@ async def test_write_evidence_keeps_the_human_requirement(
         confirmed = await confirm_signed_evidence(outer, candidate=candidate)
     assert isinstance(confirmed, SignedEvidence)
     assert {(r.tool_key, r.rule) for r in confirmed.restrictions} == {
-        ("tools/toggl_log", exact),
+        ("tools/revise", exact),
         ("tools/*", wildcard),
     }
     if expected == "ask":
@@ -1965,7 +1968,7 @@ async def test_write_evidence_needs_the_declared_attended_operation(
         {"registration": replace(registration, digest="stale")},
         {"agent_name": "other"},
         {"caller": replace(room.caller, held=GENERAL)},
-        {"policy": ToolSafetyPolicy(denied=("tools/toggl_log",))},
+        {"policy": ToolSafetyPolicy(denied=("tools/revise",))},
     ):
         assert await _write_evidence(room, installed, **change) == denied, change
     for changed in ({"workspaces": ["discord:400"]}, {"channel_scoped": True}):
