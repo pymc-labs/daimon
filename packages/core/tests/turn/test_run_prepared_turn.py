@@ -6757,6 +6757,9 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
 @pytest.mark.parametrize(
     "case",
     [
+        "disabled-live",  # regression pin
+        "disabled-replay",  # regression pin
+        "repeated-id",
         "member",
         "stamp-error",
         "stamp-timeout",
@@ -6993,6 +6996,8 @@ async def test_turn_uses_executing_door(
     for index in range(2 if repeat else 1):
         tool_id = f"tu_read_{index}"
         ids = [tool_id]
+        if case == "repeated-id":
+            ids.append(tool_id)
         events.append(
             make_mcp_tool_use(
                 event_id=tool_id, name="summary", mcp_server_name="reports"
@@ -7057,7 +7062,7 @@ async def test_turn_uses_executing_door(
         toolset: dict[str, Any] = deepcopy(TOOLSET)
         if case == "batch":
             toolset["configs"].append({**toolset["configs"][0], "name": "totals"})
-        if case == "removed" or (case == "second-pair" and decisions):
+        if case in ("removed", "disabled-replay") or (case == "second-pair" and decisions):
             toolset["configs"][0]["name"] = "totals"
         if case == "default-on":
             toolset["default_config"]["enabled"] = True
@@ -7078,7 +7083,15 @@ async def test_turn_uses_executing_door(
     async def provider(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.method == "GET" and path == f"/v1/sessions/{executing}/events/stream":
+            if case == "disabled-replay":
+                return sse_response(events[-2:] if decisions else [])
             return sse_response(events)
+        if (
+            case == "disabled-replay"
+            and request.method == "GET"
+            and path == f"/v1/sessions/{executing}/events"
+        ):
+            return list_response(events[:-2])
         if request.method == "GET" and path in (
             f"/v1/sessions/{initial}",
             f"/v1/sessions/{successor}",
@@ -7162,7 +7175,7 @@ async def test_turn_uses_executing_door(
         public_url=str(settings.mcp.public_url),
         mcp=settings.mcp,
         tool_safety=ToolSafetyPolicy(
-            enabled=True,
+            enabled=case not in ("disabled-live", "disabled-replay"),
             effects={
                 "reports/summary": "write" if case in ("write-override", "unmounted") else "read",
                 "reports/totals": "read",
@@ -7279,8 +7292,23 @@ async def test_turn_uses_executing_door(
     )
     if missing or case in ("unmounted", "wrong-ref"):
         assert reads == []
-    if case in ("member", "adopt", "injected", "batch", "relink-during-get") or repeat:
+    if (
+        case
+        in (
+            "member",
+            "adopt",
+            "injected",
+            "batch",
+            "relink-during-get",
+            "disabled-live",
+            "repeated-id",
+        )
+        or repeat
+    ):
         assert reads == [executing] * (2 if repeat or case == "batch" else 1)
+    if case == "disabled-replay":
+        # A quiet stream adds one status GET before the pause's session read.
+        assert reads == [executing] * 2
     if case in ("injected", "wrong-ref"):
         assert resolutions == [successor if case == "wrong-ref" else executing]
     if lookup_failure:
@@ -7289,7 +7317,10 @@ async def test_turn_uses_executing_door(
             current = await get_thread_session_by_id(db, id=row.id)
             assert current is not None and current.status == "live"
     expected: list[tuple[str, str, str | None]]
-    if case in ("member", "adopt", "injected", "unmounted") or repeat:
+    if (
+        case in ("member", "adopt", "injected", "unmounted", "disabled-live", "repeated-id")
+        or repeat
+    ):
         expected = [("tu_read_0", "allow", None)]
     else:
         expected = [("tu_read_0", "deny", mention_again if missing else access)]
