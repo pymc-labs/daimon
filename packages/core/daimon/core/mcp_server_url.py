@@ -55,7 +55,7 @@ def valid_door_url(url: str) -> bool:
         return False
     return (
         parts.scheme == "https"
-        and bool(parts.hostname and parts.path and remote.host)
+        and bool(parts.hostname and parts.path and remote.raw_host.rstrip(b"."))
         and (port is None or 1 <= port <= 65535)
         and parts.username is None
         and parts.password is None

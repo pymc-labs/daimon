@@ -26,6 +26,8 @@ _IDN = "https://xn--bcher-kva.example/mcp"
         (_MCP + "\\x", None),
         ("https://u@h/mcp", None),
         ("https://example.com", None),
+        ("https://./mcp", None),
+        ("https://../mcp", None),
         ("https://example.com:0/mcp", None),
         ("https://example.com:65536/mcp", None),
         ("http://example.com/mcp", None),
@@ -39,3 +41,20 @@ def test_a_valid_receiver_matches_itself_and_its_aliases(
         assert same_receiver_endpoint(url, url) is True
         for variant in variants:
             assert same_receiver_endpoint(url, variant) is True
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (_MCP, "https://other.example/mcp", False),
+        (_MCP, "https://example.com:8443/mcp", False),
+        (_MCP, "https://example.com/tools", False),
+        ("http://example.com/mcp", _MCP, False),
+        (_MCP + "?a=1", _MCP, True),
+        (_MCP + "?a=1", "https://other.example/mcp", False),
+    ],
+)
+def test_receiver_comparison_distinguishes_destinations(
+    left: str, right: str, expected: bool
+) -> None:
+    assert same_receiver_endpoint(left, right) is expected
