@@ -145,6 +145,16 @@ copy of a rule that was left behind. Before you change a behaviour:
    its reason. A comment alone is not enough. Example:
    `tests/parity/test_teams_deliberate_gaps.py`.
 
+## Live platform probes
+
+Daimon glues together fast-moving external platforms rather than a closed
+library. When adding a feature or changing how Daimon talks to a provider or
+chat platform, probe and measure the real API (rate limits, latencies, payload
+shapes, failure modes) instead of inferring behavior from vendor docs or mocks
+alone. Design to work with each platform as it behaves rather than forcing it,
+update or delete stand-ins and fixtures that disagree, keep PR CI offline and
+deterministic, and clean up any disposable test resources afterward.
+
 ## Migrations
 
 Migrations form one linear chain in `packages/core/alembic/versions/`, and
