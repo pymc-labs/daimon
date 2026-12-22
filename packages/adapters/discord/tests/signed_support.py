@@ -32,7 +32,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 if TYPE_CHECKING:
-    from daimon.adapters.discord.audience_rest import ParsedScan
+    from daimon.core.discord_rest import ParsedScan
 
 GUILD = 1
 OWNER = 7

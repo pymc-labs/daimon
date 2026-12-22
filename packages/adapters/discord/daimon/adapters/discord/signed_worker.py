@@ -26,10 +26,10 @@ from .signed_events import ScanTicket
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from daimon.core.discord_rest import ParsedScan
     from daimon.core.stores.audience_facts import StoredRoom
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-    from .audience_rest import ParsedScan
     from .signed_events import GatewayState, ReadyAllocation, SignedNotice, WriterState
 
 SIGNED_PENDING = 16384

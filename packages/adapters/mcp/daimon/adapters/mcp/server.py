@@ -821,6 +821,30 @@ def create_mcp_app(
         relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
         app.router.routes.append(relay_route)
         if identity.doors:
+            if signer is not None:
+                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.personal_decision import decide_personal
+                from daimon.core.discord_admission import DiscordAdmission
+
+                # Built with their one Discord reader, and reachable by no route: the
+                # middleware below keeps every signed receiver closed.
+                discord = DiscordAdmission(effective_settings)
+                app.state.signed_room = build_door_handler(
+                    settings=effective_settings,
+                    discord=discord,
+                    signer=signer,
+                    client=effective_anthropic,
+                    resolver=runtime.resolver_cache,
+                    sessions=effective_sessionmaker,
+                )
+                app.state.decide_personal = partial(
+                    decide_personal,
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    discord=discord,
+                    client=effective_anthropic,
+                    deployment=deployment_default,
+                )
             app.add_middleware(
                 DoorRefusalMiddleware,
                 routes=(

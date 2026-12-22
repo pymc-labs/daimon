@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -41,8 +43,15 @@ from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
 from starlette.responses import Response
+from structlog.testing import capture_logs
 
 from packages.core.tests import test_personal_access as private
+from packages.core.tests.discord_admission import (
+    DiscordAPI,
+    assert_live_queries,
+    evidence_clock,
+    scan_failures,
+)
 from packages.core.tests.stores import test_discord_signed_evidence as proof
 from packages.core.tests.stores.test_discord_signed_evidence import _at, _clock
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
@@ -74,17 +83,11 @@ def _api():
 
 
 @pytest.fixture(autouse=True)
-def evidence_time(monkeypatch):
+def evidence_time(monkeypatch, db_committing_engine):
     now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=2)
     monkeypatch.setattr(proof, "_NOW", now)
-    begin = door_execution._begin
-
-    async def timed(db, connection, statement):
-        transaction = await begin(db, connection, statement)
-        await _clock(db, 3 if "READ ONLY" in statement else 5)
-        return transaction
-
-    monkeypatch.setattr(door_execution, "_begin", timed)
+    with evidence_clock(db_committing_engine.sync_engine, outer=5):
+        yield
 
 
 def _call(name="summary"):
@@ -144,6 +147,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         identity = pinned_identity
         request = private._request(identity)
         settings = request.settings
+        discord = DiscordAPI(monkeypatch, settings, room.raw)
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
         entrance = PersonalAccountVerifier(
             secret=_SECRET,
@@ -198,6 +202,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         monkeypatch.setattr(api, "sleep", unexpected_sleep)
         options = {
             "settings": settings,
+            "discord": discord.reader,
             "client": None,
             "deployment": request.deployment_default,
             "entrance": entrance,
@@ -221,6 +226,7 @@ def build(certified_room, pinned_identity, monkeypatch):
             seen=seen,
             agents=agents,
             decide=decide,
+            discord=discord,
         )
 
     return create
@@ -490,6 +496,7 @@ async def test_personal_tool_refusal(build, fault):
         )
         settings = _personal_registration_settings([receiver])
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
+        settings.discord = case.options["settings"].discord
         case.options["settings"] = settings
         case.options["target"] = personal_registration(
             settings,
@@ -547,6 +554,7 @@ async def test_personal_release_rechecks_identity_policy_records_and_history(
     room = case.room
     raw = await private._readable_parents(room)
     await room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     assert private._history_key(SMALL) in first.scope.history.rooms
     assert private._history_key(THREAD) in first.scope.history.open_threads
@@ -617,10 +625,12 @@ async def test_personal_release_refuses_a_reparented_thread(build):
     case = await build()
     raw = await private._readable_parents(case.room)
     await case.room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     channels = tuple(replace(c, parent_id=SMALL) if c.id == THREAD else c for c in raw.channels)
     changed = replace(raw, channels=channels)
     await case.room.republish(changed, _ordinary(changed))
+    case.discord.load(changed)
     fresh = await case.decide()
     assert first.scope.history == fresh.scope.history
     assert first.scope.thread_parents != fresh.scope.thread_parents
@@ -631,6 +641,7 @@ async def test_personal_release_accepts_healthy_proof_renewal(build):
     case = await build()
     raw = await private._readable_parents(case.room)
     await case.room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     original = document_text(first.document)
     first.document.place.spaces[0].settings["added"] = True
@@ -639,6 +650,7 @@ async def test_personal_release_accepts_healthy_proof_renewal(build):
     assert first.admitted.body["params"]["arguments"]["filter"]["active"] is True
     more = replace(raw, channels=(*raw.channels, Channel("95", 0)))
     await case.room.republish(more, _ordinary(more), confirmed=3)
+    case.discord.load(more)
     fresh = await case.decide()
     assert private._history_key("95") in fresh.scope.history.rooms
     assert private._history_key("95") not in first.scope.history.rooms
@@ -738,12 +750,336 @@ async def test_personal_release_binding(build, monkeypatch, change):
         assert len(hub.calls) == 1
 
 
-@pytest.mark.parametrize("result", ["renew", "release", "relink", "budget"])
+@asynccontextmanager
+async def _live_decision(room, request, discord, entrance, asked=None):
+    """`decide_personal` over the real provider client and Discord reader."""
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    router = MARouter()
+    router.add_agent_list(*request.agents)
+
+    def provider(http_request):
+        if asked is not None:
+            asked.append(http_request.url.path)
+        return router.dispatch(http_request)
+
+    async with build_fake_anthropic(provider) as client:
+        yield partial(
+            _api().decide_personal,
+            room.sessions,
+            settings=request.settings,
+            discord=discord.reader,
+            client=client,
+            deployment=request.deployment_default,
+            entrance=entrance,
+            token="synthetic-hub-access",
+            target=request.registration,
+            admitted=_call(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("clear", None),
+        ("join", None),
+        ("leave", None),
+        ("role", None),
+        ("asker-left", "membership"),
+        ("asker-role", "connection"),
+        ("relink", "membership"),
+        ("coded", "membership"),
+        ("uncoded", "unavailable"),
+        ("history", "unavailable"),
+        ("empty-internal", "membership"),
+        ("marked-without-internal", "membership"),
+        ("excluded-parent", None),
+        ("excluded-thread", None),
+        ("stored-admin", "membership"),
+        ("manage-guild", None),
+    ],
+)
+async def test_live_discord_private_admission(
+    certified_room,
+    pinned_identity,
+    monkeypatch,
+    case,
+    reason,
+):
+    from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
+    from daimon.core.scope import DeploymentDefault
+    from daimon.testing.db import statements
+
+    from packages.adapters.discord.tests.audience_fakes import rest_member
+    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
+
+    api = _api()
+    room = certified_room
+    identity = pinned_identity
+    request = private._request(identity)
+    if case not in (
+        "empty-internal",
+        "marked-without-internal",
+        "stored-admin",
+        "manage-guild",
+    ):
+        excluded = {
+            "excluded-parent": (GENERAL,),
+            "excluded-thread": (THREAD,),
+        }.get(case, ())
+        await private._set_spaces(
+            room,
+            {"north": private._member(rooms=(SMALL,))},
+            excluded_room_ids=excluded,
+        )
+    if case in ("empty-internal", "marked-without-internal"):
+        await private._set_spaces(
+            room,
+            {"north": private._member(rooms=(SMALL,))},
+            internal_role_ids=(),
+            team_room_ids=(GENERAL,) if case == "marked-without-internal" else (),
+        )
+    if case in ("stored-admin", "manage-guild"):
+        request = replace(request, deployment_default=DeploymentDefault())
+        await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    if case == "manage-guild":
+        discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
+    engine = room.sessions.kw["bind"]
+    pool = engine.sync_engine.pool
+    baseline = pool.checkedout()
+    changed = []
+
+    async def member_page(http_request):
+        assert pool.checkedout() == baseline
+        if case == "relink":
+            await room.write(
+                "UPDATE platform_principals SET id=:new WHERE id=:old",
+                new=uuid4(),
+                old=identity.principal_id,
+            )
+            changed.append(True)
+        if case == "coded":
+            return httpx.Response(404, json={"code": 10007})
+        if case == "uncoded":
+            return httpx.Response(404, json={"message": "unknown"})
+        return None
+
+    discord.server.hooks["members"] = member_page
+    discord.server.roles[710000000000000009] = 0
+    if case == "join":
+        discord.server.members.append(rest_member(750000000000000003, 710000000000000009))
+    if case == "leave":
+        discord.server.members.remove(discord.member(NONVIEWER))
+    if case == "role":
+        discord.member(NONVIEWER)["roles"] = ["710000000000000009"]
+    if case == "asker-left":
+        discord.server.members.remove(discord.member(identity.platform_user_id))
+    if case == "asker-role":
+        discord.member(identity.platform_user_id)["roles"].remove(TEAM)
+    if case == "history":
+        discord.channel(GENERAL)["permission_overwrites"].append(
+            {"id": BOT, "type": 1, "allow": "0", "deny": str(DISCORD_VIEW_CHANNEL)}
+        )
+    if case == "clear":
+        await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
+        await room.write(
+            "UPDATE discord_audience_state SET fresh_until=NULL WHERE tenant_id=:tenant"
+        )
+
+    async with _live_decision(room, request, discord, Hub(room, identity)) as decide:
+        with statements(engine) as sql:
+            if reason is None:
+                decision = await decide()
+                assert decision.scope.identity == identity
+                assert decision.reads == ("summary",)
+                assert decision.document is not None
+                assert decision.scope.history.unlisted_threads == "closed"
+                history = decision.scope.history
+                if case == "excluded-parent":
+                    assert history.rooms == ()
+                    assert history.open_threads == ()
+                    assert private._history_key(THREAD) in history.closed_threads
+                elif case == "excluded-thread":
+                    assert history.rooms == (private._history_key(GENERAL),)
+                    assert history.open_threads == ()
+                    assert private._history_key(THREAD) in history.closed_threads
+                elif case == "manage-guild":
+                    assert decision.scope.tools.agents == ("agent-a",)
+                else:
+                    assert history.rooms == (private._history_key(GENERAL),)
+                    assert history.open_threads == (private._history_key(THREAD),)
+                assert_live_queries(sql, members=True)
+            else:
+                with pytest.raises(api.PersonalRefused) as refused:
+                    await decide()
+                assert refused.value.reason == reason
+    assert discord.bot_reads == 1
+    assert discord.server.reads["members"] == 1
+    assert changed == ([True] if case == "relink" else [])
+    assert "discord_signed_evidence" not in "\n".join(sql)
+    assert pool.checkedout() == baseline
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("relink", "link"),
+        ("other-joined", None),
+        ("own-row-gone", "membership"),
+        ("own-roles", "invalid"),
+    ],
+)
+async def test_live_discord_local_change_after_snapshot(
+    certified_room, pinned_identity, monkeypatch, change, reason
+):
+    from daimon.core.discord_admission import LiveGuild
+    from daimon.core.personal_access import ConfirmedPersonalScope
+
+    room = certified_room
+    identity = pinned_identity
+    request = private._request(identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    live = await discord.observe()
+    assert isinstance(live, LiveGuild), live
+    candidate = private._candidate(await private._observe(room, replace(request, live=live)))
+    assert candidate.proof is live
+    assert candidate.scope.identity == identity
+
+    if change == "relink":
+        await room.write(
+            "UPDATE platform_principals SET id=:new WHERE id=:old",
+            new=uuid4(),
+            old=identity.principal_id,
+        )
+    elif change == "other-joined":
+        await room.write(
+            "INSERT INTO workspace_members (tenant_id, platform_user_id, role_ids) "
+            "VALUES (:tenant, '750000000000000003', '{}')"
+        )
+    elif change == "own-roles":
+        await room.write(
+            "UPDATE workspace_members SET role_ids='{}' "
+            "WHERE tenant_id=:tenant AND platform_user_id=:asker",
+            asker=identity.platform_user_id,
+        )
+    else:
+        await room.write(
+            "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:asker",
+            asker=identity.platform_user_id,
+        )
+    async with room.outer(5) as outer:
+        result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
+    if reason is None:
+        assert isinstance(result, ConfirmedPersonalScope), result
+    else:
+        assert result == reason
+    assert discord.bot_reads == 1
+    assert discord.server.reads["members"] == 1
+
+
+async def test_live_discord_personal_requires_the_member_load_before_reading(
+    certified_room, pinned_identity, monkeypatch
+):
+    """A person must be in the stored member list; without a loaded one, nobody is."""
+    room = certified_room
+    request = private._request(pinned_identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
+    asked = []
+    hub = Hub(room, pinned_identity)
+    async with _live_decision(room, request, discord, hub, asked) as decide:
+        with pytest.raises(_api().PersonalRefused) as refused:
+            await decide()
+    assert refused.value.reason == "membership"
+    assert asked == [] and discord.bot_reads == 0
+
+
+async def test_live_discord_personal_late_scan_is_logged_once(
+    certified_room, pinned_identity, monkeypatch
+):
+    room = certified_room
+    request = private._request(pinned_identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    class SlowHub(Hub):
+        async def authenticate(self, resource, token):
+            nonlocal now
+            now += 1
+            return await super().authenticate(resource, token)
+
+    scans = []
+
+    async def hang(http_request):
+        nonlocal now
+        now = 120.0
+        scans.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    discord.server.hooks["members"] = hang
+    hub = SlowHub(room, pinned_identity)
+    async with _live_decision(room, request, discord, hub) as decide:
+        with capture_logs() as logs:
+            with pytest.raises(_api().PersonalRefused) as refused:
+                await decide()
+            await asyncio.wait(scans)
+    assert refused.value.reason == "unavailable"
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
+
+
+async def test_live_discord_personal_factory(
+    certified_room, pinned_identity, monkeypatch, tmp_path
+):
+    from cryptography.fernet import Fernet
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.mcp_identity import encode_seed, generate_signing_key
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    room = certified_room
+    request = private._request(pinned_identity)
+    settings = request.settings
+    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    settings.defaults_root = tmp_path
+    (tmp_path / "config.yaml").write_text("agent_name: example-agent\n")
+    settings.hub.jwt_signing_key = SecretStr("a key used only in offline tests")
+    settings.crypto.keys = [SecretStr(Fernet.generate_key().decode())]
+    discord = DiscordAPI(monkeypatch, settings, room.raw)
+    router = MARouter()
+    router.add_agent_list(*request.agents)
+    async with build_fake_anthropic(router.dispatch) as client:
+        app = create_mcp_app(
+            settings=settings,
+            sessionmaker=room.sessions,
+            auth=StaticTokenVerifier(tokens={}),
+            anthropic=client,
+        )
+        decide = partial(
+            app.state.decide_personal,
+            entrance=Hub(room, pinned_identity),
+            token="synthetic-hub-access",
+            target=request.registration,
+            admitted=_call(),
+        )
+        settings.environment.name = "staging"
+        with pytest.raises(_api().PersonalRefused) as refused:
+            await decide()
+        assert refused.value.reason == "membership"
+        assert discord.bot_reads == 0, "a lane bot reads only its configured servers"
+        settings.environment.name = ""
+        decision = await decide()
+    assert decision.reads == ("summary",)
+    assert discord.server.reads == {"guild": 2, "channels": 2, "threads": 2, "members": 1}
+
+
+@pytest.mark.parametrize("result", ["release", "relink", "budget"])
 async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     case = await build("cli")
     api = case.api
     room = case.room
-    first = await case.decide() if result == "release" else None
+    first = await case.decide()
     generation = await room.publish(room.raw, room.rows)
     polls = []
     compare = Mock(wraps=api.personal_scope_covers)
@@ -764,21 +1100,21 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     monkeypatch.setattr(api, "sleep", settle)
     if result == "budget":
         monkeypatch.setattr(api, "FACTS_WAIT_POLL_S", 30.0)
-        await _refused(case, "unavailable")
+        await _refused(case, "changed", previous=first)
         assert polls == []
+        assert case.seen == [("agent-a",)] * 2
+        compare.assert_not_called()
     elif result == "relink":
-        await _refused(case, "membership")
-        assert len(case.seen) == 1
+        await _refused(case, "changed", previous=first)
+        assert polls == [api.FACTS_WAIT_POLL_S]
+        assert case.seen == [("agent-a",)] * 2
+        compare.assert_not_called()
     else:
         decision = await case.decide(previous=first)
-        if first is None:
-            assert decision.reads == ("summary",)
-            compare.assert_not_called()
-        else:
-            assert decision.original is first
-            compare.assert_called_once()
+        assert decision.original is first
+        compare.assert_called_once()
         assert polls == [api.FACTS_WAIT_POLL_S]
-        assert case.seen == [("agent-a",)] * (3 if first is not None else 2)
+        assert case.seen == [("agent-a",)] * 3
 
 
 @pytest.mark.parametrize(
@@ -1137,19 +1473,23 @@ async def test_personal_confirmation_observes_competing_writer(build, monkeypatc
     assert case.pool.checkedout() == 1
 
 
-@pytest.mark.parametrize("phase", _PHASES)
 @pytest.mark.parametrize(
-    "stage",
+    ("phase", "stage"),
     [
-        "provider",
-        "key",
-        "cli",
-        "hub",
-        "identity",
-        "snapshot",
-        "confirmation",
-        "commit",
-        "sleep",
+        (phase, stage)
+        for phase in _PHASES
+        for stage in (
+            "provider",
+            "key",
+            "cli",
+            "hub",
+            "identity",
+            "snapshot",
+            "confirmation",
+            "commit",
+            "sleep",
+        )
+        if stage != "sleep" or phase == "release"
     ],
 )
 async def test_personal_cancellation(build, monkeypatch, phase, stage):

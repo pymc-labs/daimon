@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import httpx
-from daimon.adapters.discord.audience_rest import DiscordRestReader
+from daimon.core.discord_rest import DiscordRestReader
 from pydantic import SecretStr
 
 GUILD = 4000

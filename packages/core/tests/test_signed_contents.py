@@ -4,11 +4,10 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 import pytest
-from daimon.adapters.discord.audience_raw import raw_facts_of
-from daimon.adapters.discord.audience_rest import GuildSnapshot
 from daimon.core import signed_contents as contents
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, RoomFacts
 from daimon.core.channel_visibility import DiscordOverwrite
+from daimon.core.discord_rest import GuildSnapshot, raw_facts_of
 from daimon.core.stores.audience_facts import (
     StoredChannelFact,
     list_channel_facts,

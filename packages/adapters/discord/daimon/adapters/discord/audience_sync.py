@@ -2,7 +2,7 @@
 
 Facts (`daimon.core.audience_facts`) are written to the database so the scheduler and MCP
 processes read them. Their only source is a reconcile: one full REST read of the server
-(`audience_rest.DiscordRestReader`) turned into the room rule's inputs. The gateway cache
+(`discord_rest.DiscordRestReader`) turned into the room rule's inputs. The gateway cache
 never decides a fact.
 
 Each server has one owned reconcile task. Startup, the periodic pass, events and a resume
@@ -94,15 +94,7 @@ from daimon.adapters.discord.audience_fold import (
 from daimon.adapters.discord.audience_raw import (
     RawChange,
     raw_change,
-    raw_facts_of,
     raw_facts_wanted,
-)
-from daimon.adapters.discord.audience_rest import (
-    DiscordRestReader,
-    GuildSnapshot,
-    ParsedScan,
-    ReadFailed,
-    rooms_from_snapshot,
 )
 from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
 from daimon.adapters.discord.signed_events import (
@@ -113,6 +105,14 @@ from daimon.adapters.discord.signed_events import (
     observed_write,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.discord_rest import (
+    DiscordRestReader,
+    GuildSnapshot,
+    ParsedScan,
+    ReadFailed,
+    raw_facts_of,
+    rooms_from_snapshot,
+)
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores import discord_raw_facts as raw_store

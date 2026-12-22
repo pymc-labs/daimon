@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 
 from daimon.core.stores import discord_signed_evidence as certification
@@ -68,7 +69,7 @@ class PersonalSourceRows:
 
 # Include the complete key in each ordering, including when a tenant is fixed by the predicate.
 # Convert timestamp columns to UTC before encoding so the observing connection's zone is immaterial.
-_SETS: Final = {
+_LOCAL_SETS: Final = {
     "tenant": """
         SELECT jsonb_agg(jsonb_build_array(id, platform, external_id, provision_status,
                        archived_at AT TIME ZONE 'UTC', retired_at AT TIME ZONE 'UTC')
@@ -144,6 +145,8 @@ _SETS: Final = {
                          spec->'name', spec->'metadata') ORDER BY id)
         FROM selfhosted_agents WHERE tenant_id = :tenant AND archived_at IS NULL
     """,
+}
+_DISCORD_SETS: Final = {
     "raw_guild": """
         SELECT jsonb_agg(jsonb_build_array(tenant_id, generation, guild_id, owner_id)
                          ORDER BY tenant_id)
@@ -180,10 +183,24 @@ _SETS: Final = {
     """,
 }
 
-_PROJECTIONS = (
-    "authority AS (SELECT "
-    + ", ".join(f"coalesce(({query}), '[]'::jsonb) AS {family}" for family, query in _SETS.items())
-    + ")"
+_SETS: Final = {**_LOCAL_SETS, **_DISCORD_SETS}
+
+
+def _projections(queries: dict[str, str]) -> str:
+    columns = ", ".join(
+        f"coalesce(({query}), '[]'::jsonb) AS {family}" for family, query in queries.items()
+    )
+    return f"authority AS (SELECT {columns})"
+
+
+_PROJECTIONS = _projections(_SETS)
+# Admission takes everybody else's membership from Discord itself.
+_ADMISSION_PROJECTIONS = _projections(
+    {
+        **_LOCAL_SETS,
+        **dict.fromkeys(_DISCORD_SETS, "SELECT '[]'::jsonb"),
+        "mirror": _LOCAL_SETS["mirror"] + " AND platform_user_id = :user_id",
+    }
 )
 
 _SCALARS = """
@@ -231,8 +248,7 @@ _SCALARS = """
 _DIGESTS = ", ".join(
     f"sha256(convert_to(CAST(authority.{family} AS text), 'UTF8')) AS {family}" for family in _SETS
 )
-_READ_SOURCES = text(f"""
-    WITH {_PROJECTIONS}
+_SOURCE_COLUMNS = f"""
     SELECT {_DIGESTS}, {_SCALARS},
         CAST(authority.policy AS text) AS stored_policy,
         CAST(authority.spaces AS text) AS source_spaces,
@@ -241,6 +257,15 @@ _READ_SOURCES = text(f"""
         CAST(authority.rules AS text) AS source_rules,
         CAST(authority.raw_overwrites AS text) AS source_raw_overwrites
     FROM authority
+"""
+_READ_SOURCES = text(f"WITH {_PROJECTIONS} {_SOURCE_COLUMNS}")
+_READ_ADMISSION = text(f"WITH {_ADMISSION_PROJECTIONS} {_SOURCE_COLUMNS}")
+_CONFIRM_ADMISSION = text(f"""
+    WITH {_ADMISSION_PROJECTIONS}
+    SELECT clock_timestamp() AS checked_at, {_DIGESTS}, {_SCALARS}
+    FROM authority
+    WHERE current_setting('transaction_isolation') = 'read committed'
+      AND current_setting('transaction_read_only') = 'off'
 """)
 _CONFIRM_PERSONAL = text(f"""
     {certification.PROOF_CONFIRMATION_CLOCK_SQL},
@@ -325,6 +350,33 @@ async def read_personal_sources(
     session: AsyncSession, *, identity: PersonalIdentity
 ) -> PersonalSourceRows:
     row = (await session.execute(_READ_SOURCES, _identity_parameters(identity))).mappings().one()
+    return _source_rows(row)
+
+
+async def read_admission_sources(
+    session: AsyncSession, *, identity: PersonalIdentity
+) -> PersonalSourceRows:
+    row = (await session.execute(_READ_ADMISSION, _identity_parameters(identity))).mappings().one()
+    return _source_rows(row)
+
+
+async def confirm_admission_sources(
+    session: AsyncSession, *, identity: PersonalIdentity
+) -> tuple[datetime, PersonalObservation] | None:
+    row = (
+        (await session.execute(_CONFIRM_ADMISSION, _identity_parameters(identity)))
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    checked_at = row["checked_at"]
+    if not isinstance(checked_at, datetime):
+        return None
+    return checked_at, _comparison(row)
+
+
+def _source_rows(row: RowMapping) -> PersonalSourceRows:
     return PersonalSourceRows(
         _comparison(row),
         strict_json(row["stored_policy"]),

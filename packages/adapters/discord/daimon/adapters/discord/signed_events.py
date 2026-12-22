@@ -27,14 +27,13 @@ from daimon.core.signed_contents import (
 from discord import ActivityType, EntitlementType, MessageType, utils
 
 if TYPE_CHECKING:
+    from daimon.core.discord_rest import GuildSnapshot, ParsedScan
     from daimon.core.stores.audience_facts import StoredRoom
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     import discord
     from discord.gateway import DiscordWebSocket
     from discord.state import ConnectionState
-
-    from .audience_rest import GuildSnapshot, ParsedScan
 
 Decision = Literal["yes", "no", "unknown"]
 

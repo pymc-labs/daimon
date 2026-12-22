@@ -15,6 +15,12 @@ from uuid import UUID
 import structlog
 from daimon.core.audience_facts import is_client_name
 from daimon.core.db import read_only_snapshot
+from daimon.core.discord_rest import (
+    ParsedScan,
+    ValidationError,
+    raw_facts_of,
+    validate_rest_payloads,
+)
 from daimon.core.signed_contents import (
     PERMISSION_MASK,
     ROOM_TYPES,
@@ -45,8 +51,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import signed_worker as worker
 from ._guild_identity import tenant_of
-from .audience_raw import raw_facts_of
-from .audience_rest import ParsedScan, ValidationError, validate_rest_payloads
 from .signed_events import (
     CertifiedProjection,
     EventEffect,
