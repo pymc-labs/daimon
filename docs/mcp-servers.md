@@ -209,12 +209,12 @@ GPT and Gemini agents cannot.
 
 | Step | What to provide or expect |
 | --- | --- |
-| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. |
+| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. |
 | Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
 | Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
 | Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
 | Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
-| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order and irreversible warnings. Both commands check enabled registration destinations. |
+| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order, irreversible warnings and cards. Both commands check enabled registration destinations. |
 | Interpret the result | Exit 0 means the entry passed or the tools matched. `--help` also exits 0 without checking. Exit 1 means a complete difference report or a registration refusal. Exit 2 means invalid input, incorrect usage, incomplete evidence or an output failure. Settings warnings appear on standard error. |
 | Handle incomplete output | Check the command's own exit code before using redirected output. If either stream fails, including a detected closed pipe, the command exits 2. Discard its output and run it again with working destinations. A failed standard error stream can leave no diagnostic. |
 | Before installation | A successful file check does not contact the receiver, verify saved connections or enable signed reads. Verify keys, live discovery, permissions, outbound protection and registration collisions separately. |
@@ -227,9 +227,35 @@ GPT and Gemini agents cannot.
     ["change_record", "write"],
     ["remove_record", "needs_a_person"]
   ],
-  "cannot_undo": ["remove_record"]
+  "cannot_undo": ["remove_record"],
+  "cards": {
+    "change_record": {
+      "question": "Change this record?",
+      "button": "Change record",
+      "done": "Record changed.",
+      "private": false,
+      "fields": [
+        ["name", "Record"],
+        ["changes[]", "Change {n}"],
+        ["changes[].field", "Field {n}"],
+        ["changes[].value", "New value {n}"],
+        ["changes[].value[]", "New value {n}, one of several"]
+      ]
+    }
+  }
 }
 ```
+
+An agent is offered a write only if the write has a card and the card is not
+`private`. A card does not enable the write.
+
+| Card member | Rule |
+| --- | --- |
+| `question`, `button`, `done` | One question ending in `?`, the approving button and the words shown after success. Use Latin letters, digits and plain punctuation. |
+| `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
+| Labels | Two labels must differ in their letters. A different number, case or punctuation is not enough. |
+| Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. |
+| Reserved words | Daimon adds the requester, the warning about undoing and the Cancel button. Card words cannot repeat them. |
 
 ```json
 {

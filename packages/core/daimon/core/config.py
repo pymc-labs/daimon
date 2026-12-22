@@ -13,6 +13,7 @@ import json
 import os
 import re
 import ssl
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -2593,6 +2594,66 @@ class SignedIdentityServer(BaseModel):
         return value
 
 
+#: Latin letters only, so declared words cannot reorder, hide or imitate text.
+_CARD_WORDS = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9 ,.'’()/&:–—-]*")
+_CARD_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
+#: One numbered list at most, whose items can each hold one more plain list.
+_CARD_PATH = re.compile(rf"{_CARD_KEY}(?:\.{_CARD_KEY})*(?:\[\](?:(?:\.{_CARD_KEY})+(?:\[\])?)?)?")
+#: What Daimon itself says on a card, and the characters that pass for its letters.
+_CARD_OWN = r"requester|\bundo(?:ne)?\b"
+_LOOK_ALIKES = str.maketrans("i10", "llo")
+
+
+def _card_words(text: str, *, own: str = _CARD_OWN) -> str:
+    """Return the letters a person tells words apart by. `own` words are Daimon's to say."""
+    if not _CARD_WORDS.fullmatch(text):
+        raise ValueError("invalid card words")
+    letters = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().casefold()
+    if re.search(own, letters.translate(_LOOK_ALIKES)):
+        raise ValueError("these card words belong to Daimon")
+    return re.sub(r"[^a-z]", "", letters)
+
+
+class DoorCard(BaseModel):
+    """A receiver's words for one write. The card shows them beside the recorded values.
+
+    `fields` pairs each argument path with its label, in display order. `[]` marks a list,
+    and `{n}` in its label becomes the item's number. An empty list has no number.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    question: str = Field(max_length=254)
+    button: str = Field(max_length=78)
+    done: str = Field(max_length=254)
+    private: StrictBool
+    fields: tuple[
+        tuple[Annotated[str, Field(max_length=256)], Annotated[str, Field(max_length=100)]], ...
+    ]
+
+    @model_validator(mode="after")
+    def _unmistakable(self) -> DoorCard:
+        if not self.question.endswith("?") or re.search(r"\.(?: |$)", self.question[:-1]):
+            raise ValueError("a card asks one question")
+        _card_words(self.question[:-1])
+        _card_words(self.button, own=f"{_CARD_OWN}|cancel")
+        _card_words(self.done)
+        # Labels that differ only by a number or punctuation could make two requests look alike.
+        paths: set[str] = set()
+        labels = {""}
+        for path, label in self.fields:
+            if not _CARD_PATH.fullmatch(path):
+                raise ValueError("invalid card path")
+            if label.count("{n}") != int("[]" in path):
+                raise ValueError("only list labels use {n}, exactly once")
+            letters = _card_words(label.replace("{n}", "1"))
+            if path in paths or letters in labels:
+                raise ValueError("card labels must differ in their letters, one for each path")
+            paths.add(path)
+            labels.add(letters)
+        return self
+
+
 class DoorSettings(BaseModel):
     """A receiver's reviewed declarations. They grant no execution authority."""
 
@@ -2603,6 +2664,9 @@ class DoorSettings(BaseModel):
     erasure: StrictBool = False
     personal_claims: StrictBool = False
     private_answers: StrictBool = False
+    cards: dict[str, DoorCard] = Field(
+        default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
+    )
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2640,6 +2704,21 @@ class DoorSettings(BaseModel):
         ):
             raise ValueError("invalid door cannot_undo")
         return frozenset(warnings)
+
+    @field_validator("cards")
+    @classmethod
+    def _cards_for_writes(
+        cls, cards: dict[str, DoorCard], info: ValidationInfo
+    ) -> dict[str, DoorCard]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        if any(declared.get(name) not in ("write", "needs_a_person") for name in cards):
+            raise ValueError("invalid door cards")
+        return cards
+
+    def public_card(self, tool: str) -> DoorCard | None:
+        """The words for a card that anyone in the thread may read."""
+        card = self.cards.get(tool)
+        return None if card is None or card.private else card
 
 
 def valid_door_workspace(value: object) -> bool:
@@ -2719,6 +2798,8 @@ def _identity_server_item(raw: object) -> object:
             category = "personal_claims"
         elif location[:2] == ("door", "private_answers"):
             category = "private_answers"
+        elif location[:2] == ("door", "cards"):
+            category = "cards"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
