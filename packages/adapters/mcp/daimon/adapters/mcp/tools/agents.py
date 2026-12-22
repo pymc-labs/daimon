@@ -60,12 +60,15 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import archive_sealed_refusal, forget_archived_agent
+from daimon.core.agent_lifecycle import (
+    AgentArchiveChanged,
+    archive_agent_and_cleanup,
+    archive_sealed_refusal,
+)
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import agent_name_lock, member_copies_lock
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
-from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
@@ -87,11 +90,10 @@ from daimon.core.mcp_attach import (
     replaced_server_url,
 )
 from daimon.core.mcp_connection_names import DoorConnectionRefused, adds_or_repoints_door
-from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent, retrieve_agent
+from daimon.core.mux_compat import retrieve_agent
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.routing_facts import build_unrouted_note
 from daimon.core.skill_sync import SyncRepoFailure, sync_agent_skills, sync_report_failures
@@ -1563,38 +1565,17 @@ async def _archive_agent_impl(
         )
     if refusal is not None:
         raise ToolError(f"{refusal} Do not retry.")
-    await archive_agent(
-        runtime.client,
-        agent.id,
-        scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
-        records=runtime.session_factory,
-    )
     try:
-        await archive_memory_store_for_agent(
+        await archive_agent_and_cleanup(
             runtime.client,
             runtime.session_factory,
             tenant_id=auth.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id)),
+            name=name,
+            agent=agent,
+            scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
         )
-    except anthropic.APIError as error:
-        # Best-effort degrade: the agent is already archived and the retry path
-        # is dead (archived agents are filtered from lookup), so a transient
-        # memory-store archive failure must not strand the agent in a failed
-        # state — mirrors the mount-side policy in memory_resource.py.
-        log.warning(
-            "archive_agent.memory_store_archive_failed",
-            tenant_id=str(auth.tenant_id),
-            agent_name=name,
-            ma_agent_id=agent.id,
-            causes=backend_refusal_causes(error),
-        )
-    # Outside the best-effort degrade on purpose: a transient memory-store
-    # failure must not skip the scope clear, or every turn in the affected
-    # channel — or the whole install, for the workspace row — keeps resolving
-    # to an archived agent. A failure here surfaces to the tool caller.
-    await forget_archived_agent(
-        runtime.session_factory, tenant_id=auth.tenant_id, name=name, agent=agent
-    )
+    except AgentArchiveChanged as exc:
+        raise ToolError(str(exc)) from exc
 
 
 async def _capture_backend_source(

@@ -96,10 +96,10 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
         body = source.model_dump(mode="json") | {"archived_at": "2026-11-10T00:00:00Z"}
         return httpx.Response(200, json=body)
 
-    async def forget(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+    async def archive_with_cleanup(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("convert must not run lifecycle archive")
 
-    monkeypatch.setattr(agent_lifecycle, "forget_archived_agent", forget)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent_and_cleanup", archive_with_cleanup)
     router = MARouter()
     router.add_agent_list(source)
     router.add("POST", r"/v1/agents/([^/]+)/archive", archive)

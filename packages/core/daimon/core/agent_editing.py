@@ -964,16 +964,11 @@ async def create_agent(
 ) -> str:
     """Create ``spec`` as a user-owned agent and return its MA id.
 
-    With ``owner`` the actor is recorded as its owner, checked and created under one
-    name lock so a concurrent creator of the same name is refused. ``start`` runs
-    with the new agent's MA id once it exists (a backend move); if it or the owner
-    record fails, the new agent is archived so it never runs half-made.
+    The name lock covers the check and create. With ``owner`` the actor is
+    recorded as its owner. ``start`` runs with the new agent's MA id once it
+    exists; if it or the owner record fails, the new agent is archived.
     """
-    async with contextlib.AsyncExitStack() as stack:
-        if owner:
-            await stack.enter_async_context(
-                agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
-            )
+    async with agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name):
         await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
         try:
             await refuse_reader_name_in_tenant(

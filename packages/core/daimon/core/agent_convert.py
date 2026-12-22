@@ -2,8 +2,8 @@
 
 Convert by delete: the new agent is created under the same name, every row keyed
 by the old one moves to it in one transaction (`stores.agent_rekey`), then the old
-one is archived through the raw port. Lifecycle archive is never used, because its
-`forget_archived_agent` drops rules by name and would strip the new agent's.
+one is archived through the raw port. The replacement keeps the rules for the
+shared name.
 Each step is safe to repeat, so a re-run after a crash finishes the move.
 """
 
