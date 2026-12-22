@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
@@ -584,10 +584,12 @@ async def _hosted_receiver_names(
     request: ProviderPreparationRequest,
     source: BackendAgent,
     *,
+    provider: str,
     on_name_conflict: Callable[[str], None] | None,
 ) -> tuple[str, ...]:
     from daimon.core.door_selection import door_conflicts, door_connections, eligible_agent_doors
-    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from mux.drivers.gemini import native_server_name
 
     settings, saved = request.deps.settings, request.admission.agent
     if (
@@ -597,17 +599,24 @@ async def _hosted_receiver_names(
         or not _hosted_receiver_place(request)
     ):
         return ()
-    receivers = eligible_agent_doors(settings, saved)
-    if not receivers:
+
+    def serves_workspace(workspaces: Collection[str] | None) -> bool:
+        if not workspaces or len(workspaces) != 1:
+            return False
+        platform, _, external_id = next(iter(workspaces)).partition(":")
+        return (
+            platform == "discord"
+            and derive_tenant_uuid(platform=platform, workspace_id=external_id) == request.tenant_id
+        )
+
+    candidates = [
+        pair
+        for pair in eligible_agent_doors(settings, saved)
+        if serves_workspace(pair[1].workspaces)
+    ]
+    if not candidates:
         return ()
     async with request.deps.sessionmaker() as db:
-        tenant = await get_tenant(db, tenant_id=request.tenant_id)
-        if tenant is None or tenant.platform != "discord":
-            return ()
-        workspace = frozenset({f"discord:{tenant.external_id}"})
-        candidates = [pair for pair in receivers if pair[1].workspaces == workspace]
-        if not candidates:
-            return ()
         connections = await door_connections(
             db,
             tenant_id=request.tenant_id,
@@ -624,6 +633,7 @@ async def _hosted_receiver_names(
                 servers=(),
                 tools=(),
                 connections=connections,
+                normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
                 other_receiver_urls=(
                     registration.for_session(str(settings.mcp.public_url)).local_url,
                 ),
@@ -1229,7 +1239,7 @@ async def _capture_source_capabilities(
                 relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
                 receivers=await _hosted_receiver_names(
-                    request, source, on_name_conflict=name_conflict
+                    request, source, provider=profile.provider, on_name_conflict=name_conflict
                 )
                 if relay_on
                 and (

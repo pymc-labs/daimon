@@ -305,12 +305,13 @@ async def decide_hosted_read(
 async def _confirm_room(
     db: AsyncSession, pin: HostedReadPin, scope: RoomReadScope, agent: AgentRef
 ) -> None:
-    if (
-        scope.candidate is None
-        or await current_read_policy(db, tenant_id=pin.origin.tenant_id, revision=scope.policy_rev)
-        is None
-    ):
+    if scope.candidate is None:
         raise ReadRefused("access")
+    policy = await current_read_policy(
+        db, tenant_id=pin.origin.tenant_id, revision=scope.policy_rev
+    )
+    if policy is None:
+        raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
     evidence = await confirm_signed_evidence(db, candidate=scope.candidate)
     if isinstance(evidence, EvidenceRefused):
         if evidence.reason == "unavailable":

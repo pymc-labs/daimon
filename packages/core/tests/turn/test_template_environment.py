@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 from dataclasses import replace
 
 import httpx
@@ -397,10 +398,12 @@ async def test_gemini_session_when_made_before_setups_carried_then_it_is_replace
     assert again.ma_session_id == moved.ma_session_id, "and the set-up one is reused"
 
 
-async def _check_receiver_replacement(request):
+async def _check_receiver_replacement(request, *, normalized_sign_in=None):
     from daimon.core.config import McpIdentitySettings
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores.accounts import get_account
     from daimon.core.stores.domain import Role
+    from daimon.core.stores.mcp_oauth_flows import forget_account_sign_in
     from daimon.core.stores.tenants import get_tenant
     from daimon.core.stores.turn_origins import get_active_origin
     from daimon.core.turn_origin import turn_origin
@@ -410,6 +413,7 @@ async def _check_receiver_replacement(request):
     from mux.contracts.ids import ThreadRef
     from mux.state.lease import Slot
 
+    from ..test_agent_mcp_credentials import _record_sign_in
     from .test_run_prepared_turn import with_invocation
 
     sessions = request.deps.sessionmaker
@@ -510,31 +514,74 @@ async def _check_receiver_replacement(request):
     )
     store = request.deps.state_store
     original = await store.get_binding(slot)
-    settings = bare_settings().model_copy(
-        update={
-            "mcp": request.deps.mcp,
-            "features": {"mcp_connector_relay": "on"},
-            "mcp_identity": McpIdentitySettings.model_validate(
-                {
-                    "servers": [
-                        {
-                            "name": "company-data",
-                            "audience": "company-data",
-                            "issuer": "example",
-                            "url": "https://receiver.example/mcp",
-                            "agents": sorted(
-                                {request.admission.agent.name, request.admission.config.agent_name}
-                            ),
-                            "workspaces": [f"discord:{tenant.external_id}"],
-                            "channel_scoped": False,
-                            "door": {"tools": [["read", "read"]]},
-                        }
-                    ]
-                }
+
+    def settings_for(workspace):
+        return bare_settings().model_copy(
+            update={
+                "mcp": request.deps.mcp,
+                "features": {"mcp_connector_relay": "on"},
+                "mcp_identity": McpIdentitySettings.model_validate(
+                    {
+                        "servers": [
+                            {
+                                "name": "company-data",
+                                "audience": "company-data",
+                                "issuer": "example",
+                                "url": "https://receiver.example/mcp",
+                                "agents": sorted(
+                                    {
+                                        request.admission.agent.name,
+                                        request.admission.config.agent_name,
+                                    }
+                                ),
+                                "workspaces": [workspace],
+                                "channel_scoped": False,
+                                "door": {"tools": [["read", "read"]]},
+                            }
+                        ]
+                    }
+                ),
+            }
+        )
+
+    def receiver_in(workspace):
+        return replace(request, deps=replace(request.deps, settings=settings_for(workspace)))
+
+    async def bind_queries(candidate):
+        with statements(sessions.kw["bind"]) as sql:
+            bound = await _bind(candidate, reuse=True)
+        assert bound.ma_session_id == first.ma_session_id and not bound.hosted_receiver_mounted
+        return Counter(sql)
+
+    off = settings_for("discord:other").model_copy(update={"mcp_identity": McpIdentitySettings()})
+    without = replace(request, deps=replace(request.deps, settings=off))
+    # The connector switch alone can move a conversation; settle that first.
+    first = await _bind(without, reuse=True)
+    original = await store.get_binding(slot)
+    assert await bind_queries(receiver_in("discord:other")) == await bind_queries(without)
+
+    request = receiver_in(f"discord:{tenant.external_id}")
+    if normalized_sign_in is not None:
+        sign_in = {
+            "tenant_id": tenant.id,
+            "account_id": account.id,
+            "agent_id": derive_agent_uuid(
+                tenant_id=tenant.id, ma_agent_id=request.admission.agent.id
             ),
         }
-    )
-    request = replace(request, deps=replace(request.deps, settings=settings))
+        async with sessions() as db:
+            await _record_sign_in(
+                db,
+                **sign_in,
+                requester=request.external_user_id,
+                server_name=normalized_sign_in,
+                server_url="https://own.example/mcp",
+            )
+        kept = await _bind(request, reuse=True)
+        assert kept.ma_session_id == first.ma_session_id and not kept.hosted_receiver_mounted
+        assert await store.get_binding(slot) == original
+        async with sessions.begin() as db:
+            await forget_account_sign_in(db, **sign_in, server_url="https://own.example/mcp")
     moved = await _bind(request, reuse=True)
     replacement = await store.get_binding(slot)
     assert moved.ma_session_id != first.ma_session_id
@@ -566,7 +613,8 @@ async def test_openai_replaces_once_when_a_receiver_appears(openai_template):  #
 )
 async def test_gemini_replaces_once_when_a_receiver_appears(gemini_template):  # noqa: F811
     request, _, native, *_ = gemini_template
-    await _check_receiver_replacement(request)
+    # Gemini reads this sign-in's name and the receiver's as one name.
+    await _check_receiver_replacement(request, normalized_sign_in="company_data")
     assert [tool["name"] for tool in native["tools"] if tool["type"] == "mcp_server"] == [
         "daimon_mcp",
         "company_data",
