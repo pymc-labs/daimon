@@ -642,13 +642,21 @@ def test_signed_scan_leaves_out_places_it_cannot_use():
     assert isinstance(expected, ValidatedScan)
     room, thread = payloads["channels"][0], payloads["threads"]["threads"][0]
     payloads["channels"].insert(0, {**room, "id": "70", "type": 20, "parent_id": None})
+    payloads["channels"].append({**room, "id": "73", "flags": 1 << 7})
     payloads["threads"]["threads"][:0] = [
         {**thread, "id": "71", "parent_id": "99"},
         {**thread, "id": "72", "parent_id": "70"},
+        {**thread, "id": "74", "parent_id": "73"},
     ]
     before = copy.deepcopy(payloads)
-    assert validate_rest_payloads(str(fake.GUILD), **payloads, **args) == expected
+    found = validate_rest_payloads(str(fake.GUILD), **payloads, **args)
+    assert found == expected
+    assert not {"70", "71", "72", "73", "74"} & {place.id for place in found.snapshot.channels}
     assert payloads == before
+    payloads["channels"][0]["id"] = room["id"]
+    assert validate_rest_payloads(str(fake.GUILD), **payloads, **args) == ValidationError(
+        "channel_duplicate"
+    )
 
 
 @pytest.mark.parametrize("observer_error", [None, RuntimeError, asyncio.CancelledError])

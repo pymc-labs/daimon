@@ -628,6 +628,14 @@ def _nested_guild(row: Mapping[str, object], guild_id: str) -> None:
         raise ReadFailed("guild_id_mismatch")
 
 
+def _unknown_flags(channel: Mapping[str, object]) -> bool:
+    """Whether a channel has a flag Daimon doesn't know. A masked one is refused later."""
+    flags = channel.get("flags")
+    if type(flags) is not int or flags < 0 or flags & (1 << 17):
+        return False
+    return flags & ~COSMETIC_CHANNEL_FLAGS != 0
+
+
 def validate_rest_payloads(
     guild_id: str,
     *,
@@ -652,10 +660,15 @@ def validate_rest_payloads(
         channel_rows = [_dict(row, "channel") for row in _list(channels, "channels")]
         thread_body = _dict(threads, "threads")
         thread_rows = [_dict(row, "thread") for row in _list(thread_body.get("threads"), "threads")]
-        # Leave out a kind of channel Daimon doesn't know, and a thread Discord lists from a
-        # channel the bot can't see. A place that isn't in the scan can't be read from.
+        listed = [str(row.get("id")) for row in (*channel_rows, *thread_rows)]
+        if len(set(listed)) != len(listed):
+            raise ReadFailed("channel_duplicate")
+        # Leave out a channel whose kind or flags Daimon doesn't know, and a thread Discord lists
+        # from a channel the bot can't see. A place that isn't in the scan can't be read from.
         channel_rows = [
-            row for row in channel_rows if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4}
+            row
+            for row in channel_rows
+            if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4} and not _unknown_flags(row)
         ]
         visible = {_snowflake(row.get("id"), "channel_id") for row in channel_rows}
         thread_rows = [
@@ -722,8 +735,6 @@ def validate_rest_payloads(
             raise ReadFailed("guild_features_invalid") from exc
 
         channel_types = {room.id: room.type for room in snapshot.channels}
-        if len(channel_types) != len(snapshot.channels):
-            raise ReadFailed("channel_duplicate")
         categories: dict[str, str] = {}
         for row in (*channel_rows, *thread_rows):
             _canonical_id(row["id"])
