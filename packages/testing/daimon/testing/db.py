@@ -1167,27 +1167,25 @@ async def _ready_ddl_schema(worker: _WorkerEngine, url: str) -> _DdlSchema:
     transaction that ``db_session`` rolls back, and Postgres rolls DDL back with
     it. A test that commits anyway (``session.commit()``, ``engine.begin()``)
     leaves rows and maybe a changed shape; the next test rewipes the rows,
-    restarts the sequences a test advanced, and rebuilds the schema when the
+    restarts every sequence, and rebuilds the schema when the
     shape differs from the baseline.
     """
     ddl = worker.ddl
     if ddl is not None and await _schema_fingerprint(ddl.engine, ddl.name) == ddl.baseline:
         async with ddl.engine.begin() as conn:
             await truncate_all(conn, ddl.name, lock_timeout="5s")
-            # A rolled-back nextval() still advances its sequence; a private
-            # schema would have started every test at 1.
-            advanced = (
-                await conn.execute(
-                    text(
-                        "SELECT sequencename FROM pg_sequences "
-                        "WHERE schemaname = :schema AND last_value IS NOT NULL"
-                    ),
-                    {"schema": ddl.name},
+            # A rolled-back nextval() still advances its sequence, and setval(..., false)
+            # moves one that pg_sequences still shows as unused; a private schema would
+            # have started every test at the start value. Restart them all.
+            _check_identifier(ddl.name)
+            await conn.execute(
+                text(
+                    "DO $$ DECLARE s record; BEGIN FOR s IN SELECT sequencename FROM pg_sequences"
+                    f" WHERE schemaname = '{ddl.name}' LOOP EXECUTE format("
+                    f"'ALTER SEQUENCE %I.%I RESTART', '{ddl.name}', s.sequencename);"
+                    " END LOOP; END $$"
                 )
-            ).scalars()
-            for sequence in list(advanced):
-                quoted = sequence.replace('"', '""')
-                await conn.execute(text(f'ALTER SEQUENCE "{ddl.name}"."{quoted}" RESTART'))
+            )
         return ddl
     if ddl is not None:
         await _drop_schema(ddl.engine, ddl.name)

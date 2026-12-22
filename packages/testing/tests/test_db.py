@@ -203,6 +203,21 @@ async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
                 "CREATE TRIGGER leaked_trg BEFORE INSERT ON tenants FOR EACH ROW EXECUTE FUNCTION leaked_fn()"
             )
         )
+        # A deferred trigger runs at commit, after any check inside the wipe's transaction:
+        # left in place, it would put a row back while the next test's reset commits.
+        await conn.execute(
+            text(
+                "CREATE FUNCTION leaked_reborn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN"
+                " INSERT INTO tenants (id, platform, external_id)"
+                " VALUES (gen_random_uuid(), 'd', 'reborn'); RETURN NULL; END $$"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE CONSTRAINT TRIGGER leaked_deferred AFTER DELETE ON tenants"
+                " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION leaked_reborn()"
+            )
+        )
         await conn.execute(
             text(
                 "INSERT INTO tenants (id, platform, external_id) VALUES (gen_random_uuid(), 'd', 'x')"
@@ -226,7 +241,7 @@ async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
             await conn.execute(
                 text(
                     "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                    "WHERE n.nspname = :s AND p.proname = 'leaked_fn'"
+                    "WHERE n.nspname = :s AND p.proname IN ('leaked_fn', 'leaked_reborn')"
                 ),
                 {"s": ddl.name},
             )
@@ -241,7 +256,9 @@ async def test_ddl_schema_restarts_sequences_an_earlier_test_advanced(
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Rolled-back inserts still consume ids; a fresh_schema test must start at 1 again."""
+    """A sequence a test moved starts the next test at its start value again: one advanced
+    by a rolled-back insert, and one set back with ``setval(..., false)``, which
+    ``pg_sequences`` shows as never used."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
     url = os.environ["DAIMON_DATABASE__TEST_URL"]
@@ -249,26 +266,31 @@ async def test_ddl_schema_restarts_sequences_an_earlier_test_advanced(
     assert worker.ddl is not None
     ddl = worker.ddl
     async with ddl.engine.connect() as conn:
-        sequence = (
+        advanced, positioned = (
             await conn.execute(
-                text("SELECT sequencename FROM pg_sequences WHERE schemaname = :s LIMIT 1"),
+                text(
+                    "SELECT format('%I.%I', schemaname, sequencename) FROM pg_sequences"
+                    " WHERE schemaname = :s ORDER BY sequencename LIMIT 2"
+                ),
                 {"s": ddl.name},
             )
-        ).scalar_one()
-        await conn.execute(text(f'SELECT nextval(\'"{ddl.name}"."{sequence}"\')'))
-        await conn.rollback()  # nextval is not transactional: the sequence stays advanced
+        ).scalars()
+        await conn.execute(text("SELECT nextval(:q)"), {"q": advanced})
+        await conn.execute(text("SELECT setval(:q, 42, false)"), {"q": positioned})
+        await conn.rollback()  # neither is transactional: both sequences stay moved
     await db_session.rollback()
     await _ready_ddl_schema(worker, url)
     async with ddl.engine.connect() as conn:
-        last = (
-            await conn.execute(
+        for sequence in (advanced, positioned):
+            start = await conn.scalar(
                 text(
-                    "SELECT last_value FROM pg_sequences WHERE schemaname = :s AND sequencename = :n"
+                    "SELECT start_value FROM pg_sequences"
+                    " WHERE format('%I.%I', schemaname, sequencename) = :q"
                 ),
-                {"s": ddl.name, "n": sequence},
+                {"q": sequence},
             )
-        ).scalar_one()
-    assert last is None, "the sequence must be back to its starting point"
+            assert await conn.scalar(text("SELECT nextval(:q)"), {"q": sequence}) == start
+        await conn.rollback()
 
 
 _COMMITTED_DDL = [
