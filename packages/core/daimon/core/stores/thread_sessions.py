@@ -22,12 +22,13 @@ predicate and exists only to give message feedback an attribution hint.
 
 from __future__ import annotations
 
+import asyncio
 import uuid as _uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from daimon.core._models import JournalSession, Tenant, ThreadSession, UsageEvent
+from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
 from daimon.core.errors import SessionRetired
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -42,10 +43,11 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
+from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import DateTime, and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.github_app_session import AppSessionAccess
@@ -779,6 +781,57 @@ async def mark_dead(
         .values(status="dead")
     )
     await session.flush()
+
+
+async def retire_ceiling_mapping(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    id: _uuid.UUID,
+    ma_session_id: str,
+    lease: Lease | None,
+) -> None:
+    """Retire the original mapping while its turn still owns it."""
+    matches = (
+        ThreadSession.id == id,
+        ThreadSession.status == "live",
+        ThreadSession.ma_session_id == ma_session_id,
+    )
+    statement = update(ThreadSession).where(*matches).values(status="dead")
+    if lease is not None:
+        # Wait on the mapping first. A new holder can take over during that
+        # wait. Then lock the lease against changes for the rest of the write.
+        mapping = select(ThreadSession.id).where(*matches).with_for_update().cte()
+        slot = lease.slot
+        held = (
+            select(mapping.c.id, ThreadLease.last_fence, ThreadLease.active)
+            .select_from(
+                mapping.join(ThreadLease, ThreadLease.tenant_id == _uuid.UUID(slot.tenant_id))
+            )
+            .where(
+                ThreadLease.platform == slot.thread.channel.platform,
+                ThreadLease.channel_id == slot.thread.channel.channel_id,
+                ThreadLease.thread_id == slot.thread.thread_id,
+                ThreadLease.account_id.is_not_distinct_from(slot.account_id),
+            )
+            .with_for_update(read=True, of=ThreadLease)
+            .cte()
+        )
+        statement = statement.where(
+            select(held.c.id)
+            .where(
+                held.c.last_fence == lease.fence,
+                held.c.active.contains(
+                    {"holder": lease.holder, "turn_id": lease.turn_id, "fence": lease.fence}
+                ),
+                held.c.active["expires_at"].astext.cast(DateTime(timezone=True))
+                > func.clock_timestamp(),
+            )
+            .exists()
+        )
+
+    async with asyncio.timeout(5), sessions.begin() as session:
+        await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+        await session.execute(statement)
 
 
 async def get_thread_session_by_id(

@@ -2168,7 +2168,7 @@ async def test_prepared_ceiling_during_cancel_mirror_cleanup(
     assert probe.prepared_timeout is not None and probe.prepared_timeout.expired()
     probe.assert_join(mode="prepared")
     async with db_session_factory() as session:
-        retired = await get_thread_session_by_id(session, id=outcome.mapping_id)
+        mapping = await get_thread_session_by_id(session, id=outcome.mapping_id)
         live = await get_live_thread_session(
             session,
             tenant_id=tenant.id,
@@ -2176,9 +2176,11 @@ async def test_prepared_ceiling_during_cancel_mirror_cleanup(
             thread_id=thread_id,
             account_id=account.id,
         )
-    assert retired is not None and retired.ma_session_id == outcome.ma_session_id
-    assert retired.status == "dead"
-    assert live is None
+    # The replacement finished and released its lease before mirror cleanup.
+    # The ceiling still owns the outcome, but cannot retire that mapping.
+    assert mapping is not None and mapping.ma_session_id == outcome.ma_session_id
+    assert mapping.status == "live"
+    assert live is not None and live.id == mapping.id
     await drain_outcomes()
     assert _leaked_turn_task_names() == []
     await probe.assert_clean()
@@ -2994,29 +2996,22 @@ async def _run_turn_behind_a_busy_lease(
     )
     requests: list[str] = []
 
-    queued = asyncio.Event()
     invocation_now = datetime.now(UTC)
     ceiling_after_s = 120.0
-    wait_for = asyncio.wait_for
-
-    async def expire_at_queue(awaitable, timeout):
-        if timeout != ceiling_after_s:
-            return await wait_for(awaitable, timeout)
-        async with asyncio.timeout(None) as ceiling, asyncio.TaskGroup() as group:
-
-            async def expire() -> None:
-                await queued.wait()
-                ceiling.reschedule(asyncio.get_running_loop().time())
-
-            group.create_task(expire())
-            return await awaitable
+    timeout = asyncio.timeout
+    ceiling = timeout(None)
 
     if expire_while_queued:
-        monkeypatch.setattr(asyncio, "wait_for", expire_at_queue)
+        monkeypatch.setattr(
+            asyncio,
+            "timeout",
+            lambda delay: ceiling if delay == ceiling_after_s else timeout(delay),
+        )
 
     async def busy(self: object, slot: Any, **_: object) -> NoReturn:
-        queued.set()
-        if not expire_while_queued:
+        if expire_while_queued:
+            ceiling.reschedule(asyncio.get_running_loop().time())
+        else:
             asyncio.get_running_loop().call_soon(cancel.set)
         raise LeaseBusy(slot.describe(), "another-turn")
 
@@ -3176,11 +3171,7 @@ async def test_a_turn_stopped_while_queued_behind_a_lease_ends_as_an_interrupt(
     _assert_usage_belongs_to_the_holder(queued)
 
 
-# Both ceiling tests below aim the real turn ceiling at `link_replacement`, which they
-# make sleep 30s, so the ceiling lands after the replacement session exists. Everything
-# before it (the first attempt, the 404, transcript read, session and memory-store
-# creation) has to finish inside the deadline: at 1s it did not on a loaded CI runner, and
-# the ceiling fired inside `create_ma_session` instead. Each test waits out the full value.
+# The orphan-archive test needs enough time to reach link_replacement on a busy runner.
 RECOVERY_CEILING_S = 5.0
 
 
@@ -3188,6 +3179,7 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
     db_session: AsyncSession,
     db_schema: str,
     monkeypatch: pytest.MonkeyPatch,
+    turn_cancel_probe: TurnCancelProbe,
 ) -> None:
     """The replacement row used to be committed in its own transaction, inside
     the recovery's locked one. A ceiling (or any cancel) landing after that
@@ -3211,15 +3203,16 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
     session_bodies: list[dict[str, object]] = []
     router = _router(session_bodies=session_bodies, dead_session_ids={"sess_old"})
 
-    real_link = run_module.link_replacement
-
     linking = asyncio.Event()
 
     async def slow_link(*args: object, **kwargs: object) -> None:
         linking.set()
-        await asyncio.sleep(30)  # the ceiling fires here, after the replacement exists
-        await real_link(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        timer = turn_cancel_probe.prepared_timeout
+        assert timer is not None
+        timer.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
 
+    turn_cancel_probe.install_timers()
     monkeypatch.setattr(run_module, "link_replacement", slow_link)
 
     engine = build_test_engine(
@@ -3245,7 +3238,7 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
             prepared,
             tenant_id=tenant.id,
             thread_id="thread-ceiling-in-setup",
-            deadline=datetime.now(UTC) + timedelta(seconds=RECOVERY_CEILING_S),
+            deadline=future_deadline(),
         )
         async with sessionmaker() as s:
             rows = (
@@ -3266,7 +3259,9 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
     assert outcome.state.error is not None and outcome.state.error.kind == "ceiling"
     assert linking.is_set(), "the ceiling must land in link_replacement, not before it"
     live = [(r.ma_session_id, r.replaced_by_id) for r in rows if r.status == "live"]
-    assert live == [], f"a replacement survived the rolled-back recovery: {live}"
+    assert live == [("sess_old", None)], (
+        "the old mapping has no active lease to retire it and the replacement rolled back"
+    )
     assert [r.ma_session_id for r in rows] == ["sess_old"], (
         "the replacement row must roll back with the dead-mark and the link"
     )
