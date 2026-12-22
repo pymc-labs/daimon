@@ -493,7 +493,7 @@ def build_door_handler(
                             raw_body=request.raw_body,
                             request_id=request_id,
                             tool=tool,
-                            now=utc_now(),
+                            utc_now=utc_now,
                             deadline=request_deadline,
                         )
                         return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})

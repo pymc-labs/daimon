@@ -497,7 +497,7 @@ async def write_comparison(
     policy: ToolSafetyPolicy,
     deadline: float,
     turn_ends_at: float,
-    on_confirm: Callable[[SignedEvidence, float], None] | None = None,
+    on_confirm: Callable[[SignedEvidence, float, ExecutionFacts], None] | None = None,
 ) -> tuple[
     Callable[[AsyncSession, ExecutionFacts], Awaitable[EvidenceCandidate]],
     ProofComparison[EvidenceCandidate],
@@ -592,7 +592,7 @@ async def write_comparison(
         matching = {key: authority for key, stored in records.items() if stored == subject}
         cutoff = min(credential_deadline, evidence.deadline, turn_ends_at)
         if on_confirm is not None:
-            on_confirm(evidence, cutoff)
+            on_confirm(evidence, cutoff, current)
         return write_proofs.LockedAuthority(authority, matching), cutoff
 
     return observe, confirm

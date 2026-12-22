@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from datetime import datetime
 
+import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.door_write_protocol import classify_write_response, parse_write_request
 from daimon.adapters.mcp.door_write_transport import (
@@ -13,12 +15,11 @@ from daimon.adapters.mcp.door_write_transport import (
     WriteUnconfirmed,
     exchange_write,
 )
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import Settings
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_execution import Sessions, require_write_dispatch
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_send import claim_write, refuse_write, settle_write
+from daimon.core.door_send import WRITE_NOT_SENT, claim_write, refuse_write, settle_write
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
@@ -28,7 +29,10 @@ from daimon_door import JsonValue
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 _UNKNOWN = "I couldn't confirm whether the change was saved."
-_NOT_SAVED = "Couldn't save the change. Ask again to retry."
+_RECEIVER_REFUSED = (
+    "The change was approved but couldn't be saved. A new approval is needed to try again."
+)
+log = structlog.get_logger(__name__)
 
 
 def _error(text: str) -> dict[str, JsonValue]:
@@ -51,7 +55,7 @@ async def send_approved_write(
     raw_body: bytes | None,
     request_id: JsonValue,
     tool: str,
-    now: datetime,
+    utc_now: Callable[[], datetime],
     deadline: float,
 ) -> dict[str, JsonValue]:
     if credential.session_kind != "room" or credential.hold is not None:
@@ -101,7 +105,7 @@ async def send_approved_write(
     answer = None
     try:
         token, audience, _ = signer.approved_write_token(
-            claim.server, claim.workspace, now, claim.document
+            claim.server, claim.workspace, utc_now(), claim.document
         )
         if audience is None:
             raise ReservedAudience("missing write audience")
@@ -147,12 +151,15 @@ async def send_approved_write(
         resolution = WriteResolution.LOST if spent else WriteResolution.SUPPRESSED
         await settle_write(sessions, claim.row, resolution)
         raise
+    except Exception as error:
+        log.warning("door.write_exchange_failed", error_type=type(error).__name__)
+        resolution = WriteResolution.LOST if spent else WriteResolution.SUPPRESSED
     await settle_write(sessions, claim.row, resolution)
 
-    if answer is not None:
+    if isinstance(answer, dict):
         return answer
     if resolution is WriteResolution.LOST:
         return _error(_UNKNOWN)
     if resolution is WriteResolution.REFUSED:
-        return _error(REFUSE_WRITE_NEEDS_PERSON)
-    return _error(_NOT_SAVED)
+        return _error(f"{_RECEIVER_REFUSED}\n{answer}" if answer else _RECEIVER_REFUSED)
+    return _error(WRITE_NOT_SENT)

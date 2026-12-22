@@ -18,6 +18,7 @@ from daimon.core.door_comparison import read_document_for
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_execution import (
     LEASE_MARGIN,
+    ExecutionFacts,
     ExecutionPin,
     ExecutionRefused,
     Sessions,
@@ -27,12 +28,12 @@ from daimon.core.door_issue import WriteAuthorityRefused, identify_write, write_
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
+from daimon.core.session_fence_retry import retry_fences
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.domain import WriteProofRow
-from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import CardWrite, Document
 from sqlalchemy.exc import MultipleResultsFound
 
@@ -50,9 +51,15 @@ class ClaimedWrite:
     dispatch_deadline: float
 
 
-def refuse_write(reason: str) -> Refusal:
+WRITE_NOT_SENT = "Couldn't save the change. Ask again to retry."
+_CHECK_FIRST = "The change may already have been made. Check before asking again."
+_ALREADY_DONE = "This change was already made."
+_CONFIRM_IN_CHAT = "A person needs to request and confirm this in chat."
+
+
+def refuse_write(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refusal:
     log.info("door.write_refused", reason=reason)
-    return Refusal(REFUSE_WRITE_NEEDS_PERSON, "")
+    return Refusal(message, "")
 
 
 async def claim_write(
@@ -71,10 +78,22 @@ async def claim_write(
     if credential.session_kind != "room" or credential.hold is not None:
         return refuse_write("ineligible_session")
     if not isfinite(deadline):
-        return refuse_write("invalid")
-    loop = asyncio.get_running_loop()
+        return refuse_write("invalid", _CONFIRM_IN_CHAT)
+
+    ready_by = min(deadline, asyncio.get_running_loop().time() + FACTS_WAIT_S)
+    confirmed: tuple[SignedEvidence, float, ExecutionFacts] | None = None
+    acknowledged: WriteProofRow | None = None
+
+    def remember(evidence: SignedEvidence, cutoff: float, current: ExecutionFacts) -> None:
+        nonlocal confirmed
+        confirmed = evidence, cutoff, current
+
+    def committed(row: WriteProofRow) -> None:
+        nonlocal acknowledged
+        acknowledged = row
+
     try:
-        async with asyncio.timeout_at(min(deadline, loop.time() + FACTS_WAIT_S)):
+        async with asyncio.timeout_at(ready_by):
             async with read_only_snapshot(sessions) as db:
                 target = await identify_write(
                     db,
@@ -84,13 +103,6 @@ async def claim_write(
                     tool=tool,
                     arguments=arguments,
                 )
-            confirmed: tuple[SignedEvidence, float] | None = None
-
-            def remember(evidence: SignedEvidence, cutoff: float) -> None:
-                nonlocal confirmed
-                confirmed = evidence, cutoff
-
-            ready_by = min(deadline, target.original.sampled_at + FACTS_WAIT_S)
             observe, confirm = await write_comparison(
                 target,
                 settings=settings,
@@ -98,52 +110,46 @@ async def claim_write(
                 client=client,
                 policy=settings.tool_safety,
                 deadline=ready_by,
-                turn_ends_at=deadline,
+                turn_ends_at=ready_by,
                 on_confirm=remember,
             )
 
-            def build(compare: write_proofs.CompareAuthority) -> write_proofs.Claim:
-                return write_proofs.Claim(
-                    target.subject, arguments.ordered.encode(), compare=compare
-                )
+        def build(compare: write_proofs.CompareAuthority) -> write_proofs.Claim:
+            return write_proofs.Claim(target.subject, arguments.ordered.encode(), compare=compare)
 
-            result = await run_proof_transaction(
-                sessions,
-                pin=target.pin,
-                owner=target.original.lease,
-                run=target.run,
-                deadline=ready_by,
-                build=build,
-                observe=observe,
-                confirm=confirm,
-            )
-    except (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused) as refused:
-        return refuse_write(refused.reason)
-    except (UnflushedReadState, MultipleResultsFound, ValueError):
-        return refuse_write("invalid")
-    except TimeoutError:
-        return refuse_write("unavailable")
-    except Exception as error:
-        if not is_database_io_failure(error):
-            raise
-        return refuse_write("unavailable")
+        result = await run_proof_transaction(
+            sessions,
+            pin=target.pin,
+            owner=target.original.lease,
+            run=target.run,
+            deadline=ready_by,
+            build=build,
+            observe=observe,
+            confirm=confirm,
+            claim_committed=committed,
+        )
+        if result.outcome is not write_proofs.Outcome.CLAIMED:
+            message = {
+                write_proofs.Outcome.WAIT: _CHECK_FIRST,
+                write_proofs.Outcome.UNCONFIRMED: _CHECK_FIRST,
+                write_proofs.Outcome.ALREADY_DONE: _ALREADY_DONE,
+            }.get(result.outcome, _CONFIRM_IN_CHAT)
+            return refuse_write(result.outcome.value, message)
 
-    row = result.row
-    if result.outcome is not write_proofs.Outcome.CLAIMED or row is None:
-        return refuse_write(result.outcome.value)
-    # The store compared the canonical values. The proof and wire use the exact
-    # representation that was stored and displayed on the approval card.
-    try:
-        if confirmed is None or row.claimed_at is None:
+        row = acknowledged
+        if row is None or row.claimed_at is None or confirmed is None:
             raise ValueError("incomplete write claim")
-        evidence, cutoff = confirmed
+        evidence, cutoff, current = confirmed
+        # The store matched canonical values. The proof and wire use the exact
+        # representation displayed on the approval card.
         stored = prepare_arguments(row.server, row.tool, row.arguments.encode())
+        if stored.ordered != row.arguments:
+            raise ValueError("stored write arguments changed during encoding")
         document = replace(read_document_for(evidence), operation=CardWrite(str(row.id), stored.op))
-        original = target.original
-        authority_expiry = min(row.expires_at, original.lease.expires_at - LEASE_MARGIN)
+        authority_expiry = min(row.expires_at, current.lease.expires_at - LEASE_MARGIN)
         dispatch_deadline = min(
             cutoff,
-            original.sampled_at + (authority_expiry - original.checked_at).total_seconds(),
+            current.sampled_at + (authority_expiry - current.checked_at).total_seconds(),
         )
         return ClaimedWrite(
             row,
@@ -154,9 +160,24 @@ async def claim_write(
             stored,
             dispatch_deadline,
         )
-    except ValueError:
-        await settle_write(sessions, row, write_proofs.WriteResolution.SUPPRESSED)
-        return refuse_write("invalid_claim")
+    except asyncio.CancelledError:
+        if acknowledged is not None and acknowledged.claimed_at is not None:
+            await settle_write(sessions, acknowledged, write_proofs.WriteResolution.SUPPRESSED)
+        raise
+    except Exception as error:
+        if acknowledged is not None:
+            if acknowledged.claimed_at is not None:
+                await settle_write(sessions, acknowledged, write_proofs.WriteResolution.SUPPRESSED)
+            return refuse_write("claim_not_sent", WRITE_NOT_SENT)
+        if isinstance(
+            error, (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused)
+        ):
+            return refuse_write(error.reason, _CONFIRM_IN_CHAT)
+        if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
+            return refuse_write("invalid", _CONFIRM_IN_CHAT)
+        if is_database_io_failure(error):
+            return refuse_write("unavailable", _CHECK_FIRST)
+        raise
 
 
 async def settle_write(
@@ -189,14 +210,24 @@ async def settle_write(
             except write_proofs.Rediscover:
                 continue
 
-    try:
-        async with asyncio.timeout(5):
-            await retry_fences(attempt, label="write_settlement")
-    except Exception as error:
-        if not isinstance(
-            error, (TimeoutError, FenceUnavailable, SessionBusyError)
-        ) and not is_database_io_failure(error):
-            raise
-        # A claim whose settlement could not commit remains single use. The sweep
-        # marks it unconfirmed if it cannot recover a definitive result.
-        log.warning("door.write_settlement_unavailable")
+    async def persist() -> None:
+        try:
+            async with asyncio.timeout(5):
+                await retry_fences(attempt, label="write_settlement")
+        except Exception as error:
+            # A claim whose settlement could not commit remains single use. The
+            # sweep marks it unconfirmed if it cannot recover a definitive result.
+            log.warning("door.write_settlement_unavailable", error_type=type(error).__name__)
+
+    # Waiting does not cancel the bounded database task, even if a second
+    # cancellation arrives while settling the first.
+    cleanup = asyncio.create_task(persist())
+    cancelled: asyncio.CancelledError | None = None
+    while not cleanup.done():
+        try:
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError as error:
+            cancelled = error
+    cleanup.result()
+    if cancelled is not None:
+        raise cancelled

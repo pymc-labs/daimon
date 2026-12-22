@@ -42,7 +42,8 @@ class WriteRequestTooLarge(ValueError):
 
 type WriteAnswer = (
     tuple[Success, dict[str, JsonValue]]
-    | tuple[Literal[WriteResolution.REFUSED, WriteResolution.LOST], None]
+    | tuple[Literal[WriteResolution.REFUSED], str | None]
+    | tuple[Literal[WriteResolution.LOST], None]
 )
 
 
@@ -238,7 +239,7 @@ def _answer_object(body: bytes, content_type: str) -> dict[str, JsonValue]:
     return answer
 
 
-def _success(result: dict[str, JsonValue]) -> WriteAnswer:
+def _visible_content(result: dict[str, JsonValue]) -> str | None:
     content = result.get("content")
     if not isinstance(content, list):
         raise ValueError("invalid receiver response")
@@ -258,7 +259,7 @@ def _success(result: dict[str, JsonValue]) -> WriteAnswer:
         blocks.append(block)
     receipt = ProofReceipt(text="\n".join(texts)) if texts else ProofReceipt()
     result["content"] = blocks
-    return Success(receipt.text), result
+    return receipt.text
 
 
 def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswer:
@@ -277,16 +278,18 @@ def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswe
     public = public_door_answer(admitted, BufferedDoorReply(200, answer))
     if public is None:
         raise ValueError("invalid receiver response")
-    if "error" in public:
-        return WriteResolution.REFUSED, None
+    if isinstance(error := public.get("error"), dict):
+        message = error.get("message")
+        assert isinstance(message, str)
+        return WriteResolution.REFUSED, ProofReceipt(text=message).text
     result = public.get("result")
     if not isinstance(result, dict):
         raise ValueError("invalid receiver response")
     if result.get("isError") is True:
         if uncertain:
             return WriteResolution.LOST, None
-        return WriteResolution.REFUSED, None
-    return _success(result)
+        return WriteResolution.REFUSED, _visible_content(result)
+    return Success(_visible_content(result)), result
 
 
 def classify_write_response(

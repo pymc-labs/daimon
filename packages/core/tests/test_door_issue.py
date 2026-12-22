@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -25,7 +26,7 @@ from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon_door import digest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
 from .test_door_decision import SECRET, SESSION_PATH, ReadSetup
@@ -558,6 +559,7 @@ async def approve_write(read_setup, row, *, deny=False):
         "expired",
         "denied",
         "card_denied",
+        "stored_rendering",
         "guest",
         "permission",
         "seals",
@@ -576,6 +578,12 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     row = result.row
 
     await approve_write(read_setup, row, deny=case == "card_denied")
+
+    if case == "stored_rendering":
+        async with read_setup.sessions.begin() as writer:
+            await writer.execute(
+                update(WriteProof).where(WriteProof.id == row.id).values(arguments='{ "name":1}')
+            )
 
     credential = issuer["credential"]
     if case == "stop":
@@ -635,7 +643,11 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
 
     if case not in {"success", "lost"}:
         assert isinstance(await claim(), Refusal)
-        assert (await _rows(read_setup))[0].claimed_at is None
+        (stored,) = await _rows(read_setup)
+        if case == "stored_rendering":
+            assert stored.status == "failed" and stored.receipt.reason == "not_sent"
+        else:
+            assert stored.claimed_at is None
         return
     first, second = await asyncio.gather(claim(), claim())
     assert sum(isinstance(item, ClaimedWrite) for item in (first, second)) == 1
@@ -650,3 +662,50 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     await settle_write(read_setup.sessions, claimed.row, resolution)
     assert (await _rows(read_setup))[0].status == ("done" if case == "success" else "unconfirmed")
     assert isinstance(await claim(), Refusal)
+
+
+async def test_claim_dispatch_uses_the_lease_renewed_during_the_provider_read(read_setup, issuer):
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_send import ClaimedWrite, claim_write
+
+    read_setup.queue()
+    approval = await issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(approval, IssuedApproval)
+    await approve_write(read_setup, approval.row)
+    # Start with seven dispatch seconds after the lease margin. Renew the same
+    # acquisition while the claim is collecting the provider records.
+    async with read_setup.sessions.begin() as writer:
+        lease = await mux_state.renew_lease(
+            writer,
+            read_setup.lease,
+            clock=read_setup.clock.read,
+            ttl=timedelta(seconds=37),
+        )
+
+    async def renew(request):
+        if request.url.path == SESSION_PATH:
+            await read_setup.clock.set(_at(16))
+            async with read_setup.sessions.begin() as writer:
+                await mux_state.renew_lease(
+                    writer,
+                    lease,
+                    clock=read_setup.clock.read,
+                    ttl=timedelta(seconds=90),
+                )
+
+    read_setup.interleave = renew
+    read_setup.queue()
+    deadline = asyncio.get_running_loop().time() + 10
+    result = await claim_write(
+        read_setup.sessions,
+        settings=issuer["settings"],
+        discord=issuer["discord"],
+        client=issuer["client"],
+        credential=issuer["credential"],
+        registration=issuer["registration"],
+        tool="revise",
+        arguments=prepare_arguments("tools", "revise", {"name": "First"}),
+        deadline=deadline,
+    )
+    assert isinstance(result, ClaimedWrite)
+    assert result.dispatch_deadline == deadline
