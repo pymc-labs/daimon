@@ -1,0 +1,125 @@
+"""Scope and audience documents for reads in Discord rooms."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_NO_ELIGIBLE_SPACE,
+    CallerProof,
+    CallerRefused,
+)
+from daimon.core.discord_admission import LiveGuild
+from daimon.core.door_document import member_space
+from daimon.core.place_decision import Operation
+from daimon.core.signed_evidence import (
+    EvidenceRefused,
+    evidence_window_live,
+    routine_room_evidence_in,
+    signed_evidence_in,
+)
+from daimon.core.stores.domain import RoutineRow
+from daimon_door import Document, History, LiveCaller, Placed, Read, Space, UnattendedCaller
+from sqlalchemy.ext.asyncio import AsyncSession
+
+_NO_SPACE = CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
+_UNAVAILABLE = CallerRefused("discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+
+
+@dataclass(frozen=True, slots=True)
+class RoomReadScope:
+    server: str
+    room_id: str
+    thread_id: str | None
+    policy_rev: int
+    space: Space
+    history: History
+    caller: LiveCaller | UnattendedCaller
+    deadline: float
+    live: LiveGuild
+
+
+def routine_thread_parent(routine: RoutineRow, live: LiveGuild) -> str | None:
+    """Get the routine's public thread parent from the observation for the classifier."""
+    if routine.destination_kind != "thread":
+        return None
+    return next(
+        (
+            channel.parent_id
+            for channel in live.raw.channels
+            if channel.id == routine.destination_id and channel.type in (10, 11)
+        ),
+        None,
+    )
+
+
+async def room_read_scope(
+    session: AsyncSession,
+    *,
+    proof: CallerProof,
+    room_id: str,
+    thread_id: str | None,
+    operation: Operation,
+    live: LiveGuild,
+) -> RoomReadScope | CallerRefused:
+    """Resolve scope in the caller's read-only snapshot for later dispatch confirmation."""
+    if (
+        proof.place != "space"
+        or proof.room_id != room_id
+        or proof.thread_id != thread_id
+        or proof.call_place.held is not None
+    ):
+        return _NO_SPACE
+
+    caller: LiveCaller | UnattendedCaller
+    if proof.caller_kind == "routine":
+        facts = await routine_room_evidence_in(
+            session, caller=proof.call_place, operation=operation, live=live
+        )
+        if isinstance(facts, EvidenceRefused):
+            return _UNAVAILABLE if facts.reason == "unavailable" else _NO_SPACE
+        caller = UnattendedCaller("routine", None)
+        deadline = facts.deadline
+    else:
+        candidate = await signed_evidence_in(
+            session, caller=proof.call_place, operation=operation, live=live
+        )
+        if isinstance(candidate, EvidenceRefused):
+            return _UNAVAILABLE if candidate.reason == "unavailable" else _NO_SPACE
+        facts = candidate.facts
+        caller = LiveCaller(facts.person)
+        deadline = candidate.deadline
+        if not evidence_window_live(deadline):
+            return _UNAVAILABLE
+
+    history = facts.history
+    return RoomReadScope(
+        facts.receiver,
+        facts.parent_id,
+        facts.thread_id,
+        facts.policy_rev,
+        member_space(facts.space_name, facts.settings_json),
+        History(history.rooms, history.closed_threads, history.open_threads, "closed"),
+        caller,
+        deadline,
+        live,
+    )
+
+
+def room_read_document(scope: RoomReadScope) -> Document:
+    """Describe a room read to the attached data server."""
+    return Document(
+        scope.server,
+        scope.caller,
+        Read(),
+        Placed(
+            "space",
+            scope.room_id,
+            scope.thread_id,
+            scope.policy_rev,
+            spaces=(scope.space,),
+            history=scope.history,
+            all_readers_internal=True,
+        ),
+    )

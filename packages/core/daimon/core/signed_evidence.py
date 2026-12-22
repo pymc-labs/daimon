@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Final, Literal, TypeGuard, cast
+from typing import Final, Literal, TypeGuard, cast, overload
 from uuid import UUID
 
 import structlog
@@ -145,6 +145,19 @@ class EvidenceCandidate:
     proof: StoredProof | LiveGuild
     checked_at: datetime
     valid_until: datetime
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True)
+class RoutineRoomEvidence:
+    receiver: str
+    parent_id: str
+    thread_id: str | None
+    category_id: str
+    space_name: str
+    settings_json: str = field(repr=False)
+    history: History
+    policy_rev: int
     deadline: float
 
 
@@ -625,6 +638,25 @@ async def signed_evidence_in(
     )
 
 
+async def routine_room_evidence_in(
+    session: AsyncSession,
+    *,
+    caller: CallPlace,
+    operation: Operation,
+    live: LiveGuild | None,
+) -> RoutineRoomEvidence | EvidenceRefused:
+    """Resolve an unattended routine's room from a live Discord observation."""
+    return await _room_evidence_in(
+        session,
+        caller=caller,
+        operation=operation,
+        expected_viewers=None,
+        live=live,
+        refuse_ask=True,
+        routine=True,
+    )
+
+
 async def signed_write_evidence_in(
     session: AsyncSession,
     *,
@@ -669,6 +701,7 @@ async def signed_write_evidence_in(
     return result
 
 
+@overload
 async def _room_evidence_in(
     session: AsyncSession,
     *,
@@ -677,11 +710,49 @@ async def _room_evidence_in(
     expected_viewers: frozenset[str] | None,
     live: LiveGuild | None,
     refuse_ask: bool,
-) -> EvidenceCandidate | EvidenceRefused:
+    routine: Literal[False] = False,
+) -> EvidenceCandidate | EvidenceRefused: ...
+
+
+@overload
+async def _room_evidence_in(
+    session: AsyncSession,
+    *,
+    caller: CallPlace,
+    operation: Operation,
+    expected_viewers: None,
+    live: LiveGuild | None,
+    refuse_ask: Literal[True],
+    routine: Literal[True],
+) -> RoutineRoomEvidence | EvidenceRefused: ...
+
+
+async def _room_evidence_in(
+    session: AsyncSession,
+    *,
+    caller: CallPlace,
+    operation: Operation,
+    expected_viewers: frozenset[str] | None,
+    live: LiveGuild | None,
+    refuse_ask: bool,
+    routine: bool = False,
+) -> EvidenceCandidate | RoutineRoomEvidence | EvidenceRefused:
     """Calculate room evidence in the caller's fresh read-only snapshot."""
     if not clean_evidence_transaction(session):
         return EvidenceRefused("invalid")
-    if (
+    if routine:
+        if (
+            caller.path not in (("routine", "discord", "channel"), ("routine", "discord", "thread"))
+            or caller.person is not None
+            or caller.attended
+            or not isinstance(caller.routine_id, UUID)
+            or caller.reach
+            or caller.held is not None
+        ):
+            return EvidenceRefused("invalid")
+        if live is None:
+            return EvidenceRefused("unavailable")
+    elif (
         caller.path != ("turn", "discord", "channel")
         or not isinstance(caller.person, UUID)
         or not caller.attended
@@ -689,15 +760,16 @@ async def _room_evidence_in(
         or caller.reach
     ):
         return EvidenceRefused("invalid")
+    channel_only = routine and caller.kind == "channel"
     asker_id, parent_id, thread_id = caller.asker_user_id, caller.room_id, caller.thread_id
-    if (
-        not is_canonical_id(asker_id)
-        or not is_canonical_id(parent_id)
-        or not is_canonical_id(thread_id)
-        or parent_id == thread_id
-    ):
+    if not is_canonical_id(asker_id) or not is_canonical_id(parent_id):
         return EvidenceRefused("invalid")
-    if not caller.public_thread:
+    if channel_only:
+        if thread_id is not None or caller.public_thread:
+            return EvidenceRefused("invalid")
+    elif not is_canonical_id(thread_id) or parent_id == thread_id:
+        return EvidenceRefused("invalid")
+    elif not caller.public_thread:
         return EvidenceRefused("not_public")
     if caller.held not in (None, parent_id, thread_id):
         return EvidenceRefused("invalid")
@@ -733,22 +805,24 @@ async def _room_evidence_in(
     parent, parent_row = channels.get(parent_id), ordinary.get(parent_id)
     if parent is None or parent_row is None or parent_row.public_thread:
         return EvidenceRefused("not_public")
-    if parent.type not in SIGNED_ROOM_TYPES:
+    if parent.type not in ((0, 5) if channel_only else SIGNED_ROOM_TYPES):
         return EvidenceRefused("not_public")
-    thread, thread_row = channels.get(thread_id), ordinary.get(thread_id)
+    thread, thread_row = None, None
     thread_type = None
-    if thread is not None and thread_row is not None:
-        if (
-            thread.type not in (10, 11)
-            or parent.type not in THREAD_PARENT_TYPES[thread.type]
-            or thread.parent_id != parent_id
-            or thread_row.parent_id != parent_id
-            or not thread_row.public_thread
-        ):
+    if thread_id is not None:
+        thread, thread_row = channels.get(thread_id), ordinary.get(thread_id)
+        if thread is not None and thread_row is not None:
+            if (
+                thread.type not in (10, 11)
+                or parent.type not in THREAD_PARENT_TYPES[thread.type]
+                or thread.parent_id != parent_id
+                or thread_row.parent_id != parent_id
+                or not thread_row.public_thread
+            ):
+                return EvidenceRefused("not_public")
+            thread_type = thread.type
+        elif thread is not None or thread_row is not None:
             return EvidenceRefused("not_public")
-        thread_type = thread.type
-    elif thread is not None or thread_row is not None:
-        return EvidenceRefused("not_public")
 
     if (
         parent_row.contained
@@ -765,7 +839,7 @@ async def _room_evidence_in(
             return EvidenceRefused("uncategorized")
         if facts.preview_features:
             return EvidenceRefused("policy_denied")
-    if thread is None:
+    if thread is None and not channel_only:
         if live is not None:
             return EvidenceRefused("not_public")
         pending = True
@@ -797,8 +871,8 @@ async def _room_evidence_in(
     )
     room = channel_permissions(
         effective,
-        channel_id=thread_id,
-        parent_channel_id=parent_id,
+        channel_id=thread_id if thread_id is not None else parent_id,
+        parent_channel_id=parent_id if thread_id is not None else None,
         category_id=category_id,
         category_unresolved=False,
         parent_unresolved=False,
@@ -874,7 +948,7 @@ async def _room_evidence_in(
         return EvidenceRefused("synchronizing")
 
     assert proof is not None and valid_until is not None
-    assert thread_type is not None and category_id is not None and history is not None
+    assert category_id is not None and history is not None
     deadline = (
         proof.ready_by
         if isinstance(proof, LiveGuild)
@@ -884,6 +958,21 @@ async def _room_evidence_in(
     )
     if deadline is None:
         return EvidenceRefused("unavailable")
+    if routine:
+        if not evidence_window_live(deadline):
+            return EvidenceRefused("unavailable")
+        return RoutineRoomEvidence(
+            operation.server,
+            parent_id,
+            thread_id,
+            category_id,
+            space_name,
+            opened.settings,
+            history,
+            evidence.base.rev,
+            deadline,
+        )
+    assert isinstance(caller.person, UUID) and thread_id is not None and thread_type is not None
     asker_platform_admin = certified_platform_admin(members_by_id[asker_id], raw=raw.facts)
     try:
         person = await document_person(
