@@ -183,9 +183,18 @@ async def test_live_discord_room_factory(read_setup):
     assert (await post(app)).status_code == 503, "the public route stays closed"
     assert setup.discord.bot_reads == 0 and not setup.script.requests
 
+    room = Starlette(
+        routes=[Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
+    )
+    settings.environment.name = "staging"
     setup.queue()
-    routes = [Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
-    response = await post(Starlette(routes=routes))
+    response = await post(room)
+    assert (response.status_code, response.content) == (200, GENERIC)
+    assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
+
+    settings.environment.name = ""
+    setup.queue()
+    response = await post(room)
     assert (response.status_code, response.content) == (200, GENERIC)
     assert await asyncio.gather(*shared) == ["denied"]
     assert setup.discord.bot_reads == 1
