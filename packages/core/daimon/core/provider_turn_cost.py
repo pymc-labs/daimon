@@ -252,7 +252,8 @@ class LateTurnCosts:
     async def wait(self) -> None:
         """Until every footer edit started so far has finished."""
         while self._shows:
-            await asyncio.gather(*self._shows, return_exceptions=True)
+            # Not gather: on finished tasks it never yields, so their removal never runs.
+            await asyncio.wait(self._shows)
 
     async def _show(self, key: tuple[str, str], footer: _Footer) -> None:
         delays, attempt, trying = (0.0, *self._retry_s), 0, footer.latest

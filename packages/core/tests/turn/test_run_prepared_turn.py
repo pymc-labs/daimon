@@ -55,6 +55,7 @@ from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.db import build_test_engine
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
 from daimon.testing.turn_router import turn_events
 from mux.contracts.ids import Scope
@@ -3389,7 +3390,6 @@ async def test_orphan_archive_timeout_does_not_wait_and_logs_late_failure(
     started = asyncio.Event()
     finish = asyncio.Event()
     completed = asyncio.Event()
-    loop = asyncio.get_running_loop()
 
     async def handler(_request: httpx.Request) -> httpx.Response:
         started.set()
@@ -3410,13 +3410,16 @@ async def test_orphan_archive_timeout_does_not_wait_and_logs_late_failure(
     monkeypatch.setattr(run_module, "_ORPHAN_ARCHIVE_TIMEOUT_S", 0.2)
     try:
         with structlog.testing.capture_logs() as logs:
-            started_at = loop.time()
-            await run_module._archive_orphaned_session(
-                anthropic_client, session_id="sess_orphan", scope=_ORPHAN_SCOPE
-            )
-            elapsed = loop.time() - started_at
-            assert started.is_set(), "the archive request should have started before timeout"
-            assert elapsed < 0.5, "timeout should bound the caller's wait"
+            with stopped_clock() as clock:
+                archiving = asyncio.create_task(
+                    run_module._archive_orphaned_session(
+                        anthropic_client, session_id="sess_orphan", scope=_ORPHAN_SCOPE
+                    )
+                )
+                await clock.finish(started.wait())
+                await clock.advance(0.201)
+                assert archiving.done(), "timeout should bound the caller's wait"
+                await archiving
             assert not completed.is_set(), "the shielded archive request should still be in flight"
 
             finish.set()

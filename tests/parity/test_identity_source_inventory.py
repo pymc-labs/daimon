@@ -70,6 +70,9 @@ def test_identity_source_inventory() -> None:
         "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
             ("buffer_door_reply", "door_token"): 1
         },
+        "adapters/mcp/daimon/adapters/mcp/personal_relay.py": {
+            ("exchange_personal", "buffer_door_reply"): 1
+        },
         "adapters/scheduler/daimon/adapters/scheduler/main.py": {("run", factory): 1},
         f"{_WEB}/nodes/data_server.py": {("DataServerNode.from_settings", _KEY): 1},
         f"{_WEB}/runtime.py": {("build_runtime", factory): 1},
