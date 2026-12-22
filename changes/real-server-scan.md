@@ -1,0 +1,1 @@
+- **Signed reads on servers with unusual channels.** A Discord server that has a kind of channel Daimon doesn't know, or active threads in channels the bot can't see, no longer stops every signed read. Daimon leaves those places out, and still can't be asked for data there.
