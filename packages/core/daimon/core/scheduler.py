@@ -146,6 +146,7 @@ class RoutineDispatcher:
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._versions: dict[uuid.UUID, datetime] = {}
         self._starting: dict[uuid.UUID, bool] = {}
+        self.closing = False
 
     @property
     def in_flight_ids(self) -> frozenset[uuid.UUID]:
@@ -196,14 +197,21 @@ class RoutineDispatcher:
                 raise
             await asyncio.gather(*tasks)
 
-    async def close(self) -> None:
-        """Cancel and join fires before releasing database/client resources."""
-        tasks = list(self._tasks.values())
+    def begin_shutdown(self) -> None:
+        """Stop starting fires and request cancellation once."""
+        if self.closing:
+            return
+        self.closing = True
         for routine_id, task in self._tasks.items():
             if routine_id in self._starting:
                 self._starting[routine_id] = True
             else:
                 task.cancel()
+
+    async def close(self) -> None:
+        """Cancel and join fires before releasing database/client resources."""
+        self.begin_shutdown()
+        tasks = list(self._tasks.values())
         if tasks:
             await _join_cleanup(asyncio.gather(*tasks, return_exceptions=True))
 
@@ -624,6 +632,8 @@ async def run_one_tick(
     dispatcher = dispatcher or RoutineDispatcher(
         max_concurrent_fires, clock=lambda: now + timedelta(seconds=loop.time() - tick_started)
     )
+    if dispatcher.closing:
+        return dispatcher
     active_versions = dispatcher.in_flight_versions
     active_ids = frozenset(active_versions)
 
@@ -682,6 +692,10 @@ async def run_one_tick(
         if rows:
             await _join_cleanup(asyncio.gather(*(return_pending(row) for row in rows)))
         raise
+
+    if dispatcher.closing:
+        await _join_cleanup(asyncio.gather(*(return_pending(row) for row in rows)))
+        return dispatcher
 
     fireable: list[RoutineRow] = list(rows)
 

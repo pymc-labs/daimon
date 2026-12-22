@@ -20,8 +20,9 @@ def scheduler_step[**P](step: Callable[P, Awaitable[None]]) -> Callable[P, Await
     `_run_loops` ends every loop when one loop raises. A database, Anthropic or
     GitHub error in one step would stop routine dispatch until a restart. This
     boundary logs such an error and returns; the next tick retries. A step may
-    keep a narrower catch for its own log event. A test requires every step
-    `tick` awaits to carry this decorator or sit in an allow-list.
+    keep a narrower catch for its own log event. Raw connection errors escape.
+    A test requires every step `tick` awaits to carry this decorator or sit in
+    an allow-list.
     """
 
     @functools.wraps(step)

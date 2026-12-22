@@ -20,6 +20,9 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anthropic
+import asyncpg
+import httpx
 import pytest
 import structlog.testing
 from cryptography.fernet import Fernet, MultiFernet
@@ -43,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
 ALLOWED_UNGUARDED = {
+    "_check_lock_session": "Loss of the scheduler's own session must stop every loop",
     "_sweep_erasure": "Handles discovery and exchange failures locally",
     "_sweep_write_proofs": "Handles discovery and candidate failures locally",
 }
@@ -226,13 +230,15 @@ def test_dispatch_shares_its_loop_with_no_other_step() -> None:
         for node in ast.walk(ast.parse(_main_source()))
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "tick"
     ]
-    assert [_called_names([tick]) for tick in ticks] == [["_run_one_tick_step"]]
+    assert [_called_names([tick]) for tick in ticks] == [
+        ["_check_lock_session", "_run_one_tick_step"]
+    ]
 
 
 def test_contract_flags_a_named_unguarded_callback() -> None:
     source = _main_source().replace(
-        "                compute_sweep=lambda: _sweep_compute(compute),\n",
-        "                compute_sweep=extra_loop,\n",
+        "compute_sweep=lambda: _sweep_compute(compute),",
+        "compute_sweep=extra_loop,",
         1,
     )
     source = source.replace(
@@ -256,9 +262,9 @@ def test_contract_flags_an_attribute_call_in_tick() -> None:
 
 def test_contract_flags_a_new_unguarded_step() -> None:
     source = _main_source()
-    marker = "            await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
+    marker = "\n                    await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
     assert marker in source
-    added = source.replace(marker, marker + "            await _sweep_new_thing(sm)\n", 1)
+    added = source.replace(marker, marker + "                    await _sweep_new_thing(sm)\n", 1)
     added += "\n\nasync def _sweep_new_thing(sm: object) -> None:\n    return None\n"
     assert unguarded_steps(added) == {"_sweep_new_thing"}
 
@@ -336,6 +342,9 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     [
         RuntimeError("bug"),
         PermissionError("bug"),
+        ConnectionRefusedError("bug"),
+        OSError("bug: multiple address attempts"),
+        asyncpg.CannotConnectNowError("bug"),
     ],
 )
 async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> None:
@@ -429,13 +438,22 @@ async def test_a_stop_ends_a_github_session_pass_between_two_sessions(
     assert await run(lambda: bool(entered)) == [f"{step}-1"]
 
 
-async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        PoolTimeoutError("sample pool timeout"),
+        anthropic.APIConnectionError(request=httpx.Request("GET", "https://example.invalid")),
+        httpx.ConnectError("sample upstream refusal"),
+    ],
+    ids=["sqlalchemy", "anthropic", "httpx"],
+)
+async def test_a_failing_step_does_not_stop_the_next_tick(error: Exception) -> None:
     stop = asyncio.Event()
     ticks = 0
 
     @scheduler_step
     async def failing_sweep() -> None:
-        raise PoolTimeoutError("sample pool timeout")
+        raise error
 
     async def tick() -> None:
         nonlocal ticks
