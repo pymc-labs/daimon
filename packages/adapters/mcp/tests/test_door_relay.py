@@ -175,17 +175,14 @@ async def test_live_discord_room_factory(read_setup):
     )
     headers = {"authorization": f"Bearer {setup.issued.token}"}
 
-    async def post(target):
-        transport = httpx.ASGITransport(app=target)
-        async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
-            return await http.post(PATH, headers=headers, json=CALL)
-
-    assert (await post(app)).status_code == 503, "the public route stays closed"
-    assert setup.discord.bot_reads == 0 and not setup.script.requests
-
-    setup.queue()
-    routes = [Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
-    response = await post(Starlette(routes=routes))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as http:
+        refused = await http.post(PATH, json=CALL)
+        assert (refused.status_code, refused.content) == (401, b"")
+        assert setup.discord.bot_reads == 0 and not setup.script.requests
+        setup.queue()
+        response = await http.post(PATH, headers=headers, json=CALL)
     assert (response.status_code, response.content) == (200, GENERIC)
     assert await asyncio.gather(*shared) == ["denied"]
     assert setup.discord.bot_reads == 1
