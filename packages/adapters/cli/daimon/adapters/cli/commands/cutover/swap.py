@@ -5,34 +5,30 @@ from __future__ import annotations
 import re
 import uuid
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsMCPToolset
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.agent_record_facts import agent_facts
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
-from daimon.core.config import DoorServer
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults import ma_index
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_selection import agent_arrays
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import identity_relay_urls
-from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url, same_receiver_endpoint
-from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import retrieve_agent_version
+from daimon.core.mcp_identity import identity_relay_urls, relay_url
+from daimon.core.mcp_server_url import same_mcp_url, same_receiver_endpoint
 from daimon.core.observability import redact_text
 from daimon.core.stores.agent_mcp_credentials import list_connection_metadata
 from daimon.core.stores.agent_tool_rules import StoredAgentToolRule, rule_writer_space
 from daimon.core.stores.selfhosted_resources import list_live_agent_records
 from daimon.core.stores.tenants import tenant_by_workspace
 from daimon.core.tool_safety import (
-    ResolvedAgentToolRule,
     ToolSafetyPolicy,
     operator_denied_key,
-    stricter_agent_tool_rule,
 )
 from mux.contracts.ids import Provider
 from mux.contracts.resources import Agent, MCPConnection
@@ -42,6 +38,7 @@ from mux.profiles import MANAGED_AGENTS, backend_profile, get_profile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .names import Hit, Name, Table, tool_name
+from .swap_reach import Reach, compare_reach
 from .swap_report import (
     AgentSnapshot,
     IncompleteSwapRead,
@@ -68,39 +65,31 @@ def safe(line: str) -> str:
     return _URL.sub("[address]", redact_text(printable))
 
 
-async def _addresses(
-    rt: CliRuntime,
-    tenant_id: uuid.UUID,
+def _addresses(
+    settings: McpIdentitySettings,
+    root: str,
     agents: Sequence[BetaManagedAgentsAgent],
     sources: list[str],
-    registration: DoorRegistration,
-) -> dict[str, str]:
-    bindings = [entry for agent in agents for entry in agent.mcp_servers]
-    absent = set(sources).difference(entry.name for entry in bindings)
-    if absent:
-        # An earlier run took the server off its last agent: the version before that one
-        # still names its address, so its rules can be accounted for again.
-        for agent in agents:
-            if agent.version > 1 and not agent.id.startswith(DAIMON_ID_PREFIXES):
-                earlier = await retrieve_agent_version(
-                    rt.anthropic,
-                    agent.id,
-                    agent.version - 1,
-                    scope=resource_scope(tenant_id=str(tenant_id)),
-                )
-                bindings.extend(entry for entry in earlier.mcp_servers if entry.name in absent)
-    addresses: dict[str, str] = {}
+) -> dict[str, tuple[str, ...]]:
+    """Each old server's own address and its relay address, from its registration."""
+    registered = {server.name: server.url for server in settings.ordinary_servers}
+    addresses: dict[str, tuple[str, ...]] = {}
     for name in sources:
-        matches = {canonical_mcp_url(entry.url) for entry in bindings if entry.name == name}
-        if len(matches) != 1:
-            raise IncompleteSwapRead(f"Expected one attached address for {name}.")
-        (address,) = matches
-        if same_receiver_endpoint(address, registration.upstream_url) is not False:
-            raise IncompleteSwapRead("Check the old address against the receiver address.")
-        if same_receiver_endpoint(address, registration.local_url) is not False:
-            raise IncompleteSwapRead("Check the old address against the relay address.")
-        addresses[name] = address
+        if name not in registered:
+            raise IncompleteSwapRead(
+                f"Keep {name} in DAIMON_MCP_IDENTITY__SERVERS until every agent has moved."
+            )
+        addresses[name] = registered[name], relay_url(root, name)
+    for entry in (entry for agent in agents for entry in agent.mcp_servers):
+        if entry.name in addresses and not _at(entry.url, addresses[entry.name]):
+            raise IncompleteSwapRead(
+                f"An agent uses {entry.name} at an address that is not in its registration."
+            )
     return addresses
+
+
+def _at(url: str, addresses: Iterable[str]) -> bool:
+    return any(same_mcp_url(url, address) for address in addresses)
 
 
 def _place(row: StoredAgentToolRule) -> str:
@@ -127,7 +116,7 @@ async def _connections(
     session: AsyncSession,
     report: SwapReport,
     registration: DoorRegistration,
-    addresses: dict[str, str],
+    addresses: dict[str, tuple[str, ...]],
     by_id: dict[str, BetaManagedAgentsAgent],
 ) -> tuple[tuple[ConnectionPlan, ...], dict[str, frozenset[str]]]:
     owners = {
@@ -136,7 +125,7 @@ async def _connections(
     }
     records = await list_connection_metadata(session, tenant_id=report.tenant_id)
     matches = {
-        url: tuple(sorted(key for key, address in addresses.items() if same_mcp_url(url, address)))
+        url: tuple(sorted(name for name, known in addresses.items() if _at(url, known)))
         for url in {record[3] for record in records}
     }
     known = {agent.id: set(addresses).union(agent.source_names) for agent in owners.values()}
@@ -230,22 +219,11 @@ def _operator(
     return lines, review
 
 
-def _looser(effective: ResolvedAgentToolRule | None, source: StoredAgentToolRule) -> bool:
-    """Whether the receiver would hold back less than the saved rule did."""
-    if effective is None:
-        # The tool's default: a write asks and a read answers, which an allowance never beat.
-        return source.rule != "allow"
-    held = ResolvedAgentToolRule.model_validate({"rule": source.rule, "scope": source.scope})
-    return stricter_agent_tool_rule(effective, held) != effective
-
-
 @dataclass(frozen=True)
 class ResolvedMove:
     move: RuleMove
     rows: tuple[StoredAgentToolRule, ...]
     rooms: tuple[RoomResult, ...]
-    unreached: tuple[RulePlace, ...]
-    """Where an agent answers and the rule for its switched-off tool would not hold."""
     operator_denial: str | None
     clash: bool
 
@@ -262,39 +240,15 @@ def _resolve_move(
     evidence = tuple(row for room in rooms for row in room.evidence)
     rows = tuple(dict.fromkeys((*move.sources, *move.existing, *evidence)))
     clash = False
-    unreached: tuple[RulePlace, ...] = ()
     denied = None
     if move.reason is None:
-        clash = not rooms or any(
-            room.place.agent_id is None or any(_looser(room.rule, row) for row in move.sources)
-            for room in rooms
-        )
-        # A saved rule follows its Space and whoever answers there. A tool switched off on an
-        # agent is that agent's own, so its rule must hold wherever it answers and bind no other.
-        owners = {row.agent_id for row in move.sources if row.revision == 0}
-        if owners:
-            held = {room.place for room in rooms}
-            space = move.sources[0].space_id
-            unreached = tuple(
-                place
-                for place in spaces.placements
-                if place.agent_id in owners
-                and (
-                    place not in held
-                    # With no room the workspace's own rules hold too; in a room they do not.
-                    or (
-                        space is not None
-                        and place.space is not None
-                        and spaces.routing.named[place.space] != space
-                    )
-                )
-            )
-            clash |= bool(unreached) or any(place.agent_id not in owners for place in held)
+        # Whether a restriction still holds everywhere is `compare_reach`'s to say.
+        clash = not rooms or any(room.place.agent_id is None for room in rooms)
         server, _, tool = move.tool_key.partition("/")
         denied = operator_denied_key(policy, server_name=server, tool_name=tool)
         if denied is not None:
             clash |= any(row.rule != "deny" for row in move.sources)
-    return ResolvedMove(move, rows, rooms, unreached, denied, clash)
+    return ResolvedMove(move, rows, rooms, denied, clash)
 
 
 def _where(place: RulePlace) -> str:
@@ -333,10 +287,6 @@ def _move_line(decision: ResolvedMove) -> str:
             else:
                 setting = f"{winner.rule}/{winner.scope}"
                 result += f", effective saved {setting} in {where} for {place.agent_id}"
-        for place in decision.unreached:
-            result += (
-                f", the switched-off tool needs review in {_where(place)} for {place.agent_id}"
-            )
         if decision.operator_denial is not None:
             result += f", operator deny {decision.operator_denial}"
     label = "Clash" if decision.clash else "Rule"
@@ -368,7 +318,7 @@ async def _switched_off(
     *,
     tenant_id: uuid.UUID,
     agents: Sequence[BetaManagedAgentsAgent],
-    addresses: dict[str, str],
+    addresses: dict[str, tuple[str, ...]],
     door: DoorServer,
     names: Table,
 ) -> SwitchedOff:
@@ -383,7 +333,7 @@ async def _switched_off(
         old = {
             server.name: server.url
             for server in agent.mcp_servers
-            if any(same_mcp_url(server.url, address) for address in addresses.values())
+            if any(_at(server.url, known) for known in addresses.values())
         }
         if not old or agent.id.startswith(DAIMON_ID_PREFIXES):
             continue
@@ -397,23 +347,27 @@ async def _switched_off(
             for tool in _toolsets(agent, None)
             if tool.mcp_server_name in old
         ]
+        on = {
+            successor_for(f"{name}/{tool}", names).new
+            for name, _, switches in toolsets
+            for tool, switch in switches.items()
+            if switch
+        }
+        all_off = all(default is False for _, default, _ in toolsets)
         for name, default, switches in toolsets:
             off = [
                 (tool, successor_for(f"{name}/{tool}", names))
-                for tool, on in switches.items()
-                if on is False
+                for tool, switch in switches.items()
+                if switch is False and tool not in names.gone
             ]
-            for tool, _ in door.door.tools if default is False else ():
-                # What this toolset does not switch on is off. A new tool that does the work of
-                # several old ones stays on only when each of them is on.
-                before = {was for was, new in names.renames.items() if new == tool} or {tool}
-                if any(all(on.get(each) for each in before) for _, _, on in toolsets):
-                    continue
-                unsaid = any(
-                    other is not False and not any(on.get(each) is False for each in before)
-                    for _, other, on in toolsets
+            if default is False:
+                # A tool that no old server switches on is off. One switched on under any of its
+                # old names stays on, unless another of them is switched off by name above.
+                off.extend(
+                    (tool, Name(tool) if all_off else Name(None, _UNSAID))
+                    for tool, _ in door.door.tools
+                    if tool not in on
                 )
-                off.append((tool, Name(None, _UNSAID) if unsaid else Name(tool)))
             for tool, successor in off:
                 row = StoredAgentToolRule(
                     tenant_id=tenant_id,
@@ -462,7 +416,7 @@ class AgentPlan:
 @dataclass(frozen=True)
 class SwapPlan:
     registration: DoorRegistration
-    addresses: tuple[tuple[str, str], ...]
+    addresses: tuple[tuple[str, tuple[str, ...]], ...]
     report: SwapReport
     agents: tuple[AgentPlan, ...]
     spaces: SpacePlan
@@ -470,6 +424,8 @@ class SwapPlan:
     registration_issues: tuple[str, ...]
     operator_lines: tuple[str, ...]
     moves: tuple[ResolvedMove, ...]
+    stops: tuple[str, ...]
+    """Agents that would be held back less, or could not use the receiver at all."""
     review: bool
 
 
@@ -641,7 +597,8 @@ def _plan_agent(
     if source and record is not None:
         lines.append(f"{who} blocked. {door.name} cannot serve an agent Daimon holds itself")
         review = True
-    relays = identity_relay_urls(bindings.values(), public_url=public_url)
+    staying = (url for name, url in bindings.items() if name not in saved.source_names)
+    relays = identity_relay_urls(staying, public_url=public_url)
     if source and not saved.destination_names and relays:
         lines.append(f"{who} blocked. Another saved relay address keeps {door.name} off this agent")
         review = True
@@ -710,6 +667,23 @@ def _plan_agent(
     )
 
 
+def _unserved(
+    agents: Sequence[AgentSnapshot], spaces: SpacePlan, reach: Reach, receiver: str
+) -> tuple[str, ...]:
+    """Moving agents that would be left with nothing in place of the old server."""
+    attached = any(space.receiver_present for space in spaces.named)
+    why = (
+        f"It could use none of the reads of {receiver}"
+        if attached
+        else f"No Space attaches {receiver}"
+    )
+    return tuple(
+        f"Agent {agent.name} ({agent.id}) v{agent.revision} blocked. {why}"
+        for agent in agents
+        if agent.source_names and agent.id in reach.without_reads
+    )
+
+
 def render_plan(plan: SwapPlan, *, dry_run: bool = True) -> tuple[list[str], int]:
     """Print completed decisions without inspecting any additional records."""
     lines = ["Dry run. Nothing was written." if dry_run else "The plan:"]
@@ -722,6 +696,7 @@ def render_plan(plan: SwapPlan, *, dry_run: bool = True) -> tuple[list[str], int
         row = item.source
         detail = " ".join(filter(None, (item.reason, item.successor.say)))
         lines.append(f"{_place(row)} {_setting(row)} left ({item.status}) {detail}".rstrip())
+    lines.extend(plan.stops)
     lines.extend(plan.registration_issues)
     for agent in plan.agents:
         lines.extend(agent.lines)
@@ -757,7 +732,8 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             raise IncompleteSwapRead("The workspace is not active.")
 
         agents: list[BetaManagedAgentsAgent] = []
-        if anthropic_configured(rt.anthropic):
+        hosted = anthropic_configured(rt.anthropic)
+        if hosted:
             agents = await ma_index.list_agents_by_tenant(rt.anthropic, tenant_id=tenant.id)
         records = await list_live_agent_records(session, tenant_id=tenant.id)
         local = {record.ref.id: record for record in records}
@@ -766,15 +742,16 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             if not agent.name.strip() or agent.version < 1:
                 raise ValueError("Invalid agent identity.")
             agent_arrays(agent)
-        addresses = await _addresses(rt, tenant.id, agents, sources, registration)
+        addresses = _addresses(settings.mcp_identity, str(root), agents, sources)
         request, inventory = prepare_swap(
             tenant_id=tenant.id,
             agents=agents,
-            source_urls=tuple(dict.fromkeys(addresses.values())),
+            source_urls=tuple(url for known in addresses.values() for url in known),
             destination=door,
             public_url=str(root),
             names=names,
         )
+        inventory = replace(inventory, hosted=hosted)
         switched_off = await _switched_off(
             session,
             tenant_id=tenant.id,
@@ -786,7 +763,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
         report = await read_projection(session, request, inventory, switched_off)
         for row in report.saved_rules:
             bound = addresses.get(row.tool_key.partition("/")[0])
-            if bound is not None and canonical_mcp_url(row.server_url) != bound:
+            if bound is not None and not _at(row.server_url, bound):
                 raise IncompleteSwapRead("A saved source name has another address.")
         requested = frozenset(sources)
         by_id = {agent.id: agent for agent in agents}
@@ -837,6 +814,10 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
         if platform != "discord":
             registration_issues += (f"{door.name} serves no one outside Discord yet",)
         projected = project_rules(report)
+        reach = compare_reach(
+            report, projected, spaces, door, settings.tool_safety, tenant.platform
+        )
+        unserved = _unserved(inventory.agents, spaces, reach, door.name)
         moves = tuple(
             _resolve_move(
                 report,
@@ -855,6 +836,8 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             or any(plan.review for plan in plans)
             or any(connection.review for connection in connections)
             or any(move.clash or move.move.reason is not None for move in moves)
+            or bool(reach.looser)
+            or bool(unserved)
             or any(item.status in {"unmapped", "blocked"} for item in report.outcomes)
         )
         return SwapPlan(
@@ -867,5 +850,6 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             registration_issues=registration_issues,
             operator_lines=tuple(operator_lines),
             moves=moves,
+            stops=(*reach.looser, *unserved),
             review=review,
         )

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_view import is_tenant_agent
 from daimon.core.authz import Subject
 from daimon.core.config import DoorServer
@@ -59,7 +60,9 @@ type SwitchedOff = tuple[tuple[StoredAgentToolRule, Name], ...]
 """Tools an old toolset keeps from its agent, each as the deny that keeps it on the new server,
 with its successor. None is a saved row yet, so each has revision 0."""
 type AliasKey = tuple[uuid.UUID | str, str | None, str]
-type Status = Literal["cleared", "superseded", "unmapped", "blocked", "already_saved", "proposed"]
+type Status = Literal[
+    "cleared", "superseded", "ownerless", "unmapped", "blocked", "already_saved", "proposed"
+]
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,8 @@ class AttachmentCollision:
 class AgentInventory:
     agents: tuple[AgentSnapshot, ...]
     attachment_collisions: tuple[AttachmentCollision, ...]
+    hosted: bool = True
+    """Whether the provider's agents were listed; without its key only Daimon's own are."""
 
 
 @dataclass(frozen=True)
@@ -205,6 +210,7 @@ def _groups(
     destination: DoorServer,
     names: Table,
     switched_off: SwitchedOff,
+    gone: Callable[[StoredAgentToolRule], bool],
 ) -> Groups:
     agent_current = {_identity(row) for row in current_agent_rows(rows)}
     space_current = {_identity(row) for row in current_space_rows(rows)}
@@ -229,6 +235,8 @@ def _groups(
             status = "superseded"
         elif row.rule is None:
             status = "cleared"
+        elif gone(row):
+            status, reason = "ownerless", "Its agent is gone, so this rule holds for no one."
         elif (key in agent_current) != (key in space_current):
             status, reason = (
                 "blocked",
@@ -327,8 +335,17 @@ async def _report(
     request: Request,
     switched_off: SwitchedOff,
 ) -> SwapReport:
+    active = {agent.id for agent in inventory.agents}
+
+    def gone(row: StoredAgentToolRule) -> bool:
+        """Whether no one is left that this rule could hold for. A rule in a Space holds for
+        whoever answers there, and hosted agents that were not listed may still be there."""
+        listed = inventory.hosted or row.agent_id.startswith(DAIMON_ID_PREFIXES)
+        placed = row.space_id is not None or row.agent_id.startswith("space:")
+        return listed and not placed and row.agent_id not in active
+
     groups, outcomes = _groups(
-        rows, request.source_urls, request.destination, request.names, switched_off
+        rows, request.source_urls, request.destination, request.names, switched_off, gone
     )
     holders = Holders({}, defaultdict(list))
     for row in rows:

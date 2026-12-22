@@ -178,7 +178,10 @@ async def _apply(rt: CliRuntime, out: Out, plan: SwapPlan, sources: list[str], n
         left = await build_plan(rt, sources, receiver, names)
         lines, code = render_plan(left, dry_run=False)
     except Exception as exc:
-        out(f"Could not check the result ({type(exc).__name__}). Run the command again.")
+        out(
+            "Every rule and agent above is saved, but the result could not be checked "
+            f"({type(exc).__name__}). Run the command again."
+        )
         return 1
     if (
         code
@@ -247,7 +250,10 @@ async def run_restore(rt: CliRuntime, out: Out, path: Path) -> int:
             held = _settings(now)
             if held != agent.before:
                 if now.version != agent.version + 1 or held != agent.after:
-                    out(f"{who} was changed after the move and stays as it is.")
+                    out(
+                        f"{who} was changed after the move and stays as it is. "
+                        "If a later move saved a newer file, use that one."
+                    )
                     left += 1
                     continue
                 await _write(rt, copy.tenant, agent, now.version, agent.before)
