@@ -26,7 +26,11 @@ from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_environments import sealed_pick_refusal
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.defaults.metadata import (
+    LEGACY_BUILTIN_AGENT_NAME,
+    MA_METADATA_KEY_NAME,
+    is_renamed_seeded_record,
+)
 from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action, ResourceOutcome
@@ -251,7 +255,10 @@ async def archive_memory_store_best_effort(
 
 
 def _own_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]:
-    own = (name, agent.name, agent.metadata.get(MA_METADATA_KEY_NAME))
+    config_name = agent.metadata.get(MA_METADATA_KEY_NAME)
+    own = (name, agent.name, config_name)
+    if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
+        own = (*own, LEGACY_BUILTIN_AGENT_NAME)
     return tuple(dict.fromkeys(n for n in own if n))
 
 

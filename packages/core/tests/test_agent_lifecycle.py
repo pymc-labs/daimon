@@ -22,6 +22,7 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
@@ -330,11 +331,20 @@ async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outsi
     assert await refusal(Subject(is_admin=True)) is None, "open channels archive as before"
 
 
-@pytest.mark.parametrize("reused_name", ["doomed", "provider-name", "config-name"])
+@pytest.mark.parametrize(
+    ("requested_name", "reused_name"),
+    [
+        ("doomed", "doomed"),
+        ("doomed", "provider-name"),
+        ("doomed", "config-name"),
+        ("daimon", "daimon"),
+    ],
+)
 async def test_archive_cleanup_waits_for_name_reuse(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    requested_name: str,
     reused_name: str,
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -347,7 +357,16 @@ async def test_archive_cleanup_waits_for_name_reuse(
         metadata={MA_METADATA_KEY_NAME: "config-name"},
     )
     old_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=archived.id)
-    replacement = ma_agent(id="ag_replacement", name=reused_name, tenant_id=tenant.id)
+    replacement = (
+        ma_agent(
+            id="ag_replacement",
+            name="default",
+            tenant_id=tenant.id,
+            metadata={MA_METADATA_KEY_NAME: "default", MA_METADATA_KEY_MANAGED: "true"},
+        )
+        if reused_name == "daimon"
+        else ma_agent(id="ag_replacement", name=reused_name, tenant_id=tenant.id)
+    )
     active: list[BetaManagedAgentsAgent] = []
 
     async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
@@ -355,7 +374,8 @@ async def test_archive_cleanup_waits_for_name_reuse(
 
     monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
     rules = {
-        name: AgentRule(runs_in=("c1",)) for name in ("doomed", "provider-name", "config-name")
+        name: AgentRule(runs_in=("c1",))
+        for name in (requested_name, "provider-name", "config-name")
     }
     workspace = TenantScopeRef(tenant_id=tenant.id)
     channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
@@ -377,7 +397,9 @@ async def test_archive_cleanup_waits_for_name_reuse(
         agent_name_lock(sessions, tenant_id=tenant.id, name=reused_name),
     ):
         cleanup = tasks.create_task(
-            forget_archived_agent(sessions, tenant_id=tenant.id, name="doomed", agent=archived)
+            forget_archived_agent(
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
+            )
         )
         async with sessions() as observer:
             while not cleanup.done() and not await observer.scalar(
@@ -393,7 +415,9 @@ async def test_archive_cleanup_waits_for_name_reuse(
         assert not cleanup.done(), "cleanup must wait for the creator's name lock"
         active.append(replacement)
         async with sessions.begin() as writer:
-            await set_fields(writer, scope=workspace, tenant_id=tenant.id, agent_name="doomed")
+            await set_fields(
+                writer, scope=workspace, tenant_id=tenant.id, agent_name=requested_name
+            )
             await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name=reused_name)
             await set_access_policy(
                 writer, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
@@ -403,7 +427,7 @@ async def test_archive_cleanup_waits_for_name_reuse(
     async with sessions() as session:
         assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == rules
         workspace_row = await get_scope(session, scope=workspace)
-        assert workspace_row is not None and workspace_row.agent_name == "doomed"
+        assert workspace_row is not None and workspace_row.agent_name == requested_name
         channel_row = await get_scope(session, scope=channel)
         assert channel_row is not None and channel_row.agent_name == reused_name
         left = await session.scalar(
