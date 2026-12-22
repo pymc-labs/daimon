@@ -300,7 +300,7 @@ class World:
                 ("POST", initialize),
                 ("POST", relay.NOTIFICATION),
                 ("GET", None),
-                ("POST", relay.LIST),
+                ("POST", relay.LIST | {"params": {"_meta": {"progressToken": 1}}}),
                 ("DELETE", None),
             ):
                 response = await http.request(
@@ -484,14 +484,15 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
                 response = await http.post(
                     credential["mcp_server_url"],
                     headers={"authorization": f"Bearer {credential['token']}"},
-                    json=relay.CALL,
+                    json=relay.CALL
+                    | {"params": relay.CALL["params"] | {"_meta": {"progressToken": 2}}},
                 )
         assert (response.status_code, response.content) == (200, relay.PROJECTED)
         assert world.wire.posts == ["/mcp"] * 4
         envelope, identity, call = world.wire.calls[-1]
         assert call is not None
         assert envelope["params"]["arguments"] == relay.CALL["params"]["arguments"]
-        assert "daimon/audience" in envelope["params"]["_meta"]
+        assert list(envelope["params"]["_meta"]) == ["daimon/audience"]
         expected = [("tools", relay._digest(identity.token_id))]
         assert relay._read_events(logs, "door.read_signed") == expected
         assert relay._read_events(logs, "door.read_released") == expected

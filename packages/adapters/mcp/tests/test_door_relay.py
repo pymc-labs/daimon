@@ -656,7 +656,7 @@ async def test_door_handler_admits_the_body_once(discovery, wire, name, valid_be
     [
         ("valid", 200, 3),
         ("protocol", 400, 2),
-        ("metadata", 400, 2),
+        ("metadata", 200, 2),
         ("malformed", 400, 2),
         ("declared-size", 413, 0),
         ("streamed-size", 413, 2),
@@ -686,6 +686,9 @@ async def test_admission_consumes_only_the_expected_body(
         headers["mcp-protocol-version"] = "unsupported"
     elif case == "metadata":
         body = LIST | {"params": {"_meta": {"daimon/audience": "caller-value"}}}
+        discovery.queue(cold=True)
+        # The simulated receiver refuses any `_meta` on a listing.
+        wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'))
     elif case == "malformed":
         body = CALL | {"params": {"name": 9}}
     elif case == "declared-size":
@@ -702,10 +705,10 @@ async def test_admission_consumes_only_the_expected_body(
         response = await endpoint.request(body, headers=headers, content=content)
     assert (response.status_code, response.content) == (
         status,
-        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}' if case == "valid" else b"",
+        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}' if status == 200 else b"",
     )
     assert len(endpoint.receives) == receives
-    assert len(wire.calls) == (1 if case == "valid" else 0)
+    assert len(wire.calls) == (1 if status == 200 else 0)
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
     if status != 200:
