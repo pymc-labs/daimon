@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Final, cast
 import httpx
 import structlog
 from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
+from daimon.adapters.mcp.door_relay import served_receiver
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
@@ -36,7 +37,8 @@ from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors
+from daimon.core.mcp_auth import SessionCredential
+from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
@@ -116,6 +118,7 @@ class RelayTurn:
 LoadConnectors = Callable[["RelayTurn", "TurnOriginRow"], Awaitable[Mapping[str, Connector]]]
 TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
 OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
+SignedDoor = Callable[[Request, SessionCredential], Awaitable[Response]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
 
@@ -180,6 +183,48 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
     )
 
 
+def session_credential(claims: Mapping[str, object]) -> SessionCredential | None:
+    """The one session and person a chat credential names; None for a shared or card one.
+
+    `relay_turn` has no Managed Agents credential, and keeps less of the hold and the expiry
+    than a signed read checks.
+    """
+    account, tenant = _uuid(claims.get("sub")), _uuid(claims.get("tenant_id"))
+    agent, jti = _uuid(claims.get("chat_agent_id")), _uuid(claims.get(TOKEN_JTI_CLAIM))
+    grant, exp = claims.get("chat_session_id"), claims.get("exp")
+    asker, hold = claims.get("platform_user_id"), claims.get(HOLD_CLAIM)
+    if (
+        account is None
+        or tenant is None
+        or agent is None
+        or jti is None
+        or not isinstance(grant, str)
+        or not grant
+        or not isinstance(exp, int)
+        or claims.get(CHAT_EXECUTION_CLAIM) is not True
+        or claims.get("requester_account_id") is not None
+        or claims.get("confirmed_call") is not None
+    ):
+        return None
+    try:
+        held = None if hold is None else parse_hold_claim(hold)
+    except ValueError:
+        return None
+    return SessionCredential(
+        tenant_id=tenant,
+        account_id=account,
+        agent_id=agent,
+        grant=grant,
+        hold=held,
+        jti=jti,
+        expires_at=datetime.fromtimestamp(exp, UTC),
+        asker_user_id=asker if isinstance(asker, str) else None,
+        one_turn=any(
+            claims.get(name) is True for name in ("no_confirmation_surface", "anthropic_disabled")
+        ),
+    )
+
+
 def _reply(request_id: JsonValue, result: Mapping[str, JsonValue]) -> Response:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": dict(result)})
 
@@ -212,13 +257,14 @@ class ConnectorRelay:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic: Callable[[], float] = time.monotonic,
         world: FakeWorld | None = None,
+        signed_door: SignedDoor | None = None,
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
-        self._world = world
+        self._world, self._signed_door = world, signed_door
         self._connectors: dict[
             tuple[uuid.UUID, uuid.UUID, bool], tuple[float, Mapping[str, Connector]]
         ]
@@ -232,6 +278,15 @@ class ConnectorRelay:
         if access is None:
             return Response(status_code=401)
         turn = relay_turn(access.claims)
+        credential = session_credential(access.claims)
+        if (
+            self._signed_door is not None
+            and credential is not None
+            and await self._is_receiver(request, access.claims, credential, turn)
+        ):
+            if request.method != "POST":
+                return Response(status_code=405)
+            return await self._signed_door(request, credential)
         if turn is None:
             return Response(status_code=403)
         if not deployment_on(self._settings, FEATURE, turn.platform):
@@ -305,6 +360,36 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
+
+    async def _is_receiver(
+        self,
+        request: Request,
+        claims: Mapping[str, object],
+        credential: SessionCredential,
+        turn: RelayTurn | None,
+    ) -> bool:
+        """Whether this name is a declared signed receiver here, and no connector's.
+
+        The agent's own connector keeps its name, as when receivers are installed
+        (`door_conflicts`). Managed Agents call connectors themselves, so theirs are never at
+        this address, and the signed handler refuses on a conflict. It decides every request
+        afresh: this picks a handler and permits nothing.
+        """
+        served = served_receiver(self._settings, str(request.path_params["server_key"]))
+        if served is None or is_eval_tenant(credential.tenant_id):
+            return False
+        _, declaration = served
+        workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
+        if declaration.workspaces != frozenset({workspace}):
+            return False
+        if turn is None:
+            return not credential.one_turn
+        origin = await self._origin(turn)
+        return (
+            origin is not None
+            and origin.responder_name in declaration.agents
+            and declaration.name not in await self._turn_connectors(turn, origin)
+        )
 
     def _report(self, turn: RelayTurn, code: OpsCode, key: str, reason: str) -> None:
         report_ops_event(
@@ -667,7 +752,11 @@ async def record_connectors(
 
 
 def build_connector_relay(
-    runtime: McpRuntime, auth: TokenVerifier, public_url: str
+    runtime: McpRuntime,
+    auth: TokenVerifier,
+    public_url: str,
+    *,
+    signed_door: SignedDoor | None = None,
 ) -> ConnectorRelay:
     """The relay over this server's runtime: the agent's source spec, R1 tokens, own cards."""
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -738,4 +827,5 @@ def build_connector_relay(
         token_for=token_for,
         post_card=post_card,
         world=runtime.eval_world,
+        signed_door=signed_door,
     )

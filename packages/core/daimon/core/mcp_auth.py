@@ -390,6 +390,29 @@ class DoorTokenFacts:
     authority: DoorAuthority
     jti: uuid.UUID
     expires_at: dt.datetime
+    #: The session's ordinary credential proved this, not the receiver's own token.
+    by_session: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCredential:
+    """An ordinary chat credential that the token verifier has already admitted.
+
+    It names a person, an agent and a session's grant. The rest of a `DoorAuthority` (the
+    session row, the agent's name and the seals) comes from the running turn, so this
+    cannot be one.
+    """
+
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    agent_id: uuid.UUID
+    grant: str
+    hold: TurnHold | None
+    jti: uuid.UUID
+    expires_at: dt.datetime
+    asker_user_id: str | None
+    #: Minted for one turn (Gemini, OpenAI, self-hosted), so its grant is that turn's own ID.
+    one_turn: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,30 +503,40 @@ async def check_door_authority(
         raise _InvalidDoorCredential("receiver account does not match registration")
 
 
+def _live_agent_row(row: McpTokenRow, *, authority: DoorAuthority, jti: uuid.UUID) -> bool:
+    """What the registry must say about either credential.
+
+    Split from `_door_token_facts`, whose other checks fit only the receiver's own token.
+    """
+    hold = authority.hold
+    return (
+        row.revoked_at is None
+        and row.jti == jti
+        and row.account_id == authority.account_id
+        and row.tenant_id == authority.tenant_id
+        and row.agent_id == str(authority.agent_id)
+        and row.kind == "agent"
+        and row.purpose == "internal"
+        and not row.scopes
+        and row.eval_item_id is None
+        and (row.platform, row.channel_id)
+        == ((None, None) if hold is None else (hold.platform, hold.channel_id))
+    )
+
+
 def _door_token_facts(
     row: McpTokenRow | None, *, authority: DoorAuthority, jti: uuid.UUID, now: dt.datetime
 ) -> DoorTokenFacts:
-    hold = authority.hold
     if (
         row is None
-        or row.revoked_at is not None
-        or row.jti != jti
-        or row.account_id != authority.account_id
-        or row.tenant_id != authority.tenant_id
-        or row.agent_id != str(authority.agent_id)
-        or row.kind != "agent"
-        or row.purpose != "internal"
+        or not _live_agent_row(row, authority=authority, jti=jti)
         or row.surface is not None
-        or row.scopes
-        or row.eval_item_id is not None
         or row.label != door_token_label(jti)
         or row.expires_at is None
         or row.created_at > now
         or row.created_at.microsecond != 0
         or row.expires_at.microsecond != 0
         or row.expires_at - row.created_at != CHAT_TOKEN_TTL
-        or (row.platform, row.channel_id)
-        != ((None, None) if hold is None else (hold.platform, hold.channel_id))
     ):
         raise _InvalidDoorCredential("receiver credential has no matching registry row")
     return DoorTokenFacts(authority, jti, row.expires_at)
@@ -522,6 +555,37 @@ async def read_door_token_row(
     await check_door_authority(session, settings=settings, authority=authority)
     row = await get_mcp_token(session, jti=jti)
     return _door_token_facts(row, authority=authority, jti=jti, now=now)
+
+
+async def session_door_facts(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    credential: SessionCredential,
+    agent_name: str,
+    session_key: uuid.UUID,
+    seal_ids: frozenset[str],
+) -> DoorTokenFacts | None:
+    """The authority a receiver token would carry, for a session's ordinary credential.
+
+    `verify_door_mcp_token` reads it from the receiver token's own claims, which an ordinary
+    credential does not have.
+    """
+    authority = DoorAuthority(
+        registration=registration,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        agent_id=credential.agent_id,
+        relay=RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
+        hold=credential.hold,
+        seal_ids=seal_ids,
+    )
+    try:
+        await check_door_authority(session, settings=settings, authority=authority)
+    except _InvalidDoorCredential:
+        return None
+    return DoorTokenFacts(authority, credential.jti, credential.expires_at, by_session=True)
 
 
 def _monotonic() -> float:
@@ -547,10 +611,17 @@ async def confirm_door_token_in(
 
             sampled_at = _monotonic()
             checked_at = await mux_state.database_clock(session)
-            current = _door_token_facts(
-                row, authority=facts.authority, jti=facts.jti, now=checked_at
-            )
-            if current != facts or row.renewal_root is not None or checked_at >= facts.expires_at:
+            if facts.by_session:
+                live = (
+                    _live_agent_row(row, authority=facts.authority, jti=facts.jti)
+                    and row.expires_at is not None
+                    and facts.expires_at <= row.expires_at
+                )
+            else:
+                live = facts == _door_token_facts(
+                    row, authority=facts.authority, jti=facts.jti, now=checked_at
+                )
+            if not live or row.renewal_root is not None or checked_at >= facts.expires_at:
                 return None
 
             deadline = sampled_at + (facts.expires_at - checked_at).total_seconds()

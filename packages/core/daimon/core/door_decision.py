@@ -63,7 +63,13 @@ from daimon.core.door_selection import (
     operator_permits_door_read,
     saved_agent_matches,
 )
-from daimon.core.mcp_auth import DoorTokenFacts, confirm_door_token_in, verify_door_mcp_token
+from daimon.core.mcp_auth import (
+    DoorTokenFacts,
+    SessionCredential,
+    confirm_door_token_in,
+    session_door_facts,
+    verify_door_mcp_token,
+)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import History, Operation
@@ -267,17 +273,19 @@ def _require_installation(
     snapshot = mapping.effective_config
     if snapshot is None:
         raise ReadRefused("invalid")
-    if snapshot.door_mount is None:
+    # The mount holds the receiver token, so only that token needs one.
+    mount = snapshot.door_mount
+    if mount is None and not facts.by_session:
         raise ReadRefused("incapable")
     if not same_installation(mapping, mapping):
         raise ReadRefused("invalid")
-    if not any(
-        slot.name == facts.authority.registration.name for slot in snapshot.door_mount.slots
-    ):
-        raise ReadRefused("incapable")
-    if installed_slot(settings, facts, snapshot) is None or not unheld_installation(
-        facts.authority, original.origin, snapshot
-    ):
+    if not facts.by_session:
+        name = facts.authority.registration.name
+        if mount is None or not any(slot.name == name for slot in mount.slots):
+            raise ReadRefused("incapable")
+        if installed_slot(settings, facts, snapshot) is None:
+            raise ReadRefused("access")
+    if not unheld_installation(facts.authority, original.origin, snapshot):
         raise ReadRefused("access")
 
 
@@ -445,13 +453,16 @@ async def decide_read(
     settings: Settings,
     discord: DiscordAdmission,
     client: AsyncAnthropic,
-    token: str,
+    token: str | SessionCredential,
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
     previous: ReadDecision | None = None,
 ) -> ReadDecision:
-    """Check current permission for a signed read, retaining its original obligation."""
+    """Check current permission for a signed read, retaining its original obligation.
+
+    `token` is the receiver's own token, or the session's ordinary credential once verified.
+    """
     loop = asyncio.get_running_loop()
     ready_by = loop.time() + FACTS_WAIT_S
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
@@ -484,15 +495,33 @@ async def decide_read(
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
             async with _database_io(), read_only_snapshot(sessions) as db:
-                facts = await verify_door_mcp_token(
-                    db,
-                    settings=settings,
-                    registration=registration,
-                    token=token,
-                    secret=verifier_secret,
-                    now=await mux_state.database_clock(db),
-                )
+                if isinstance(token, SessionCredential):
+                    if identified is None:
+                        identified = await identify_read(db, facts=token)
+                    execution, mapping = identified[0].execution, identified[1].mapping
+                    if mapping.seal_ids is None:
+                        raise ReadRefused("invalid")
+                    facts = await session_door_facts(
+                        db,
+                        settings=settings,
+                        registration=registration,
+                        credential=token,
+                        agent_name=execution.agent_name,
+                        session_key=execution.mapping_id,
+                        seal_ids=frozenset(mapping.seal_ids),
+                    )
+                else:
+                    facts = await verify_door_mcp_token(
+                        db,
+                        settings=settings,
+                        registration=registration,
+                        token=token,
+                        secret=verifier_secret,
+                        now=await mux_state.database_clock(db),
+                    )
                 if facts is None:
+                    if isinstance(token, SessionCredential):
+                        raise ReadRefused("access")
                     if phase == "dispatch" and original_facts is None:
                         raise ReadRefused("credential")
                     raise ReadRefused("access")

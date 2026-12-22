@@ -600,7 +600,9 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
     first_mount = _validated_mount(first)
     latest_mount = _validated_mount(latest)
     return (
-        first_mount is not None
+        # A session has no mount, or the same valid one both times.
+        (first_mount is None) == (first.door_mount is None)
+        and (latest_mount is None) == (latest.door_mount is None)
         and first_mount == latest_mount
         and (
             original.id,
@@ -654,7 +656,7 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
 
 def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> bool:
     mount = _validated_mount(snapshot)
-    if mount is None or type(vault_ids) is not list:
+    if (mount is None and snapshot.door_mount is not None) or type(vault_ids) is not list:
         return False
     ids = cast("list[object]", vault_ids)
     if not all(_nonblank(value) for value in ids):
@@ -663,8 +665,13 @@ def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> boo
     return (
         len(members) == len(ids)
         and snapshot.vault_id in members
-        and mount.relay_vault_id in members
-        and (mount.execution_vault_id is None or mount.execution_vault_id in members)
+        and (
+            mount is None
+            or (
+                mount.relay_vault_id in members
+                and (mount.execution_vault_id is None or mount.execution_vault_id in members)
+            )
+        )
     )
 
 
@@ -893,7 +900,7 @@ def relay_scope_clear(
         if not isinstance(settings.mcp.public_url, HttpUrl):
             return False
         mount = _validated_mount(snapshot)
-        if mount is None:
+        if mount is None and snapshot.door_mount is not None:
             return False
         saved_servers, _ = agent_arrays(saved)
         servers, tools = _effective_arrays(session)
@@ -901,27 +908,28 @@ def relay_scope_clear(
         eligible = eligible_door_registrations(settings)
         public_url = str(settings.mcp.public_url)
         proved_indices: set[int] = set()
-        for slot in mount.slots:
-            registrations = [
-                registration for registration in eligible if registration.name == slot.name
-            ]
-            if len(registrations) != 1:
-                continue
-            (registration,) = registrations
+        for registration in eligible:
+            name = registration.name
             declaration = door_declaration(settings, registration)
             if (
                 declaration is None
-                or not _slot_matches(slot, registration, declaration)
+                or declaration.channel_scoped is not False
+                or (
+                    mount is not None
+                    and not any(
+                        slot.name == name and _slot_matches(slot, registration, declaration)
+                        for slot in mount.slots
+                    )
+                )
                 or saved.name != snapshot.agent_name
                 or saved.name not in declaration.agents
             ):
                 continue
-            indices = [index for index, server in enumerate(servers) if server.name == slot.name]
+            indices = [index for index, server in enumerate(servers) if server.name == name]
             toolsets = [
                 tool
                 for tool in tools
-                if isinstance(tool, BetaManagedAgentsMCPToolset)
-                and tool.mcp_server_name == slot.name
+                if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == name
             ]
             if len(indices) != 1 or len(toolsets) != 1 or not toolsets[0].configs:
                 continue

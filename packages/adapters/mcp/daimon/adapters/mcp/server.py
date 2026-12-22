@@ -794,6 +794,7 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
+    signed_room = None
     if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
@@ -829,7 +830,7 @@ def create_mcp_app(
                 # Both decisions share one Discord reader. The middleware below serves the
                 # room handler; the personal one is reachable by no route.
                 discord = DiscordAdmission(effective_settings)
-                app.state.signed_room = build_door_handler(
+                app.state.signed_room = signed_room = build_door_handler(
                     settings=effective_settings,
                     discord=discord,
                     signer=signer,
@@ -852,7 +853,7 @@ def create_mcp_app(
                     Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
                 ),
                 doors={door.name: door for door in identity.doors},
-                signed_room=app.state.signed_room if signer is not None else None,
+                signed_room=signed_room,
             )
     if github_router_client is not None:
         assert fernet is not None
@@ -882,7 +883,7 @@ def create_mcp_app(
 
         # Registered always; the deployment feature is read per request, so off is a 404.
         public_url = str(effective_settings.mcp.public_url)
-        relay = build_connector_relay(runtime, effective_auth, public_url)
+        relay = build_connector_relay(runtime, effective_auth, public_url, signed_door=signed_room)
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])
