@@ -60,6 +60,7 @@ class DoorRequest:
     settings: Settings = field(repr=False)
     candidates: tuple[DoorRegistration, ...]
     caller: CallPlace
+    run_account: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +403,28 @@ def eligible_agent_doors(
     ]
 
 
+def is_room_routine(caller: CallPlace) -> bool:
+    return (
+        caller.path in (("routine", "discord", "channel"), ("routine", "discord", "thread"))
+        and caller.routine_id is not None
+        and caller.person is None
+        and caller.held is None
+        and not caller.attended
+        and not caller.reach
+        and _nonblank(caller.asker_user_id)
+        and _nonblank(caller.room_id)
+    )
+
+
+def room_routine_request(
+    settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
+) -> DoorRequest | None:
+    candidates = eligible_door_registrations(settings)
+    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
+        return DoorRequest(settings, candidates, caller, run_account=account_id)
+    return None
+
+
 async def placed_doors(
     sessions: async_sessionmaker[AsyncSession],
     request: DoorRequest,
@@ -411,7 +434,10 @@ async def placed_doors(
     clock: Callable[[], dt.datetime],
 ) -> tuple[DoorChoice, ...]:
     private_listing = _private_catalogue_caller(request.caller)
-    if not request.candidates or not (_personal_caller(request.caller) or private_listing):
+    room_routine = is_room_routine(request.caller)
+    if not request.candidates or not (
+        _personal_caller(request.caller) or private_listing or room_routine
+    ):
         return ()
     requested = eligible_agent_doors(request.settings, agent, candidates=request.candidates)
     if private_listing and requested:
@@ -429,7 +455,7 @@ async def placed_doors(
         ]
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
-        if private_listing:
+        if private_listing or room_routine:
             reads = declared_door_choice(registration, declaration).reads
             if reads:
                 choices.append(DoorChoice(registration, reads))
@@ -764,11 +790,14 @@ async def select_door_mount(
 
     public_url = request.settings.mcp.public_url
     caller = request.caller
-    tenant_id, account_id = caller.tenant_id, caller.person
+    room_routine = use_session_credential and is_room_routine(caller)
+    tenant_id = caller.tenant_id
+    account_id = request.run_account if room_routine else caller.person
     if (
         public_url is None
         or not (
             _personal_caller(caller)
+            or room_routine
             or (use_session_credential and _private_catalogue_caller(caller))
         )
         or not isinstance(cast(object, tenant_id), uuid.UUID)
@@ -827,7 +856,7 @@ async def select_door_mount(
                 choice.registration != registration
                 or not choice.reads
                 or choice != declared.subset(choice.names)
-                or (choice.writes and caller.held is not None)
+                or (choice.writes and (room_routine or caller.held is not None))
             ):
                 continue
             if selected.setdefault(registration.name, choice) != choice:

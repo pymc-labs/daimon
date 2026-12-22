@@ -589,14 +589,25 @@ _KEPT_AS_BUILT = {
 }
 
 
-def test_every_session_creation_gets_the_place_toolset() -> None:
-    """Every MA session, admitted or not (CLI, agent chat, routines), runs its place's tools."""
-    calls = [
+def _session_creations() -> list[tuple[Path, ast.Call]]:
+    """Each `create_session(...)` and `functools.partial(create_session, ...)`."""
+    return [
         (path, call)
         for path in _PRODUCT
-        for call in _named_calls(path, "create_session")
-        if isinstance(call.func, ast.Name)
+        for call in (*_named_calls(path, "create_session"), *_named_calls(path, "partial"))
+        if isinstance(
+            made := call.args[0]
+            if call.args and getattr(call.func, "attr", "") == "partial"
+            else call.func,
+            ast.Name,
+        )
+        and made.id == "create_session"
     ]
+
+
+def test_every_session_creation_gets_the_place_toolset() -> None:
+    """Every MA session, admitted or not (CLI, agent chat, routines), runs its place's tools."""
+    calls = _session_creations()
     assert len(calls) >= 4, "the session creators moved; point this test at them"
     as_built = {
         p.relative_to(_ROOT / "packages").as_posix().split("/daimon/", 1)[-1] for p, _ in calls
@@ -613,12 +624,7 @@ def test_every_session_creation_gets_the_place_toolset() -> None:
 
 def test_every_session_creation_gets_the_place_identity() -> None:
     """Every MA session is built with its place's prompt, skills and memory features."""
-    calls = [
-        (path, call)
-        for path in _PRODUCT
-        for call in _named_calls(path, "create_session")
-        if isinstance(call.func, ast.Name)
-    ]
+    calls = _session_creations()
     assert len(calls) >= 4, "the session creators moved; point this test at them"
     for path, call in calls:
         assert any(k.arg == "identity" for k in call.keywords), (

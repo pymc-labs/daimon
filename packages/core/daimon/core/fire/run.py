@@ -21,6 +21,7 @@ from daimon.core.authz import (
     build_agent_ref,
 )
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
+from daimon.core.call_place import of_routine
 from daimon.core.channel_audience import requester_standing
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
@@ -782,6 +783,11 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             # Where this run posts, fixed now: a later edit moves no claim its relay calls
             # sign (`daimon.core.mcp_identity.routine_destination_key`).
             routine_destination=routine_destination_key(subject),
+            room_routine=(
+                of_routine(subject, platform=platform, owner=None)
+                if platform == "discord" and subject.destination_kind in ("channel", "thread")
+                else None
+            ),
             **held_fire,
         )
     except AdmissionDenied as error:
