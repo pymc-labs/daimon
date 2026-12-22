@@ -1576,6 +1576,102 @@ async def test_live_discord_looks_up_a_thread_missing_from_cache(api, read_setup
     assert discord.server.reads["channels"] == 2
 
 
+@pytest.mark.parametrize("change", ["invalidate", "newer-snapshot"])
+async def test_shared_observation_is_confirmed_on_the_read_transaction(
+    api, read_setup, monkeypatch, change
+):
+    from daimon.core.stores import discord_admission_kv
+
+    setup = read_setup
+    now = _at(3)
+
+    async def clock(session):
+        return now
+
+    monkeypatch.setattr(discord_admission_kv, "database_now", clock)
+    first = DiscordAdmission(setup.request["settings"], setup.sessions)
+    second = DiscordAdmission(setup.request["settings"], setup.sessions)
+    setup.request["discord"] = first
+    cached = await setup.discord.observe(reader=first)
+    assert isinstance(cached, LiveGuild)
+    original = api.confirm_signed_evidence
+
+    async def interleave(session, *, candidate):
+        nonlocal now
+        if change == "invalidate":
+            # The gateway writes on a separate connection at the observation's
+            # timestamp. An independent reader can publish a replacement afterward.
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+        now += timedelta(seconds=21)
+        assert isinstance(await setup.discord.observe(reader=second), LiveGuild)
+        return await original(session, candidate=candidate)
+
+    monkeypatch.setattr(api, "confirm_signed_evidence", interleave)
+    setup.queue()
+    if change == "invalidate":
+        await _refused(setup, api, "unavailable")
+    else:
+        decision = await setup.read(api)
+        assert THREAD_KEY in decision.history.open_threads
+    assert setup.discord.server.reads["channels"] == 4
+
+
+@pytest.mark.parametrize("change", ["invalidate", "expire", "keep-at-60s"])
+async def test_shared_observation_can_be_withdrawn_during_thread_lookup(
+    api, read_setup, monkeypatch, change
+):
+    from daimon.core.stores import discord_admission_kv
+
+    setup = read_setup
+    discord = setup.discord
+    now = _at(3)
+
+    async def clock(session):
+        return now
+
+    monkeypatch.setattr(discord_admission_kv, "database_now", clock)
+    reader = DiscordAdmission(setup.request["settings"], setup.sessions)
+    setup.request["discord"] = reader
+    thread = discord.server.threads.pop()
+    assert isinstance(await discord.observe(reader=reader), LiveGuild)
+    if change != "invalidate":
+        now += timedelta(seconds=59)
+
+        async def limited(request):
+            return httpx.Response(429, json={"retry_after": 30})
+
+        discord.server.hooks["channels"] = limited
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def lookup(request):
+        if request.url.path == f"/api/v10/channels/{THREAD}":
+            entered.set()
+            await finish.wait()
+            return httpx.Response(200, json=thread | {"guild_id": GUILD})
+        return None
+
+    discord.before = lookup
+    setup.queue()
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        if change == "keep-at-60s":
+            decision = tasks.create_task(setup.read(api))
+        else:
+            tasks.create_task(_refused(setup, api, "unavailable"))
+        await entered.wait()
+        try:
+            if change == "invalidate":
+                await mark_material_change(setup.sessions, setup.room.tenant_id)
+            else:
+                now += timedelta(seconds=2 if change == "expire" else 1)
+        finally:
+            finish.set()
+    if change == "keep-at-60s":
+        assert THREAD_KEY in decision.result().history.open_threads
+    assert discord.thread_reads == [THREAD]
+    assert discord.server.reads["channels"] == (2 if change == "invalidate" else 3)
+
+
 async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):
     from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused
 

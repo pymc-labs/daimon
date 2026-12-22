@@ -395,7 +395,7 @@ def _seconds(value: object) -> float | None:
         return None
     try:
         seconds = float(cast("str | float", value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
 

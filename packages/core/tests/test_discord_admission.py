@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -16,10 +17,16 @@ from daimon.core import discord_admission
 from daimon.core._models import HubOAuthKv
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused, signed_evidence_in
+from daimon.core.signed_evidence import (
+    EvidenceCandidate,
+    EvidenceRefused,
+    SignedEvidence,
+    confirm_signed_evidence,
+    signed_evidence_in,
+)
 from daimon.core.stores import discord_admission_kv
 from daimon.core.stores.discord_admission_kv import COLLECTION, ROW_CODEC, mark_material_change
-from sqlalchemy import select
+from sqlalchemy import event, select
 from structlog.testing import capture_logs
 
 from packages.adapters.discord.tests.audience_fakes import rest_member
@@ -265,6 +272,7 @@ async def test_direct_thread_lookup_is_request_local(
         "unknown-channel",
         "missing-access",
         "429",
+        "overflowing-429",
         "503",
         "transport",
         "timeout",
@@ -295,6 +303,8 @@ async def test_direct_thread_lookup_refusals(
         match fault:
             case "429":
                 return httpx.Response(429, json={"retry_after": 30})
+            case "overflowing-429":
+                return httpx.Response(429, json={"retry_after": 10**400})
             case "503":
                 return httpx.Response(503)
             case "transport":
@@ -320,7 +330,7 @@ async def test_direct_thread_lookup_refusals(
 
     discord.before = answer
     result = await _read_room(reader)
-    if fault in {"429", "503", "transport", "timeout"}:
+    if fault in {"429", "overflowing-429", "503", "transport", "timeout"}:
         assert result == "unavailable"
     else:
         assert isinstance(result, LiveGuild)
@@ -332,8 +342,9 @@ async def test_direct_thread_lookup_refusals(
     assert await _stored_admission(committing_sessionmaker) == stored
 
 
+@pytest.mark.parametrize("parent_known", [True, False])
 async def test_direct_thread_lookup_uses_the_shared_fallback(
-    shared_discord, committing_sessionmaker
+    shared_discord, committing_sessionmaker, parent_known
 ):
     discord, readers, advance, sends = shared_discord
     first, second = readers(), readers()
@@ -347,17 +358,125 @@ async def test_direct_thread_lookup_uses_the_shared_fallback(
 
     advance(59)
     discord.server.hooks["channels"] = limited
-    result = await _read_room(second)
-    assert isinstance(result, LiveGuild)
-    assert result.snapshot.channels[:-1] == cached.snapshot.channels
-    assert result.snapshot.channels[-1].id == THREAD
-    assert discord.thread_reads == [THREAD]
+    result = await _read_room(second, parent_id=GENERAL if parent_known else "99")
+    if parent_known:
+        assert isinstance(result, LiveGuild)
+        assert result.snapshot.channels[:-1] == cached.snapshot.channels
+        assert result.snapshot.channels[-1].id == THREAD
+    else:
+        assert result == "unavailable"
+    expected_reads = [THREAD] if parent_known else []
+    assert discord.thread_reads == expected_reads
     assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 3
 
     tenant = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
     await mark_material_change(committing_sessionmaker, tenant)
     assert await _read_room(second) == "unavailable"
-    assert discord.thread_reads == [THREAD]
+    assert discord.thread_reads == expected_reads
+
+
+async def test_polling_fallback_requires_the_parent(
+    shared_discord, committing_sessionmaker, monkeypatch
+):
+    discord, readers, advance, sends = shared_discord
+    room = await _install(committing_sessionmaker, 0, _publication())
+    scanner, waiter = readers(), readers()
+    cached = await discord.observe(reader=scanner)
+    assert isinstance(cached, LiveGuild)
+    advance(25)
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold(request):
+        entered.set()
+        await finish.wait()
+
+    discord.server.hooks["members"] = hold
+    # The waiting caller has less than one polling interval left.
+    monkeypatch.setattr(discord_admission, "_POLL_S", 6)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        scanning = tasks.create_task(discord.observe(reader=scanner))
+        await entered.wait()
+        try:
+            assert await _read_room(waiter, None, parent_id="99") == "unavailable"
+            known = await _read_room(waiter, None)
+            assert isinstance(known, LiveGuild)
+            assert known.snapshot == cached.snapshot
+            candidate = await _live_evidence(room, known)
+            assert isinstance(candidate, EvidenceCandidate)
+            async with room.outer() as session:
+                # The scan is still waiting for Discord, so it cannot hold this row lock.
+                confirmed = await confirm_signed_evidence(session, candidate=candidate)
+                assert isinstance(confirmed, SignedEvidence)
+            assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 3
+        finally:
+            finish.set()
+        assert isinstance(await scanning, LiveGuild)
+
+
+async def test_confirmation_obeys_its_deadline_under_admission_row_contention(
+    shared_discord, committing_sessionmaker, monkeypatch
+):
+    discord, readers, _, _ = shared_discord
+    reader = readers()
+    room = await _install(committing_sessionmaker, 0, _publication())
+    live = await discord.observe(reader=reader)
+    assert isinstance(live, LiveGuild)
+    candidate = await _live_evidence(room, live)
+    assert isinstance(candidate, EvidenceCandidate)
+
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    selecting = asyncio.Event()
+    engine = committing_sessionmaker.kw["bind"].sync_engine
+
+    def before_execute(conn, cursor, statement, params, context, many):
+        if "hub_oauth_kv" in statement and "FOR SHARE" in statement:
+            selecting.set()
+
+    async def confirm():
+        async with room.outer() as session:
+            result = await confirm_signed_evidence(session, candidate=candidate)
+            await session.rollback()
+            return result
+
+    lock_row = (
+        select(HubOAuthKv.key)
+        .where(HubOAuthKv.collection == COLLECTION, HubOAuthKv.key == str(room.tenant_id))
+        .with_for_update()
+    )
+    async with (
+        asyncio.timeout(7),
+        committing_sessionmaker.begin() as writer,
+        asyncio.TaskGroup() as tasks,
+    ):
+        assert await writer.scalar(lock_row) == str(room.tenant_id)
+        event.listen(engine, "before_cursor_execute", before_execute)
+        try:
+            confirmation = tasks.create_task(confirm())
+            await selecting.wait()
+            now += 6
+            assert await confirmation == EvidenceRefused("unavailable")
+        finally:
+            event.remove(engine, "before_cursor_execute", before_execute)
+
+
+async def test_unstored_live_observation_keeps_its_local_deadline(
+    shared_discord, committing_sessionmaker
+):
+    discord, readers, _, _ = shared_discord
+    reader = readers()
+    room = await _install(committing_sessionmaker, 0, _publication())
+    live = await discord.observe(reader=reader)
+    assert isinstance(live, LiveGuild)
+    unstored = replace(live, snapshot_at=None, _store=None)
+    candidate = await _live_evidence(room, unstored)
+    assert isinstance(candidate, EvidenceCandidate)
+    await mark_material_change(committing_sessionmaker, room.tenant_id)
+    async with room.outer() as session:
+        assert isinstance(
+            await confirm_signed_evidence(session, candidate=candidate), SignedEvidence
+        )
 
 
 async def test_missing_parent_can_use_two_reserved_sends_on_a_busy_server(shared_discord):

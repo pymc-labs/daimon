@@ -1027,6 +1027,10 @@ async def confirm_signed_evidence(
     if isinstance(candidate.proof, LiveGuild):
         if not clean_evidence_transaction(session):
             return EvidenceRefused("invalid")
+        if not evidence_window_live(candidate.deadline) or not await candidate.proof.confirm_in(
+            session, candidate.facts.tenant_id, deadline=candidate.deadline
+        ):
+            return EvidenceRefused("unavailable")
         if not evidence_window_live(candidate.deadline):
             return EvidenceRefused("unavailable")
         return SignedEvidence(
