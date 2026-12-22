@@ -70,6 +70,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.thread_handoff import switch_thread_on_request
 from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn import prepare
 from daimon.core.turn.admission import AdmissionGrant, is_direct_mention_admission
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
@@ -87,7 +88,12 @@ from daimon.testing.builders import (
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import statements
-from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant_config
+from daimon.testing.factories import (
+    make_account,
+    make_ledger_entry,
+    make_platform_principal,
+    make_tenant_config,
+)
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
@@ -101,6 +107,7 @@ from structlog.testing import capture_logs
 from packages.adapters.mcp.tests import test_door_relay as relay
 from packages.adapters.mcp.tests.test_door_relay import wire as wire
 from packages.core.tests.discord_admission import DiscordAPI
+from packages.core.tests.test_agent_mcp_credentials import _SERVER_URL, _record_sign_in
 from packages.core.tests.test_door_decision import MESSAGE
 from packages.core.tests.test_session_preparation import (
     _admission,
@@ -139,8 +146,16 @@ _OWN_TOOLS = {
 }
 
 
-async def _admitted_room(sessions, transport, *, attended, management=False):
+async def _admitted_room(sessions, transport, *, attended, management=False, guest=False):
     raw = _publication()
+    if guest:
+        raw = replace(
+            raw,
+            members=tuple(
+                replace(member, role_ids=()) if member.id == ASKER else member
+                for member in raw.members
+            ),
+        )
     room = await _install(sessions, 1, raw)
     now = datetime.now(UTC)
     async with sessions.begin() as db:
@@ -246,6 +261,7 @@ class World:
         reads=("read",),
         other_servers=(),
         dm=False,
+        guest=False,
     ):
         if legacy:
             from daimon.core.turn import prepare
@@ -273,7 +289,7 @@ class World:
         self.transport.extra_handlers.extend((self._observe, self.vaults.handler))
         self.transport.before_request = self._provider_connects
         self.room, self.admission = await _admitted_room(
-            self.sessions, self.transport, attended=attended, management=management
+            self.sessions, self.transport, attended=attended, management=management, guest=guest
         )
         if dm:
             environment = ma_environment(
@@ -828,18 +844,6 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
         previous = await world.bind(deps=replace(world.deps, settings=world.undeclared))
         assert previous.snapshot.door_mount is None
         world.creates.clear()
-        agent = ma_agent(
-            id=AGENT,
-            name=admission.agent.name,
-            tenant_id=world.room.tenant_id,
-            model="claude-opus-5",
-            tools=admission.agent.tools,
-            mcp_servers=admission.agent.mcp_servers,
-        )
-        _register(world.transport.state, agent)
-        admission = replace(admission, agent=agent)
-        # The read is answered the same way with tool safety off, which is its default.
-        world.deps = replace(world.deps, tool_safety=ToolSafetyPolicy())
 
     async def transfer(**_):
         return PreparedReplacement(
@@ -849,9 +853,18 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
             user_prefix="Earlier work.",
         )
 
-    prepared = await world.bind(admission, transfer=transfer)
+    with capture_logs() as logs:
+        prepared = await world.bind(admission, transfer=transfer)
     row = await world.stored(prepared)
     assert not prepared.reused
+    if replaces:
+        assert prepared.continuity.applied == ("mcp_servers",)
+        assert "Earlier work." in prepared.continuity.user_prefix
+    replacements = relay._events(logs, "session_preparation.replaced")
+    assert len(replacements) == int(replaces)
+    if replaces:
+        (event,) = replacements
+        assert event["log_level"] == "info" and event["trigger"] == "untried_receiver_offer"
     assert row.predecessor_id == (previous.mapping_id if previous else None)
     snapshot = prepared.snapshot
     assert snapshot.door_mount is None and snapshot.has_declared_receiver
@@ -906,6 +919,14 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert not relay._events(logs, "mcp_identity.relay_refused")
     assert credential["token"] not in repr(logs)
 
+    async def unexpected_placement(*args, **kwargs):
+        raise AssertionError("an equipped session checked receiver placement")
+
+    with world.monkeypatch.context() as patch:
+        patch.setattr("daimon.core.door_selection.placed_doors", unexpected_placement)
+        unchanged = await world.bind(admission)
+    assert unchanged.reused and unchanged.mapping_id == prepared.mapping_id
+
     # Restart the relay and rotate the ordinary bearer while updating an unrelated tool.
     slots = world.vaults.credentials[snapshot.receiver_vault_id]
     original_ids = {item["id"] for item in slots}
@@ -937,6 +958,170 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert new_jti != old_jti
     await world.ask(again)
     assert len(world.creates) == 1 and not world.credentials
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["sign-in", "interrupted"])
+async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interrupt):
+    await world.start(management=True, legacy=False)
+    admission = world.admission
+    tenant_id = world.room.tenant_id
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT)
+    docs = {"name": "docs", "type": "url", "url": _SERVER_URL}
+    agent = ma_agent(
+        id=admission.agent.id,
+        name=admission.agent.name,
+        tenant_id=tenant_id,
+        mcp_servers=[*admission.agent.mcp_servers, docs],
+        tools=[*admission.agent.tools, {**_OWN_TOOLS, "mcp_server_name": "docs"}],
+    )
+    _register(world.transport.state, agent)
+    admission = replace(admission, agent=agent)
+    # A personal connection already uses the receiver's name on this agent.
+    async with world.sessions() as db:
+        await _record_sign_in(
+            db,
+            tenant_id=tenant_id,
+            account_id=admission.account_id,
+            agent_id=agent_id,
+            requester=ASKER,
+            server_name="tools",
+            server_url="https://own.example/mcp",
+        )
+        tenant = await get_tenant(db, tenant_id)
+        other = await make_account(db, tenant=tenant)
+        await _record_sign_in(
+            db, tenant_id=tenant_id, account_id=other.id, agent_id=agent_id, requester="other"
+        )
+    old = await world.bind(admission, deps=replace(world.deps, settings=world.undeclared))
+    create = prepare.create_fresh_session
+
+    async def interrupt_after_commit(*args, **kwargs):
+        await create(*args, **kwargs)
+        raise RuntimeError("interrupted after mapping commit")
+
+    with capture_logs() as logs, world.monkeypatch.context() as patch:
+        if interrupt:
+            patch.setattr(prepare, "create_fresh_session", interrupt_after_commit)
+            with pytest.raises(RuntimeError, match="interrupted after mapping commit"):
+                await world.bind(admission)
+        else:
+            await world.bind(admission)
+    async with world.sessions() as db:
+        row = await get_live_thread_session(
+            db,
+            tenant_id=tenant_id,
+            platform="discord",
+            thread_id=THREAD,
+            account_id=admission.account_id,
+        )
+    assert row.id != old.mapping_id and not row.effective_config.receiver_bindings
+    (registration,) = eligible_door_registrations(world.settings)
+    if not interrupt:
+        (refused,) = relay._events(logs, "session_preparation.receiver_install_refused")
+        assert refused["log_level"] == "info" and refused["reason"]
+    assert relay._events(logs, "connector.receiver_name_conflict")
+    if not interrupt:
+        async with world.sessions() as db:
+            await _record_sign_in(
+                db,
+                tenant_id=tenant_id,
+                account_id=admission.account_id,
+                agent_id=agent_id,
+                requester=ASKER,
+            )
+    for _ in range(3):
+        again = await world.bind(admission)
+        assert again.reused and again.mapping_id == row.id
+    assert len(world.creates) == 2
+    assert row.effective_config.receiver_offered == (
+        ("tools", registration.digest, hash_mcp_servers(agent.mcp_servers)),
+    )
+    if not interrupt:
+        assert again.snapshot.mcp_servers_sha256 != row.effective_config.mcp_servers_sha256
+        # An edit of the agent's own list, unlike signing in, allows one more attempt.
+        extra = agent.mcp_servers[-1].model_copy(
+            update={"name": "extra", "url": "https://extra.example/mcp"}
+        )
+        edited = agent.model_copy(update={"mcp_servers": [*agent.mcp_servers, extra]})
+        _register(world.transport.state, edited)
+        changed = replace(admission, agent=edited)
+        successor = await world.bind(changed)
+        assert not successor.reused and not successor.snapshot.receiver_bindings
+        assert (await world.bind(changed)).mapping_id == successor.mapping_id
+        assert len(world.creates) == 3
+
+
+@pytest.mark.parametrize("place", ["guest", "outside-space", "unattended"])
+async def test_an_existing_thread_waits_for_an_eligible_turn(world, place):
+    await world.start(management=True, legacy=False, guest=place == "guest")
+    old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
+    admission = world.admission
+    if place == "outside-space":
+        await _set_spaces(world.room, {})
+    elif place == "unattended":
+        admission = replace(admission, grant=replace(admission.grant, human_invocation=False))
+    still_open = await world.bind(admission)
+    assert still_open.reused and still_open.mapping_id == old.mapping_id
+    assert len(world.creates) == 1
+    if place == "unattended":
+        resumed = await world.bind()
+        assert resumed.mapping_id != old.mapping_id and resumed.snapshot.receiver_bindings
+
+
+async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world):
+    await world.start(management=True, legacy=False)
+    first = await world.bind()
+    no_declaration = await world.bind(deps=replace(world.deps, settings=world.undeclared))
+    assert no_declaration.reused and no_declaration.mapping_id == first.mapping_id
+    assert no_declaration.snapshot.receiver_bindings == first.snapshot.receiver_bindings
+    (door,) = world.settings.mcp_identity.doors
+    changed = world.settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(
+                servers=[door.model_copy(update={"agents": (*door.agents, "other")})],
+                signing_key=world.settings.mcp_identity.signing_key,
+            )
+        }
+    )
+    world.app = create_mcp_app(
+        settings=changed, sessionmaker=world.sessions, anthropic=world.deps.anthropic
+    )
+    deps = replace(world.deps, settings=changed)
+    replacement = await world.bind(deps=deps)
+    assert replacement.continuity.applied == ("mcp_servers",)
+    (previous,) = first.snapshot.declared_receivers
+    (current,) = replacement.snapshot.declared_receivers
+    assert current.digest != previous.digest
+    again = await world.bind(deps=deps)
+    assert again.reused and again.mapping_id == replacement.mapping_id
+    assert len(world.creates) == 2
+
+
+async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(world):
+    await world.start(management=True, legacy=False)
+    admission = world.admission
+    agent = ma_agent(
+        id=admission.agent.id,
+        name=admission.agent.name,
+        tenant_id=world.room.tenant_id,
+        mcp_servers=[
+            *admission.agent.mcp_servers,
+            {"name": "tools", "type": "url", "url": "https://own.example/mcp"},
+        ],
+        tools=[*admission.agent.tools, {**_OWN_TOOLS, "mcp_server_name": "tools"}],
+    )
+    _register(world.transport.state, agent)
+    attached = replace(admission, agent=agent)
+    old = await world.bind(attached, deps=replace(world.deps, settings=world.undeclared))
+    shadowed = await world.bind(attached)
+    assert shadowed.reused and shadowed.mapping_id == old.mapping_id
+    assert not shadowed.snapshot.receiver_bindings
+    _register(world.transport.state, admission.agent)
+    successor = await world.bind()
+    assert successor.continuity.applied.count("mcp_servers") == 1
+    assert successor.snapshot.receiver_bindings
+    assert (await world.bind()).mapping_id == successor.mapping_id
+    assert len(world.creates) == 2
 
 
 CATALOGUE = (
@@ -1144,7 +1329,10 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
 
 
 @pytest.mark.parametrize("management", [True, False], ids=["ordinary", "receiver-only"])
-async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world, management):
+@pytest.mark.parametrize("existing", [False, True], ids=["first", "replacement"])
+async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
+    world, management, existing
+):
     personal = (
         "google_mail_find",
         "google_mail_labels",
@@ -1199,23 +1387,21 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
         assert conversation is not None
         return conversation
 
-    async def reply_in(conversation, suffix):
+    async def reply_in(conversation, suffix, *, deps=None, previous=None):
         async def before_mapping():
             async with world.sessions() as db:
-                assert (
-                    await get_live_thread_session(
-                        db,
-                        tenant_id=tenant_id,
-                        platform="discord",
-                        thread_id=conversation.scope_id,
-                        account_id=conversation.account_id,
-                    )
-                    is None
+                current = await get_live_thread_session(
+                    db,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    thread_id=conversation.scope_id,
+                    account_id=conversation.account_id,
                 )
+                assert (current.id if current else None) == previous
 
         world.while_creating = before_mapping
         reply = await reply_to_dm_result(
-            world.deps,
+            deps or world.deps,
             platform="discord",
             route_key=route,
             external_user_id=ASKER,
@@ -1246,7 +1432,15 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
         )
 
     chat = await open_chat()
-    first = await reply_in(chat, 1)
+    old = (
+        await reply_in(chat, 0, deps=replace(world.deps, settings=world.undeclared))
+        if existing
+        else None
+    )
+    if old is not None:
+        assert not old.effective_config.receiver_bindings
+    first = await reply_in(chat, 1, previous=old.id if old else None)
+    assert first.predecessor_id == (old.id if old else None)
     assert first.effective_config.declared_receivers
     assert first.effective_config.receiver_only is not management
     status, content = world.discovered[3][1:]
@@ -1254,7 +1448,7 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
     assert_catalogue(content)
 
     second = await reply_in(chat, 2)
-    assert second.id == first.id and len(world.creates) == 1
+    assert second.id == first.id and len(world.creates) == 1 + existing
     world.wire.replies.append(relay._json_reply(world.catalogue))
     status, content = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
     assert status == 200
@@ -1267,7 +1461,7 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
     status, content = world.discovered[8][1:]
     assert status == 200
     assert_catalogue(content)
-    assert len(world.creates) == 2 and world.discord.bot_reads == 0
+    assert len(world.creates) == 2 + existing and world.discord.bot_reads == 0
 
 
 @pytest.mark.parametrize(

@@ -89,6 +89,7 @@ from daimon.core.session_snapshot import (
     TokenScope,
     fingerprint_identity,
     fingerprint_mutable,
+    hash_mcp_servers,
     private_chat_shared_memory_read_only,
     session_skills,
     skill_versions,
@@ -374,6 +375,11 @@ class FreshSession:
     admission: Admission | None = None
     # Told with this session's first send (`CreatedSession.skill_notice`).
     skill_notice: str | None = None
+
+
+type ReceiverOffer = Callable[
+    [Admission, SessionSnapshot | None], Awaitable[tuple[tuple[str, str, str], ...]]
+]
 
 
 __all__ = [
@@ -1348,6 +1354,7 @@ async def create_fresh_session(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     door_candidates: tuple[DoorRegistration, ...] = (),
+    receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
     """Create a brand-new MA session and commit its `thread_sessions` row.
 
@@ -1360,6 +1367,7 @@ async def create_fresh_session(
     records about where that work came from. A first session for a thread
     passes none of them.
     """
+    offered = await receiver_offer(admission, None) if receiver_offer is not None else ()
     grant = admission.grant
     forwarded = (
         door_candidates
@@ -1400,6 +1408,9 @@ async def create_fresh_session(
             predecessor_session_id=predecessor_session_id,
             platform=platform,
         )
+        if offered:
+            snapshot = created.snapshot.model_copy(update={"receiver_offered": offered})
+            created = replace(created, snapshot=snapshot)
         mount = created.snapshot.door_mount
         if not created.snapshot.receiver_bindings:
             check_forward(guarded)
@@ -2081,16 +2092,52 @@ async def bind_session_impl(
 
             return seed
 
-        # A person's own room mention or private chat can discover a declared receiver.
+        settings = deps.settings
         candidates = (
-            eligible_door_registrations(deps.settings)
-            if deps.settings is not None
-            and (
-                is_direct_mention_admission(current, thread_id=thread_id)
-                or private_receiver_listing(current, thread_id)
-            )
+            eligible_door_registrations(settings)
+            if settings is not None and platform == "discord"
             else ()
         )
+
+        async def receiver_offer(
+            admission: Admission, recorded: SessionSnapshot | None
+        ) -> tuple[tuple[str, str, str], ...]:
+            from daimon.core.door_comparison import recorded_door_registration
+            from daimon.core.door_selection import placed_doors
+
+            if (
+                settings is None
+                or admission.account_id != session_account_id
+                or admission.origin_thread_id != thread_id
+            ):
+                return ()
+            own_servers = {server.name for server in admission.agent.mcp_servers}
+            servers_hash = hash_mcp_servers(admission.agent.mcp_servers)
+            remaining = tuple(item for item in candidates if item.name not in own_servers)
+            if recorded is not None:
+                remaining = tuple(
+                    item
+                    for item in remaining
+                    if (item.name, item.digest, servers_hash) not in recorded.receiver_offered
+                    and recorded_door_registration(settings, recorded, item) is None
+                )
+            request = _door_request(
+                deps, admission, tenant_id=tenant_id, platform=platform, candidates=remaining
+            )
+            if request is None:
+                return ()
+            choices = await placed_doors(
+                deps.sessionmaker,
+                request,
+                agent=admission.agent,
+                policy=deps.tool_safety,
+                clock=now,
+            )
+            return tuple(
+                (choice.registration.name, choice.registration.digest, servers_hash)
+                for choice in choices
+            )
+
         # `SessionOps` is built here rather than at import time so that
         # `create_session` and the store helpers resolve from this module's
         # globals when the bind runs, which is what keeps them patchable.
@@ -2100,7 +2147,11 @@ async def bind_session_impl(
             ops=SessionOps(
                 read_live_row=get_live_thread_session,
                 create_fresh=(
-                    functools.partial(create_fresh_session, door_candidates=candidates)
+                    functools.partial(
+                        create_fresh_session,
+                        door_candidates=candidates,
+                        receiver_offer=receiver_offer,
+                    )
                     if candidates
                     else create_fresh_session
                 ),
@@ -2117,6 +2168,7 @@ async def bind_session_impl(
             deadline=effective_deadline,
             now=now,
             find_carry_over=find_carry_over,
+            receiver_offer=receiver_offer if candidates else None,
         )
         if isinstance(outcome, PreparationDeferred):
             prepared_turn = await _decide_reuse_again(deps, outcome.prepared, now=now)

@@ -145,7 +145,7 @@ from daimon.core.turn.errors import (
     SessionBusyError,
 )
 from daimon.core.turn.posture import UsageRecorder
-from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn
+from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn, ReceiverOffer
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -472,6 +472,7 @@ async def _run_replacement(
     desired: SessionSnapshot,
     reasons: tuple[ChangeReason, ...],
     fresh_start: bool,
+    receiver_replacement: bool,
     transfer: WorkspaceTransfer | None,
     tenant_id: uuid.UUID,
     platform: str,
@@ -490,6 +491,10 @@ async def _run_replacement(
         # A failed replacement for B must not put a later C replacement on
         # B's retry schedule when the frozen agent configuration is unchanged.
         target_fingerprint = fingerprint_identity(desired)
+        if receiver_replacement:
+            target_fingerprint = hashlib.sha256(
+                f"{target_fingerprint}:receiver".encode()
+            ).hexdigest()
         if "budget_channel" in reasons:
             target = f"{target_fingerprint}:{admission.budget_channel_id!r}"
             target_fingerprint = hashlib.sha256(target.encode()).hexdigest()
@@ -608,6 +613,7 @@ async def _run_replacement(
         old_session_id=row.ma_session_id,
         new_session_id=fresh.ma_session_id,
         transfer_kind=None if replacement is None else replacement.transfer_kind,
+        **({"trigger": "untried_receiver_offer"} if receiver_replacement else {}),
     )
     return _Replaced(
         fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
@@ -698,6 +704,7 @@ async def prepare_session_for_turn(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
+    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Queue before the advisory-lock transaction checks out a connection."""
 
@@ -718,6 +725,7 @@ async def prepare_session_for_turn(
                 deadline=deadline,
                 now=now,
                 find_carry_over=find_carry_over,
+                receiver_offer=receiver_offer,
             )
 
     return await retry_fences(attempt)
@@ -791,6 +799,7 @@ async def _prepare_session_for_turn_locked(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
+    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Find, refresh or replace this caller's session, then bind its recorder.
 
@@ -867,6 +876,13 @@ async def _prepare_session_for_turn_locked(
         )
         if pending or prior_sent:
             await _persist_refresh(deps.sessionmaker, id=fresh.mapping_id, snapshot=snapshot)
+        installed = {(slot.name, slot.digest) for slot in snapshot.receiver_bindings}
+        if {(name, digest) for name, digest, _ in snapshot.receiver_offered} - installed:
+            log.info(
+                "session_preparation.receiver_install_refused",
+                session_id=fresh.ma_session_id,
+                reason="offered_receiver_not_mounted",
+            )
         return prepared(
             ma_session_id=fresh.ma_session_id,
             mapping_id=fresh.mapping_id,
@@ -1114,6 +1130,17 @@ async def _prepare_session_for_turn_locked(
                 forced_app_installation_ids=forced_installations,
             )
 
+        receiver_replacement = False
+        if (
+            receiver_offer is not None
+            and not isinstance(decision, ReplaceSession)
+            and recorded is not None
+            and await receiver_offer(admission, recorded)
+        ):
+            receiver_replacement = True
+            reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons
+            decision = ReplaceSession(reasons=tuple(dict.fromkeys((*reasons, "mcp_servers"))))
+
         async def on_current(
             continuity: ContinuityOutcome,
             model_id: str,
@@ -1274,6 +1301,7 @@ async def _prepare_session_for_turn_locked(
                 desired=desired,
                 reasons=decision.reasons,
                 fresh_start=fresh_start,
+                receiver_replacement=receiver_replacement,
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
