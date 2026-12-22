@@ -10,9 +10,11 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, C
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
+import click
 import httpx
 import pytest
 from alembic.migration import MigrationContext
@@ -33,18 +35,19 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
     read_swap_report,
 )
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core._models import AgentToolRuleRecord, LongJobRecord, ThreadLease
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject
 from daimon.core.config import (
     DoorServer,
     DoorSettings,
+    LongJobsSettings,
     Settings,
     SignedIdentityServer,
     load_settings,
 )
 from daimon.core.defaults.owned import owned_scope
+from daimon.core.long_job_models import LongJob
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_personal_servers import visible_mcp_servers
 from daimon.core.permissions import SEALED_REFUSAL
@@ -52,6 +55,7 @@ from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, server_rules
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import long_jobs, mux_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.connector_tokens import upsert_connector_token
@@ -80,10 +84,11 @@ from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from mux.contracts.ids import ModelRef, Provider, ResourceRef, Revision
+from mux.contracts.ids import ChannelRef, ModelRef, Provider, ResourceRef, Revision, ThreadRef
 from mux.contracts.resources import Agent, AgentSpec, MCPConnection, ToolSpec
 from mux.drivers.openai import Context, SDKTransport
 from mux.drivers.openai.agents import agent_body
+from mux.state.lease import Slot
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     build_no_retry_anthropic,
@@ -94,7 +99,7 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from mux.testing.isolated_sdk import build_async_openai
 from pydantic import ValidationError
-from sqlalchemy import Connection, event, insert, text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, attributes
@@ -1016,9 +1021,9 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
         {"tenant": tenant.id},
     )
     await db_session.commit()
-    loaded: list[AgentToolRuleRecord] = []
+    loaded: list[object] = []
 
-    def remember_rule(_session: Session, row: AgentToolRuleRecord) -> None:
+    def remember_rule(_session: Session, row: object) -> None:
         loaded.append(row)
 
     event.listen(
@@ -1037,7 +1042,7 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
         is not None
     )
     (pending,) = loaded
-    pending.rule = "deny"
+    attributes.set_attribute(pending, "rule", "deny")
     history = attributes.get_history(pending, "rule")
     engine = (await db_session.connection()).engine
 
@@ -2882,22 +2887,36 @@ async def _running(swap: Swap, what: str) -> None:
     if what == "long job of another workspace":
         held = await make_tenant(swap.session, workspace_id="another-workspace")
     tenant = held.id
-    later = now + timedelta(minutes=-5 if what.startswith("ended") else 5)
+    lease_time = now + timedelta(minutes=-5 if what.startswith("ended") else 5)
     if "conversation" in what:
-        await swap.session.execute(
-            insert(ThreadLease).values(
-                tenant_id=tenant,
-                platform="discord",
-                channel_id=ROOM,
-                thread_id="thread",
-                last_fence=1,
-                active={"holder": "worker", "expires_at": later.isoformat()},
-            )
+        channel = ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=ROOM)
+
+        async def lease_clock(_session: AsyncSession) -> datetime:
+            return lease_time - timedelta(minutes=5)
+
+        await mux_state.acquire_lease(
+            swap.session,
+            Slot(thread=ThreadRef(channel=channel, thread_id="thread")),
+            holder="worker",
+            turn_id="turn",
+            clock=lease_clock,
+            ttl=timedelta(minutes=5),
         )
     if "long job" in what:
         account = await make_account(swap.session, tenant=held)
-        await swap.session.execute(
-            insert(LongJobRecord).values(
+        await set_feature_value(
+            swap.session,
+            tenant_id=tenant,
+            target=FeatureTarget("workspace"),
+            key="long_jobs",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await long_jobs.register(
+            swap.session,
+            LongJob(
+                id=uuid.uuid4(),
                 tenant_id=tenant,
                 owner_account_id=account.id,
                 owner_external_user_id="100",
@@ -2914,10 +2933,14 @@ async def _running(swap: Swap, what: str) -> None:
                 command="true",
                 title="job",
                 deadline_minutes=5,
-                max_usd=1,
+                max_usd=Decimal("1"),
                 state="running",
-                lease_expires_at=later,
-            )
+                version=1,
+                lease_owner="worker",
+                lease_expires_at=lease_time,
+                created_at=now,
+            ),
+            ceilings=LongJobsSettings(),
         )
     if what == "ended routine":
         # Its run never finished: it reads the same as one that is still running.
@@ -2948,27 +2971,29 @@ async def test_apply_and_restore_wait_until_everything_is_stopped(swap: Swap, wh
         swap.role = await _fence_long_jobs(engine)
 
     copy = str(swap.folder / "absent.json")
-    async with engine.connect() as process:
-        if what == "process lock":
-            key = {"key": uuid.uuid4().int >> 65}
-            await process.execute(text("SELECT pg_advisory_lock(:key)"), key)
-            await process.commit()
-            # Straight to the command: the lock this test holds is the refusal it expects.
-            runs = [await swap.once("--from", "source", "--from", "archive",
-                "--to", "destination", "--names", str(swap.folder / "names.json"))]  # fmt: skip
-            runs.append(await swap.once("--restore", copy))
-            await process.execute(text("SELECT pg_advisory_unlock(:key)"), key)
-            await process.commit()
-        else:
-            runs = [await swap.apply(), await swap.command("--restore", copy)]
+    try:
+        async with engine.connect() as process:
+            if what == "process lock":
+                key = {"key": uuid.uuid4().int >> 65}
+                await process.execute(text("SELECT pg_advisory_lock(:key)"), key)
+                await process.commit()
+                # Straight to the command: the lock this test holds is the refusal it expects.
+                runs = [await swap.once("--from", "source", "--from", "archive",
+                    "--to", "destination", "--names", str(swap.folder / "names.json"))]  # fmt: skip
+                runs.append(await swap.once("--restore", copy))
+                await process.execute(text("SELECT pg_advisory_unlock(:key)"), key)
+                await process.commit()
+            else:
+                runs = [await swap.apply(), await swap.command("--restore", copy)]
+    finally:
+        if swap.role:
+            async with engine.begin() as connection:
+                await connection.execute(text(f'DROP OWNED BY "{swap.role}"'))
+                await connection.execute(text(f'DROP ROLE "{swap.role}"'))
     for code, output in runs:
         assert code == 1
         assert f"1 {what}" in output or (what == "process lock" and what in output)
         assert output.splitlines()[-1].endswith("Nothing was written.")
-    if swap.role:
-        async with engine.begin() as connection:
-            await connection.execute(text(f'DROP OWNED BY "{swap.role}"'))
-            await connection.execute(text(f'DROP ROLE "{swap.role}"'))
     assert (await swap.rules(), swap.host.updates, swap.copies()) == ((), [], [])
 
 
@@ -3055,7 +3080,7 @@ def test_swap_usage(case: str, tmp_path: Path) -> None:
         "unknown-source": "List each old server in the names file",
         "same": "Give one destination",
     }
-    assert expected[case] in result.output
+    assert expected[case] in click.unstyle(result.output)
 
 
 @pytest.mark.parametrize(
