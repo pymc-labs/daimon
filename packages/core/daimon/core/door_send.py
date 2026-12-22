@@ -8,7 +8,10 @@ from math import isfinite
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_WRITE_NEEDS_PERSON,
+)
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -171,7 +174,12 @@ async def claim_write(
         if isinstance(
             error, (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused)
         ):
-            return refuse_write(error.reason, _CONFIRM_IN_CHAT)
+            return refuse_write(
+                error.reason,
+                REFUSE_DISCORD_ACCESS_UNAVAILABLE
+                if error.reason == "unavailable"
+                else _CONFIRM_IN_CHAT,
+            )
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)
         if is_database_io_failure(error):

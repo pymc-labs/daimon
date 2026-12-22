@@ -10,9 +10,13 @@ from uuid import uuid4
 
 import pytest
 from daimon.core._models import AgentMcpCredential, WriteProof
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_WRITE_NEEDS_PERSON,
+)
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import McpIdentitySettings
+from daimon.core.door_approval import REFUSE_WRITE_RETRY
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_write_face import Refusal, ThreadApproval
@@ -303,6 +307,38 @@ async def test_issue_rechecks_authority_after_provider_read(read_setup, issuer, 
         reason
     ]
     assert await _rows(read_setup) == []
+
+
+@pytest.mark.parametrize("failure", ["timeout", "discord"])
+async def test_a_failed_access_check_asks_the_person_to_try_again(
+    read_setup, issuer, failure, monkeypatch
+):
+    from daimon.core import door_issue, door_send
+    from daimon.core.door_decision import ReadRefused
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError if failure == "timeout" else ReadRefused("unavailable")
+
+    monkeypatch.setattr(door_issue, "_issue", fail)
+    monkeypatch.setattr(door_send, "identify_write", fail)
+
+    refused = await door_issue.issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(refused, Refusal) and refused.title == REFUSE_WRITE_RETRY
+
+    if failure == "discord":
+        refused = await door_send.claim_write(
+            read_setup.sessions,
+            settings=issuer["settings"],
+            discord=issuer["discord"],
+            client=issuer["client"],
+            credential=issuer["credential"],
+            registration=issuer["registration"],
+            tool="revise",
+            arguments=prepare_arguments("tools", "revise", {"name": "First"}),
+            deadline=asyncio.get_running_loop().time() + 10,
+        )
+        assert isinstance(refused, Refusal)
+        assert refused.title == REFUSE_DISCORD_ACCESS_UNAVAILABLE
 
 
 async def test_guest_visibility_refuses_with_a_reason_and_no_values(read_setup, issuer):

@@ -18,7 +18,7 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_approval import WRITE_CHECK_FIRST, Decision, run_id
+from daimon.core.door_approval import REFUSE_WRITE_RETRY, WRITE_CHECK_FIRST, Decision, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import (
     memory_access_permitted,
@@ -110,8 +110,10 @@ class WriteAuthorityRefused(Exception):
         super().__init__(reason)
 
 
-def _refuse(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refusal:
+def _refuse(reason: str, message: str | None = None) -> Refusal:
     log.info("door.approval_refused", reason=reason)
+    if message is None:
+        message = REFUSE_WRITE_RETRY if reason == "unavailable" else REFUSE_WRITE_NEEDS_PERSON
     return Refusal(message, "")
 
 
