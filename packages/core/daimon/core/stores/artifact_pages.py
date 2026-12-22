@@ -398,11 +398,12 @@ async def get_by_public_id(session: AsyncSession, public_id: str) -> ArtifactRow
 
 
 async def get_by_slug(
-    session: AsyncSession, *, tenant_id: uuid.UUID, slug: str
+    session: AsyncSession, *, tenant_id: uuid.UUID, slug: str, for_update: bool = False
 ) -> ArtifactRow | None:
-    orm = await session.scalar(
-        select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
-    )
+    query = select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    orm = await session.scalar(query)
     return None if orm is None else _row(session, orm)
 
 

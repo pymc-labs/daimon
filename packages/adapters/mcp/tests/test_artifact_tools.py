@@ -67,7 +67,7 @@ from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from .harness import auth_identity, discord_turn_origin
 
@@ -654,6 +654,73 @@ async def test_sources_are_checked_before_the_write_and_fail_when_the_readers_ch
     async with world.factory() as db:
         page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
     assert page is not None and page.data_revision == 0, "nothing was written"
+
+
+@pytest.mark.parametrize("operation", ["write_doc", "write_docs", "delete_doc"])
+async def test_source_reader_validation_waits_for_the_page_row(
+    world: World, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    await put_page(world, access="people")
+    await _lock(world)
+    added = await _member(world)
+    bind = world.factory.kw["bind"]
+    assert isinstance(bind, AsyncConnection)
+    sessions = async_sessionmaker(bind.engine, expire_on_commit=False)
+    monkeypatch.setattr(world.runtime, "session_factory", sessions)
+
+    async def unauthorized_mutation(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the document store was called before reader validation finished")
+
+    monkeypatch.setattr(store, operation, unauthorized_mutation)
+
+    async def member_can_read(_account: uuid.UUID, _channel: str) -> bool:
+        return True
+
+    monkeypatch.setattr(artifact_tools, "member_reads", lambda *_: member_can_read)
+
+    async def write() -> None:
+        args = (
+            {"writes": [BatchWrite(collection="v", doc_id="a", data={})]}
+            if operation == "write_docs"
+            else {
+                "collection": "v",
+                "doc_id": "a",
+                "data": None if operation == "delete_doc" else {},
+            }
+        )
+        with pytest.raises(ToolError, match="readers changed"):
+            await write_impl(world.runtime, _chat(world), slug="votes", sources=["4241"], **args)
+
+    async with (
+        turn(world, dm=True),
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as editor,
+    ):
+        page = await store.get_by_slug(editor, tenant_id=world.tenant.id, slug="votes")
+        assert page is not None and page.lock is not None
+        new_reader = LockReader(
+            email="added@example.com", google_sub="added", discord_id="456", account_id=added
+        )
+        updated_lock = page.lock.model_copy(update={"readers": (*page.lock.readers, new_reader)})
+        await store.set_lock(editor, page, updated_lock, now=datetime.now(UTC))
+        editor_pid = await editor.scalar(text("SELECT pg_backend_pid()"))
+
+        request = tasks.create_task(write())
+        async with sessions() as observer:
+            while not request.done() and not await observer.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                    "AND :editor = ANY(pg_blocking_pids(pid)))"
+                ),
+                {"editor": editor_pid},
+            ):
+                await asyncio.sleep(0)
+        assert not request.done()
+
+    async with sessions() as db:
+        page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
+        assert page is not None and page.data_revision == 0
 
 
 async def test_a_note_is_written_for_the_callers_own_account_only(world: World) -> None:
