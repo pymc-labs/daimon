@@ -241,13 +241,17 @@ class ReadSetup:
 
 
 @pytest.fixture
-async def read_setup(certified_room, origin_clock):
+async def read_setup(request, certified_room, origin_clock):
+    """An installed receiver. A parameter adds a paused write, with tool safety on or off."""
+    safety = getattr(request, "param", None)
+    writes = () if safety is None else ("toggl_log",)
     room = certified_room
     account_id = room.caller.person
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": "https://app.example/mcp", "jwt_secret": SECRET},
+            **({} if safety is None else {"tool_safety": {"enabled": safety}}),
             "mcp_identity": {
                 "servers": [
                     {
@@ -258,7 +262,13 @@ async def read_setup(certified_room, origin_clock):
                         "agents": ["reader"],
                         "workspaces": [f"discord:{GUILD}"],
                         "channel_scoped": False,
-                        "door": {"tools": [["read", "read"], ["summary", "read"]]},
+                        "door": {
+                            "tools": [
+                                ["read", "read"],
+                                ["summary", "read"],
+                                *([name, "write"] for name in writes),
+                            ]
+                        },
                     }
                 ]
             },
@@ -436,15 +446,11 @@ async def read_setup(certified_room, origin_clock):
                         },
                         "configs": [
                             {
-                                "name": "read",
+                                "name": name,
                                 "enabled": True,
                                 "permission_policy": {"type": "always_ask"},
-                            },
-                            {
-                                "name": "summary",
-                                "enabled": True,
-                                "permission_policy": {"type": "always_ask"},
-                            },
+                            }
+                            for name in ("read", "summary", *writes)
                         ],
                     }
                 ],
@@ -641,6 +647,18 @@ async def test_read_dispatch_and_release_keep_the_original_request(api, read_set
     ):
         assert getattr(release, field) == getattr(dispatch, field), field
     assert await setup.stored() == expected
+
+
+@pytest.mark.parametrize(
+    "read_setup", [False, True], indirect=True, ids=["safety-off", "safety-on"]
+)
+async def test_an_installed_write_is_never_dispatched(api, read_setup):
+    setup = read_setup
+    await _refused(setup, api, "access", tool_name="toggl_log")
+    assert not setup.script.requests, "refused before the installation is read"
+    dispatch = await _dispatch(setup, api)
+    assert dispatch.operation == OPERATION, "the read beside it still works"
+    assert await setup.stored() == (None, None)
 
 
 async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setup):

@@ -55,8 +55,8 @@ from daimon.core.door_release import (
     release_still_matches,
 )
 from daimon.core.door_selection import (
-    DoorChoice,
     DoorConnections,
+    declared_door_choice,
     door_connections,
     door_declaration,
     operator_permits_door_read,
@@ -519,10 +519,7 @@ async def decide_read(
                 or execution.agent_name not in declaration.agents
             ):
                 raise ReadRefused("access")
-            choice = DoorChoice(
-                registration,
-                tuple(name for name, kind in declaration.door.tools if kind == "read"),
-            )
+            choice = declared_door_choice(registration, declaration)
             if tool_name not in choice.reads:
                 raise ReadRefused("access")
             _require_installation(settings, original_facts, original)

@@ -38,9 +38,11 @@ from daimon.core.door_selection import (
     DoorConnections,
     agent_arrays,
     checked_door_arrays,
+    declared_door_choice,
     door_conflicts,
     door_declaration,
     door_pair_present,
+    installed_door_choice,
     saved_agent_matches,
 )
 from daimon.core.ma_identity import derive_agent_uuid
@@ -751,8 +753,19 @@ def effective_session_matches(
         return False
 
 
-def _declared_reads(declaration: DoorServer) -> tuple[str, ...]:
-    return tuple(name for name, kind in declaration.door.tools if kind == "read")
+def _installed_choice(
+    session: BetaManagedAgentsSession,
+    declaration: DoorServer,
+    registration: DoorRegistration,
+    tool_name: str,
+) -> DoorChoice | None:
+    try:
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return None
+    return installed_door_choice(
+        registration, declaration, servers=servers, tools=tools, tool_name=tool_name
+    )
 
 
 def installed_read_present(
@@ -761,18 +774,18 @@ def installed_read_present(
     registration: DoorRegistration,
     tool_name: str,
 ) -> bool:
-    if declaration.name != registration.name or declaration.channel_scoped is not False:
-        return False
-    reads = _declared_reads(declaration)
-    if tool_name not in reads:
-        return False
-    try:
-        servers, tools = _effective_arrays(session)
-    except ValueError:
-        return False
-    return door_pair_present(
-        DoorChoice(registration, reads), servers=servers, tools=tools, tool_name=tool_name
-    )
+    choice = _installed_choice(session, declaration, registration, tool_name)
+    return choice is not None and tool_name in choice.reads
+
+
+def installed_write_present(
+    session: BetaManagedAgentsSession,
+    declaration: DoorServer,
+    registration: DoorRegistration,
+    tool_name: str,
+) -> bool:
+    choice = _installed_choice(session, declaration, registration, tool_name)
+    return choice is not None and tool_name in choice.writes
 
 
 def ordinary_connections_clear(
@@ -909,7 +922,7 @@ def relay_scope_clear(
             if len(indices) != 1 or len(toolsets) != 1 or not toolsets[0].configs:
                 continue
             if door_pair_present(
-                DoorChoice(registration, _declared_reads(declaration)),
+                declared_door_choice(registration, declaration),
                 servers=servers,
                 tools=tools,
                 tool_name=toolsets[0].configs[0].name,

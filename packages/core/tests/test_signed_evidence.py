@@ -81,7 +81,7 @@ from daimon.core.stores.discord_signed_evidence import (
 )
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon_door import digest
@@ -1866,6 +1866,110 @@ async def test_exact_receiver_restrictions(
             "receiver allow": (Restriction("tools/*", "allow", "chat"),),
         }
         assert result.facts.restrictions == expected.get(case, ())
+
+
+def _attended_write(**changes):
+    """A declared time entry beside a read, with the registration and call that match it."""
+    from daimon.core.door_registration import eligible_door_registrations
+
+    from .test_door_selection import _settings
+
+    settings = _settings(
+        reports={
+            "name": "tools",
+            "audience": "tools",
+            "workspaces": [f"discord:{GUILD}"],
+            "door": {"tools": [["read", "read"], ["toggl_log", "write"], ["send_mail", "write"]]},
+            **changes,
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    return (
+        settings,
+        registration,
+        replace(OPERATION, server_url=registration.local_url, tool="toggl_log"),
+    )
+
+
+async def _write_evidence(room: CertifiedRoom, installed, **changes):
+    settings, registration, operation = installed
+    request = dict(
+        caller=room.caller,
+        operation=operation,
+        settings=settings,
+        registration=registration,
+        agent_name="reader",
+        policy=ToolSafetyPolicy(),
+    )
+    async with room.snapshot() as reader:
+        return await signed_evidence.signed_write_evidence_in(reader, **(request | changes))
+
+
+@pytest.mark.parametrize(
+    ("exact", "wildcard", "expected"),
+    [
+        ("ask", "allow", "ask"),
+        ("allow", "ask", "ask"),
+        ("deny", "ask", "deny"),
+        ("ask", "deny", "deny"),
+        ("allow", "allow", None),
+    ],
+)
+async def test_write_evidence_keeps_the_human_requirement(
+    certified_room: CertifiedRoom, exact: str, wildcard: str, expected: str | None
+) -> None:
+    room = certified_room
+    installed = _attended_write()
+    _, registration, operation = installed
+    space = named_space_id(room.tenant_id, "north")
+    for tool, rule in (("toggl_log", exact), ("*", wildcard)):
+        await _set_tool(room, f"tools/{tool}", rule, space=space, url=registration.local_url)
+
+    ordinary = await room.read(operation=operation)
+    if expected is None:
+        assert isinstance(ordinary, EvidenceCandidate)
+    else:
+        assert ordinary == EvidenceRefused("policy_denied"), "a read still refuses ask and deny"
+
+    candidate = await _write_evidence(room, installed)
+    if expected == "deny":
+        assert candidate == EvidenceRefused("policy_denied")
+        return
+    assert isinstance(candidate, EvidenceCandidate), candidate
+    async with room.outer(5) as outer:
+        confirmed = await confirm_signed_evidence(outer, candidate=candidate)
+    assert isinstance(confirmed, SignedEvidence)
+    assert {(r.tool_key, r.rule) for r in confirmed.restrictions} == {
+        ("tools/toggl_log", exact),
+        ("tools/*", wildcard),
+    }
+    if expected == "ask":
+        with pytest.raises(ValueError, match="^invalid receiver release$"):
+            release_for_read(confirmed, registration=registration, operation=operation)
+
+
+async def test_write_evidence_needs_the_declared_attended_operation(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    installed = _attended_write()
+    _, registration, operation = installed
+    assert isinstance(await _write_evidence(room, installed), EvidenceCandidate)
+    denied = EvidenceRefused("policy_denied")
+    for change in (
+        {"operation": replace(operation, tool="read")},
+        {"operation": replace(operation, tool="send_mail")},
+        {"operation": replace(operation, tool=None)},
+        {"operation": replace(operation, server_url="https://other.example/mcp")},
+        {"operation": replace(operation, server="other")},
+        {"registration": replace(registration, digest="stale")},
+        {"agent_name": "other"},
+        {"caller": replace(room.caller, held=GENERAL)},
+        {"policy": ToolSafetyPolicy(denied=("tools/toggl_log",))},
+    ):
+        assert await _write_evidence(room, installed, **change) == denied, change
+    for changed in ({"workspaces": ["discord:400"]}, {"channel_scoped": True}):
+        assert await _write_evidence(room, _attended_write(**changed)) == denied, changed
 
 
 async def test_stored_policy_identity_and_detachment(certified_room: CertifiedRoom) -> None:
