@@ -17,11 +17,17 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
+from daimon.adapters.mcp.auth.verifier import (
+    CHAT_EXECUTION_CLAIM,
+    TOKEN_JTI_CLAIM,
+    DaimonJWTVerifier,
+)
 from daimon.adapters.mcp.door_relay import SessionRequest, receiver_tool_error, served_receiver
+from daimon.adapters.mcp.door_transport import canonical_post
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
@@ -274,6 +280,7 @@ class ConnectorRelay:
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
+        self._route_prefix = urlsplit(public_url).path.rstrip("/") + RELAY_PATH
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
@@ -285,17 +292,23 @@ class ConnectorRelay:
 
     async def handle(self, request: Request) -> Response:
         header = request.headers.get("authorization", "")
-        access = (
-            await self._auth.verify_token(header[len("bearer ") :])
-            if header.lower().startswith("bearer ")
-            else None
-        )
         key = str(request.path_params["server_key"])
+        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
+        access = None
+        if header.lower().startswith("bearer "):
+            token = header[len("bearer ") :]
+            if (
+                declared
+                and isinstance(self._auth, DaimonJWTVerifier)
+                and canonical_post(request, f"{self._route_prefix}/{key}")
+            ):
+                access = await self._auth.verify_receiver_token(token, receiver=key)
+            else:
+                access = await self._auth.verify_token(token)
         claims = access.claims if access is not None else {}
         turn = relay_turn(claims)
         credential = session_credential(claims)
         unverified = turn is None and credential is None
-        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
         if unverified and (
             claims.get("anthropic_disabled") is True
             or claims.get("no_confirmation_surface") is True

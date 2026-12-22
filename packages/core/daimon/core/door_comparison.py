@@ -626,6 +626,7 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
         and first_mount == latest_mount
         and first.declared_receivers == latest.declared_receivers
         and first.receiver_vault_id == latest.receiver_vault_id
+        and first.receiver_only == latest.receiver_only
         and (
             original.id,
             original.tenant_id,

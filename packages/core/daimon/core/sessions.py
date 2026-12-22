@@ -144,6 +144,7 @@ from daimon.core.session_snapshot import (
     MA_METADATA_KEY_GITHUB_TRANSPORT,
     GithubTransport,
     MaSkill,
+    has_daimon_toolset,
     session_mcp_servers,
     session_skills,
     session_tools,
@@ -1258,9 +1259,12 @@ async def create_session(
         )
         vault_id: str | None = None
         caller_vault_id: str | None = None
-        has_management = any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
-        # A session without the management connector keeps its receiver-scoped credential.
-        use_session_credential = session_kind is not None and has_management
+        use_session_credential = eligible and session_kind is not None
+        has_management = (
+            has_daimon_toolset(agent.mcp_servers, agent.tools) and toolset.daimon_tools
+            if use_session_credential
+            else any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+        )
         chat_session_id = str(uuid.uuid4()) if caller_vault and has_management else None
         execution_vault_id: str | None = None
         relay_vault_id: str | None = None
@@ -1269,6 +1273,26 @@ async def create_session(
         app_access: AppSessionAccess | None = None
         created: BetaManagedAgentsSession | None = None
         app_chat_jti: uuid.UUID | None = None
+
+        async def make_execution_vault(grant: str) -> str:
+            assert mcp_settings is not None and mcp_settings.public_url is not None
+            assert mcp_settings.jwt_secret is not None and account_id is not None
+            assert agent_uuid is not None and session_factory is not None
+            return await ensure_agent_mcp_vault(
+                anthropic,
+                account_id=account_id,
+                agent_id=agent_uuid,
+                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                public_url=session_mcp_url(str(mcp_settings.public_url), grant),
+                now=dt.datetime.now(dt.UTC),
+                session_factory=session_factory,
+                slack_turn_context_id=slack_turn_context_id,
+                chat_session_id=grant,
+                session_kind=session_kind,
+                hold=hold,
+                seal_ids=credential_seal_ids,
+                scope=scope,
+            )
 
         def capture_app_chat(jti: uuid.UUID) -> None:
             nonlocal app_chat_jti
@@ -1389,25 +1413,8 @@ async def create_session(
                     scope=scope,
                 )
 
-            if chat_session_id is not None:
-                assert mcp_settings is not None and mcp_settings.public_url is not None
-                assert mcp_settings.jwt_secret is not None and account_id is not None
-                assert agent_uuid is not None and session_factory is not None
-                execution_vault_id = await ensure_agent_mcp_vault(
-                    anthropic,
-                    account_id=account_id,
-                    agent_id=agent_uuid,
-                    jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
-                    public_url=session_mcp_url(str(mcp_settings.public_url), chat_session_id),
-                    now=dt.datetime.now(dt.UTC),
-                    session_factory=session_factory,
-                    slack_turn_context_id=slack_turn_context_id,
-                    chat_session_id=chat_session_id,
-                    session_kind=session_kind,
-                    hold=hold,
-                    seal_ids=credential_seal_ids,
-                    scope=scope,
-                )
+            if chat_session_id is not None and not use_session_credential:
+                execution_vault_id = await make_execution_vault(chat_session_id)
 
             relay_urls = (
                 candidate_relay_urls
@@ -1668,6 +1675,13 @@ async def create_session(
                 github_transport=github_transport,
                 toolset=toolset,
             )
+            if use_session_credential and chat_session_id is not None:
+                # The provider must only receive a general session grant if its actual
+                # session config includes both Daimon's server and its toolset.
+                if has_daimon_toolset(servers, tools):
+                    execution_vault_id = await make_execution_vault(chat_session_id)
+                else:
+                    chat_session_id = None
             gated = list(tools) != list(visible_tools(agent, hidden))
             healed = list(servers) != list(visible_mcp_servers(agent, hidden))
             if (
@@ -1882,7 +1896,7 @@ async def create_session(
                             secret=mcp_settings.jwt_secret.get_secret_value().encode(),
                             attempt=door_attempt,
                             clock=_door_now,
-                            use_session_credential=use_session_credential,
+                            session_kind=session_kind,
                         )
 
                     on_receipt: Callable[[SessionReceipt], None] | None = None
@@ -1953,6 +1967,9 @@ async def create_session(
                         mounted_vault_ids = list(ordinary_vault_ids)
                         if installation.mount is not None:
                             mounted_vault_ids.insert(0, installation.mount.relay_vault_id)
+                        elif installation.receiver_only:
+                            assert installation.receiver_vault_id is not None
+                            mounted_vault_ids.insert(0, installation.receiver_vault_id)
 
                     creator = (
                         functools.partial(create_session_record, on_receipt=on_receipt)

@@ -210,6 +210,7 @@ class SessionSnapshot(BaseModel):
             "has_declared_receiver",
             "declared_receivers",
             "receiver_vault_id",
+            "receiver_only",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -282,6 +283,7 @@ class SessionSnapshot(BaseModel):
     has_declared_receiver: bool = False
     declared_receivers: tuple[DeclaredReceiver, ...] = ()
     receiver_vault_id: _DoorText | None = None
+    receiver_only: StrictBool = False
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -341,7 +343,7 @@ class SessionSnapshot(BaseModel):
     @model_validator(mode="after")
     def _valid_door_mount(self) -> Self:
         mount = self.door_mount
-        if self.declared_receivers:
+        if self.declared_receivers or self.receiver_only:
             if (
                 mount is not None
                 or not self.has_declared_receiver
@@ -814,6 +816,15 @@ def session_tools(
 def snapshot_has_skills(snapshot: SessionSnapshot) -> bool:
     """Whether the session `snapshot` records runs any skills."""
     return snapshot.skills_sha256 != hash_skills(())
+
+
+def has_daimon_toolset(
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition], tools: Sequence[MaTool]
+) -> bool:
+    return any(server.name == DAIMON_SERVER_NAME for server in servers) and any(
+        isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == DAIMON_SERVER_NAME
+        for tool in tools
+    )
 
 
 def session_mcp_servers(

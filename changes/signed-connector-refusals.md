@@ -1,3 +1,3 @@
-- **Signed data tools stay listed between Claude turns.** Personal Google tools
-  appear only in private chats. Sessions that also use Daimon's own tools connect
-  through the connector address, where Claude can explain tool refusals.
+- **Signed data tools stay listed between Claude turns.** New sessions use the
+  connector address, and personal Google tools appear only in private chats.
+  Claude can explain why a signed tool call was refused.

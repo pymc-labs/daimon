@@ -631,6 +631,7 @@ async def decide_door_pause(
             or current.door_mount != snapshot.door_mount
             or current.declared_receivers != snapshot.declared_receivers
             or current.receiver_vault_id != snapshot.receiver_vault_id
+            or current.receiver_only != snapshot.receiver_only
             or current.agent_version != snapshot.agent_version
             or current.vault_id != snapshot.vault_id
             or current.mcp_hold is not None

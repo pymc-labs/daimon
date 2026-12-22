@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 type SessionKind = Literal["private", "room"]
 
 SESSION_KIND_CLAIM: Final = "session_kind"
+RECEIVER_SESSION_CLAIM: Final = "daimon_session_receiver"
 
 
 def session_kind_for_thread(thread_id: str) -> SessionKind:
@@ -153,6 +154,10 @@ def relay_url(public_url: str, name: str) -> str:
 
 
 _RELAY_NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+def parse_session_receiver(value: object) -> str | None:
+    return value if isinstance(value, str) and _RELAY_NAME.fullmatch(value) else None
 
 
 def relay_server_name(url: str, public_url: str) -> str | None:

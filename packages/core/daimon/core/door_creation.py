@@ -32,14 +32,17 @@ from daimon.core.mcp_auth import (
     mint_door_mcp_token,
     read_door_token_row,
 )
-from daimon.core.mcp_identity import RelayBinding
+from daimon.core.mcp_identity import RelayBinding, SessionKind
+from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.mcp_vault import (
     DoorVaultView,
     create_relay_vault,
+    ensure_agent_mcp_vault,
     inspect_door_slot,
     install_door_credentials,
     read_door_vault,
     refresh_agent_mcp_vault,
+    refresh_restricted_receiver_credentials,
 )
 from daimon.core.session_exit import ReleaseFailed, check_forward, check_release, ordinary_factory
 from daimon.core.session_snapshot import (
@@ -76,6 +79,7 @@ class SessionMount:
     app_chat_jti: uuid.UUID | None = None
     declared_receivers: tuple[DeclaredReceiver, ...] = ()
     receiver_vault_id: str | None = None
+    receiver_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +89,7 @@ class DoorInstallation:
     grant: str
     expires_at: dt.datetime | None
     receiver_vault_id: str | None = None
+    receiver_only: bool = False
 
 
 @dataclass(slots=True)
@@ -187,7 +192,7 @@ async def install_session_doors(
     secret: bytes,
     attempt: DoorAttempt,
     clock: Callable[[], dt.datetime],
-    use_session_credential: bool = False,
+    session_kind: SessionKind | None = None,
 ) -> DoorInstallation | None:
     from daimon.core.door_selection import (
         placed_doors,
@@ -196,6 +201,7 @@ async def install_session_doors(
     )
 
     check_forward(sessions)
+    use_session_credential = session_kind is not None
     on_name_conflict = partial(
         report_receiver_name_conflict, ordinary_factory(sessions), tenant_id, agent.id
     )
@@ -245,26 +251,64 @@ async def install_session_doors(
         check_forward(sessions)
         if use_session_credential and selected:
             root = request.settings.mcp.public_url
-            assert root is not None and execution_vault_id is not None
-            assert management_grant is not None
+            assert root is not None
             chosen = tuple(
                 replace(choice, registration=choice.registration.for_session(str(root)))
                 for choice in selected
             )
             attempt.cleanup_required = True
-            await refresh_agent_mcp_vault(
-                client,
-                vault_id=execution_vault_id,
-                account_id=account_id,
-                agent_id=agent_id,
-                jwt_secret=secret,
-                public_url=str(root),
-                now=clock(),
-                session_factory=sessions,
-                scope=scope,
-                hold=hold,
-                receiver_session_urls=tuple(choice.registration.local_url for choice in chosen),
-            )
+            receiver_only = execution_vault_id is None
+            if execution_vault_id is None:
+                management_grant = str(uuid.uuid4())
+                execution_vault_id = await ensure_agent_mcp_vault(
+                    client,
+                    account_id=account_id,
+                    agent_id=agent_id,
+                    jwt_secret=secret,
+                    public_url=session_mcp_url(str(root), management_grant),
+                    now=clock(),
+                    session_factory=sessions,
+                    chat_session_id=management_grant,
+                    hold=hold,
+                    scope=scope,
+                    initialize=False,
+                )
+                if not _identifier(execution_vault_id) or execution_vault_id in ordinary_vault_ids:
+                    raise ValueError("invalid receiver session vault")
+                attempt.relay_vault_id = execution_vault_id
+                await refresh_restricted_receiver_credentials(
+                    client,
+                    vault_id=execution_vault_id,
+                    account_id=account_id,
+                    agent_id=agent_id,
+                    jwt_secret=secret,
+                    public_url=str(root),
+                    grant=management_grant,
+                    receivers={
+                        choice.registration.name: choice.registration.local_url for choice in chosen
+                    },
+                    now=clock(),
+                    session_factory=sessions,
+                    scope=scope,
+                    session_kind=session_kind,
+                    hold=hold,
+                    seal_ids=seal_ids,
+                )
+            else:
+                await refresh_agent_mcp_vault(
+                    client,
+                    vault_id=execution_vault_id,
+                    account_id=account_id,
+                    agent_id=agent_id,
+                    jwt_secret=secret,
+                    public_url=str(root),
+                    now=clock(),
+                    session_factory=sessions,
+                    scope=scope,
+                    hold=hold,
+                    receiver_session_urls=tuple(choice.registration.local_url for choice in chosen),
+                )
+            assert management_grant is not None
             check_forward(sessions)
             return DoorInstallation(
                 choices=chosen,
@@ -272,6 +316,7 @@ async def install_session_doors(
                 grant=management_grant,
                 expires_at=None,
                 receiver_vault_id=execution_vault_id,
+                receiver_only=receiver_only,
             )
         if batch is None:
             return None
@@ -557,6 +602,7 @@ def verify_session_mount(
             else ()
         ),
         receiver_vault_id=installation.receiver_vault_id,
+        receiver_only=installation.receiver_only,
     )
 
 

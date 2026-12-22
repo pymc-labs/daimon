@@ -142,7 +142,7 @@ def _read_events(logs, name):
     return [(entry["server"], entry["call_id_digest"]) for entry in _events(logs, name)]
 
 
-def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
+def _settings(url="https://receiver.example/mcp", *, ca=None, other_servers=(), **changes):
     return Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
@@ -161,6 +161,7 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
                         "door": {"tools": [["read", "read"], ["summary", "read"]]},
                     }
                     | changes,
+                    *other_servers,
                 ]
             },
         }
@@ -1106,7 +1107,18 @@ async def test_an_answer_recorded_during_the_read_stops_it(signed_call, read_set
     setup.interleave = record
     setup.queue()
     response = await signed_call.request(CALL, **options)
-    assert (response.status_code, response.content) == (200, MENTION)
+    assert response.status_code == 200
+    if proof == "session":
+        assert response.json() == {
+            "jsonrpc": "2.0",
+            "id": CALL["id"],
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": json.loads(MENTION)["error"]["message"]}],
+            },
+        }
+    else:
+        assert response.content == MENTION
     assert not wire.posts and not wire.signatures
 
     setup.interleave = None

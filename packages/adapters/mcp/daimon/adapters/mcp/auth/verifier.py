@@ -49,10 +49,11 @@ from daimon.core.mcp_auth import (
     door_token_label,
     is_held_provider_row,
     provider_hold_refusal,
+    receiver_session_token_label,
     registered_agent_claims_match,
 )
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
-from daimon.core.mcp_identity import DOOR_CLAIM
+from daimon.core.mcp_identity import DOOR_CLAIM, RECEIVER_SESSION_CLAIM, parse_session_receiver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -156,6 +157,7 @@ def token_row_refusal(
     now: datetime,
     hold_claim: object = None,
     coding_key_standing: bool = False,
+    receiver: str | None = None,
 ) -> str | None:
     """Why a registry row does not admit this token, or None when it does.
 
@@ -181,10 +183,24 @@ def token_row_refusal(
         return "expired"
     if row.platform is not None and row.platform != identity.platform:
         return "platform_mismatch"  # a channel binding this deployment never minted
-    held_label = row.kind == "agent" and row.label == chat_token_label(row.jti, held=True)
+    held_receiver = row.label == receiver_session_token_label(row.jti, held=True)
+    restricted = held_receiver or row.label == receiver_session_token_label(row.jti)
+    if (restricted or RECEIVER_SESSION_CLAIM in claims) and (
+        not restricted
+        or row.kind != "agent"
+        or row.purpose != "internal"
+        or receiver is None
+        or parse_session_receiver(claims.get(RECEIVER_SESSION_CLAIM)) != receiver
+        or not isinstance(grant := claims.get("chat_session_id"), str)
+        or not grant
+    ):
+        return "receiver_session_scope"
+    held_label = row.kind == "agent" and (
+        held_receiver or row.label == chat_token_label(row.jti, held=True)
+    )
     provider_held = is_held_provider_row(row)
     vault_chat = not provider_held and (
-        held_label or (row.kind == "agent" and row.label == chat_token_label(row.jti))
+        restricted or held_label or (row.kind == "agent" and row.label == chat_token_label(row.jti))
     )
     hold_refusal = _hold_refusal(
         row, hold_claim=hold_claim, vault_chat=vault_chat, held_label=held_label
@@ -348,9 +364,22 @@ class DaimonJWTVerifier(JWTVerifier):
         self._sessionmaker = sessionmaker
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        return await self._verify(token, receiver=None)
+
+    async def verify_receiver_token(self, token: str, *, receiver: str) -> AccessToken | None:
+        """Only the connector endpoint may supply a verified route name."""
+        return await self._verify(token, receiver=receiver)
+
+    async def _verify(self, token: str, *, receiver: str | None) -> AccessToken | None:
         access = await super().verify_token(token)
         if access is None:
             return _reject_token("signature_or_expiry", {})
+        if RECEIVER_SESSION_CLAIM in access.claims and (
+            receiver is None
+            or parse_session_receiver(access.claims[RECEIVER_SESSION_CLAIM]) != receiver
+            or not isinstance(access.claims.get("jti"), str)
+        ):
+            return _reject_token("receiver_session_scope", access.claims)
         if access.claims.get("kind") == "personal_read":
             return _reject_token("personal_read_credential", access.claims)
         # The hold claim is read once, then dropped with the other reserved keys:
@@ -434,6 +463,7 @@ class DaimonJWTVerifier(JWTVerifier):
                 now=datetime.now(UTC),
                 hold_claim=hold_claim,
                 coding_key_standing=coding_key_standing,
+                receiver=receiver,
             )
             if refusal == "agent_mismatch" and await self._previous_agent_id(row, access.claims):
                 # One hop only: a token from two conversions back stays refused.
@@ -445,6 +475,7 @@ class DaimonJWTVerifier(JWTVerifier):
                     now=datetime.now(UTC),
                     hold_claim=hold_claim,
                     coding_key_standing=coding_key_standing,
+                    receiver=receiver,
                 )
             if refusal is not None:
                 await self._audit_refusal(row, identity=identity_row, reason=refusal)

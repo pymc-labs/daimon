@@ -50,12 +50,14 @@ from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
 from daimon.core.mcp_identity import (
     DOOR_CLAIM,
+    RECEIVER_SESSION_CLAIM,
     RELAY_CLAIM,
     SESSION_KIND_CLAIM,
     RelayBinding,
     SessionKind,
     door_claim,
     parse_door_binding,
+    parse_session_receiver,
     read_request_body,
 )
 from daimon.core.operator_tokens import OperatorScope
@@ -255,6 +257,7 @@ def mint_jwt(
     execution_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
     session_kind: SessionKind | None = None,
+    receiver_name: str | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     anthropic_disabled: bool = False,
@@ -280,6 +283,7 @@ def mint_jwt(
     - ``chat_agent_id`` identifies the agent executing an ordinary chat session
       without selecting the restricted external agent-chat tool surface.
     - ``chat_session_id`` binds origin use to one isolated provider session.
+    - ``receiver_name`` limits that credential to one signed receiver's connector address.
     - ``slack_turn_context_id`` is an execution grant used only by isolated Slack
       DM session credentials. Readers require the matching live tenant/account row.
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
@@ -322,6 +326,16 @@ def mint_jwt(
         claims["chat_session_id"] = chat_session_id
         if session_kind is not None:
             claims[SESSION_KIND_CLAIM] = session_kind
+    if receiver_name is not None:
+        if (
+            parse_session_receiver(receiver_name) is None
+            or not chat_session_id
+            or chat_agent_id is None
+            or agent_id is not None
+            or jti is None
+        ):
+            raise ValueError("invalid receiver session credential")
+        claims[RECEIVER_SESSION_CLAIM] = receiver_name
 
     if hold is not None:
         claims[HOLD_CLAIM] = hold_claim(hold)
@@ -351,6 +365,8 @@ EPHEMERAL_TOKEN_RETENTION = dt.timedelta(days=1)
 #: remote credential, whose exact four-claim shape a vault token never has, so
 #: it refuses a held token instead of admitting it as an unheld chat credential.
 HELD_CHAT_TOKEN_LABEL_PREFIX = "vault-chat-held:"
+RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver:"
+HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver-held:"
 
 
 #: Registry label of a per-turn credential minted for a Gemini agent-template
@@ -376,6 +392,14 @@ current_eval_item: ContextVar[uuid.UUID | None] = ContextVar("eval_item", defaul
 def chat_token_label(jti: uuid.UUID, *, held: bool = False) -> str:
     """Bind the registry discriminator to a generated id, leaving user labels free."""
     prefix = HELD_CHAT_TOKEN_LABEL_PREFIX if held else CHAT_TOKEN_LABEL_PREFIX
+    return f"{prefix}{jti}"
+
+
+def receiver_session_token_label(jti: uuid.UUID, *, held: bool = False) -> str:
+    # Older verifiers must refuse this row even though they ignore the new claim.
+    prefix = (
+        HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX if held else RECEIVER_SESSION_TOKEN_LABEL_PREFIX
+    )
     return f"{prefix}{jti}"
 
 
@@ -764,6 +788,7 @@ async def mint_chat_mcp_token(
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
     session_kind: SessionKind | None = None,
+    receiver_name: str | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
@@ -807,7 +832,11 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         tenant_id=identity.tenant_id,
         agent_id=str(agent_id),
-        label=chat_token_label(jti, held=hold is not None),
+        label=(
+            chat_token_label(jti, held=hold is not None)
+            if receiver_name is None
+            else receiver_session_token_label(jti, held=hold is not None)
+        ),
         purpose="internal",
         created_at=now,
         expires_at=expires_at,
@@ -832,6 +861,7 @@ async def mint_chat_mcp_token(
         slack_turn_context_id=slack_turn_context_id,
         chat_session_id=chat_session_id,
         session_kind=session_kind,
+        receiver_name=receiver_name,
         hold=hold,
         relay=relay,
         jti=jti,

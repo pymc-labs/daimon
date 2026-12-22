@@ -681,6 +681,7 @@ async def _discard_door_session(
     tenant_id: uuid.UUID,
     session_id: str,
     mount: DoorMount | None,
+    scoped_vault_id: str | None,
     app_chat_jti: uuid.UUID | None,
 ) -> None:
     from daimon.core.mux_compat import archive_vault
@@ -724,13 +725,14 @@ async def _discard_door_session(
             )
 
     async def archive_relay() -> None:
-        assert mount is not None
+        vault_id = mount.relay_vault_id if mount is not None else scoped_vault_id
+        assert vault_id is not None
         scope = admitted_session_scope(
             admission,
             tenant_id=tenant_id,
             session_id=session_id,
         )
-        await archive_vault(deps.anthropic, mount.relay_vault_id, scope=scope)
+        await archive_vault(deps.anthropic, vault_id, scope=scope)
 
     await door_cleanup_step(sessions, "router", close_router)
     if mount is not None:
@@ -742,7 +744,7 @@ async def _discard_door_session(
             functools.partial(revoke_app_chat, sessions, app_chat_jti),
         )
     await door_cleanup_step(sessions, "session", archive_session)
-    if mount is not None:
+    if mount is not None or scoped_vault_id is not None:
         await door_cleanup_step(sessions, "relay_vault", archive_relay)
 
 
@@ -1152,6 +1154,7 @@ async def create_ma_session(
                             "has_declared_receiver": True,
                             "declared_receivers": evidence.declared_receivers,
                             "receiver_vault_id": evidence.receiver_vault_id,
+                            "receiver_only": evidence.receiver_only,
                             "tools_sha256": evidence.tools_sha256,
                             "mcp_servers_sha256": evidence.mcp_servers_sha256,
                         }
@@ -1179,6 +1182,7 @@ async def create_ma_session(
                     tenant_id=tenant_id,
                     session_id=ma_session.id,
                     mount=evidence.door_mount,
+                    scoped_vault_id=evidence.receiver_vault_id if evidence.receiver_only else None,
                     app_chat_jti=evidence.app_chat_jti,
                 )
                 await finish_door_recovery(guarded, discard)
@@ -1389,6 +1393,9 @@ async def create_fresh_session(
                 tenant_id=tenant_id,
                 session_id=created.ma_session_id,
                 mount=mount,
+                scoped_vault_id=(
+                    created.snapshot.receiver_vault_id if created.snapshot.receiver_only else None
+                ),
                 app_chat_jti=created.app_chat_jti,
             )
             await finish_door_recovery(guarded, discard)
