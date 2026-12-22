@@ -2576,7 +2576,8 @@ async def test_live_discord_finished_scan_is_not_joined(read_setup, failed):
 
     def arrive(scan):
         discord.server.hooks.clear()
-        late.append(asyncio.create_task(discord.observe(), eager_start=True))
+        loop = asyncio.get_running_loop()  # Python 3.12 takes `eager_start` only with it
+        late.append(asyncio.Task(discord.observe(), loop=loop, eager_start=True))
 
     async with asyncio.timeout(3):
         await entered.wait()
@@ -2589,7 +2590,7 @@ async def test_live_discord_finished_scan_is_not_joined(read_setup, failed):
             discord.server.hooks["channels"] = refuse
         release.set()
         result = await first
-        assert result == "denied" if failed else isinstance(result, LiveGuild)
+        assert (result == "denied") if failed else isinstance(result, LiveGuild)
         assert isinstance(await late[0], LiveGuild)
     assert discord.server.reads["members"] == 2
 
