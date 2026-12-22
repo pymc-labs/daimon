@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
-import importlib.util
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -22,6 +20,7 @@ from daimon.adapters.mcp.door_transport import (
 from daimon.adapters.mcp.hub.personal import PersonalLogin
 from daimon.adapters.mcp.personal_access import personal_tool_refusal
 from daimon.adapters.mcp.personal_decision import PersonalDecision, PersonalRefused
+from daimon.adapters.mcp.personal_relay import build_personal_handler, exchange_personal
 from daimon.core.config import DoorServer, DoorSettings
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_rpc import INITIALIZE_BODY, PROTOCOL_VERSION
@@ -48,7 +47,6 @@ from .test_personal_auth import _confirm, _issued
 from .test_personal_auth import keys as keys
 from .test_personal_protocol import _request
 
-_MODULE = "daimon.adapters.mcp.personal_relay"
 _PATH = "/personal/discord/mcp-identity/123/records"
 _HUB_PATH = "/discord/mcp-identity/19/records"
 _TOOLS = DoorSettings(
@@ -75,11 +73,6 @@ _CATALOGUE = {
 _CONTENT = [{"type": "text", "text": "28"}]
 _RESULT = {"content": _CONTENT, "_meta": {"daimon/withheld": True}, "debug": "private"}
 _AUTH = (b"authorization", b"Bearer example")
-
-
-def _api():
-    assert importlib.util.find_spec(_MODULE) is not None, "missing personal relay"
-    return importlib.import_module(_MODULE)
 
 
 def _wire(workspace="123"):
@@ -156,7 +149,7 @@ def _unexpected(post):
 
 
 def _handler(wire, decide, receive=_unexpected, *, path=_PATH):
-    return _api().build_personal_handler(
+    return build_personal_handler(
         path=path,
         decide=decide,
         server=wire.server.name,
@@ -307,7 +300,7 @@ async def test_shared_discovery_exchange(body):
         result = initialization if body == INITIALIZE_BODY else _CATALOGUE
         return _response(body["id"], result)
 
-    reply = await _api().exchange_personal(
+    reply = await exchange_personal(
         decision, signer=wire.signer, transport=httpx.MockTransport(receive)
     )
     assert len(wire.posts) == 1
@@ -440,7 +433,7 @@ async def test_exchange_refuses_a_read_the_decision_does_not_hold():
     decision = _decision(wire, DoorRequest(body, PROTOCOL_VERSION))
     assert "summary" in decision.reads and "hidden" not in decision.reads
 
-    reply = await _api().exchange_personal(
+    reply = await exchange_personal(
         decision, signer=wire.signer, transport=httpx.MockTransport(_unexpected)
     )
     assert reply == BufferedDoorReply(403)
