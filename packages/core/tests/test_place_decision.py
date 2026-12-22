@@ -1333,7 +1333,7 @@ _READ_ONLY = (("summary",), ())
         ("ask", "allow", ("reports/summary",), None),
     ],
 )
-async def test_toggl_selection_requires_human_authority(
+async def test_time_entry_selection_requires_human_authority(
     world: World,
     committing_sessionmaker: Sessions,
     exact: str | None,

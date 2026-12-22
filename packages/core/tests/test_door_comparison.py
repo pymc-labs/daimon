@@ -1412,7 +1412,7 @@ def test_installed_read_requires_the_effective_generated_pair(choices):
         assert installed_read_present(malformed, declaration, registration, "summary") is False
 
 
-def test_toggl_mixed_installation_keeps_the_read_boundary(snapshot):
+def test_time_entry_mixed_installation_keeps_the_read_boundary(snapshot):
     settings = _settings(reports={"door": {"tools": [["summary", "read"], ["toggl_log", "write"]]}})
     (registration,) = eligible_door_registrations(settings)
     (declaration,) = settings.mcp_identity.doors

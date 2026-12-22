@@ -800,7 +800,7 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
 
 
 @pytest.mark.parametrize("kind", ["write", "needs_a_person"])
-async def test_toggl_installation_requires_the_exact_generated_pair(db_session, kind):
+async def test_time_entry_installation_requires_the_exact_generated_pair(db_session, kind):
     from daimon.core.door_selection import (
         checked_door_arrays,
         door_pair,
