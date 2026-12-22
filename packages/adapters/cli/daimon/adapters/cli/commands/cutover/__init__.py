@@ -1,5 +1,5 @@
 """`daimon cutover`: the one-time steps that move a workspace off a source system's tools:
-reword saved text, copy account links and preview saved server changes.
+reword saved text, copy account links and move agents to a new tool server.
 
 Hidden: an operator runs these steps once for a workspace, before the source system's tools
 go. Each step's work is in its own module; the commands here only build the
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Annotated, Any, Protocol
 
 import typer
-from daimon.adapters.cli.commands.cutover import links, reword, swap
+from daimon.adapters.cli.commands.cutover import links, reword, swap_apply
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _BACKUP_WARNING = "No command can restore these backups."
 
 cutover_app = typer.Typer(
-    help="Reword saved text, copy account links and preview server changes.",
+    help="Reword saved text, copy account links and move agents to a new tool server.",
     hidden=True,
     no_args_is_help=True,
 )
@@ -281,22 +281,47 @@ class SwapHost:
 @cutover_app.command("swap-server")
 def swap_server_command(
     ctx: typer.Context,
-    sources: Annotated[list[str], typer.Option("--from", help="Old server. Repeat for each.")],
-    targets: Annotated[list[str], typer.Option("--to", help="One signed receiver.")],
-    names: NamesOption,
+    sources: Annotated[
+        list[str] | None, typer.Option("--from", help="Old server. Repeat for each.")
+    ] = None,
+    targets: Annotated[list[str] | None, typer.Option("--to", help="One signed receiver.")] = None,
+    names: Annotated[Path | None, typer.Option("--names", help=_NAMES_HELP)] = None,
     dry_run: DryRunOption = False,
+    restore: Annotated[
+        Path | None,
+        typer.Option("--restore", help="Put the agents back from the file a move saved."),
+    ] = None,
 ) -> None:
-    """Preview saved connections and rule clashes. Only a dry run is available."""
-    if not dry_run:
-        raise typer.BadParameter("Only a dry run is available. Give --dry-run.")
+    """Move agents off old tool servers to a signed receiver, with their tool rules and
+    prompts. Stop everything first. Safe to run again: it finishes a move that stopped."""
+    if restore is not None:
+        if sources or targets or names or dry_run:
+            raise typer.BadParameter("Give --restore on its own.")
+
+        async def restoring(rt: CliRuntime, say: Out) -> int:
+            return await swap_apply.run_restore(rt, say, restore)
+
+        _swap(ctx, restoring, writes=True)
+        return
+    if not sources or not targets or names is None:
+        raise typer.BadParameter("Give --from, --to and --names, or --restore on its own.")
     if len(targets) != 1 or targets[0] in sources:
         raise typer.BadParameter("Give one destination distinct from the old servers.")
-    if not sources or len(sources) != len(set(sources)):
+    if len(sources) != len(set(sources)):
         raise typer.BadParameter("Name each old server once.")
     table = _table(names)
     if not set(sources) <= table.servers.keys():
         raise typer.BadParameter("List each old server in the names file.")
 
+    async def swapping(rt: CliRuntime, say: Out) -> int:
+        return await swap_apply.run_swap(rt, say, sources, targets[0], table, dry_run=dry_run)
+
+    _swap(ctx, swapping, writes=not dry_run)
+
+
+def _swap(
+    ctx: typer.Context, work: Callable[[CliRuntime, Out], Awaitable[int]], *, writes: bool
+) -> None:
     console = Console(highlight=False)
     host = ctx.obj if isinstance(ctx.obj, SwapHost) else None
 
@@ -305,12 +330,21 @@ def swap_server_command(
 
     async def run() -> None:
         lines: list[str] = []
+
+        def keep(line: str) -> None:
+            lines.append(line)
+
         try:
             runtime = build_runtime(load_settings()) if host is None else host.open_runtime()
             async with runtime as rt:
-                code = await swap.run_swap(rt, lines.append, sources, targets[0], table)
+                # A run that writes says each step as it happens, so stopping it loses none.
+                code = await work(rt, say if writes else keep)
         except Exception:
-            say("Could not complete the swap report. Nothing was written.")
+            say(
+                "The command ended early. Keep everything stopped and run it again."
+                if writes
+                else "Could not complete the swap report. Nothing was written."
+            )
             raise typer.Exit(1) from None
         for line in lines:
             say(line)

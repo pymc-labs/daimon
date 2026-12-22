@@ -173,7 +173,6 @@ async def plan_spaces(
         present = door.name in spec.mcp_servers
         status = "present" if present else "missing"
         lines.append(f"{prefix} receiver {door.name} {status}")
-        review |= not present
         agent = spec.agent
         if agent is not None:
             lines.append(f"{prefix} agent {agent}")

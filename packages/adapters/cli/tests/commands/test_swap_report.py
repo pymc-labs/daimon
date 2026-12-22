@@ -1,4 +1,4 @@
-"""Saved restrictions are reviewed against the keys the real writer uses."""
+"""Saved rules are reviewed against the keys the real writer uses, then moved."""
 
 from __future__ import annotations
 
@@ -6,13 +6,15 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Coroutine
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
+import click
 import httpx
 import pytest
 from alembic.migration import MigrationContext
@@ -22,6 +24,8 @@ from daimon.adapters.cli.commands import cutover
 from daimon.adapters.cli.commands.cutover.names import parse_table
 from daimon.adapters.cli.commands.cutover.swap import (
     _plan_alias,  # pyright: ignore[reportPrivateUsage]
+    build_plan,
+    render_plan,
 )
 from daimon.adapters.cli.commands.cutover.swap_report import (
     IncompleteSwapRead,
@@ -31,17 +35,19 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
     read_swap_report,
 )
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject
 from daimon.core.config import (
     DoorServer,
     DoorSettings,
+    LongJobsSettings,
     Settings,
     SignedIdentityServer,
     load_settings,
 )
 from daimon.core.defaults.owned import owned_scope
+from daimon.core.long_job_models import LongJob
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_personal_servers import visible_mcp_servers
 from daimon.core.permissions import SEALED_REFUSAL
@@ -49,6 +55,7 @@ from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, server_rules
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import long_jobs, mux_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.connector_tokens import upsert_connector_token
@@ -72,22 +79,30 @@ from daimon.core.tool_safety import (
     operator_denied_key,
 )
 from daimon.testing.db import statements
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from mux.contracts.ids import ModelRef, Provider, ResourceRef, Revision
+from mux.contracts.ids import ChannelRef, ModelRef, Provider, ResourceRef, Revision, ThreadRef
 from mux.contracts.resources import Agent, AgentSpec, MCPConnection, ToolSpec
 from mux.drivers.openai import Context, SDKTransport
 from mux.drivers.openai.agents import agent_body
-from mux.testing.drivers.anthropic.ma import build_no_retry_anthropic, list_response
+from mux.state.lease import Slot
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    build_no_retry_anthropic,
+    json_body,
+    list_response,
+    make_fake_ma_handler,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from mux.testing.isolated_sdk import build_async_openai
 from pydantic import ValidationError
-from sqlalchemy import Connection, event, inspect, text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import ProgrammingError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session, attributes
 from typer.testing import CliRunner
 
 SOURCE = "https://source.example/mcp"
@@ -95,8 +110,12 @@ PUBLIC = "https://deployment.example/mcp"
 DESTINATION = "https://deployment.example/mcp-identity/destination"
 RECEIVER = "https://receiver.example/mcp"
 OTHER = "https://other.example/mcp"
+OLD_SERVERS = [
+    {"name": name, "url": url, "issuer": "example-issuer", "audience": name}
+    for name, url in {"source": SOURCE, "archive": OTHER}.items()
+]
+"""The old servers as the deployment still registers them during the move."""
 ADMIN = Subject(is_admin=True)
-ALLOWANCE_REASON = "Allowance left on the old server. This report carries restrictions only."
 NAMES = parse_table(
     {
         "servers": {"source": "Use the destination server."},
@@ -142,7 +161,11 @@ class World:
     blockers: tuple[str, ...] = ()
 
 
-ALLOW_WRITE = World((Saved("source/send_note", "allow"),), ("allowance_left",))
+ALLOW_WRITE = World(
+    (Saved("source/send_note", "allow"),),
+    ("proposed",),
+    (Saved("destination/post_note", "allow", DESTINATION),),
+)
 CLEAR_CURRENT = World(
     (Saved("daimon-mcp/fly_list_files", "deny"), Saved("daimon-mcp/compute_list_files", None)),
     ("superseded", "cleared"),
@@ -152,6 +175,7 @@ SEND_DENY = Saved("source/send_note", "deny")
 SEND_ASK = Saved("source/send_note", "ask")
 OCCUPIED_ALLOW = Saved("destination/post_note", "allow", DESTINATION, revision=2)
 OCCUPIED_ASK = Saved("destination/post_note", "ask", DESTINATION, revision=2)
+OCCUPIED_ASK_NEW = Saved("destination/post_note", "ask", DESTINATION)
 OCCUPIED_DENY = Saved("destination/post_note", "deny", DESTINATION)
 OCCUPIED_CLEAR = Saved("destination/post_note", None, DESTINATION, revision=4)
 OTHER_URL = Saved("destination/post_note", "deny", OTHER, revision=2)
@@ -167,13 +191,43 @@ ADDRESS_BLOCKER = "A saved rule at that key points to a different address."
 PLACEMENT_BLOCKER = "The original owner writes to a different placement."
 COMPETING_BLOCKER = "More than one proposed edit needs the same destination key."
 WORLDS = {
-    "allow_read": World((Saved("source/look_note", "allow"),), ("allowance_left",)),
+    "allow_read": World(
+        (Saved("source/look_note", "allow", scope="chat_and_routines"),),
+        ("proposed",),
+        (Saved("destination/look_note", "allow", DESTINATION, scope="chat_and_routines"),),
+    ),
     "allow_write": ALLOW_WRITE,
-    "allow_needs_person": World((Saved("source/confirm_note", "allow"),), ("allowance_left",)),
+    "allow_needs_person": World(
+        (Saved("source/confirm_note", "allow"),),
+        ("proposed",),
+        (Saved("destination/confirm_note", "allow", DESTINATION),),
+    ),
+    "allow_and_ask": World(
+        (Saved("source/send_note", "allow"), Saved("source-alias/push_note", "ask")),
+        ("proposed", "proposed"),
+        (OCCUPIED_ASK_NEW,),
+    ),
+    "allow_and_narrower_allow": World(
+        (
+            Saved("source/send_note", "allow", scope="chat_and_routines"),
+            Saved("source-alias/push_note", "allow"),
+        ),
+        ("proposed", "proposed"),
+        (Saved("destination/post_note", "allow", DESTINATION),),
+    ),
+    "allow_under_a_stricter_rule": World(
+        (Saved("source/send_note", "allow"), OCCUPIED_DENY),
+        ("already_saved",),
+        existing=(OCCUPIED_DENY,),
+    ),
     "operator_denied_allow": ALLOW_WRITE,
     "disabled_allow": ALLOW_WRITE,
     "hidden_allow": ALLOW_WRITE,
-    "redirected_allow": World((Saved("daimon-mcp/send_note", "allow"),), ("allowance_left",)),
+    "redirected_allow": World(
+        (Saved("daimon-mcp/send_note", "allow"),),
+        ("proposed",),
+        (Saved("destination/post_note", "allow", DESTINATION),),
+    ),
     "detached_deny": World((SEND_DENY,), ("proposed",), (OCCUPIED_DENY,)),
     "converging_aliases": World(
         (SEND_ASK, Saved("source-alias/push_note", "deny")),
@@ -368,6 +422,7 @@ def _receiver(tenant: TenantRow, *, external_id: str | None = None) -> DoorServe
         workspaces=frozenset({f"{tenant.platform}:{external_id or tenant.external_id}"}),
         door=DECLARATIONS,
         agents=("agent-one", "agent-two"),
+        channel_scoped=False,
     )
 
 
@@ -375,13 +430,18 @@ def _owner(tenant: TenantRow, agent: str) -> str:
     return f"space:{workspace_space_id(tenant.id)}" if agent == "space" else agent
 
 
-async def _claim(session: AsyncSession, tenant: TenantRow) -> None:
+async def _claim(session: AsyncSession, tenant: TenantRow, agent: str = "agent-one") -> None:
     await session.execute(
         text(
             "INSERT INTO space_agents (tenant_id, agent_uuid, ma_agent_id, agent_name, space_id)"
-            " VALUES (:tenant, :agent, 'agent-one', 'agent-one', :space)"
+            " VALUES (:tenant, :uuid, :agent, :agent, :space)"
         ),
-        {"tenant": tenant.id, "agent": uuid.uuid4(), "space": workspace_space_id(tenant.id)},
+        {
+            "tenant": tenant.id,
+            "uuid": uuid.uuid4(),
+            "agent": agent,
+            "space": workspace_space_id(tenant.id),
+        },
     )
 
 
@@ -574,9 +634,6 @@ async def test_named_swap_worlds(
     assert tuple(row.status for row in report.outcomes) == world.outcomes
     assert tuple(_saved(row) for move in report.moves for row in move.existing) == world.existing
     assert tuple(row.reason for row in report.outcomes if row.status == "blocked") == world.blockers
-    for outcome in report.outcomes:
-        if outcome.status == "allowance_left":
-            assert outcome.reason == ALLOWANCE_REASON
 
     edits = _edits(report)
     assert [(edit.tool_key, edit.channel_id, edit.expected_revision) for edit in edits] == [
@@ -659,11 +716,15 @@ async def test_named_swap_worlds(
         )
 
 
+_HYPOTHESIS_PROFILE = settings.default
+assert _HYPOTHESIS_PROFILE is not None
+
+
 @pytest.mark.fresh_schema
 # Each example is about a dozen real writes and two reports (~0.12 s): a quarter of the
 # profile's examples (25 under `ci`, 500 under `full`) keeps this test near 3 s under `ci`.
 @settings(
-    max_examples=settings.default.max_examples // 4,
+    max_examples=_HYPOTHESIS_PROFILE.max_examples // 4,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(
@@ -714,10 +775,13 @@ async def test_report_edits_round_trip_through_writer(
         assert [outcome.status for outcome in report.outcomes].count("already_saved") == 1
         edits = _edits(report)
         assert {edit.expected_revision for edit in edits} == {0, held_revision}
-        assert len(edits) == 2
+        assert {edit.tool_key: edit.rule.rule for edit in edits} == {
+            "destination/post_note": restriction,
+            "destination/same_note": "deny",
+            "destination/confirm_note": "allow",
+        }
 
         for edit in edits:
-            assert edit.rule.rule in ("ask", "deny")
             assert edit.space_id == (workspace_space_id(tenant.id) if placed else None)
             assert edit.agent_id == "agent-one"
             assert edit.channel_id == room
@@ -744,10 +808,10 @@ async def test_report_edits_round_trip_through_writer(
                 edit.expected_revision + 1,
             )
         assert by_key["destination/post_note"].scope == scope
+        assert by_key["destination/confirm_note"].scope == scope
         second = await _report(db_session, tenant)
         assert not _edits(second)
-        assert [outcome.status for outcome in second.outcomes].count("already_saved") == 3
-        assert [outcome.status for outcome in second.outcomes].count("allowance_left") == 1
+        assert [outcome.status for outcome in second.outcomes].count("already_saved") == 4
     finally:
         await db_session.rollback()
         await db_session.execute(
@@ -795,7 +859,9 @@ async def test_report_uses_writer_validation_for_a_room_sealed_after_saving(
     tenant = await make_tenant(db_session)
     await _save(db_session, tenant, Saved("source/send_note", "deny", room="sealed"))
     await set_access_policy(
-        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("sealed",))
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(channel_rules={"sealed": ChannelRule(readers="inside")}),
     )
     await db_session.commit()
 
@@ -856,7 +922,7 @@ async def test_report_refuses_an_invalid_agent_inventory(
         )
         if defect == "duplicate-id":
             yield agent
-        updates = {
+        updates: dict[str, dict[str, object]] = {
             "untagged": {"metadata": {}},
             "other-workspace": {"metadata": tenant_metadata(uuid.uuid4(), "agent-one")},
             "archived": {"archived_at": agent.created_at},
@@ -955,11 +1021,15 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
         {"tenant": tenant.id},
     )
     await db_session.commit()
-    loaded = []
+    loaded: list[object] = []
+
+    def remember_rule(_session: Session, row: object) -> None:
+        loaded.append(row)
+
     event.listen(
         db_session.sync_session,
         "loaded_as_persistent",
-        lambda _, row: loaded.append(row),
+        remember_rule,
         once=True,
     )
     assert (
@@ -972,8 +1042,8 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
         is not None
     )
     (pending,) = loaded
-    pending.rule = "deny"
-    history = inspect(pending).attrs.rule.history
+    attributes.set_attribute(pending, "rule", "deny")
+    history = attributes.get_history(pending, "rule")
     engine = (await db_session.connection()).engine
 
     with statements(engine) as sent:
@@ -982,7 +1052,7 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
     assert_read_only(sent)
     assert any(sql.startswith("SAVEPOINT ") for sql in sent), "exercise the shadow policy read"
     assert pending in db_session.dirty
-    assert inspect(pending).attrs.rule.history == history
+    assert attributes.get_history(pending, "rule") == history
     assert [row.rule for row in report.saved_rules] == ["ask"]
 
 
@@ -1006,9 +1076,13 @@ async def test_unrelated_workspace_can_commit_while_the_report_reads(
         nonlocal committed
         if not committed and sql.lstrip().startswith("SELECT"):
             committed = True
-            connection.connection.dbapi_connection.run_async(
-                lambda _: asyncio.wait_for(commit_other_workspace(), timeout=2)
-            )
+            raw = connection.connection.dbapi_connection
+            assert raw is not None
+
+            async def commit_with_timeout(_driver: object) -> None:
+                await asyncio.wait_for(commit_other_workspace(), timeout=2)
+
+            raw.run_async(commit_with_timeout)
 
     event.listen(engine.sync_engine, "after_cursor_execute", after_read)
     try:
@@ -1071,7 +1145,7 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
     assert [_saved(item.source) for item in first.outcomes] == list(rows[:4])
     assert [item.status for item in first.outcomes] == [
         "proposed",
-        "allowance_left",
+        "unmapped",
         "unmapped",
         "cleared",
     ]
@@ -1079,7 +1153,6 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
         "Remove notes by hand.",
         "The new server does not declare this tool.",
     ]
-    assert first.outcomes[1].reason == ALLOWANCE_REASON
     assert changed.outcomes[0].source.rule == "ask"
     assert changed.outcomes[0].source.revision == 2
     assert [
@@ -1109,26 +1182,53 @@ ROOM = "1300000000000000031"
 ROLE = "1300000000000000021"
 CANARY = "sk-live-4eC39HqLyjWDarjtT1zdp7dc"
 
+
+def _dropped(rule: str, where: str) -> str:
+    return (
+        f"Agent agent-one (agent-one) blocked. source/send_note is {rule}/chat today and "
+        f"destination/post_note would be unrestricted in {where}"
+    )
+
+
 PREVIEWS = {
     "clean": (0, TOTAL_ONE),
-    "merge": (1, "Clash agent agent-one room all source/send_note=ask/chat"),
+    "merge": (1, "Rule agent agent-one room all source/send_note=ask/chat"),
     "same": (0, TOTAL_TWO),
-    "scope": (1, "destination/post_note would save ask/chat"),
-    "held": (1, "destination/post_note already saved deny/chat"),
+    "scope": (0, "destination/post_note would save ask/chat"),
+    "held": (0, "destination/post_note already saved deny/chat"),
     "blocked": (1, ADDRESS_BLOCKER),
     "shared": (1, COMPETING_BLOCKER),
     "gone": (1, "Remove notes by hand."),
-    "allow": (1, ALLOWANCE_REASON),
-    "missing": (1, "Expected one attached address for archive."),
-    "ambiguous": (1, "Expected one attached address for source."),
+    "allow": (0, "destination/post_note would save allow/chat"),
+    "gone-off": (0, "toolset source/erase_note False always_ask"),
+    "off-elsewhere": (1, _dropped("deny", "other rooms in Space north")),
+    "off-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "deny-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "ask-elsewhere-room": (1, _dropped("ask", f"room {ROOM} in Space north")),
+    # Someone else answers there, but a hand-off or a routine can still run this agent there.
+    "deny-elsewhere-asked": (1, _dropped("deny", "other rooms in Space north")),
+    "deny-elsewhere-operator": (0, "operator deny destination/post_note"),
+    "no-space": (1, "Agent agent-one (agent-one) v3 blocked. No Space attaches destination"),
+    "spare-space": (0, "Space south receiver destination missing"),
+    "no-reads": (
+        1,
+        "Agent agent-one (agent-one) v3 blocked. It could use none of the reads of destination",
+    ),
+    "one-read": (0, "destination/look_note would save ask/chat"),
+    "unserved": (1, "destination serves no one until its entry sets channel_scoped to false"),
+    "other-relay": (1, "blocked. Another saved relay address keeps destination off this agent"),
+    "own-relay": (0, TOTAL_ONE),
+    "unattached": (0, TOTAL_ONE),
+    "unregistered": (1, "Keep archive in DAIMON_MCP_IDENTITY__SERVERS until every agent has"),
+    "ambiguous": (1, "An agent uses source at an address that is not in its registration."),
     "drift": (1, "A saved source name has another address."),
-    "relay": (1, "Check the old address against the relay address."),
-    "upstream": (1, "Check the old address against the receiver address."),
+    "relay": (1, "An agent uses archive at an address that is not in its registration."),
+    "upstream": (1, "An agent uses archive at an address that is not in its registration."),
     "workspace": (0, TOTAL_ONE),
     "other-archived": (0, TOTAL_ONE),
     "credential-relay": (1, "Agent agent-two (agent-two) saved credential conflicts"),
     "credential-direct": (1, "Agent agent-two (agent-two) saved credential conflicts"),
-    "old-credential": (1, "Agent agent-two (agent-two) saved credential for source"),
+    "old-credential": (0, "Agent agent-two (agent-two) saved credential for source stays unused"),
     "sign-in": (1, "Agent agent-two (agent-two) saved sign-in conflicts"),
     "pending": (0, TOTAL_ONE),
     "connector": (1, "Agent agent-two (agent-two) saved connector conflicts"),
@@ -1144,10 +1244,10 @@ PREVIEWS = {
     "unknown-qualified": (1, "prompt alias/missing_note needs review"),
     "unclaimed": (1, f"effective saved deny/chat in room {ROOM}"),
     "unclaimed-wide": (1, f"effective saved deny/chat in room {ROOM}"),
-    "unclaimed-other": (0, "effective saved ask/chat in room side"),
+    "unclaimed-other": (1, "effective saved ask/chat in room side"),
     "unclaimed-empty": (1, "effective saved deny/chat in Space north for agent-one"),
     "standin-deny": (1, "effective saved deny/chat in workspace for agent-one"),
-    "standin-north": (1, "effective saved deny/chat in Space north for agent-two"),
+    "standin-north": (0, "effective saved deny/chat in Space north for agent-two"),
     "standin-unknown": (1, "calling agent needs review in workspace"),
     "unknown-slash": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
     "unknown-mcp": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
@@ -1162,18 +1262,18 @@ PREVIEWS = {
     "unknown-space": (1, f"Room {ROOM} has an unknown Space"),
     "outside": (1, f"Room {ROOM} is outside the stored Space policy"),
     "dangling": (1, "Rule source/send_note refers to an unknown Space"),
-    "keyless": (0, TOTAL_ONE),
+    "keyless": (1, "destination cannot serve an agent Daimon holds itself"),
     "operator": (1, "Operator deny source/send_note -> destination/post_note uncovered"),
-    "covered": (0, "Operator deny source/send_note -> destination/post_note covered"),
+    "covered": (1, "Operator deny source/send_note -> destination/post_note covered"),
     "server-gap": (1, "Operator deny source -> destination uncovered"),
     "alias-deny": (0, "Operator deny alias/send_note -> destination/post_note covered"),
     "effect": (1, "Operator write source/send_note -> destination/post_note uncovered"),
     "operator-gone": (1, "Operator deny source/erase_note has no declared successor"),
     "target-deny": (1, "operator deny destination/post_note"),
-    "rule-alias": (1, "effective saved deny/chat"),
+    "rule-alias": (0, "effective saved deny/chat"),
     "wildcard": (1, "effective saved deny/chat"),
-    "inherited": (1, "effective saved deny/chat"),
-    "sibling": (1, "effective saved deny/chat"),
+    "inherited": (0, "effective saved deny/chat"),
+    "sibling": (0, "effective saved deny/chat"),
     "other-room": (0, "effective saved ask/chat"),
     "cleared-alias": (0, "effective saved ask/chat"),
     "meetings": (1, "Space north carried setting meetings"),
@@ -1192,9 +1292,9 @@ PREVIEWS = {
     "failed": (1, FAILED),
     "pair": (1, "expected one toolset for archive"),
     "duplicate": (1, "expected one toolset for source"),
-    "disabled": (1, "toolset source default False always_allow"),
-    "ask": (1, "toolset source default True always_ask"),
-    "override": (1, "toolset source/send_note False always_ask"),
+    "disabled": (1, "left (unmapped) Another old server may provide this tool."),
+    "ask": (0, "toolset source default True always_ask"),
+    "override": (0, "toolset source/send_note False always_ask"),
     "prompt": (1, "prompt erase_note needs review. Remove notes by hand."),
     "undeclared": (1, "prompt move_note needs review. Undeclared tool."),
     "output": (0, "Agent safe name [redacted] (agent-two)"),
@@ -1206,7 +1306,9 @@ PREVIEWS = {
     "path": (1, "receiver endpoint already saved as alias"),
     "orphan-old": (1, "orphan toolset source"),
     "orphan-new": (1, "orphan toolset destination"),
-    "absent": (1, MISSING_OWNER),
+    "absent": (0, "left (ownerless) Its agent is gone, so this rule holds for no one."),
+    "absent-claimed": (1, MISSING_OWNER),
+    "absent-space": (1, MISSING_OWNER),
     "detached": (1, EXCLUDED_OWNER),
     "admitted": (0, TOTAL_ONE),
     "standin": (0, TOTAL_ONE),
@@ -1223,9 +1325,9 @@ PREVIEWS = {
     "room": (1, "Room 1300000000000000031 has conflicting pins"),
     "alias": (1, "Space north old servers alias"),
     "excluded": (1, "destination does not list this agent"),
-    "local-clean": (0, "toolset source default True always_allow"),
+    "local-clean": (1, "destination cannot serve an agent Daimon holds itself"),
     "unknown-shape": (1, FAILED),
-    "archived-owner": (1, MISSING_OWNER),
+    "archived-owner": (0, "left (ownerless) Its agent is gone, so this rule holds for no one."),
     "space-only": (1, "Space north receiver destination missing"),
     "bad-policy": (1, FAILED),
     "duplicate-config": (1, FAILED),
@@ -1234,7 +1336,7 @@ PREVIEWS = {
 EARLY = {"unknown", "ineligible", "wrong", "archived", "retired"}
 INCOMPLETE = EARLY | {
     "cleanup",
-    "missing",
+    "unregistered",
     "ambiguous",
     "drift",
     "relay",
@@ -1290,6 +1392,13 @@ SPACE_CASES = {
     "alias",
     "space-only",
     "bad-policy",
+    "off-elsewhere",
+    "off-elsewhere-room",
+    "deny-elsewhere-room",
+    "ask-elsewhere-room",
+    "deny-elsewhere-asked",
+    "deny-elsewhere-operator",
+    "spare-space",
 }
 
 
@@ -1300,7 +1409,17 @@ def _preview_tool(name: str, case: str) -> dict[str, object]:
         "enabled": False,
         "permission_policy": {"type": "always_ask"},
     }
-    overrides = [override] if case in {"override", "extension", "duplicate-config"} else []
+    if case == "gone-off":
+        override["name"] = "erase_note"
+    off = {
+        "override",
+        "extension",
+        "duplicate-config",
+        "gone-off",
+        "off-elsewhere",
+        "off-elsewhere-room",
+    }
+    overrides = [override] if case in off else []
     if case == "duplicate-config":
         overrides.append(override)
     return {
@@ -1316,8 +1435,10 @@ def _preview_tool(name: str, case: str) -> dict[str, object]:
 
 def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent]:
     bindings = {"source": SOURCE, "archive": OTHER}
-    if case == "missing":
+    if case == "unattached":
         del bindings["archive"]
+    if case == "own-relay":
+        bindings["source"] = "https://deployment.example/mcp-identity/source"
     if case == "relay":
         bindings["archive"] = DESTINATION + "/"
     if case == "upstream":
@@ -1337,6 +1458,8 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["alias"] = SOURCE + "/"
     if case == "invalid":
         bindings["bad"] = "without-a-host"
+    if case == "other-relay":
+        bindings["elsewhere"] = "https://deployment.example/mcp-identity/elsewhere"
     if case in LOCAL - {"archived-owner"}:
         del bindings["source"]
     tools = [
@@ -1519,6 +1642,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         "unlisted": "agent-two",
         "foreign-alias": "agent-two",
         "standin-north": "agent-two",
+        "deny-elsewhere-asked": "agent-two",
     }.get(case, "agent-one")
     if case == "foreign-alias":
         servers["alias"] = {}
@@ -1530,6 +1654,10 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         "unclaimed",
         "unclaimed-wide",
         "unclaimed-other",
+        "off-elsewhere-room",
+        "deny-elsewhere-room",
+        "ask-elsewhere-room",
+        "deny-elsewhere-operator",
     }
     rooms = [ROOM] if case in pinned else []
     carried: dict[str, object] = {}
@@ -1545,20 +1673,22 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         }
     if case == "converted":
         servers["destination"] = {"meetings": [{"private-marker": CANARY}]}
-    policy = TenantAccessPolicy(
-        spaces={
-            "north": {
-                "member_roles": [ROLE],
-                "agent": pin,
-                "mcp_servers": servers,
-                "rooms": rooms,
-                **carried,
-            }
+    declared: dict[str, dict[str, object]] = {
+        "north": {
+            "member_roles": [ROLE],
+            "agent": pin,
+            "mcp_servers": servers,
+            "rooms": rooms,
+            **carried,
         }
-    )
+    }
+    if case == "spare-space":
+        declared["south"] = {"member_roles": [ROLE], "mcp_servers": {}, "rooms": []}
+    policy = TenantAccessPolicy.model_validate({"spaces": declared})
     await set_access_policy(session, tenant_id=tenant.id, policy=policy)
     if case != "stale":
-        await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": rooms})
+        pinned_rooms = {name: rooms if name == "north" else [] for name in declared}
+        await put_named_spaces(session, tenant_id=tenant.id, rooms=pinned_rooms)
     if case in {"prepared-pin", "changed-default"}:
         await mark_prepared(
             session,
@@ -1664,7 +1794,25 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
             )
 
 
+async def _attach(session: AsyncSession, tenant: TenantRow) -> None:
+    """One Space that attaches the receiver, so that agents can be served at all."""
+    space: dict[str, object] = {
+        "member_roles": [ROLE],
+        "mcp_servers": {"destination": {}},
+        "rooms": [],
+    }
+    policy = TenantAccessPolicy.model_validate({"spaces": {"north": space}})
+    await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+    await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": []})
+
+
 def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case.startswith("deny-elsewhere"):
+        return (SEND_DENY,)
+    if case in {"no-reads", "one-read"}:
+        look = Saved("source/look_note", "ask")
+        files = Saved("archive/compute_list_files", "deny", OTHER)
+        return (look, files) if case == "no-reads" else (look,)
     if case == "unclaimed":
         return (Saved("source/send_note", "ask", room=ROOM),)
     if case == "unclaimed-other":
@@ -1712,8 +1860,11 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
         return (Saved("source/send_note", "allow"),)
     if case == "drift":
         return SEND_ASK, Saved("archive/look_note", "deny", SOURCE)
-    if case == "absent":
+    if case in {"absent", "absent-claimed"}:
         return (Saved("source/send_note", "ask", agent="removed"),)
+    if case == "absent-space":
+        # It names a Space this workspace does not have: nobody can tell whom it holds.
+        return (Saved("source/send_note", "ask", agent=f"space:{uuid.UUID(int=0)}"),)
     if case in {"detached", "admitted"}:
         return (Saved("source/send_note", "ask", agent="agent-two"),)
     if case in {"sign-in-former", "sign-in-foreign"}:
@@ -1727,6 +1878,9 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
         )
     if case in {"standin", "standin-unknown"}:
         return (Saved("source/send_note", "ask", agent="space"),)
+    if case == "keyless":
+        # Without the provider's key nobody lists the hosted agents, so this one may be there.
+        return (Saved("source/send_note", "ask", agent="hosted"),)
     if case in LOCAL:
         return (Saved("source/send_note", "ask", agent=local_id),)
     if case == "space-only":
@@ -1828,8 +1982,10 @@ async def test_swap_preview(
         await db_session.execute(
             text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": other.id}
         )
-    if case in {"shared", "rule-alias", "wildcard", "inherited", "sibling", "other-room"}:
+    if case == "shared" or "-elsewhere" in case:
         await _claim(db_session, tenant)
+    if case == "absent-claimed":
+        await _claim(db_session, tenant, "removed")
     await db_session.commit()
     engine = (await db_session.connection()).engine
     await db_session.rollback()
@@ -1844,6 +2000,8 @@ async def test_swap_preview(
         await _save(db_session, tenant, row)
     if case in SPACE_CASES:
         await _preview_spaces(db_session, tenant, case)
+    elif case != "no-space":
+        await _attach(db_session, tenant)
     if case == "archived":
         await db_session.execute(
             text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": tenant.id}
@@ -1856,7 +2014,7 @@ async def test_swap_preview(
 
     declaration = _receiver(tenant).model_dump(mode="json")
     allowed = ["agent-one"]
-    if case in LOCAL or case in {"web", "registered-missing"}:
+    if case in LOCAL - {"archived-owner"} or case in {"web", "registered-missing"}:
         allowed.append("local")
     if case in {"room", "prepared-pin", "changed-default", "foreign-alias", "different"}:
         allowed.append("agent-two")
@@ -1864,13 +2022,15 @@ async def test_swap_preview(
         allowed = ["local"]
     if case in {"excluded", "both"}:
         allowed = ["agent-two"]
-    if case in {"admitted", "sign-in-former", "standin-north"}:
+    if case in {"admitted", "sign-in-former", "standin-north", "deny-elsewhere-asked"}:
         allowed.append("agent-two")
     if case == "ineligible":
         allowed = []
     declaration["agents"] = allowed
     if case == "wrong":
         declaration["workspaces"] = ["discord:elsewhere"]
+    if case == "unserved":
+        declaration["channel_scoped"] = True
     denied = {
         "operator": ["source/send_note"],
         "covered": ["source/send_note", "destination"],
@@ -1878,7 +2038,9 @@ async def test_swap_preview(
         "alias-deny": ["alias/send_note", "destination/post_note"],
         "operator-gone": ["source/erase_note"],
         "target-deny": ["destination/post_note"],
+        "deny-elsewhere-operator": ["destination/post_note"],
     }
+    registered = [e for e in OLD_SERVERS if case != "unregistered" or e["name"] != "archive"]
     safety = {
         "denied": denied.get(case, []),
         "effects": {"source/send_note": "write"} if case == "effect" else {},
@@ -1889,7 +2051,7 @@ async def test_swap_preview(
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "cli": {"local_user": "operator"},
             "mcp": {"public_url": PUBLIC},
-            "mcp_identity": {"servers": [declaration]},
+            "mcp_identity": {"servers": [declaration, *registered]},
             "tool_safety": safety,
         }
     )
@@ -1943,6 +2105,16 @@ async def test_swap_preview(
     assert closed == [True]
     assert result.exit_code == code, (result.output, result.exception)
     assert message in result.stdout, result.output
+    if case in {
+        "unclaimed",
+        "unclaimed-wide",
+        "unclaimed-other",
+        "unclaimed-empty",
+        "standin-deny",
+        "covered",
+        "wildcard",
+    }:
+        assert "It could use none of the reads of destination" in result.stdout
     assert "private-marker" not in result.output
     assert CANARY not in result.output
     assert "https://" not in result.output
@@ -2004,7 +2176,7 @@ async def test_swap_preview(
         warning = (
             "Agent agent-two (agent-two) saved sign-in uses an old server name at another address"
         )
-        prompt = "prompt former/same_note would become same_note"
+        prompt = "prompt former/same_note stays. This agent has no old connection"
         if case == "sign-in-former":
             assert warning in result.stdout
             assert prompt in result.stdout
@@ -2016,7 +2188,7 @@ async def test_swap_preview(
         line = next(
             line for line in result.stdout.splitlines() if "source/send_note=ask/chat" in line
         )
-        assert line.startswith("Clash ")
+        assert line.startswith("Clash " if case == "standin-unknown" else "Rule ")
         assert "destination/post_note would save ask/chat expected revision 0" in line
         assert message in line
         if case == "standin-unknown":
@@ -2047,7 +2219,7 @@ async def test_swap_preview(
             assert f"effective saved deny/chat in room {ROOM}" in line
             assert f"Space {named_space_id(tenant.id, 'north')}" in line
             assert "destination/*=deny/chat" in line
-            assert line.startswith("Clash ")
+            assert line.startswith("Rule ")
         assert last == TOTAL_ONE
     if case == "web":
         assert "Agent local (" in result.stdout
@@ -2070,7 +2242,8 @@ async def test_swap_preview(
         assert last == TOTAL_ONE
     if case == "keyless":
         assert "Agent agent-one" not in result.stdout
-        assert last == TOTAL_ONE
+        assert MISSING_OWNER in result.stdout
+        assert last == TOTAL_LEFT
     if case in {"operator", "covered", "server-gap", "alias-deny", "effect", "operator-gone"}:
         assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
     if case in {"rule-alias", "wildcard", "inherited", "other-room", "cleared-alias"}:
@@ -2115,7 +2288,7 @@ async def test_swap_preview(
         assert "room side alias/erase_note=ask/chat left (unmapped)" in result.stdout
         assert "source/clear_note=cleared/chat left (cleared)" in result.stdout
         assert "ignored/" not in result.stdout
-        assert result.stdout.index("Clash") < result.stdout.index("Agent agent-one")
+        assert result.stdout.index("Rule ") < result.stdout.index("Agent agent-one")
         assert last == "Would move 2 + already saved 0 + left 2 = 4 source rows"
     if case == "scope":
         assert "archive/push_note=ask/chat_and_routines" in result.stdout
@@ -2124,12 +2297,24 @@ async def test_swap_preview(
     if case == "held":
         assert last == "Would move 0 + already saved 1 + left 0 = 1 source rows"
     if case == "allow":
-        assert "Allowances left 1" in result.stdout
-        assert "would save" not in result.stdout
+        assert "no saved rule in effect" in result.stdout
+        assert last == TOTAL_ONE
+    if case == "disabled":
+        assert "toolset source default False always_allow" in result.stdout
+        assert last == "Would move 1 + already saved 0 + left 5 = 6 source rows"
+    if case == "gone-off":
+        assert last == TOTAL_ONE
+    if case == "override":
+        assert "-> destination/post_note would save deny/chat" in result.stdout
+        assert last == TOTAL_TWO
+    if "-elsewhere" in case:
+        assert result.stdout.count(" would be unrestricted in ") == code
     if case == "shared":
         assert f"Space {workspace_space_id(tenant.id)} room all" in result.stdout
         assert last == TOTAL_SHARED
-    if case in {"absent", "detached", "archived-owner", "excluded", "both"}:
+    if case in {"absent-claimed", "absent-space"}:
+        assert "ownerless" not in result.stdout
+    if case.startswith("absent") or case in {"detached", "archived-owner", "excluded", "both"}:
         assert "would save" not in result.stdout
         assert last == TOTAL_LEFT
     if case == "both":
@@ -2176,7 +2361,7 @@ async def test_swap_plan_is_the_preview_input(
             "defaults_root": tmp_path,
             "cli": {"local_user": "operator"},
             "mcp": {"public_url": PUBLIC},
-            "mcp_identity": {"servers": [_receiver(tenant).model_dump(mode="json")]},
+            "mcp_identity": {"servers": [_receiver(tenant).model_dump(mode="json"), *OLD_SERVERS]},
         }
     )
     remote = _preview_agents(tenant, "qualified")
@@ -2192,7 +2377,7 @@ async def test_swap_plan_is_the_preview_input(
     ):
         rt = replace(runtime, anthropic=client)
         with statements(engine) as sent:
-            plan = await cutover.swap.build_plan(rt, ["source"], "destination", NAMES)
+            plan = await build_plan(rt, ["source"], "destination", NAMES)
 
     assert_read_only(sent)
     assert requests == ["GET"]
@@ -2224,8 +2409,8 @@ async def test_swap_plan_is_the_preview_input(
     assert len(plan.report.outcomes) == 1
 
     with statements(engine) as rendered:
-        lines, code = cutover.swap.render_plan(plan)
-        assert cutover.swap.render_plan(plan) == (lines, code)
+        lines, code = render_plan(plan)
+        assert render_plan(plan) == (lines, code)
     assert not rendered
     assert requests == ["GET"]
     assert code == 0
@@ -2234,7 +2419,624 @@ async def test_swap_plan_is_the_preview_input(
     assert all("private-marker" not in line for line in lines)
 
 
-@pytest.mark.parametrize("case", ["apply", "duplicate", "two-targets", "unknown-source", "same"])
+UNRELATED = "https://unrelated.example/mcp"
+RESTORE = "daimon cutover swap-server --restore "
+
+
+@dataclass
+class Host:
+    """The provider's agent store, reached the way the command reaches it."""
+
+    state: FakeMAState
+    fail: tuple[str, str] | None = None
+    """An agent and how its next update fails: `refused` before it lands, `lost` after, `edited`
+    because someone changed the agent first, `ignored` with a good answer and no change."""
+    on_list: Callable[[], Awaitable[None]] | None = None
+    updates: list[str] = field(default_factory=list[str])
+
+    async def serve(self, request: httpx.Request) -> httpx.Response:
+        # What an agent was before says nothing about the server that is leaving.
+        assert "version" not in request.url.params
+        agent = request.url.path.removeprefix("/v1/agents/")
+        if request.method == "GET" and request.url.path == "/v1/agents" and self.on_list:
+            act, self.on_list = self.on_list, None
+            await act()
+        if request.method != "POST":
+            return make_fake_ma_handler(self.state)(request)
+        if self.fail == (agent, "edited"):
+            held = self.state.agents[agent]
+            self.state.agents[agent] = {**held, "version": 4, "system": "Edited."}
+        if json_body(request)["version"] != self.state.agents[agent]["version"]:
+            return httpx.Response(409, json={"error": {"message": "private-marker"}})
+        if self.fail == (agent, "refused"):
+            return httpx.Response(500, json={"error": {"message": "private-marker"}})
+        if self.fail == (agent, "ignored"):
+            return httpx.Response(200, json=self.state.agents[agent])
+        reply = make_fake_ma_handler(self.state)(request)
+        self.updates.append(agent)
+        if self.fail == (agent, "lost"):
+            raise httpx.ReadError("private-marker")
+        return reply
+
+
+@dataclass
+class Swap:
+    """One workspace whose two agents use the old servers, and the real command on it."""
+
+    session: AsyncSession
+    tenant: TenantRow
+    host: Host
+    folder: Path
+    role: str | None = None
+    """The database role the command runs as, when not the tests' own."""
+
+    async def once(self, *args: str) -> tuple[int, str]:
+        engine = (await self.session.connection()).engine
+        await self.session.rollback()
+        deployment = Settings.model_validate(
+            {
+                "defaults_root": self.folder,
+                "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+                "cli": {"local_user": "operator"},
+                "mcp": {"public_url": PUBLIC},
+                "mcp_identity": {
+                    "servers": [_receiver(self.tenant).model_dump(mode="json"), *OLD_SERVERS]
+                },
+            }
+        )
+        loop = asyncio.get_running_loop()
+
+        def run(coro: Coroutine[Any, Any, None]) -> None:
+            asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+        @asynccontextmanager
+        async def runtime() -> AsyncIterator[CliRuntime]:
+            serve = cast(Callable[[httpx.Request], httpx.Response], self.host.serve)
+            async with (
+                build_runtime(deployment, engine=engine) as rt,
+                build_no_retry_anthropic(serve) as client,
+            ):
+                yield replace(rt, anthropic=client)
+
+        def as_role(connection: Connection) -> None:
+            connection.exec_driver_sql(f'SET LOCAL ROLE "{self.role}"')
+
+        if self.role:
+            event.listen(engine.sync_engine, "begin", as_role)
+        try:
+            result = await asyncio.to_thread(
+                CliRunner().invoke,
+                cutover.cutover_app,
+                ["swap-server", *args],
+                obj=cutover.SwapHost(runtime, run),
+            )
+        finally:
+            if self.role:
+                event.remove(engine.sync_engine, "begin", as_role)
+        assert "private-marker" not in result.output
+        assert "https://" not in result.output
+        return result.exit_code, result.output
+
+    async def command(self, *args: str) -> tuple[int, str]:
+        """Run it. Other test workers share this database, and their locks count as a running
+        process: that refusal writes nothing, so ask again."""
+        for _ in range(100):
+            code, output = await self.once(*args)
+            if "process lock" not in output:
+                return code, output
+            await asyncio.sleep(0.05)
+        raise AssertionError("another worker kept its lock")
+
+    async def apply(self) -> tuple[int, str]:
+        names = ["--names", str(self.folder / "names.json")]
+        return await self.command(
+            "--from", "source", "--from", "archive", "--to", "destination", *names
+        )
+
+    async def rules(self, url: str = DESTINATION) -> tuple[Saved, ...]:
+        rows = await store.list_stored_rules(self.session, tenant_id=self.tenant.id)
+        await self.session.rollback()
+        return tuple(_saved(row) for row in rows if row.server_url == url)
+
+    async def history(self) -> int:
+        count = await self.session.scalar(text("SELECT count(*) FROM agent_tool_rule_history"))
+        await self.session.rollback()
+        return count or 0
+
+    def copies(self) -> list[Path]:
+        return sorted(self.folder.glob("swap-server-*.json"))
+
+    def servers(self, agent: str) -> dict[str, str]:
+        held = cast(list[dict[str, str]], self.host.state.agents[agent]["mcp_servers"])
+        return {server["name"]: server["url"] for server in held}
+
+
+def _toolset(
+    server: str, *, default: bool = True, ask: bool = False, **tools: bool
+) -> dict[str, object]:
+    policy = {"type": "always_ask" if ask else "always_allow"}
+    return {
+        "type": "mcp_toolset",
+        "mcp_server_name": server,
+        "default_config": {"enabled": default, "permission_policy": policy},
+        "configs": [
+            {"name": name, "enabled": on, "permission_policy": policy} for name, on in tools.items()
+        ],
+    }
+
+
+@pytest.fixture
+async def swap(
+    db_session: AsyncSession,
+    migrated_rules: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Swap:
+    monkeypatch.chdir(tmp_path)
+    tenant = await make_tenant(db_session)
+    await _attach(db_session, tenant)
+    await db_session.commit()
+    doc = NAMES.document()
+    doc["servers"] = {"source": "Use the new server.", "archive": "Use the new server."}
+    (tmp_path / "names.json").write_text(json.dumps(doc), encoding="utf-8")
+    (tmp_path / "config.yaml").write_text("agent_name: agent-one\n", encoding="utf-8")
+    result = Swap(db_session, tenant, Host(FakeMAState()), tmp_path)
+    _seed(result, "agent-one", {"source": SOURCE, "archive": OTHER, "wiki": UNRELATED})
+    _seed(result, "agent-two", {"source": SOURCE})
+    return result
+
+
+def _seed(
+    swap: Swap, agent: str, servers: dict[str, str], *toolsets: dict[str, object], version: int = 3
+) -> None:
+    configured = {str(entry["mcp_server_name"]): entry for entry in toolsets}
+    held = ma_agent(
+        id=agent,
+        name=agent,
+        version=version,
+        system="private-marker send_note then source/same_note.",
+        metadata=tenant_metadata(swap.tenant.id, agent),
+        mcp_servers=[{"type": "url", "name": name, "url": url} for name, url in servers.items()],
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+                "configs": [],
+            },
+            *(configured.get(name, _toolset(name)) for name in servers),
+        ],
+    ).model_dump(mode="json")
+    swap.host.state.agents[agent] = held
+
+
+@pytest.mark.fresh_schema
+async def test_apply_moves_every_agent_and_a_second_run_changes_nothing(swap: Swap) -> None:
+    rows = (
+        SEND_ASK,
+        Saved("archive/show_files", "allow", OTHER, scope="chat_and_routines"),
+        Saved("source/look_note", "deny", room="room-one", agent="agent-two"),
+    )
+    for row in rows:
+        await _save(swap.session, swap.tenant, row)
+    await swap.session.commit()
+    before = json.loads(json.dumps(swap.host.state.agents))
+
+    code, output = await swap.apply()
+
+    assert code == 0, output
+    assert output.splitlines()[-1] == "Done. No agent and no rule is left to move."
+    assert await swap.rules() == (
+        Saved("destination/post_note", "ask", DESTINATION),
+        Saved("destination/show_files", "allow", DESTINATION, scope="chat_and_routines"),
+        Saved("destination/look_note", "deny", DESTINATION, "room-one", "agent-two"),
+    )
+    assert (await swap.rules(SOURCE), await swap.rules(OTHER)) == ((rows[0], rows[2]), (rows[1],))
+    assert (swap.servers("agent-one"), swap.servers("agent-two")) == ({"wiki": UNRELATED}, {})
+    for agent, kept in {"agent-one": [0, 3], "agent-two": [0]}.items():
+        now = swap.host.state.agents[agent]
+        assert now["system"] == "private-marker post_note then same_note."
+        assert now["tools"] == [before[agent]["tools"][index] for index in kept]
+        assert (now["version"], now["metadata"]) == (4, before[agent]["metadata"])
+
+    (copy,) = swap.copies()
+    assert RESTORE + str(copy) in output.replace("\n", "")
+    assert copy.stat().st_mode & 0o777 == 0o600
+    saved = json.loads(copy.read_text(encoding="utf-8"))
+    assert saved["tenant"] == str(swap.tenant.id)
+    for entry in saved["agents"]:
+        held = before[entry["id"]]
+        assert entry["version"] == held["version"]
+        assert entry["before"] == {key: held[key] for key in ("system", "mcp_servers", "tools")}
+
+    history = await swap.history()
+    code, output = await swap.apply()
+    assert (code, output.splitlines()[-1]) == (0, "Nothing is left to move. Nothing was written.")
+    assert swap.host.updates == ["agent-one", "agent-two"]
+    assert (await swap.history(), swap.copies()) == (history, [copy])
+
+
+OFF = tuple(
+    Saved(f"destination/{tool}", "deny", DESTINATION)
+    for tool in ("look_note", "post_note", "confirm_note", "same_note", "show_files")
+)
+ONLY = _toolset("archive", default=False)
+"""An old server with nothing switched on."""
+CARRIED: dict[str, tuple[tuple[dict[str, object], ...], tuple[Saved, ...], tuple[Saved, ...]]] = {
+    "allow": (
+        (),
+        (Saved("source/send_note", "allow", scope="chat_and_routines"),),
+        (Saved("destination/post_note", "allow", DESTINATION, scope="chat_and_routines"),),
+    ),
+    "ask-over-allow": (
+        (),
+        (Saved("source/send_note", "allow"), Saved("archive/push_note", "ask", OTHER)),
+        (Saved("destination/post_note", "ask", DESTINATION),),
+    ),
+    "deny-over-ask": (
+        (),
+        (SEND_ASK, Saved("archive/push_note", "deny", OTHER)),
+        (OCCUPIED_DENY,),
+    ),
+    "narrower-scope": (
+        (),
+        (
+            Saved("source/send_note", "allow", scope="chat_and_routines"),
+            Saved("archive/push_note", "allow", OTHER),
+        ),
+        (Saved("destination/post_note", "allow", DESTINATION),),
+    ),
+    "looser-rule-already-there": (
+        (),
+        (SEND_DENY, OCCUPIED_ALLOW),
+        (Saved("destination/post_note", "deny", DESTINATION, revision=3),),
+    ),
+    "switched-off": ((_toolset("source", look_note=False),), (), OFF[:1]),
+    "switched-off-over-allow": (
+        (_toolset("source", send_note=False),),
+        (Saved("source/send_note", "allow"),),
+        OFF[1:2],
+    ),
+    "default-off": (
+        (_toolset("source", default=False, look_note=True, same_note=True), ONLY),
+        (),
+        (OFF[1], OFF[2], OFF[4]),
+    ),
+    # post_note does what send_note and push_note did: on when either server has either on.
+    "default-off-split": (
+        (
+            _toolset("source", default=False, send_note=True, look_note=True),
+            _toolset("archive", default=False, push_note=True),
+        ),
+        (),
+        OFF[2:],
+    ),
+    "default-off-split-one-off": (
+        (
+            _toolset("source", default=False, send_note=True, look_note=True),
+            _toolset("archive", default=False, push_note=False),
+        ),
+        (),
+        OFF[1:],
+    ),
+    "default-off-on-elsewhere": (
+        (
+            _toolset("source", default=False, look_note=True, same_note=True),
+            _toolset("archive", default=False, compute_list_files=True),
+        ),
+        (),
+        OFF[1:3],
+    ),
+    # The host writes this setting itself for every session, so it never held anything back.
+    "provider-asks": ((_toolset("source", ask=True, send_note=True),), (), ()),
+}
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("case", CARRIED)
+async def test_apply_keeps_each_allowance_and_restriction(swap: Swap, case: str) -> None:
+    toolsets, rows, expected = CARRIED[case]
+    _seed(swap, "agent-one", {"source": SOURCE, "archive": OTHER}, *toolsets)
+    for row in rows:
+        await _save(swap.session, swap.tenant, row)
+    await swap.session.commit()
+
+    code, output = await swap.apply()
+
+    assert code == 0, output
+    assert sorted(await swap.rules(), key=repr) == sorted(expected, key=repr)
+    assert swap.servers("agent-one") == {}
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("failure", ["refused", "lost"])
+@pytest.mark.parametrize("agent", ["agent-one", "agent-two"])
+async def test_a_run_that_stops_says_so_and_the_next_one_finishes(
+    swap: Swap, agent: str, failure: str
+) -> None:
+    await _save(swap.session, swap.tenant, SEND_ASK)
+    await swap.session.commit()
+    before = json.loads(json.dumps(swap.host.state.agents))
+    swap.host.fail = (agent, failure)
+
+    code, output = await swap.apply()
+
+    assert code == 1
+    assert f"Stopped at {agent}" in output
+    assert "Nothing was written" not in output
+    assert "Done." not in output
+    # Every rule is there before the first agent changes.
+    assert await swap.rules() == (OCCUPIED_ASK_NEW,)
+    moved = ["agent-one"] if agent == "agent-two" else []
+    landed = [*moved, *([agent] if failure == "lost" else [])]
+    assert swap.host.updates == landed
+    for name in before:
+        assert (swap.host.state.agents[name] == before[name]) is (name not in landed)
+    history = await swap.history()
+
+    swap.host.fail = None
+    code, output = await swap.apply()
+
+    assert code == 0, output
+    assert sorted(swap.host.updates) == ["agent-one", "agent-two"]
+    assert (await swap.rules(), await swap.history()) == ((OCCUPIED_ASK_NEW,), history)
+    assert [swap.servers(name) for name in before] == [{"wiki": UNRELATED}, {}]
+
+    for copy in swap.copies():
+        code, output = await swap.command("--restore", str(copy))
+        assert code == 0, output
+    for name, held in before.items():
+        assert {**swap.host.state.agents[name], "version": 3} == held
+
+
+@pytest.mark.fresh_schema
+async def test_a_rule_changed_since_the_plan_stops_before_any_agent(swap: Swap) -> None:
+    for row in (Saved("source/look_note", "deny"), SEND_DENY, OCCUPIED_ALLOW):
+        await _save(swap.session, swap.tenant, row)
+    await swap.session.commit()
+    engine = (await swap.session.connection()).engine
+    await swap.session.rollback()
+
+    async def change() -> None:
+        async with async_sessionmaker(engine).begin() as other:
+            await store.set_rule(
+                other,
+                tenant_id=swap.tenant.id,
+                agent_id="agent-one",
+                agent_name="agent-one",
+                tool_key=OCCUPIED_ALLOW.key,
+                server_url=DESTINATION,
+                rule="ask",
+                set_by="admin",
+                actor=ADMIN,
+            )
+
+    swap.host.on_list = change
+    code, output = await swap.apply()
+
+    assert code == 1
+    assert "Could not save the rules (StaleAgentToolRule). No agent was changed." in output
+    # One transaction: the first rule went back with the second.
+    assert await swap.rules() == (Saved("destination/post_note", "ask", DESTINATION, revision=3),)
+    assert not swap.host.updates
+
+
+@pytest.mark.fresh_schema
+async def test_an_agent_the_provider_did_not_change_is_not_called_done(swap: Swap) -> None:
+    swap.host.fail = ("agent-two", "ignored")
+    code, output = await swap.apply()
+    assert code == 1
+    assert "Agent agent-two (agent-two) v3 would move source to destination" in output
+    assert output.splitlines()[-1].startswith("The move is not finished.")
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("why", ["no-new-name", "deny", "ask"])
+async def test_a_plan_that_needs_a_person_is_not_applied(swap: Swap, why: str) -> None:
+    rows = (SEND_ASK, Saved("source/erase_note", "deny"))
+    if why != "no-new-name":
+        # The workspace's Space holds this agent's rules, and they do not reach Space north.
+        await _claim(swap.session, swap.tenant)
+        rows = (SEND_DENY if why == "deny" else SEND_ASK,)
+    for row in rows:
+        await _save(swap.session, swap.tenant, row)
+    await swap.session.commit()
+    code, output = await swap.apply()
+    assert code == 1
+    assert (_dropped(why, "other rooms in Space north") in output) is (why != "no-new-name")
+    assert output.splitlines()[-1].endswith("Nothing was written.")
+    assert (await swap.rules(), swap.host.updates, swap.copies()) == ((), [], [])
+
+
+@pytest.mark.fresh_schema
+async def test_no_agent_changes_without_its_saved_copy(swap: Swap) -> None:
+    await _save(swap.session, swap.tenant, SEND_ASK)
+    await swap.session.commit()
+    swap.folder.chmod(0o500)
+    try:
+        code, output = await swap.apply()
+    finally:
+        swap.folder.chmod(0o700)
+    assert code == 1
+    assert "Could not save a copy of the agents" in output
+    assert (await swap.rules(), swap.host.updates) == ((), [])
+
+
+async def _fence_long_jobs(engine: AsyncEngine) -> str:
+    """Show each workspace's jobs to that workspace only (migration `0147_long_jobs`), to a role
+    without the right to pass by it, as in production."""
+    role = "swap_" + uuid.uuid4().hex
+    async with engine.begin() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()"))
+        fence = "NULLIF(current_setting('daimon.tenant_id', true), '')::uuid"
+        for statement in (
+            f'CREATE ROLE "{role}" NOLOGIN NOSUPERUSER NOBYPASSRLS',
+            f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"',
+            f'GRANT ALL ON ALL TABLES IN SCHEMA "{schema}" TO "{role}"',
+            f'GRANT ALL ON ALL SEQUENCES IN SCHEMA "{schema}" TO "{role}"',
+            "ALTER TABLE long_job ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE long_job FORCE ROW LEVEL SECURITY",
+            f"CREATE POLICY tenant_scope ON long_job USING (tenant_id = {fence})",
+        ):
+            await connection.execute(text(statement))
+    return role
+
+
+async def _running(swap: Swap, what: str) -> None:
+    now = datetime.now(UTC)
+    held = swap.tenant
+    if what == "long job of another workspace":
+        held = await make_tenant(swap.session, workspace_id="another-workspace")
+    tenant = held.id
+    lease_time = now + timedelta(minutes=-5 if what.startswith("ended") else 5)
+    if "conversation" in what:
+        channel = ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=ROOM)
+
+        async def lease_clock(_session: AsyncSession) -> datetime:
+            return lease_time - timedelta(minutes=5)
+
+        await mux_state.acquire_lease(
+            swap.session,
+            Slot(thread=ThreadRef(channel=channel, thread_id="thread")),
+            holder="worker",
+            turn_id="turn",
+            clock=lease_clock,
+            ttl=timedelta(minutes=5),
+        )
+    if "long job" in what:
+        account = await make_account(swap.session, tenant=held)
+        await set_feature_value(
+            swap.session,
+            tenant_id=tenant,
+            target=FeatureTarget("workspace"),
+            key="long_jobs",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await long_jobs.register(
+            swap.session,
+            LongJob(
+                id=uuid.uuid4(),
+                tenant_id=tenant,
+                owner_account_id=account.id,
+                owner_external_user_id="100",
+                agent_id="agent-one",
+                agent_name="agent-one",
+                agent_version=1,
+                environment_id="env",
+                environment_updated_at=now,
+                platform="discord",
+                parent_channel_id=ROOM,
+                thread_id="thread",
+                parent_session_id="session",
+                tool_use_id="use",
+                command="true",
+                title="job",
+                deadline_minutes=5,
+                max_usd=Decimal("1"),
+                state="running",
+                version=1,
+                lease_owner="worker",
+                lease_expires_at=lease_time,
+                created_at=now,
+            ),
+            ceilings=LongJobsSettings(),
+        )
+    if what == "ended routine":
+        # Its run never finished: it reads the same as one that is still running.
+        routine = await make_routine(swap.session, tenant=swap.tenant)
+        await swap.session.execute(
+            text("UPDATE routines SET last_fired_at = now() WHERE id = :id"), {"id": routine.id}
+        )
+    await swap.session.commit()
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize(
+    "what",
+    ["process lock", "conversation", "long job", "long job of another workspace"]
+    + ["ended conversation", "ended long job", "ended routine"],
+)
+async def test_apply_and_restore_wait_until_everything_is_stopped(swap: Swap, what: str) -> None:
+    await _save(swap.session, swap.tenant, SEND_ASK)
+    await _running(swap, what)
+    engine = (await swap.session.connection()).engine
+    await swap.session.rollback()
+    ended = what.startswith("ended")
+    if ended:
+        assert (await swap.apply())[0] == 0
+        return
+    if what == "long job of another workspace":
+        what = "long job"
+        swap.role = await _fence_long_jobs(engine)
+
+    copy = str(swap.folder / "absent.json")
+    try:
+        async with engine.connect() as process:
+            if what == "process lock":
+                key = {"key": uuid.uuid4().int >> 65}
+                await process.execute(text("SELECT pg_advisory_lock(:key)"), key)
+                await process.commit()
+                # Straight to the command: the lock this test holds is the refusal it expects.
+                runs = [await swap.once("--from", "source", "--from", "archive",
+                    "--to", "destination", "--names", str(swap.folder / "names.json"))]  # fmt: skip
+                runs.append(await swap.once("--restore", copy))
+                await process.execute(text("SELECT pg_advisory_unlock(:key)"), key)
+                await process.commit()
+            else:
+                runs = [await swap.apply(), await swap.command("--restore", copy)]
+    finally:
+        if swap.role:
+            async with engine.begin() as connection:
+                await connection.execute(text(f'DROP OWNED BY "{swap.role}"'))
+                await connection.execute(text(f'DROP ROLE "{swap.role}"'))
+    for code, output in runs:
+        assert code == 1
+        assert f"1 {what}" in output or (what == "process lock" and what in output)
+        assert output.splitlines()[-1].endswith("Nothing was written.")
+    assert (await swap.rules(), swap.host.updates, swap.copies()) == ((), [], [])
+
+
+@pytest.mark.fresh_schema
+async def test_restore_leaves_an_agent_edited_since_and_finishes_the_rest(swap: Swap) -> None:
+    before = json.loads(json.dumps(swap.host.state.agents))
+    assert (await swap.apply())[0] == 0
+    (copy,) = swap.copies()
+    edited = {**swap.host.state.agents["agent-one"], "version": 5, "description": "Edited."}
+    swap.host.state.agents["agent-one"] = edited
+
+    code, output = await swap.command("--restore", str(copy))
+
+    assert code == 1
+    assert "agent-one (agent-one) was changed after the move and stays as it is" in output
+    assert "If a later move saved a newer file, use that one." in output
+    assert swap.host.state.agents["agent-one"] == edited
+    assert {**swap.host.state.agents["agent-two"], "version": 3} == before["agent-two"]
+
+    # The agents this run put back are left alone by the next one.
+    updates = list(swap.host.updates)
+    code, output = await swap.command("--restore", str(copy))
+    assert (code, swap.host.updates) == (1, updates)
+    assert "agent-two (agent-two) is back as it was" in output
+
+
+@pytest.mark.fresh_schema
+async def test_restore_does_not_undo_an_edit_that_beat_the_move(swap: Swap) -> None:
+    swap.host.fail = ("agent-one", "edited")
+    code, output = await swap.apply()
+    assert code == 1
+    assert "Stopped at agent-one" in output
+    (copy,) = swap.copies()
+    code, output = await swap.command("--restore", str(copy))
+    assert code == 1
+    assert "agent-one (agent-one) was changed after the move and stays as it is" in output
+    assert swap.host.state.agents["agent-one"]["system"] == "Edited."
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nothing", "duplicate", "two-targets", "unknown-source", "same", "restore-and-names"],
+)
 def test_swap_usage(case: str, tmp_path: Path) -> None:
     opened: list[str] = []
 
@@ -2253,8 +3055,10 @@ def test_swap_usage(case: str, tmp_path: Path) -> None:
     path.write_text(json.dumps(NAMES.document()), encoding="utf-8")
     target = "source" if case == "same" else "destination"
     args = ["swap-server", "--from", "source", "--to", target, "--names", str(path)]
-    if case != "apply":
-        args += ["--dry-run"]
+    if case == "nothing":
+        args = ["swap-server", "--dry-run"]
+    if case == "restore-and-names":
+        args = ["swap-server", "--restore", str(path), "--names", str(path)]
     if case == "duplicate":
         args += ["--from", "source"]
     if case == "two-targets":
@@ -2269,13 +3073,14 @@ def test_swap_usage(case: str, tmp_path: Path) -> None:
     assert not opened
     assert result.exit_code == 2
     expected = {
-        "apply": "Only a dry run is available",
+        "nothing": "Give --from, --to and --names",
+        "restore-and-names": "Give --restore on its own",
         "duplicate": "Name each old server once",
         "two-targets": "Give one destination",
         "unknown-source": "List each old server in the names file",
         "same": "Give one destination",
     }
-    assert expected[case] in result.output
+    assert expected[case] in click.unstyle(result.output)
 
 
 @pytest.mark.parametrize(

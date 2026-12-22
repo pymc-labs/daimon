@@ -1,14 +1,15 @@
-"""Read saved restrictions and their destination keys before a server swap."""
+"""Read saved tool rules and their destination keys before a server swap."""
 
 from __future__ import annotations
 
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_view import is_tenant_agent
 from daimon.core.authz import Subject
 from daimon.core.config import DoorServer
@@ -53,13 +54,14 @@ class IncompleteSwapRead(RuntimeError):
     """The workspace inventory cannot be used to calculate a swap."""
 
 
-ALLOWANCE_LEFT = "Allowance left on the old server. This report carries restrictions only."
-
 type RowIdentity = tuple[uuid.UUID, str, str | None, str, int]
 type Placement = tuple[str, uuid.UUID | None, str | None, str]
+type SwitchedOff = tuple[tuple[StoredAgentToolRule, Name], ...]
+"""Tools an old toolset keeps from its agent, each as the deny that keeps it on the new server,
+with its successor. None is a saved row yet, so each has revision 0."""
 type AliasKey = tuple[uuid.UUID | str, str | None, str]
 type Status = Literal[
-    "cleared", "superseded", "unmapped", "allowance_left", "blocked", "already_saved", "proposed"
+    "cleared", "superseded", "ownerless", "unmapped", "blocked", "already_saved", "proposed"
 ]
 
 
@@ -84,6 +86,8 @@ class AttachmentCollision:
 class AgentInventory:
     agents: tuple[AgentSnapshot, ...]
     attachment_collisions: tuple[AttachmentCollision, ...]
+    hosted: bool = True
+    """Whether the provider's agents were listed; without its key only Daimon's own are."""
 
 
 @dataclass(frozen=True)
@@ -205,17 +209,24 @@ def _groups(
     source_urls: tuple[str, ...],
     destination: DoorServer,
     names: Table,
+    switched_off: SwitchedOff,
+    gone: Callable[[StoredAgentToolRule], bool],
 ) -> Groups:
     agent_current = {_identity(row) for row in current_agent_rows(rows)}
     space_current = {_identity(row) for row in current_space_rows(rows)}
     tools = dict(destination.door.tools)
     grouped: dict[Placement, list[StoredAgentToolRule]] = defaultdict(list)
     outcomes: dict[RowIdentity, RuleOutcome] = {}
-    for row in rows:
-        if not any(same_mcp_url(row.server_url, url) for url in source_urls):
-            continue
+    saved = [
+        (row, successor_for(row.tool_key, names))
+        for row in rows
+        if any(same_mcp_url(row.server_url, url) for url in source_urls)
+    ]
+    for row, _ in switched_off:
+        agent_current.add(_identity(row))
+        space_current.add(_identity(row))
+    for row, successor in (*saved, *switched_off):
         key = _identity(row)
-        successor = successor_for(row.tool_key, names)
         if successor.new not in tools and not successor.say:
             successor = Name(successor.new, "The new server does not declare this tool.")
         status: Status
@@ -224,8 +235,8 @@ def _groups(
             status = "superseded"
         elif row.rule is None:
             status = "cleared"
-        elif row.rule == "allow":
-            status, reason = "allowance_left", ALLOWANCE_LEFT
+        elif gone(row):
+            status, reason = "ownerless", "Its agent is gone, so this rule holds for no one."
         elif (key in agent_current) != (key in space_current):
             status, reason = (
                 "blocked",
@@ -250,12 +261,12 @@ def _merge(
     sources: Sequence[StoredAgentToolRule],
     held: StoredAgentToolRule | None,
 ) -> tuple[ResolvedAgentToolRule, int, bool]:
-    if not sources or any(r.rule not in ("ask", "deny") for r in sources):
-        raise ValueError("Expected saved restrictions.")
+    if not sources or any(r.rule is None for r in sources):
+        raise ValueError("Expected saved rules.")
     required = resolve_call(sources)
     existing = resolve_call((held,)) if held and held.rule is not None else None
     winner = stricter_agent_tool_rule(required, existing)
-    assert winner is not None and winner.rule != "allow"
+    assert winner is not None
     return winner, held.revision if held else 0, winner == existing
 
 
@@ -322,8 +333,20 @@ async def _report(
     inventory: AgentInventory,
     rows: tuple[StoredAgentToolRule, ...],
     request: Request,
+    switched_off: SwitchedOff,
 ) -> SwapReport:
-    groups, outcomes = _groups(rows, request.source_urls, request.destination, request.names)
+    active = {agent.id for agent in inventory.agents}
+
+    def gone(row: StoredAgentToolRule) -> bool:
+        """Whether no one is left that this rule could hold for. A rule in a Space holds for
+        whoever answers there, and hosted agents that were not listed may still be there."""
+        listed = inventory.hosted or row.agent_id.startswith(DAIMON_ID_PREFIXES)
+        placed = row.space_id is not None or row.agent_id.startswith("space:")
+        return listed and not placed and row.agent_id not in active
+
+    groups, outcomes = _groups(
+        rows, request.source_urls, request.destination, request.names, switched_off, gone
+    )
     holders = Holders({}, defaultdict(list))
     for row in rows:
         holders.saved[_identity(row)] = row
@@ -475,7 +498,7 @@ def resolve_rooms(
     platform: str,
     placements: tuple[RulePlace, ...],
 ) -> tuple[RoomResult, ...]:
-    """Project saved restrictions independently at each applicable placement."""
+    """Project saved rules independently at each applicable placement."""
     if move.reason is not None:
         return ()
     source = move.sources[0]
@@ -562,7 +585,10 @@ def prepare_swap(
 
 
 async def read_projection(
-    session: AsyncSession, request: Request, inventory: AgentInventory
+    session: AsyncSession,
+    request: Request,
+    inventory: AgentInventory,
+    switched_off: SwitchedOff = (),
 ) -> SwapReport:
     """Calculate all saved-rule groups in the caller's read-only snapshot."""
     tenant_id = request.tenant_id
@@ -576,7 +602,7 @@ async def read_projection(
     rows = tuple(await list_stored_rules(session, tenant_id=tenant_id))
     if any(row.tenant_id != tenant_id for row in rows):
         raise IncompleteSwapRead("The saved rules belong to more than one workspace.")
-    return await _report(session, inventory, rows, request)
+    return await _report(session, inventory, rows, request, switched_off)
 
 
 async def read_swap_report(
