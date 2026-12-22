@@ -324,8 +324,9 @@ async def test_store_samples_time_after_waiting_for_a_row_lock(committing_sessio
     assert read.result() >= while_locked
 
 
-async def test_reservation_database_timeout_never_serves_stale_snapshot(
-    shared_discord, monkeypatch
+@pytest.mark.parametrize(("delay", "completes"), [(0.5, True), (1.1, False)])
+async def test_reservation_database_bound_and_no_stale_fallback(
+    shared_discord, monkeypatch, delay, completes
 ):
     discord, readers, advance, sends = shared_discord
     first, second = readers(), readers()
@@ -334,7 +335,7 @@ async def test_reservation_database_timeout_never_serves_stale_snapshot(
 
     store = second._shared._store
     real_clock = store._now
-    entered = asyncio.Event()
+    entered, finish = asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
@@ -345,16 +346,22 @@ async def test_reservation_database_timeout_never_serves_stale_snapshot(
         calls += 1
         if calls == 2:
             entered.set()
-            await asyncio.Event().wait()
+            await finish.wait()
         return await real_clock(session)
 
     monkeypatch.setattr(store, "_now", reserve_clock)
     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
         refreshed = tasks.create_task(discord.observe(reader=second))
         await entered.wait()
-        now += 0.3
-        assert await refreshed == "unavailable"
-    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
+        now += delay
+        if completes:
+            finish.set()
+        result = await refreshed
+    if completes:
+        assert isinstance(result, LiveGuild)
+    else:
+        assert result == "unavailable"
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == (4 if completes else 2)
 
 
 async def test_expired_caller_does_not_acquire_the_store(shared_discord, monkeypatch):
@@ -618,18 +625,18 @@ async def test_channel_budget_covers_time_between_reservation_and_dispatch(share
     assert isinstance(await discord.observe(reader=first), LiveGuild)
     # Simulate both initial request dispatches landing just after their committed reservations.
     for index in range(2):
-        channel_sends[index] += timedelta(seconds=0.2)
+        channel_sends[index] += timedelta(seconds=0.9)
     for _ in range(2):
         advance(21)
         assert isinstance(await discord.observe(reader=second), LiveGuild)
     assert len(channel_sends) == 6
 
-    advance(18.1)
+    advance(18.8)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
     await mark_material_change(first._shared._store._sessions, tenant_id)
     assert await discord.observe(reader=first) == "unavailable"
     assert len(channel_sends) == 6
-    advance(0.2)
+    advance(0.3)
     assert isinstance(await discord.observe(reader=first), LiveGuild)
     assert len(channel_sends) == 8
     for sent in channel_sends:

@@ -237,7 +237,7 @@ def _failed(guild_id: str, outcome: DiscordFailure, reason: str) -> DiscordFailu
 
 _SCAN_S = 8.0
 _POLL_S = 0.25
-_SEND_MARGIN_S = 0.25
+_SEND_MARGIN_S = 1.0
 _CLAIM_TTL = timedelta(seconds=10)
 _FRESH = timedelta(seconds=20)
 _WINDOW = timedelta(seconds=60)

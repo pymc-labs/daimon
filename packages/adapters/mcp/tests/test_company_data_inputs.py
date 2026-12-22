@@ -35,7 +35,7 @@ from structlog.testing import capture_logs
 
 from packages.adapters.discord.tests.audience_fakes import RestServer
 from packages.core.tests import test_personal_access as private
-from packages.core.tests.discord_admission import DiscordAPI
+from packages.core.tests.discord_admission import DiscordAPI, scan_failures
 from packages.core.tests.stores.test_discord_signed_evidence import _at
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 from packages.core.tests.test_personal_access import pinned_identity as pinned_identity
@@ -477,7 +477,7 @@ async def test_a_check_opens_the_connection_once_and_calls_no_tool(company):
         ),
     ],
 )
-async def test_a_failed_check_says_one_thing_and_stops(company, stage, answer):
+async def test_a_failed_check_says_one_thing_and_stops(company, monkeypatch, stage, answer):
     async def receive(post):
         body = json.loads(post.content)
         methods.append(body["method"])
@@ -494,9 +494,29 @@ async def test_a_failed_check_says_one_thing_and_stops(company, stage, answer):
 
     methods = []
     async with company(receive=receive) as case:
+        if isinstance(answer, httpx.ReadTimeout):
+            # A brief database stall must not replace the receiver's timeout with
+            # an admission failure.
+            store = case.reader._shared._store
+            clock = store._now
+            loop = asyncio.get_running_loop()
+            monotonic = loop.time
+            elapsed = 0.0
+            reads = 0
+
+            async def delay_first_reservation(session):
+                nonlocal elapsed, reads
+                reads += 1
+                if reads == 2:
+                    elapsed += 0.5
+                    await asyncio.sleep(0)
+                return await clock(session)
+
+            monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+            monkeypatch.setattr(store, "_now", delay_first_reservation)
         with capture_logs() as logs:
             checked = await case.call("check_company_data", workspace_id=GUILD, server="tools")
-    assert checked == (_NO_ANSWER, True)
+    assert checked == (_NO_ANSWER, True), scan_failures(logs)
     order = ["initialize", "notifications/initialized", "tools/list"]
     assert methods == order[: order.index(stage) + 1]
     assert [entry["server"] for entry in logs if entry["event"] == "company_data.check_failed"] == [
