@@ -21,12 +21,12 @@ rename's own transaction. The undo runs inside that transaction, before it
 rolls back, so the lock covers it (a separate session lock would need a second
 connection, which single-connection pools lack). Under it: plan again from a
 fresh listing and refuse on collisions, write the database references, retire
-the seeded agent, rename the agent, commit. A failure before the commit rolls
-the database back and renames the provider agents back (each rename is noted
-before its call, and an undo of one that never happened does nothing). The
-archive of the retired seeded agent comes after the commit, because it cannot
-be undone; if it fails, the next `defaults apply` sweeps it, as it is managed
-and no longer in the tree.
+the seeded agent, rename the agent, move the policy keys, and commit. A failure
+before the commit rolls the database back and restores the provider names.
+Each rename is noted before its call, so undo covers a call that landed before
+reporting an error. The retired seeded agent is archived after commit. If that
+fails, the next `defaults apply` sweeps it because it is managed and no longer
+in the tree.
 
 The seeded agent's report readers are renamed to the retired name but not
 archived: published reports hold tokens bound to the reader's agent id. They
@@ -297,12 +297,15 @@ async def rename_user_agent(
                 raise AgentRenameRefused("The agents changed. Review the rename and try again.")
             await _refuse_collisions(session, plan)
             await rename_agent_references(session, tenant_id=tenant_id, old=old, new=new)
-            await rename_policy_keys(session, tenant_id=tenant_id, old=old, new=new)
             if plan.retired_name is not None:
                 for agent in (*plan.seeded, *plan.seeded_readers):
                     await _move(agent, src=new, dst=plan.retired_name)
             for agent in (plan.agent, *plan.readers):
                 await _move(agent, src=old, dst=new)
+            # Match archive's records-before-policy lock order. A policy SQL
+            # error must leave the outer transaction usable for provider undo.
+            async with session.begin_nested():
+                await rename_policy_keys(session, tenant_id=tenant_id, old=old, new=new)
         except BaseException:
             # Still inside the transaction, so the lock is held until the undo is done.
             await _move_back(client, records, done, tenant_id=tenant_id)
