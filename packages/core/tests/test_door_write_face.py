@@ -71,6 +71,21 @@ def _render(data: object, facts: Facts = _FACTS, **changes: object) -> Card | Re
     )
 
 
+def _refused(reason: str, write: str = '"change"') -> Refusal:
+    return Refusal(f"{write} can’t be approved here.", reason)
+
+
+_TOO_LONG = _refused("The request is too long to show in full.")
+_UNLABELLED = _refused("The receiver declares no label for one of the arguments.")
+_UNSAFE = _refused("The request has text that can’t be shown safely.")
+_NO_CARD = _refused("It has no approval card for a shared thread.")
+_DAMAGED = _refused("The recorded arguments can’t be read back exactly.")
+_NO_NAME = _refused("The requester’s name can’t be shown safely.")
+_NO_TIME = _refused("The approval has no valid time.")
+_NOT_NEW = _refused("This approval was already posted or answered.")
+_STALE = _refused("The request doesn’t match its requester or the current registration.")
+
+
 def _q(text: str) -> Quote:
     return Quote((f"│ {text}",))
 
@@ -131,12 +146,24 @@ _SAME = "must differ in its letters"
         ({"button": " "}, _WORDING),
         ({"button": "<@123>"}, _WORDING),
         ({"button": "\u0421ancel"}, _WORDING),
-        *(({"button": text}, _CANCEL) for text in ("Cancel", "CanceI.", "Cance1", "cáncel")),
+        ({"button": "Ｃancel"}, _WORDING),
+        ({"question": "Zapisz zmiane\u0328?"}, _WORDING),
+        *(
+            ({"button": text}, _CANCEL)
+            for text in (
+                "Cancel",
+                "CanceI.",
+                "Cance1",
+                "cáncel",
+                "ᴄancel",
+                "Canceł",
+                "Cɑnceǀ",
+                "Cᶐŋcəl",
+            )
+        ),
         ({"done": "x" * 255}, "at most 254"),
         ({"done": "a\nb"}, _WORDING),
         ({"fields": [["name"]]}, "Field required"),
-        ({"fields": [["name", "x" * 101]]}, "at most 100"),
-        ({"fields": [["x" * 257, "Name"]]}, "at most 256"),
         ({"fields": [["name", "a\u202eb"]]}, _WORDING),
         ({"fields": [["name", "REQUESTER"]]}, _SAME),
         ({"fields": [["people[]", "Reque{n}ster"]]}, _SAME),
@@ -151,6 +178,9 @@ _SAME = "must differ in its letters"
         ({"fields": [["a[]", "Set {n} 1"], ["b[].c[]", "Set {n}"]]}, _SAME),
         ({"fields": [["a", "Now"], ["b", "now."]]}, _SAME),
         ({"fields": [["a", "Al"], ["b", "AI"]]}, _SAME),
+        ({"fields": [["a", "Skrót"], ["b", "Skrot"]]}, _SAME),
+        ({"fields": [["a", "Straße"], ["b", "Strasse"]]}, _SAME),
+        ({"fields": [["a", "Dıl"], ["b", "Dil"]]}, _SAME),
         ({"fields": [["a", "12"]]}, _SAME),
         *(
             ({"fields": [[path, "Name {n}"]]}, _PATH)
@@ -169,6 +199,15 @@ def test_misleading_words_fail_at_load(change: dict[str, object], reason: str) -
     [
         {"question": "Publish the U.S. report?"},
         {"question": "This cannot be undone. Remove it?"},
+        {"question": "Zapisz zmianę?", "button": "Zapisz", "done": "Größe geändert, œuvre à jour."},
+        {
+            "fields": [
+                ["name", "Załącznik"],
+                ["other", "Æsir"],
+                ["third", "Esir"],
+                ["fourth", "Đạt"],
+            ]
+        },
         {"button": "Cancel event"},
         {"button": "Undo this"},
         {"done": "You can undo this. The event was cancelled."},
@@ -288,58 +327,78 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
         assert face.lines == (Line(_q("Name"), _v(f'"{value}"')), _REQUESTER)
 
 
+_REFUSED_ARGUMENTS: list[tuple[Refusal, list[dict[str, object]]]] = [
+    (
+        _UNLABELLED,
+        [
+            {"other": 1},
+            {"other": []},
+            {"other": {}},
+            {"change.before": 1},
+            {"": {"name": 1}},
+            {"change": {}},
+            {"change": {"before": 1, "other": 2}},
+            {"items": [{"active": True}, {"other": None}]},
+            {"items": [{"value": [["a"]]}]},
+            {"tags": "x"},
+            {"tags": [["x"]]},
+        ],
+    ),
+    (
+        _TOO_LONG,
+        [{"tags": ["x" * 6000, "y" * 6000]}, {"name": "😀" * 6000}, {"tags": ["v"] * 1000}],
+    ),
+    (
+        _UNSAFE,
+        [
+            {"tags": ["aא"]},
+            {"tags": ["\u0301a"]},
+            {"tags": ["a\u2800b"]},
+            {"tags": ["e\u0301"]},
+            {"tags": ["x" + "\u0301" * 4]},
+            {"tags": ["a\u2028b"]},
+            {"tags": ["a\u2003b"]},
+        ],
+    ),
+]
+
+
 @pytest.mark.parametrize(
-    "extra",
-    [
-        {"other": 1},
-        {"other": []},
-        {"other": {}},
-        {"change.before": 1},
-        {"": {"name": 1}},
-        {"change": {}},
-        {"change": {"before": 1, "other": 2}},
-        {"items": [{"active": True}, {"other": None}]},
-        {"items": [{"value": [["a"]]}]},
-        {"tags": "x"},
-        {"tags": [["x"]]},
-        {"tags": ["x" * 6000, "y" * 6000]},
-        {"tags": ["😀" * 6000]},
-        {"tags": ["v"] * 1000},
-        *(
-            {"tags": [text]}
-            for text in (
-                "aא",
-                "\u0301a",
-                "a\u2800b",
-                "e\u0301",
-                "x" + "\u0301" * 4,
-                "a\u2028b",
-                "a\u2003b",
-            )
-        ),
-    ],
+    ("extra", "refusal"),
+    [(extra, refusal) for refusal, extras in _REFUSED_ARGUMENTS for extra in extras],
 )
-def test_a_value_that_cannot_be_shown_refuses_the_whole_card(extra: dict[str, object]) -> None:
+def test_a_value_that_cannot_be_shown_refuses_the_whole_card(
+    extra: dict[str, object], refusal: Refusal
+) -> None:
     assert isinstance(_render({"name": "first"}), Card)
-    assert _render({"name": "first", **extra}) == Refusal()
+    assert _render({"name": "first", **extra}) == refusal
+
+
+def test_a_long_path_or_label_is_shown() -> None:
+    fields = [["x" * 257, "y" * 300], ["name", "Name"]]
+    card = _render({"x" * 257: 1}, cards={"change": _WORDS | {"fields": fields}})
+    assert isinstance(card, Card)
+    assert card.lines == (*_lines(("y" * 300, "1")), _REQUESTER)
 
 
 def test_a_write_without_a_public_card_has_no_face() -> None:
-    assert _render({}, cards={}) == Refusal()
-    assert _render({}, cards={"change": _WORDS | {"private": True}}) == Refusal()
+    assert _render({}, cards={}) == _NO_CARD
+    assert _render({}, cards={"change": _WORDS | {"private": True}}) == _NO_CARD
+    unknown = render_write_face(server=_server(), tool="<@123>", arguments="{}", facts=_FACTS)
+    assert unknown == _refused("It has no approval card for a shared thread.", "This tool")
 
 
 def test_record_and_requester_must_be_displayable() -> None:
     server = _server()
     for bad in ('{"name": "x"}', '{"name":"x","name":"y"}', "{", "[]", '"x"', '{"name":"\ud800"}'):
         result = render_write_face(server=server, tool="change", arguments=bad, facts=_FACTS)
-        assert result == Refusal()
+        assert result == _DAMAGED
     for name in ("שלום Sample", "نمونه\u200cها", "@sample", "Sample 👩\u200d💻"):
         face = _render({}, replace(_FACTS, requester=Requester("requester", name)))
         assert isinstance(face, Card)
         assert face.lines == (Line("Requester", _v(name)),)
     for name in ("", " ", "\u200b\u3164", "A\u202e", "A\nB", "A (me@example.org)"):
-        assert _render({}, replace(_FACTS, requester=Requester("requester", name))) == Refusal()
+        assert _render({}, replace(_FACTS, requester=Requester("requester", name))) == _NO_NAME
 
 
 def test_status_is_distinct_from_success() -> None:
@@ -357,24 +416,24 @@ def test_status_is_distinct_from_success() -> None:
         face = _render({}, replace(_FACTS, status=status, finished_at=90))
         assert isinstance(face, Card) and face.decision == notice and not face.buttons
         assert face.lines == (_REQUESTER,)
-    assert _render({}, replace(_FACTS, status="done")) == Refusal()
-    assert _render({}, replace(_FACTS, expires_at=0)) == Refusal()
+    assert _render({}, replace(_FACTS, status="done")) == _NO_TIME
+    assert _render({}, replace(_FACTS, expires_at=0)) == _NO_TIME
 
 
 def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:
     cards = {"change": _WORDS | {"done": "x" * 88}}
     statuses = get_args(WriteProofStatus.__value__)
-    offered = set[bool]()
-    for size in range(5880, 5940, 6):
+    for size, fits in ((5904, True), (5906, True), (5907, False), (5920, False)):
         data = {"name": "x" * size, "change": {"before": "y" * size}}
         faces = [
             _render(data, replace(_FACTS, status=status, finished_at=90), cards=cards)
             for status in statuses
         ]
-        shown = {face.lines if isinstance(face, Card) else None for face in faces}
-        assert len(shown) == 1, "every state shows the same values, or none was offered"
-        offered.add(shown != {None})
-    assert offered == {True, False}
+        if fits:
+            shown = {face.lines for face in faces if isinstance(face, Card)}
+            assert len(shown) == 1 and _TOO_LONG not in faces, "every state shows every value"
+        else:
+            assert faces == [_TOO_LONG] * len(statuses), "no state was ever offered"
 
 
 def test_first_post_uses_the_stored_request_and_current_registration() -> None:
@@ -392,24 +451,24 @@ def test_first_post_uses_the_stored_request_and_current_registration() -> None:
     card = _render({"name": "example"}, current)
     assert isinstance(card, Card)
     assert result == ThreadApproval("thread", card)
-    assert render_stored_approval(original, server=server, facts=_FACTS) == Refusal()
+    assert render_stored_approval(original, server=server, facts=_FACTS) == _STALE
     partial = row.card.model_copy(update={"message_ids": ("1",)})
     for changed in (
         {"cannot_undo": ["change"]},
-        {"tools": [["change", "needs_a_person"]]},
+        {"tools": [["find", "read"], ["change", "needs_a_person"], ["remove", "needs_a_person"]]},
         {"cards": {"change": _WORDS | {"button": "Save"}}},
     ):
-        assert render_stored_approval(row, server=_server(**changed), facts=_FACTS) == Refusal()
-    for update in (
-        {"arguments": row.arguments + " "},
-        {"arguments": "{"},
-        {"platform_user_id": "other"},
-        {"status": "approved"},
-        {"server": "other"},
-        {"card": partial},
+        assert render_stored_approval(row, server=_server(**changed), facts=_FACTS) == _STALE
+    for update, refusal in (
+        ({"arguments": row.arguments + " "}, _DAMAGED),
+        ({"arguments": "{"}, _DAMAGED),
+        ({"platform_user_id": "other"}, _STALE),
+        ({"server": "other"}, _STALE),
+        ({"status": "approved"}, _NOT_NEW),
+        ({"card": partial}, _NOT_NEW),
     ):
         invalid = row.model_copy(update=update)
-        assert render_stored_approval(invalid, server=server, facts=_FACTS) == Refusal()
+        assert render_stored_approval(invalid, server=server, facts=_FACTS) == refusal
 
 
 _ENTRY = [

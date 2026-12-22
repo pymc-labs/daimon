@@ -962,6 +962,13 @@ def test_reviewed_cards_survive_entry_and_comparison(
     )
     bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
     _assert_registration_refusal(bad, 2, refusal)
+    words["private"] = False
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    entry["door"]["cards"]["change_record"]["private"] = "withheld"
+    _configure_receivers(monkeypatch, entry)
+    for command in ("identity-entry", "identity-check-tools"):
+        bad = _invoke_registration(runner, command, reviewed_file, registration_env)
+        _assert_registration_refusal(bad, 2, f"Could not load deployment settings. {refusal}")
 
 
 @pytest.mark.parametrize(

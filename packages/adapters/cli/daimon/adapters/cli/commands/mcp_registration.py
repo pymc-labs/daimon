@@ -423,7 +423,9 @@ def _load_deployment_settings() -> tuple[Settings, tuple[str, ...]]:
     try:
         with capture_logs() as events:
             settings = load_settings()
-    except Exception:
+    except Exception as error:
+        if isinstance(error, ValidationError) and (refusal := card_refusal(error)):
+            raise InvalidInput(f"Could not load deployment settings. {refusal}") from None
         # The settings loader can raise with private deployment values.
         raise InvalidInput(_SETTINGS) from None
     notices: list[str] = []

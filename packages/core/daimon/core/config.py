@@ -2595,16 +2595,31 @@ class SignedIdentityServer(BaseModel):
 
 
 #: Latin letters only, so declared words cannot reorder, hide or imitate text.
-_CARD_WORDS = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9 ,.'’()/&:–—-]*")
+_CARD_WORDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ,.'’()/&:–—-]*")
 _CARD_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
 #: One numbered list at most, whose items can each hold one more plain list.
 _CARD_PATH = re.compile(rf"{_CARD_KEY}(?:\.{_CARD_KEY})*(?:\[\](?:(?:\.{_CARD_KEY})+(?:\[\])?)?)?")
 _LOOK_ALIKES = str.maketrans("i10", "llo")
+#: The plain letter that each of these looks like. Other letters have it in their Unicode name.
+_NAMED_LETTERS = {
+    **{"ALPHA": "a", "BETA": "b", "SIX": "b", "ETH": "d", "SCHWA": "e", "KRA": "k", "IOTA": "l"},
+    **{"ESH": "l", "CLICK": "l", "ENG": "n", "THORN": "p", "WYNN": "p", "TWO": "s", "FIVE": "s"},
+    **{"UPSILON": "u", "VEND": "v", "OMEGA": "w", "CHI": "x", "GAMMA": "y", "EZH": "z"},
+}
+
+
+def _plain_letter(char: str) -> str | None:
+    """A Latin letter as the plain letters it reads as: `ł` as `l` and `æ` as `ae`."""
+    script, *words = unicodedata.name(char, "?").split()
+    if not char.isalpha() or script != "LATIN":
+        return None
+    plain = (_NAMED_LETTERS.get(word, word if len(word) < 3 else "") for word in words)
+    return next(filter(None, plain), char).casefold()
 
 
 def _card_readings(words: str) -> set[str]:
     """The letters a person may read: with `{n}` as `1`, and without any number."""
-    plain = unicodedata.normalize("NFKD", words).encode("ascii", "ignore").decode().casefold()
+    plain = "".join(_plain_letter(char) or char for char in words.casefold())
     forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
     return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
 
@@ -2622,9 +2637,7 @@ class DoorCard(BaseModel):
     button: str = Field(max_length=78)
     done: str = Field(max_length=254)
     private: StrictBool
-    fields: tuple[
-        tuple[Annotated[str, Field(max_length=256)], Annotated[str, Field(max_length=100)]], ...
-    ]
+    fields: tuple[tuple[str, str], ...]
 
     @model_validator(mode="after")
     def _unmistakable(self) -> DoorCard:
@@ -2632,7 +2645,7 @@ class DoorCard(BaseModel):
             raise ValueError("the question must end with ?")
         labels = (label.replace("{n}", "1") for _, label in self.fields)
         for words in (self.question[:-1], self.button, self.done, *labels):
-            if not _CARD_WORDS.fullmatch(words):
+            if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
                 raise ValueError(
                     f"{json.dumps(words)} must start with a letter or digit "
                     "and use only Latin letters, digits and plain punctuation"
@@ -2660,9 +2673,17 @@ class DoorCard(BaseModel):
         return self
 
 
+class CardRefused(ValueError):
+    """Names a write and the rule its card breaks. Cards are reviewed words, not secrets."""
+
+
 def card_refusal(error: ValidationError) -> str | None:
-    """Name the write whose card is refused, and the rule. Cards are reviewed words, not secrets."""
-    issue = error.errors(include_input=False)[0]
+    """Name the write whose card is refused, and the rule, from a card or the whole settings."""
+    issues = error.errors(include_input=False)
+    for issue in issues:
+        if isinstance(refused := issue.get("ctx", {}).get("error"), CardRefused):
+            return str(refused)
+    issue = issues[0]
     location = [str(part) for part in issue["loc"]]
     if "cards" not in location[:2]:
         return None
@@ -2807,7 +2828,7 @@ def _identity_server_item(raw: object) -> object:
         return DoorServer.model_validate(raw)
     except ValidationError as exc:
         if refusal := card_refusal(exc):
-            raise ValueError(refusal) from None
+            raise CardRefused(refusal) from None
         issue = exc.errors(include_input=False)[0]
         location = issue["loc"]
         message = issue["msg"]
