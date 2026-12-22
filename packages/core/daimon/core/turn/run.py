@@ -79,7 +79,12 @@ from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.session_preparation_stages import lock_preparation
-from daimon.core.session_snapshot import DeclaredReceiver, SessionSnapshot, session_mcp_servers
+from daimon.core.session_snapshot import (
+    DeclaredReceiver,
+    SessionSnapshot,
+    private_chat_shared_memory_read_only,
+    session_mcp_servers,
+)
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -1024,8 +1029,25 @@ async def _replace_dead_session_locked(
                 current = await reauthorize(deps, admission)
                 snapshot = live.effective_config
                 writable = snapshot is None or not snapshot.memory_read_only
-                if current.origin_seal_ids != admission.origin_seal_ids or (
-                    current.memory_read_only and writable
+                if (
+                    current.origin_seal_ids != admission.origin_seal_ids
+                    or (current.memory_read_only and writable)
+                    or (
+                        private_chat_shared_memory_read_only(
+                            channel_id=current.origin_channel_id,
+                            private_dm_id=current.private_dm_id,
+                        )
+                        and (
+                            snapshot is None
+                            or (
+                                snapshot.memory_scope is None
+                                and snapshot.memory_store_id is not None
+                                and not (
+                                    snapshot.shared_memory_read_only or snapshot.memory_read_only
+                                )
+                            )
+                        )
+                    )
                 ):
                     raise SessionBusyError(
                         pending_reasons=("seal",),

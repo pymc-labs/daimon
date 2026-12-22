@@ -905,6 +905,7 @@ async def create_session(
     agent_chat: bool = False,
     relay_chat_grant: bool = False,
     memory_read_only: bool = False,
+    shared_memory_read_only: bool = False,
     personal_memory: bool = False,
     tool_safety: ToolSafetyPolicy,
     asks_before_publishing: bool = False,
@@ -1595,6 +1596,7 @@ async def create_session(
                                 agent_name=resource_agent.name,
                                 read_only=memory_read_only,
                                 personal_mounted=personal_mount is not None,
+                                shared_memory_read_only=shared_memory_read_only,
                                 expected_memory_store_id=None,
                             )
                             resources.append(memory_resource)

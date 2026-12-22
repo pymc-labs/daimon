@@ -89,6 +89,7 @@ from daimon.core.session_snapshot import (
     TokenScope,
     fingerprint_identity,
     fingerprint_mutable,
+    private_chat_shared_memory_read_only,
     session_skills,
     skill_versions,
     snapshot_from_created_session,
@@ -197,6 +198,8 @@ class ContinuityOutcome:
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
     files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
+    # The prefix includes quoted conversation, which an adapter needn't seed again.
+    has_previous_session: bool = False
 
     def session_state(self) -> SessionState:
         """This bind as `<turn_controls>` facts.
@@ -974,6 +977,9 @@ async def create_ma_session(
                 github_mcp_router=deps.github_mcp_router,
                 extra_resources=extra_resources,
                 memory_read_only=admission.memory_read_only,
+                shared_memory_read_only=private_chat_shared_memory_read_only(
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+                ),
                 # A chat session is keyed on the caller's account, so it belongs to one
                 # person and may carry that person's own memory, unless it is off here.
                 personal_memory=True,

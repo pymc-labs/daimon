@@ -29,9 +29,14 @@ from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.handoff_context import TranscriptTurn
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_memory_stores import (
+    get_memory_store_id,
+    get_personal_memory_store_id,
+)
 from daimon.core.stores.direct_messages import (
     DirectMessageBusy,
     OwnerDmFence,
@@ -1327,6 +1332,17 @@ async def _dm_memory_read_only(session, tenant, value: str) -> None:
     )
 
 
+async def _dm_memory_store_ids(sessionmaker, tenant_id, admission):
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=admission.agent.id)
+    async with sessionmaker() as session:
+        shared = await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_id)
+        personal = await get_personal_memory_store_id(
+            session, tenant_id=tenant_id, agent_id=agent_id, account_id=admission.account_id
+        )
+    assert shared is not None and personal is not None and shared != personal
+    return shared, personal
+
+
 @pytest.mark.parametrize("restricted", [False, True])
 async def test_dm_policy_controls_actual_memory_mount_after_sys019_merge(
     db_session, db_session_factory, restricted
@@ -1336,10 +1352,19 @@ async def test_dm_policy_controls_actual_memory_mount_after_sys019_merge(
     async with db_session_factory.begin() as session:
         await _dm_memory_read_only(session, tenant, "on" if restricted else "off")
     await _reply(deps, route)
-    mounts = [
-        resource for resource in created[-1]["resources"] if resource["type"] == "memory_store"
-    ]
-    assert mounts and mounts[0]["access"] == ("read_only" if restricted else "read_write")
+    shared, personal = await _dm_memory_store_ids(db_session_factory, tenant.id, admission)
+    mounts = {
+        r["memory_store_id"]: r for r in created[-1]["resources"] if r["type"] == "memory_store"
+    }
+    assert {store: mount["access"] for store, mount in mounts.items()} == {
+        shared: "read_only",
+        personal: "read_only" if restricted else "read_write",
+    }
+    instructions = mounts[shared]["instructions"]
+    if restricted:
+        assert "Do not attempt to save facts from this turn" in instructions
+    else:
+        assert "personal memory when it is writable" in instructions
 
 
 async def test_dm_from_a_sealed_source_is_refused_before_any_dm_exists(
@@ -1386,11 +1411,19 @@ async def test_dm_tightening_memory_policy_replaces_the_writable_session(
         await _dm_memory_read_only(session, tenant, "on")
     await _reply(deps, route, message_id="2")
     assert streams == ["ses_dm_1", "ses_dm_2"]
+    shared, personal = await _dm_memory_store_ids(db_session_factory, tenant.id, admission)
     modes = [
-        [r["access"] for r in body["resources"] if r["type"] == "memory_store"] for body in created
+        {
+            r["memory_store_id"]: r["access"]
+            for r in body["resources"]
+            if r["type"] == "memory_store"
+        }
+        for body in created
     ]
-    # Shared then personal: the DM policy tightens both mounts together.
-    assert modes == [["read_write", "read_write"], ["read_only", "read_only"]]
+    assert modes == [
+        {shared: "read_only", personal: "read_write"},
+        {shared: "read_only", personal: "read_only"},
+    ]
 
 
 async def test_signed_dm_execution_cannot_be_borrowed_by_concurrent_headless_or_mcp_callers(

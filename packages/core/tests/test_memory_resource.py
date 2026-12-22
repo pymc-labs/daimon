@@ -39,9 +39,25 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize(
+    ("read_only", "private_shared", "personal_mounted", "expected_access", "expected_text"),
+    [
+        (False, False, False, "read_write", SHARED_ONLY_MEMORY_INSTRUCTIONS),
+        (True, False, False, "read_only", READ_ONLY_MEMORY_INSTRUCTIONS),
+        (False, True, True, "read_only", "private-with-personal"),
+        (False, True, False, "read_only", READ_ONLY_MEMORY_INSTRUCTIONS),
+        (True, True, True, "read_only", READ_ONLY_MEMORY_INSTRUCTIONS),
+    ],
+    ids=["room", "sealed", "private", "private-without-personal", "all-read-only"],
+)
 async def test_cold_path_creates_store_and_binding(
-    read_only: bool, db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    read_only: bool,
+    private_shared: bool,
+    personal_mounted: bool,
+    expected_access: str,
+    expected_text: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()  # visible to the factory's separate sessions
@@ -56,13 +72,18 @@ async def test_cold_path_creates_store_and_binding(
         agent_id=agent_id,
         agent_name="daimon",
         read_only=read_only,
+        shared_memory_read_only=private_shared,
+        personal_mounted=personal_mounted,
     )
 
     assert mount["type"] == "memory_store"
-    assert mount["access"] == ("read_only" if read_only else "read_write")
-    assert mount["instructions"] == (
-        READ_ONLY_MEMORY_INSTRUCTIONS if read_only else SHARED_ONLY_MEMORY_INSTRUCTIONS
-    )
+    assert mount["access"] == expected_access
+    if expected_text == "private-with-personal":
+        assert "shared memory is read-only in private chats" in mount["instructions"]
+        assert "personal memory when it is writable" in mount["instructions"]
+        assert "from a room" in mount["instructions"]
+    else:
+        assert mount["instructions"] == expected_text
     assert mount["memory_store_id"] in state.stores
     created = state.stores[mount["memory_store_id"]]
     assert created["metadata"]["daimon_tenant"] == str(tenant.id)

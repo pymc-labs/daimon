@@ -67,6 +67,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    tightens_shared_memory,
 )
 from daimon.core.session_exit import ReleaseFailed
 from daimon.core.session_fence_retry import retry_fences
@@ -91,7 +92,12 @@ from daimon.core.session_preparation_stages import (
     turn_is_active,
 )
 from daimon.core.session_seal import inherited_seal_ids, session_facts
-from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity, fingerprint_mutable
+from daimon.core.session_snapshot import (
+    SessionSnapshot,
+    fingerprint_identity,
+    fingerprint_mutable,
+    private_chat_shared_memory_read_only,
+)
 from daimon.core.session_update_ops import (
     AppliedOps,
     EnvMountLost,
@@ -629,6 +635,7 @@ def _replaced_outcome(
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
+        has_previous_session=replacement.has_previous_session,
     )
 
 
@@ -970,6 +977,9 @@ async def _prepare_session_for_turn_locked(
             if (
                 recorded is None
                 and not fresh_start
+                and not private_chat_shared_memory_read_only(
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+                )
                 and not admission.memory_read_only
                 and admission.hold is None
                 and not admission.relay_scoped
@@ -1047,6 +1057,9 @@ async def _prepare_session_for_turn_locked(
                 and deps.mcp.jwt_secret is not None
             ),
             memory_read_only=admission.memory_read_only,
+            shared_memory_read_only=private_chat_shared_memory_read_only(
+                channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+            ),
             asks_before_publishing=admission.asks_before_publishing,
             confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
             daimon_rule_tools=admission.daimon_rule_tools,
@@ -1144,9 +1157,9 @@ async def _prepare_session_for_turn_locked(
             model_choice_id(admission.agent.model) if recorded is None else recorded.pricing_id
         )
 
-        tightening_memory = admission.memory_read_only and (
-            recorded is None or not recorded.memory_read_only
-        )
+        tightening_memory = (
+            admission.memory_read_only and (recorded is None or not recorded.memory_read_only)
+        ) or tightens_shared_memory(recorded, desired)
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
         # it never runs again once the place has moved on.

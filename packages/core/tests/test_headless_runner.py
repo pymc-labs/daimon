@@ -1780,6 +1780,11 @@ async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
         origin="routine",
         tool_safety=OPEN_TOOL_SAFETY,
         personal_memory=answers_only_owner,
+        origin_place=(
+            None
+            if answers_only_owner
+            else RoutineOrigin("room", None, frozenset(), "routine:r1", reads_inside=True)
+        ),
     )
     mounts = {
         r["memory_store_id"]: r["access"]

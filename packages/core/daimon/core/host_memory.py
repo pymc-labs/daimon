@@ -177,11 +177,14 @@ class HostMemory:
         session_factory: async_sessionmaker[AsyncSession],
         place: HostMemoryPlace,
         kind: StoreKind,
+        *,
+        read_only_message: str | None = None,
     ) -> None:
         self._anthropic = anthropic
         self._session_factory = session_factory
         self._place = place
         self._kind = kind
+        self._read_only_message = read_only_message
 
     async def _store(self) -> MemoryStore:
         place = self._place
@@ -242,7 +245,7 @@ class HostMemory:
 
     def _writable(self) -> None:
         if self._place.read_only:
-            raise HostMemoryError("Memory is read-only here.")
+            raise HostMemoryError(self._read_only_message or "Memory is read-only here.")
 
     @staticmethod
     async def _record(store: MemoryStore, path: str) -> MemoryRecord:

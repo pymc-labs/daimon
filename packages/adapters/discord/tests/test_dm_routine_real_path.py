@@ -716,9 +716,12 @@ async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, r
     )
     stores_a = harness.memory_stores(routine_a.session_id)
     stores_b = harness.memory_stores(routine_b.session_id)
-    assert len(stores_a) == 2, "shared and personal memory are both mounted"
-    assert len(set(stores_a) & set(stores_b)) == 1, "only the shared store is common"
-    assert set(stores_a.values()) == {"read_only" if read_only else "read_write"}
+    (shared_id,) = stores_a.keys() & stores_b.keys()
+    for stores in (stores_a, stores_b):
+        assert len(stores) == 2, "shared and personal memory are both mounted"
+        (personal_id,) = stores.keys() - {shared_id}
+        assert stores[shared_id] == "read_only"
+        assert stores[personal_id] == ("read_only" if read_only else "read_write")
 
 
 RELAY = "https://mcp.example/mcp-identity/old-records"

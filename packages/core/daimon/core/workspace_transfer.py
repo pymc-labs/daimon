@@ -840,6 +840,7 @@ def as_prepared_replacement(
         transfer_kind=transfer_kind,
         user_prefix=framing.user_prefix,
         system_blocks=framing.system.blocks if framing.system is not None else (),
+        has_previous_session=framing.has_previous_session,
     )
 
 
