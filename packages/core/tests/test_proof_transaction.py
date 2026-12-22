@@ -1084,3 +1084,37 @@ async def test_rediscovery(live, fault, monkeypatch, inspect_pool):
     assert len(attempts) == len(releases) == count
     assert len(live.comparisons) == 1 and live.trace.count("build") == 1
     assert not active and not await live.case.rows()
+
+
+async def test_rediscovery_refuses_driver_restart(live, inspect_pool):
+    case = live.case
+    peer = await case.issue_row("peer")
+    engine = case.factory.kw["bind"]
+    active, sql = inspect_pool(engine)
+    restarted = []
+
+    async def confirm(db, facts, candidate, reference, records):
+        assert not restarted, "A replacement transaction entered another comparison"
+        assert records == {peer.id: case.subject}
+        authority = await live.confirm(db, facts, candidate, reference, records)
+        await db.execute(delete(WriteProof).where(WriteProof.id == peer.id))
+        return authority
+
+    def restart(connection, cursor, statement, params, context, many):
+        query = " ".join(statement.split())
+        if "ORDER BY write_proofs.id FOR UPDATE" in query and not restarted:
+            reads._restart_driver(connection)
+            restarted.append(len(sql))
+
+    event.listen(engine.sync_engine, "after_cursor_execute", restart)
+    try:
+        with pytest.raises(execution.ExecutionRefused, match="^invalid$"):
+            await _apply(live, confirm=confirm)
+    finally:
+        event.remove(engine.sync_engine, "after_cursor_execute", restart)
+
+    assert restarted == [len(sql)], "Rediscovery must refuse before another acquisition"
+    assert len(live.comparisons) == 1
+    assert not active
+    assert await case.rows() == {peer.id: peer}
+    assert not active

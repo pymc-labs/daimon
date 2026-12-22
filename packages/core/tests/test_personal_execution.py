@@ -21,9 +21,12 @@ from daimon.core.stores.identity import PersonalIdentity
 from daimon.core.stores.workspace_members import replace_members
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import event, select, text, update
+from sqlalchemy import Connection, event, select, text, update
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError, ResourceClosedError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.util import greenlet_spawn
+
+from .test_door_execution import _restart_driver
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -62,21 +65,12 @@ class PersonalReader:
     async def read(
         self, *, user_id: str = "42", deadline: float | None = None
     ) -> AsyncIterator[_Probe]:
-        # Existing transaction tests deliberately damage the actual reservations.
-        protected = door_execution._ProtectedTransaction
-        guard = protected.guard_connections
-        seen: list[door_execution._ProtectedTransaction] = []
-
-        def observe(tx: door_execution._ProtectedTransaction) -> None:
-            guard(tx)
-            seen.append(tx)
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(protected, "guard_connections", observe)
-            async with self.open(user_id=user_id, deadline=deadline) as locked:
-                patch.undo()
-                (tx,) = seen
-                yield _Probe(locked, tx.original.db, tx.inner)
+        # Existing transaction tests deliberately damage the admitted reservations.
+        context = self.open(user_id=user_id, deadline=deadline)
+        async with context as locked:
+            tx = context._use.transaction
+            assert tx is not None and tx.state == "unused"
+            yield _Probe(locked, tx.original.db, tx.inner)
 
 
 @pytest.fixture
@@ -1036,3 +1030,73 @@ async def test_personal_child_stops_before_query(personal_reader, monkeypatch, n
                     async with locked.snapshot() as snapshot:
                         await child(snapshot)
     await _reuse(reader)
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["credential", "role", "outer-during", "snapshot", "outer", "null", "aborted"],
+)
+async def test_personal_driver_restart(two_connection_reader: PersonalReader, stage: str) -> None:
+    reader = two_connection_reader
+    connections: dict[str, Connection] = {}
+    statements: list[str] = []
+
+    def observe(
+        connection: Connection,
+        cursor: object,
+        statement: str,
+        params: object,
+        context: object,
+        many: bool,
+    ) -> None:
+        statements.append(statement)
+        if statement == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE":
+            connections["outer"] = connection
+        elif statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY":
+            connections["snapshot"] = connection
+
+    engine = reader.engine.sync_engine
+    event.listen(engine, "after_cursor_execute", observe)
+    try:
+        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+            async with reader.open() as locked:
+                outer = connections["outer"]
+                if stage == "credential":
+                    await greenlet_spawn(_restart_driver, outer)
+                    before = len(statements)
+                    try:
+                        await locked.lock_hub(datetime(2099, 1, 1, tzinfo=UTC))
+                        pytest.fail("The replacement acquired a credential")
+                    finally:
+                        assert len(statements) == before
+
+                async with locked.snapshot() as view:
+                    inner = connections["snapshot"]
+                    assert inner is not outer
+                    if stage in ("role", "outer-during"):
+                        target = inner if stage == "role" else outer
+                        await greenlet_spawn(_restart_driver, target)
+                        before = len(statements)
+                        try:
+                            await view.role()
+                            pytest.fail("The replacement returned the account role")
+                        finally:
+                            assert len(statements) == before
+                    assert await view.role() is Role.USER
+                    if stage == "snapshot":
+                        await greenlet_spawn(_restart_driver, inner)
+
+                if stage == "snapshot":
+                    pytest.fail("The replacement snapshot completed")
+                if stage in ("outer", "null"):
+                    await greenlet_spawn(_restart_driver, outer, stage == "outer")
+                elif stage == "aborted":
+                    with pytest.raises(DBAPIError):
+                        await greenlet_spawn(outer.exec_driver_sql, "SELECT 1 / 0")
+    finally:
+        event.remove(engine, "after_cursor_execute", observe)
+
+    assert reader.engine.pool.checkedout() == 0
+    async with reader.open() as locked, locked.snapshot() as view:
+        assert await view.role() is Role.USER
+    assert reader.engine.pool.checkedout() == 0

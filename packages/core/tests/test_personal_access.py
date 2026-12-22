@@ -224,7 +224,11 @@ async def test_personal_evidence_is_an_owned_operation(
         index for index, (pid, sql) in enumerate(queries) if pid == a and "same_acquisition" in sql
     )
     assert queries.index((b, "ROLLBACK")) < before_owner < final
-    assert all(sql == "ROLLBACK" for _, sql in queries[final + 1 :])
+    assert all(
+        sql == "ROLLBACK"
+        or (pid == a and sql == "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text")
+        for pid, sql in queries[final + 1 :]
+    )
     final_sql = queries[final][1]
     assert "pg_locks" in final_sql and "sha256" in final_sql and "same_proof" in final_sql
     assert "feature_values" in final_sql and "switch_locked" in final_sql
@@ -2572,7 +2576,12 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                 AsyncSession,
                 "execute",
                 lambda args, kw: (
-                    str(args[1]) == "SELECT 1"
+                    args[0] is actual[0].inner
+                    and str(args[1])
+                    in {
+                        "SELECT 1",
+                        "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text",
+                    }
                     if at == "probe"
                     else "same_acquisition" in str(args[1])
                 ),
