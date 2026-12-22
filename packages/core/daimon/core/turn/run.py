@@ -3322,9 +3322,11 @@ async def run_prepared_turn_impl(
                     error_class=type(exc).__name__,
                 )
 
-        async def retire_before_release(persistence: TurnPersistence, lease: Lease) -> None:
+        async def retire_before_release(
+            persistence: TurnPersistence, lease: Lease, timed_out: bool
+        ) -> None:
             if (
-                ceiling.expired()
+                (ceiling.expired() or timed_out)
                 and persistence is active_persistence_cell[0]
                 and persistence.lease_acquired
             ):

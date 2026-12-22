@@ -26,8 +26,9 @@ from daimon.core.usage_compat import event_observation
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
+from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.usage import UsageObservation
-from mux.state.lease import Lease
+from mux.state.lease import Lease, Slot
 from mux.testing.drivers.anthropic.ma_models import ma_agent, ma_environment, ma_model_usage
 from sqlalchemy import event, insert, select, text
 from sqlalchemy.exc import DBAPIError
@@ -225,7 +226,9 @@ async def test_delayed_retirement_keeps_a_superseded_mapping(
         assert current is not None and current.status == "live"
 
 
-@pytest.mark.parametrize("retirement", ["lock_timeout", "overall_timeout", "new_lease", "owned"])
+@pytest.mark.parametrize(
+    "retirement", ["lock_timeout", "overall_timeout", "new_lease", "owned", "inner_timeout"]
+)
 async def test_prepared_ceiling_retires_only_under_its_own_lease(
     db_committing_engine: AsyncEngine,
     db_clean: None,
@@ -257,6 +260,8 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
     loop = asyncio.get_running_loop()
     held: asyncio.Future[Lease] = loop.create_future()
     writer_pid: asyncio.Future[int] = loop.create_future()
+    finish_work = asyncio.Event()
+    status_at_release: list[str] = []
     turn_limit = 120.0
     timeout = asyncio.timeout
     ceiling = timeout(None)
@@ -271,7 +276,8 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
                 active = await mux_state.current_lease(db, persistence.slot, lock=False)
             assert isinstance(active, tuple)
             held.set_result(active[0])
-            await asyncio.Event().wait()
+            await finish_work.wait()
+            raise TimeoutError("provider work timed out")
 
         await persistence.run(hold_pump)
 
@@ -295,6 +301,20 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
     monkeypatch.setattr(run_module, "run_turn", hold_provider)
     monkeypatch.setattr(run_module, "_settle", AsyncMock())
     monkeypatch.setattr(asyncio, "timeout", controlled_timeout)
+    if retirement == "inner_timeout":
+        release_lease = mux_state.PostgresStateStore.release_lease
+
+        async def read_then_release(store: mux_state.PostgresStateStore, lease: Lease) -> None:
+            async with sm() as session:
+                status = (
+                    await session.execute(
+                        select(ThreadSession.status).where(ThreadSession.id == mapping.id)
+                    )
+                ).scalar_one()
+                status_at_release.append(status)
+            await release_lease(store, lease)
+
+        monkeypatch.setattr(mux_state.PostgresStateStore, "release_lease", read_then_release)
     event.listen(db_committing_engine.sync_engine, "before_cursor_execute", observe_retirement)
     now = datetime.now(UTC)
     try:
@@ -313,13 +333,16 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
                     )
                 )
                 original_lease = await held
-                if retirement != "owned":
+                if retirement not in ("owned", "inner_timeout"):
                     await blocker.execute(
                         select(ThreadSession.id)
                         .where(ThreadSession.id == mapping.id)
                         .with_for_update()
                     )
-                ceiling.reschedule(loop.time())
+                if retirement == "inner_timeout":
+                    finish_work.set()
+                else:
+                    ceiling.reschedule(loop.time())
                 if retirement in ("new_lease", "overall_timeout"):
                     blocker_pid = (
                         await blocker.execute(text("SELECT pg_backend_pid()"))
@@ -356,17 +379,115 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
     assert sum(entry["event"] == "turn.ceiling_retirement_failed" for entry in logs) == (
         retirement in ("lock_timeout", "overall_timeout")
     )
+    if retirement == "inner_timeout":
+        assert not ceiling.expired()
+        assert status_at_release == ["dead"]
     async with sm() as session:
         rows = await list_for_tenant(session, tenant.id)
         assert [(row.id, row.reason) for row in rows] == [
             (observation.id, TerminationReason.CEILING)
         ]
         row = await session.get(ThreadSession, mapping.id)
-        assert row is not None and row.status == ("dead" if retirement == "owned" else "live")
+        expected_status = "dead" if retirement in ("owned", "inner_timeout") else "live"
+        assert row is not None and row.status == expected_status
         if retirement == "new_lease":
             assert row.active_turn_message_id == "new-turn"
             active = await mux_state.current_lease(session, original_lease.slot, lock=False)
             assert isinstance(active, tuple) and active[0] == newer_lease
+
+
+@pytest.mark.parametrize("holder", ["account", "shared", "expired"])
+async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    holder: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    now = datetime.now(UTC)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        mapping = await create_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread",
+            account_id=account.id,
+            ma_session_id="session",
+        )
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id=""),
+                thread_id=mapping.thread_id,
+            ),
+            account_id=None if holder == "shared" else str(account.id),
+        )
+        acquired_at = now - timedelta(days=1) if holder == "expired" else now
+        lease = await mux_state.acquire_lease(
+            session,
+            slot,
+            holder="first-turn",
+            turn_id="first-turn",
+            clock=mux_state.fixed_clock(acquired_at),
+            ttl=timedelta(minutes=1),
+        )
+
+    observation = TurnObservation(sm, tenant.id, "discord")
+    admission = Admission(
+        account.id, ma_agent(), ma_environment(), ResolvedConfig(), observation=observation
+    )
+    prepared = PreparedTurn(
+        admission, mapping.ma_session_id, mapping.id, None, False, account.id, AsyncMock()
+    )
+    lifecycle = RecordingLifecycle()
+    probe = asyncio.Event()
+    timeout = asyncio.timeout
+    ceiling = timeout(None)
+    turn_limit = 120.0
+
+    async def hold_preparation(*args: object, **kwargs: object) -> None:
+        assert current_persistence.get() is None
+        probe.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(run_module, "confirmed_tools_for_tenant", hold_preparation)
+    monkeypatch.setattr(run_module, "_settle", AsyncMock())
+    monkeypatch.setattr(
+        asyncio, "timeout", lambda delay: ceiling if delay == turn_limit else timeout(delay)
+    )
+    async with timeout(30), asyncio.TaskGroup() as group:
+        turn = group.create_task(
+            run_prepared(
+                plain_turn_deps(Mock(), sm),
+                prepared,
+                tenant_id=tenant.id,
+                thread_id=mapping.thread_id,
+                origin="routine",
+                lifecycle=lifecycle,
+                deadline=now + timedelta(seconds=turn_limit),
+                now=lambda: now,
+            )
+        )
+        await probe.wait()
+        ceiling.reschedule(asyncio.get_running_loop().time())
+        assert (await turn).termination is TerminationReason.CEILING
+    assert len(lifecycle.terminal_failures) == 1
+    await drain_outcomes()
+
+    async with sm() as session:
+        saved = await list_for_tenant(session, tenant.id)
+        assert [(row.id, row.reason) for row in saved] == [
+            (observation.id, TerminationReason.CEILING)
+        ]
+        row = await session.get(ThreadSession, mapping.id)
+        active = await mux_state.current_lease(session, slot, lock=False)
+        if holder == "expired":
+            assert row is not None and row.status == "dead"
+            assert active == "expired"
+        else:
+            assert row is not None and row.status == "live"
+            assert isinstance(active, tuple) and active[0] == lease
 
 
 async def test_error_between_pipeline_stages_is_recorded(

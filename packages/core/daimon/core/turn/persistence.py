@@ -68,9 +68,9 @@ current_persistence: ContextVar[TurnPersistence | None] = ContextVar(
     "turn_persistence", default=None
 )
 # The prepared turn may need its fence for a terminal write after the pump stops.
-before_lease_release: ContextVar[Callable[[TurnPersistence, Lease], Awaitable[None]] | None] = (
-    ContextVar("before_turn_lease_release", default=None)
-)
+before_lease_release: ContextVar[
+    Callable[[TurnPersistence, Lease, bool], Awaitable[None]] | None
+] = ContextVar("before_turn_lease_release", default=None)
 
 
 class UncertainSend(Exception):
@@ -360,6 +360,7 @@ class TurnPersistence:
         self._lease = await self._acquire_lease()
         work: asyncio.Task[T] | None = None
         renew: asyncio.Task[None] | None = None
+        timed_out = False
         try:
             # A binding CAS while acquisition waited must not route a stale turn.
             await self._check_binding(queued=self._lease_wait is not None)
@@ -377,6 +378,9 @@ class TurnPersistence:
             if renew in done:
                 await renew  # A renewal failure owns the exit, even if the pump also finished.
             return await work
+        except TimeoutError:
+            timed_out = True
+            raise
         finally:
 
             async def cleanup() -> None:
@@ -389,7 +393,7 @@ class TurnPersistence:
                 )
                 try:
                     if (before_release := before_lease_release.get()) is not None:
-                        await before_release(self, self._fence())
+                        await before_release(self, self._fence(), timed_out)
                 finally:
                     with contextlib.suppress(StaleFence):
                         await self.store.release_lease(self._fence())

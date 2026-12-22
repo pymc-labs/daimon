@@ -45,7 +45,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.worker_ownership import owner_is_alive
 from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import DateTime, and_, func, or_, select, text, update
+from sqlalchemy import DateTime, String, and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -797,7 +797,26 @@ async def retire_ceiling_mapping(
         ThreadSession.ma_session_id == ma_session_id,
     )
     statement = update(ThreadSession).where(*matches).values(status="dead")
-    if lease is not None:
+    if lease is None:
+        # A ceiling in preparation can happen while an earlier turn owns the slot.
+        active = (
+            select(ThreadLease.id)
+            .where(
+                ThreadLease.tenant_id == ThreadSession.tenant_id,
+                ThreadLease.platform == ThreadSession.platform,
+                ThreadLease.channel_id == func.coalesce(ThreadSession.channel_id, ""),
+                ThreadLease.thread_id == ThreadSession.thread_id,
+                or_(
+                    ThreadLease.account_id.is_(None),
+                    ThreadLease.account_id == ThreadSession.account_id.cast(String),
+                ),
+                ThreadLease.active["expires_at"].astext.cast(DateTime(timezone=True))
+                > func.clock_timestamp(),
+            )
+            .exists()
+        )
+        statement = statement.where(~active)
+    else:
         # Wait on the mapping first. A new holder can take over during that
         # wait. Then lock the lease against changes for the rest of the write.
         mapping = select(ThreadSession.id).where(*matches).with_for_update().cte()
