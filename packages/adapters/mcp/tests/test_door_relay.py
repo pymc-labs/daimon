@@ -1606,7 +1606,7 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
 async def test_hosted_company_reads_through_the_connector_relay(
     signed_call, read_setup, wire, profile, case
 ):
-    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
     from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
     from daimon.core.stores.domain import Role
     from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
@@ -1849,7 +1849,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
         for tool in ("google_mail_draft", "revise"):
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
-            expected = REFUSE_NO_ELIGIBLE_SPACE if case == "stopped" else refusal
+            expected = refusal if case == "source-unavailable" else REFUSE_WRITE_NEEDS_PERSON
             assert refused["content"][0]["text"] == expected
         result = await send(CALL)
         if case in ("room", "private", "parallel"):

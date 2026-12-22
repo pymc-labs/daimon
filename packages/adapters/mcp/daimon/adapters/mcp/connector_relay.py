@@ -474,6 +474,7 @@ class ConnectorRelay:
                 and asker.strip()
                 and self._signed_door is not None
                 and method in ("tools/list", "tools/call")
+                and not self._calls_declared_write(key, message, claims)
             ):
                 hosted = HostedCredential(
                     turn.tenant_id,
