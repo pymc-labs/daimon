@@ -271,6 +271,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
     else:
         assert response.json() == {"jsonrpc": "2.0", "id": 9, **expected}
         assert buffered[0].audience == AUDIENCE
+        assert AUDIENCE not in repr(buffered[0])
         if media == JSON:
             assert buffered[0].answer == json.loads(body)
 

@@ -11,7 +11,6 @@ from uuid import UUID, uuid4
 
 import pytest
 from daimon.core import door_execution, personal_access, signed_evidence
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
     DISCORD_MANAGE_GUILD,
@@ -22,13 +21,10 @@ from daimon.core.door_execution import locked_personal_read
 from daimon.core.door_registration import personal_registration
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_contents import ScanFacts
-from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import discord_signed_evidence
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.audience_facts import close_rooms
 from daimon.core.stores.discord_raw_facts import MEMBER, Channel, Overwrite, put_members
-from daimon.core.stores.external_ids import ExternalId, link
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.tenants import get_tenant
@@ -72,6 +68,8 @@ from .test_signed_evidence import (
     _advance_lease,
     _ordinary,
     _release_gateway,
+    _set_spaces,
+    _tie_address,
 )
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
@@ -415,23 +413,6 @@ def _forbid_personal_call(monkeypatch, name):
     monkeypatch.setattr(personal_access, name, forbidden)
 
 
-async def _set_spaces(room: CertifiedRoom, spaces: dict, **overrides: object) -> int:
-    async with room.sessions.begin() as writer:
-        revision = await set_access_policy(
-            writer,
-            tenant_id=room.tenant_id,
-            policy=TenantAccessPolicy.model_validate(
-                {**from_yaml_spaces(spaces), "internal_role_ids": (TEAM,), **overrides}
-            ),
-        )
-        await put_named_spaces(
-            writer,
-            tenant_id=room.tenant_id,
-            rooms={name: tuple(spec.get("rooms", ())) for name, spec in spaces.items()},
-        )
-    return revision
-
-
 def _member(*, rooms=(), attachments=("tools",)) -> dict:
     return {"member_roles": [TEAM], "rooms": list(rooms), "mcp_servers": attachments}
 
@@ -441,20 +422,7 @@ def _history_key(channel: str) -> str:
 
 
 async def _email(room: CertifiedRoom, identity: PersonalIdentity, **changes: object) -> None:
-    fields = {
-        "kind": "email",
-        "value": "reader@example.test",
-        "how": "imported",
-        "platform": "discord",
-        "platform_user_id": ASKER,
-    }
-    async with room.sessions.begin() as writer:
-        await link(
-            writer,
-            tenant_id=room.tenant_id,
-            account_id=identity.account_id,
-            tie=ExternalId(**(fields | changes)),
-        )
+    await _tie_address(room, account_id=identity.account_id, **changes)
 
 
 async def test_personal_read_uses_every_attached_member_space_and_no_guest_space(
@@ -1334,6 +1302,33 @@ async def test_personal_email_absence_is_distinct_from_failed_evidence(
         )
 
 
+async def test_a_coding_tool_and_a_room_are_told_the_same_person_and_settings(
+    certified_room, pinned_identity
+):
+    from daimon.core.door_comparison import read_document_for
+
+    from .test_signed_evidence import OPERATION
+
+    room = certified_room
+    blocks = {"another": {"key": "another-only"}, "tools": {"folders": ["f-1"], "limit": 1}}
+    await _set_spaces(room, {"north": _member(rooms=(GENERAL, SMALL), attachments=blocks)})
+    await _email(room, pinned_identity)
+    personal = personal_access._build_document(
+        _candidate(await _observe(room, _request(pinned_identity))).scope
+    )
+    async with room.snapshot() as reader:
+        candidate = await signed_evidence.signed_evidence_in(
+            reader, caller=room.caller, operation=OPERATION
+        )
+    async with room.outer() as outer:
+        evidence = await signed_evidence.confirm_signed_evidence(outer, candidate=candidate)
+    shared = read_document_for(evidence)
+    assert shared.caller.person == personal.caller.person
+    assert shared.caller.person.email == "reader@example.test"
+    assert shared.place.spaces == personal.place.spaces
+    assert shared.place.spaces == (Space("north", "member", {"folders": ["f-1"], "limit": 1}),)
+
+
 @pytest.mark.parametrize(
     "misuse", ["no lock", "after snapshot", "repeat", "snapshot after evidence", "child", "retired"]
 )
@@ -1810,13 +1805,18 @@ async def test_personal_persisted_values_have_typed_refusals(
     elif fault == "database":
         from sqlalchemy.exc import StatementError
 
-        async def failed_email(*_args, **_kwargs):
-            certificate = ssl.SSLCertVerificationError("sensitive-example")
-            raise StatementError("email query failed", None, None, certificate)
+        def fail_lookup(_connection, _cursor, statement, *_args):
+            if "FROM account_external_ids" in statement:
+                certificate = ssl.SSLCertVerificationError("sensitive-example")
+                raise StatementError("email query failed", None, None, certificate)
 
-        monkeypatch.setattr(personal_access, "personal_email", failed_email)
-        with pytest.raises(door_execution.ExecutionRefused, match="^unavailable$"):
-            await _owned(room, request)
+        engine = room.sessions.kw["bind"].sync_engine
+        event.listen(engine, "before_cursor_execute", fail_lookup)
+        try:
+            with pytest.raises(door_execution.ExecutionRefused, match="^unavailable$"):
+                await _owned(room, request)
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_lookup)
         assert "sensitive-example" not in caplog.text
         return
     else:

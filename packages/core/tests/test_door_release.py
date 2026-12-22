@@ -24,7 +24,7 @@ from daimon.core.signed_evidence import (
     SignedViewer,
 )
 from daimon.core.stores.discord_signed_evidence import StoredProof
-from daimon_door import digest
+from daimon_door import Person, digest
 
 ROOM = "discord:100:210"
 THREAD = "discord:100:310"
@@ -54,7 +54,9 @@ def evidence():
         asker_id="2",
         asker_standing="member",
         asker_platform_admin=False,
+        person=Person("00000000-0000-0000-0000-000000000002"),
         space_name="north",
+        settings_json="{}",
         room_claim="team",
         viewers=VIEWERS,
         history=History(rooms=(ROOM,), open_threads=(THREAD,), closed_threads=(CLOSED,)),

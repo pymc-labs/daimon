@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import ssl
+import traceback
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -58,13 +59,16 @@ from structlog.testing import capture_logs
 
 from packages.core.tests.conftest import origin_clock as origin_clock
 from packages.core.tests.test_door_decision import (
+    ADDRESS,
     AGENT_PATH,
+    NORTH,
     SECRET,
     SESSION_PATH,
     _expected_storage,
+    _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at
+from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at, _tie_address
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
@@ -1642,6 +1646,45 @@ async def test_signed_read_releases_only_the_projected_answer(
         "private-structured",
     ):
         assert private not in repr(logs)
+
+
+@pytest.mark.parametrize("outcome", ["answered", "receiver failed", "signing failed"])
+async def test_the_receiver_alone_is_told_the_address_and_settings(
+    signed_call, read_setup, wire, caplog, outcome
+):
+    setup = read_setup
+    await _open_north(setup, NORTH)
+    await _tie_address(setup.room, value=ADDRESS)
+    signer, raised = signed_call.signer, None
+    if outcome == "signing failed":
+
+        def sign(_server, _workspace, _now, document):
+            raise RuntimeError(f"cannot sign {document}")
+
+        signed_call.signer = SimpleNamespace(door_names=signer.door_names, door_token=sign)
+    else:
+        wire.replies.append(
+            _json_reply(PRIVATE_RESULT) if outcome == "answered" else web.Response(status=500)
+        )
+    setup.queue()
+    content = b""
+    caplog.set_level("DEBUG")
+    with capture_logs() as logs:
+        if outcome == "signing failed":
+            with pytest.raises(RuntimeError, match="^cannot sign Document") as raised:
+                await signed_call.request(CALL)
+        else:
+            response = await signed_call.request(CALL)
+            content = response.content
+            assert response.status_code == (200 if outcome == "answered" else 502)
+    documents = [call.document for _, _, call in wire.calls]
+    assert len(documents) == (0 if raised else 1)
+    for document in documents:
+        assert document.caller.person.email == ADDRESS
+        assert [space.settings for space in document.place.spaces] == [NORTH]
+    shown = "".join(traceback.format_exception(raised.value)) if raised else ""
+    for private in (ADDRESS, "f-1", "another-only", "south-only"):
+        assert private not in repr(logs) + caplog.text + shown + content.decode()
 
 
 @pytest.mark.parametrize(

@@ -80,9 +80,12 @@ from .test_signed_evidence import (
     OTHER,
     OWNER,
     SMALL,
+    TEAM,
     THREAD,
     CertifiedRoom,
     _at,
+    _set_spaces,
+    _tie_address,
     inject_certificate_failure,
 )
 from .test_signed_evidence import certified_room as certified_room
@@ -569,15 +572,15 @@ async def _refused(setup, api, reason, **changes):
     assert str(refused.value) == reason
 
 
-def _document_bytes(setup):
+def _document_bytes(setup, *, email="null", how="null", settings="{}"):
     return (
         f'{{"caller":{{"kind":"live","person":{{"account":"{setup.room.caller.person}",'
-        '"email":null,"email_how":null,"github_id":null}},"operation":{"kind":"read"},'
+        f'"email":{email},"email_how":{how},"github_id":null}}}},"operation":{{"kind":"read"}},'
         '"place":{"all_readers_internal":true,"history":{"closed_threads":[],'
         f'"open_threads":["{THREAD_KEY}"],"rooms":["{ROOM_KEY}"],"unlisted_threads":"closed"}},'
         '"kind":"space","outcome":"placed","own":null,'
         f'"policy_rev":{setup.room.revision},"private_coverage":null,"reader_emails":null,'
-        f'"room":"{GENERAL}","spaces":[{{"name":"north","settings":{{}},"standing":"member"}}],'
+        f'"room":"{GENERAL}","spaces":[{{"name":"north","settings":{settings},"standing":"member"}}],'
         f'"thread":"{THREAD}"}},"server":"tools","v":2}}'
     ).encode()
 
@@ -645,6 +648,113 @@ async def test_read_dispatch_and_release_keep_the_original_request(api, read_set
     ):
         assert getattr(release, field) == getattr(dispatch, field), field
     assert await setup.stored() == expected
+
+
+NORTH = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
+NORTH_TEXT = '{"drive":{"folders":["f-1"]},"integrations":["google"],"meetings":["c-1"]}'
+ADDRESS = "zq.reader.77@example.test"
+KNOWN = {"email": f'"{ADDRESS}"', "how": '"imported"'}
+
+
+async def _open_north(setup, block, **changes):
+    """North's own settings, beside another server's and another of the asker's Spaces'."""
+    member = {"member_roles": [TEAM], "mcp_servers": {"tools": {"folders": ["south-only"]}}}
+    north = {
+        "member_roles": [TEAM],
+        "rooms": [GENERAL, SMALL],
+        "mcp_servers": {"another": {"key": "another-only"}, "tools": block},
+    }
+    revision = await _set_spaces(setup.room, {"south": member, "north": north}, **changes)
+    setup.room = replace(setup.room, revision=revision)
+
+
+async def test_read_carries_only_its_spaces_settings_for_its_receiver(api, read_setup):
+    setup = read_setup
+    await _open_north(setup, NORTH)
+    await _tie_address(setup.room, value=ADDRESS)
+    dispatch = await _dispatch(setup, api)
+    decided = _document_bytes(setup, **KNOWN, settings=NORTH_TEXT)
+    assert dispatch.document_bytes == decided
+    assert dispatch.document == read_document(decided.decode())
+    for shown in (dispatch, dispatch.document, dispatch.document.caller, dispatch.released):
+        assert ADDRESS not in repr(shown)
+        assert "f-1" not in repr(shown)
+
+    # The decision stands as it was made; the next request sees what the operator changed.
+    await _open_north(setup, {"meetings": ["c-2"]})
+    await _tie_address(setup.room, value="moved@example.test")
+    assert dispatch.document_bytes == decided
+    changed = await _dispatch(setup, api)
+    assert changed.document_bytes == _document_bytes(
+        setup, email='"moved@example.test"', how='"imported"', settings='{"meetings":["c-2"]}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "contradictory"),
+    [
+        ({"how": "admin"}, False),
+        ({"status": "broken"}, False),
+        ({"platform": "slack"}, True),
+        ({"platform_user_id": OTHER}, True),
+        ({"value": "Zq.Reader.77@example.test"}, True),
+        ({"value": "zq.reader.77\u200b@example.test"}, True),
+        ("another person", True),
+        ("another workspace", False),
+    ],
+)
+async def test_read_without_a_usable_address_is_answered_as_before(
+    api, read_setup, changes, contradictory
+):
+    """Only an imported, uncontested address of this person here is ever named."""
+    from daimon.testing.factories import make_account, make_tenant
+
+    setup = read_setup
+    if isinstance(changes, dict):
+        await _tie_address(setup.room, **({"value": ADDRESS} | changes))
+    else:
+        async with setup.sessions.begin() as db:
+            here = await get_tenant(db, setup.room.tenant_id)
+            tenant = here if changes == "another person" else await make_tenant(db)
+            other = await make_account(db, tenant=tenant)
+        await _tie_address(
+            replace(setup.room, caller=replace(setup.room.caller, tenant_id=tenant.id)),
+            account_id=other.id,
+            value=ADDRESS,
+        )
+        if changes == "another person":
+            await _tie_address(setup.room, value=ADDRESS)
+    with capture_logs() as logs:
+        dispatch = await _dispatch(setup, api)
+    assert dispatch.document_bytes == _document_bytes(setup)
+    assert [entry for entry in logs if entry["event"] == "door.address_contradictory"] == [
+        {
+            "event": "door.address_contradictory",
+            "log_level": "warning",
+            "account_id": str(setup.room.caller.person),
+            "workspace_id": setup.room.raw.guild_id,
+        }
+    ] * contradictory
+    assert "77" not in repr(logs)
+
+
+async def test_read_refuses_when_the_address_cannot_be_looked_up(api, read_setup):
+    setup = read_setup
+    await _tie_address(setup.room, value=ADDRESS)
+
+    def fail_lookup(_connection, _cursor, statement, *_args):
+        if "FROM account_external_ids" in statement:
+            raise exc.OperationalError(None, None, OSError(ADDRESS))
+
+    engine = setup.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", fail_lookup)
+    try:
+        setup.queue()
+        with capture_logs() as logs:
+            await _refused(setup, api, "unavailable")
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_lookup)
+    assert ADDRESS not in repr(logs)
 
 
 @pytest.mark.parametrize(
@@ -1330,8 +1440,6 @@ async def _live_evidence(setup, caller=None):
 
 
 async def test_live_discord_next_request_sees_changed_permissions(api, read_setup):
-    from .test_signed_evidence import TEAM
-
     setup = read_setup
     first = await _dispatch(setup, api)
     assert first.document_bytes == _document_bytes(setup)
