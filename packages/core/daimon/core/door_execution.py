@@ -19,7 +19,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core.call_place import CallPlace, of_turn
-from daimon.core.db_transient import database_failure_fields, is_database_io_failure
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure, sqlstate
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     DoorAuthority,
@@ -68,7 +68,7 @@ from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
 from sqlalchemy import Connection, event, text
-from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
+from sqlalchemy.exc import MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -78,7 +78,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.pool import PoolProxiedConnection, StaticPool
-from sqlalchemy.util import greenlet_spawn
+from sqlalchemy.util import await_only, greenlet_spawn
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
@@ -522,7 +522,74 @@ class _OwnedTransaction:
             raise ExecutionRefused("invalid")
 
 
-async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _OwnedTransaction:
+_CURRENT_XID = "SELECT pg_catalog.pg_current_xact_id_if_assigned()::text"
+
+
+@dataclass(frozen=True)
+class _GuardedTransaction(_OwnedTransaction):
+    """The original handles and the top-level PostgreSQL ID for this attempt."""
+
+    xid: str
+
+    @contextmanager
+    def _probe_errors(self) -> Iterator[None]:
+        with _execution_errors():
+            try:
+                yield
+            except Exception as error:
+                if sqlstate(error) == "25P02":
+                    _log.warning(
+                        "door_execution.transaction_aborted",
+                        **database_failure_fields(error),
+                    )
+                    raise ExecutionRefused("invalid") from None
+                raise
+
+    def _require_xid(self, actual: object) -> None:
+        if actual != self.xid:
+            raise ExecutionRefused("invalid")
+
+    def checked_root(self) -> Connection:
+        sync = self.conn.sync_connection
+        if (
+            sync is None
+            or self.conn.closed
+            or self.conn.invalidated
+            or self.conn.get_transaction() is not self.connection_tx
+            or not self.connection_tx.is_active
+            or self.conn.in_nested_transaction()
+        ):
+            raise ExecutionRefused("invalid")
+        return sync
+
+    async def verify_driver(self) -> None:
+        # A SQLAlchemy statement here would recursively invoke the statement
+        # guard. Read on the reserved asyncpg connection without starting a
+        # replacement transaction or assigning an ID to one.
+        sync = self.checked_root()
+        with self._probe_errors():
+            driver = cast(_Driver | None, sync.connection.driver_connection)
+            if driver is None or driver.is_closed():
+                raise ExecutionRefused("unavailable")
+            actual = await driver.fetchval(_CURRENT_XID)
+        if self.checked_root() is not sync:
+            raise ExecutionRefused("invalid")
+        self._require_xid(actual)
+
+    async def verify(self) -> None:
+        self.check()
+        await self.verify_driver()
+        self.check()
+
+    async def verify_end(self) -> None:
+        self.check()
+        with self._probe_errors():
+            result = await self.db.execute(text(_CURRENT_XID))
+        self.check()
+        self._require_xid(result.scalar_one())
+
+
+async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _GuardedTransaction:
     tx = await db.begin()
     if db.get_transaction() is not tx or not tx.is_active or db.in_nested_transaction():
         raise ExecutionRefused("invalid")
@@ -532,7 +599,11 @@ async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _Ow
         raise ExecutionRefused("unavailable")
     owned = _OwnedTransaction(db, conn, tx, root)
     owned.check()
-    return owned
+    xid = await conn.scalar(text("SELECT pg_catalog.pg_current_xact_id()::text"))
+    owned.check()
+    if not isinstance(xid, str) or not xid:
+        raise ExecutionRefused("unavailable")
+    return _GuardedTransaction(db, conn, tx, root, xid)
 
 
 def _remaining(deadline: float) -> float:
@@ -547,6 +618,7 @@ class _Driver(Protocol):
     def is_closed(self) -> bool: ...
     def is_in_transaction(self) -> bool: ...
     def terminate(self) -> None: ...
+    async def fetchval(self, query: str) -> object: ...
 
 
 class _ReservedConnection(Connection):
@@ -765,14 +837,17 @@ class _Use:
         if self.phase != "entering":
             self.refuse()
 
-    def confirm_entry(self) -> _ProtectedTransaction:
+    async def confirm_entry(self) -> _ProtectedTransaction:
         tx = self.transaction
-        if tx is None or self.phase != "entering":
+        phase = self.phase
+        if tx is None or phase != "entering":
             self.refuse()
         state = tx.state
         if state not in ("unused", "entered", "closed"):
             tx.refuse_use()
-        tx.check_operation(state)
+        await tx.verify_operation(state)
+        if self.phase != "entering" or self.transaction is not tx:
+            self.refuse()
         return tx
 
 
@@ -789,7 +864,7 @@ class _OwnedContext[T](AbstractAsyncContextManager[T]):
         try:
             value = await self._body.__aenter__()
             try:
-                tx = use.confirm_entry()
+                tx = await use.confirm_entry()
                 assert tx.owner is not None
                 tx.owner.add_done_callback(self._abandoned)
                 tx.attempt.permit.callback(tx.owner.remove_done_callback, self._abandoned)
@@ -843,12 +918,12 @@ def _owned_context[**P, T](
 @dataclass
 class _ProtectedTransaction:
     attempt: _Attempt
-    original: _OwnedTransaction
+    original: _GuardedTransaction
     inner: AsyncSession
     snapshot_side: _Side
     owner: asyncio.Task[object] | None = field(default_factory=asyncio.current_task)
     state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
-    active_snapshot: _OwnedTransaction | None = None
+    active_snapshot: _GuardedTransaction | None = None
     operation_phase: Literal["unused", "entered", "closed"] | None = None
 
     def refuse_use(self) -> Never:
@@ -878,6 +953,36 @@ class _ProtectedTransaction:
                 self.refuse_use()
             self.active_snapshot.check()
 
+    async def verify_operation(
+        self,
+        phase: Literal["unused", "entered", "closed"],
+        *,
+        before_probe: Callable[[], None] | None = None,
+    ) -> None:
+        try:
+            self.check_operation(phase)
+            if before_probe is not None:
+                before_probe()
+            await self.original.verify_driver()
+            self.check_operation(phase)
+            if phase == "entered":
+                snapshot = self.active_snapshot
+                if snapshot is None:
+                    self.refuse_use()
+                await snapshot.verify_driver()
+                self.check_operation(phase)
+        except BaseException:
+            if self.state != "retired":
+                self.state = "failed"
+            raise
+
+    async def verify_live(self) -> None:
+        self.require_live_owner()
+        phase = self.state
+        if phase not in ("unused", "entered", "closed"):
+            self.refuse_use()
+        await self.verify_operation(phase)
+
     def guard_connections(self) -> None:
         snapshot = self.snapshot_side.sync
 
@@ -888,11 +993,19 @@ class _ProtectedTransaction:
                     self.require_phase("entered")
                     if self.snapshot_side.ending is not None:
                         self.refuse_use()
-                    self.original.check()
-                    if self.active_snapshot is not None:
-                        self.active_snapshot.check()
+                    if self.active_snapshot is None:
+                        # B is executing its initial SET TRANSACTION or
+                        # obtaining its first PostgreSQL transaction ID.
+                        await_only(self.original.verify())
+                        self.require_phase("entered")
+                    else:
+                        await_only(self.verify_operation("entered"))
                 elif self.operation_phase is not None:
-                    self.check_operation(self.operation_phase)
+                    await_only(self.verify_operation(self.operation_phase))
+                elif self.original.session_tx.is_active and self.original.connection_tx.is_active:
+                    # The release-only cancellation read starts a new,
+                    # deliberately unprotected transaction after A commits.
+                    await_only(self.verify_live())
             except BaseException:
                 if self.state != "retired":
                     self.state = "failed"
@@ -911,6 +1024,32 @@ class _ProtectedTransaction:
 
     def require_snapshot(self) -> None:
         self.require_phase("closed")
+
+    async def finish(self, check_time: Callable[[], None]) -> None:
+        self.check_operation("closed")
+        check_time()
+        await self.original.verify_end()
+        await self.verify_operation("closed")
+        check_time()
+
+        # ORM flushes can still run before the physical commit. At the
+        # connection event the session is prepared, so check the root and
+        # PostgreSQL directly without requiring an active session transaction.
+        root = self.original.checked_root()
+
+        def before_commit(connection: Connection) -> None:
+            self.require_snapshot()
+            if connection is not root:
+                self.refuse_use()
+            await_only(self.original.verify_driver())
+            self.require_snapshot()
+            check_time()
+
+        event.listen(root, "commit", before_commit)
+        try:
+            await self.commit()
+        finally:
+            event.remove(root, "commit", before_commit)
 
     async def commit(self) -> None:
         try:
@@ -931,7 +1070,7 @@ class _ProtectedTransaction:
         # A refused entry never owns the reserved snapshot's cleanup.
         self.require_phase("unused")
         try:
-            self.original.check()
+            await self.verify_operation("unused")
             self.state = "entered"
             with _execution_errors():
                 tx = await _begin(
@@ -941,27 +1080,18 @@ class _ProtectedTransaction:
                 )
             self.require_phase("entered")
             self.active_snapshot = tx
-            self.check_operation("entered")
+            await self.verify_operation("entered")
             yield self.inner
             # The outer context can retire a snapshot while it is yielded.
             if self.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
                 return
             self.check_operation("entered")
-            with _execution_errors():
-                try:
-                    await self.inner.execute(text("SELECT 1"))
-                except DBAPIError as error:
-                    if getattr(error.orig, "sqlstate", None) == "25P02":
-                        _log.warning(
-                            "door_execution.snapshot_aborted",
-                            **database_failure_fields(error),
-                        )
-                        raise ExecutionRefused("invalid") from None
-                    raise
-            self.check_operation("entered")
+            await tx.verify_end()
+            await self.verify_operation("entered")
             await self.attempt.wait_for_end(self.snapshot_side)
             self.require_phase("entered")
-            self.original.check()
+            await self.original.verify()
+            self.require_phase("entered")
             tx.check_ended()
             self.active_snapshot = None
             self.state = "closed"
@@ -1106,23 +1236,24 @@ async def _transaction_body[T](
     async def prepare(transaction: _ProtectedTransaction) -> T:
         original = transaction.original
         outer = original.db
+        transaction.guard_connections()
         with _execution_errors():
             try:
                 await fence_writers(outer, str(account_id), principal_ids=(str(principal_id),))
             except ScopeViolation:
                 raise ExecutionRefused("changed") from None
 
-        original.check()
+        await transaction.verify_operation("unused")
         await lock_policy_writes_shared_once(outer, tenant_id=tenant_id)
-        original.check()
+        await transaction.verify_operation("unused")
         with _execution_errors():
             try:
                 await lock_execution_tenant(outer, tenant_id=tenant_id)
             except NoResultFound:
                 raise ExecutionRefused("changed") from None
-            original.check()
+            await transaction.verify_operation("unused")
             principal = await lock_platform_principal(outer, principal_id=principal_id)
-            original.check()
+            await transaction.verify_operation("unused")
             if principal is None or (
                 principal.id,
                 principal.tenant_id,
@@ -1133,8 +1264,7 @@ async def _transaction_body[T](
                 raise ExecutionRefused("changed")
 
         context = await acquire_context(outer, principal)
-        original.check()
-        transaction.guard_connections()
+        await transaction.verify_operation("unused")
         return context
 
     async with _reserved_body(use, sessions, deadline=deadline, prepare=prepare) as pair:
@@ -1201,15 +1331,19 @@ async def locked_personal_read(
     ) as (transaction, _):
         locked_identity: PersonalIdentity | None = None
 
-        @contextmanager
-        def operation(phase: Literal["unused", "entered", "closed"]) -> Iterator[None]:
+        @asynccontextmanager
+        async def operation(
+            phase: Literal["unused", "entered", "closed"],
+            *,
+            before_probe: Callable[[], None] | None = None,
+        ) -> AsyncGenerator[None, None]:
             try:
-                transaction.check_operation(phase)
+                await transaction.verify_operation(phase, before_probe=before_probe)
                 transaction.operation_phase = phase
                 try:
                     with _execution_errors():
                         yield
-                    transaction.check_operation(phase)
+                    await transaction.verify_operation(phase)
                 finally:
                     transaction.operation_phase = None
             except BaseException:
@@ -1247,8 +1381,7 @@ async def locked_personal_read(
             return end
 
         async def lock_key(settings: Settings, token: str, expected: PersonalKeyFacts) -> float:
-            with operation("unused"):
-                start_credential()
+            async with operation("unused", before_probe=start_credential):
                 owner = expected.owner
                 if (
                     owner.tenant_id != tenant_id
@@ -1282,8 +1415,7 @@ async def locked_personal_read(
             signed_expiry: datetime,
             user: str,
         ) -> float:
-            with operation("unused"):
-                start_credential()
+            async with operation("unused", before_probe=start_credential):
                 if (
                     expected.tenant_id != tenant_id
                     or expected.account_id != account_id
@@ -1305,15 +1437,14 @@ async def locked_personal_read(
                 return bind_credential(sampled_at, checked_at, expiry)
 
         async def lock_hub(expiry: datetime) -> float:
-            with operation("unused"):
-                start_credential()
+            async with operation("unused", before_probe=start_credential):
                 sampled_at = _credential_now()
                 checked_at = await mux_state.database_clock(transaction.original.db)
                 return bind_credential(sampled_at, checked_at, expiry)
 
         async def lock_identity(expected: PersonalIdentity) -> None:
             nonlocal locked_identity
-            with operation("unused"):
+            async with operation("unused"):
                 locked_identity = None
                 if (
                     type(cast(object, expected)) is not PersonalIdentity
@@ -1334,7 +1465,7 @@ async def locked_personal_read(
             request: PersonalEvidenceRequest,
         ) -> ConfirmedPersonalScope | PersonalEvidenceRefusal:
             nonlocal confirmed_deadline, check_live_settings
-            with operation("unused"):
+            async with operation("unused"):
                 if (
                     locked_identity is None
                     or type(cast(object, request)) is not PersonalEvidenceRequest
@@ -1352,14 +1483,14 @@ async def locked_personal_read(
             async with transaction.snapshot() as db:
                 if isinstance(prepared, str):
                     return prepared
-                with operation("entered"):
+                async with operation("entered"):
                     candidate = await calculate_personal_evidence(db, prepared=prepared)
             if isinstance(candidate, str):
                 return candidate
 
             assert compare is not None
 
-            with operation("closed"):
+            async with operation("closed"):
                 db = transaction.original.db
                 sampled_at = begin_personal_confirmation(db, candidate=candidate)
                 if isinstance(sampled_at, str):
@@ -1393,7 +1524,7 @@ async def locked_personal_read(
             async with transaction._snapshot_body() as db:  # pyright: ignore[reportPrivateUsage]
 
                 async def role() -> Role:
-                    with operation("entered"):
+                    async with operation("entered"):
                         account = await get_account_with_tenant(db, account_id=account_id)
                         if (
                             account is None
@@ -1406,7 +1537,7 @@ async def locked_personal_read(
                         return account.role
 
                 async def email() -> str | None:
-                    with operation("entered"):
+                    async with operation("entered"):
                         return await personal_email(
                             db,
                             tenant_id=tenant_id,
@@ -1428,9 +1559,7 @@ async def locked_personal_read(
             lock_hub=lock_hub,
         )
         with _execution_errors():
-            transaction.check_operation("closed")
-            check_exit()
-            await transaction.commit()
+            await transaction.finish(check_exit)
             transaction.require_snapshot()
             transaction.original.check_ended()
             check_exit()
@@ -1470,12 +1599,10 @@ async def _execution_body(
         outer = original.db
 
         async def recheck() -> ExecutionFacts:
-            transaction.require_live_owner()
-            original.check()
+            await transaction.verify_live()
             with _execution_errors():
                 fresh = await _compare_execution(outer, pin)
-            transaction.require_live_owner()
-            original.check()
+            await transaction.verify_live()
             return fresh
 
         locked = LockedExecution(outer, facts, transaction.snapshot, recheck)
@@ -1484,11 +1611,14 @@ async def _execution_body(
         with _execution_errors():
             final = await locked.recheck()
             execution_deadline = _execution_deadline(final)
-            if loop.time() >= deadline:
-                raise ExecutionRefused("unavailable")
-            if loop.time() >= execution_deadline:
-                raise ExecutionRefused("expired")
-            await transaction.commit()
+
+            def check_time() -> None:
+                if not _remaining(deadline):
+                    raise ExecutionRefused("unavailable")
+                if not _remaining(execution_deadline):
+                    raise ExecutionRefused("expired")
+
+            await transaction.finish(check_time)
             if phase == "release":
                 await locked.outer.begin()
                 await locked.outer.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
@@ -1565,7 +1695,7 @@ async def run_proof_transaction[T](
         bound = recovery
         if tx is None or tx.original.db is not db or bound is None:
             raise ExecutionRefused("changed")
-        tx.check_operation("closed")
+        await tx.verify_operation("closed")
         facts = await _stamped_execution_in(db, pin)
         sampled = asyncio.get_running_loop().time()
         now = await mux_state.database_clock(db)
@@ -1574,7 +1704,7 @@ async def run_proof_transaction[T](
         if approval_expiry is not None:
             bound = min(bound, approval_expiry)
         limit = min(limit, _execution_deadline(facts), sampled + (bound - now).total_seconds())
-        tx.check_operation("closed")
+        await tx.verify_operation("closed")
         check_time()
         return now
 
@@ -1588,7 +1718,7 @@ async def run_proof_transaction[T](
         tx = active
         if tx is None or tx.original.db is not db:
             raise ExecutionRefused("invalid")
-        tx.check_operation("unused")
+        await tx.verify_operation("unused")
         source = reference.evidence.source
         if (
             tenant != p.tenant_id
@@ -1610,10 +1740,10 @@ async def run_proof_transaction[T](
             await _confirm_stamp(db, facts=first, expected=pin.stamp)
             async with tx.snapshot() as snapshot:
                 candidate = await observe(snapshot, first)
-            tx.check_operation("closed")
+            await tx.verify_operation("closed")
             fresh = await _stamped_execution_in(db, pin)
             authority, cutoff = await confirm(db, fresh, candidate, reference, records)
-            tx.check_operation("closed")
+            await tx.verify_operation("closed")
             if not finite_number(cutoff):
                 raise ExecutionRefused("invalid")
             limit = min(limit, cutoff, _execution_deadline(fresh))
@@ -1639,7 +1769,7 @@ async def run_proof_transaction[T](
         def premature_commit(*_args: object) -> Never:
             tx.refuse_use()
 
-        root = tx.original.conn.sync_connection
+        root = tx.original.checked_root()
         event.listen(root, "commit", premature_commit)
         event.listen(db.sync_session, "before_commit", premature_commit)
         try:
@@ -1650,7 +1780,8 @@ async def run_proof_transaction[T](
             raise ExecutionRefused("changed") from None
         except write_proofs.Rediscover:
             tx.require_live_owner()
-            tx.original.check()
+            await tx.original.verify()
+            tx.require_live_owner()
             if after_locks:
                 raise ExecutionRefused("unavailable") from None
             raise _Rediscover from None
@@ -1663,7 +1794,7 @@ async def run_proof_transaction[T](
             event.remove(root, "commit", premature_commit)
         if tx.state == "unused":
             raise ExecutionRefused("changed")
-        tx.check_operation("closed")
+        await tx.verify_operation("closed")
         return result
 
     reserve = _owned_context(_reserved_body)
@@ -1677,7 +1808,7 @@ async def run_proof_transaction[T](
             ):
                 approval_expiry = row.expires_at
             await check(tx.original.db, approval_expiry=approval_expiry)
-            await tx.commit()
+            await tx.finish(check_time)
     check_time()
     return result
 
