@@ -1182,6 +1182,7 @@ def discovery_app() -> Starlette:
     [
         (_KEY, "POST", "tools/list", 200),
         (_KEY, "POST", "initialize", 200),
+        (_KEY, "POST", "notifications/initialized", 202),
         (_KEY, "POST", "tools/call", 500),
         (_KEY, "POST", "oversize", 500),
         (_KEY, "GET", "tools/list", 500),
@@ -1219,7 +1220,8 @@ async def test_receiver_discovery_during_verifier_failure(
             verb,
             f"/mcp/connectors/{path}",
             headers=headers,
-            json={"jsonrpc": "2.0", "id": 9, "method": method},
+            json={"jsonrpc": "2.0", "method": method}
+            | ({} if method.startswith("notifications/") else {"id": 9}),
         )
     assert response.status_code == status
     if status == 200:

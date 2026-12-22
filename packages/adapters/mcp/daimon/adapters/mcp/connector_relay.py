@@ -322,22 +322,26 @@ class ConnectorRelay:
                     if request.method != "POST" or not is_database_io_failure(error):
                         raise
                     message = await _read_message(request)
-                    if not isinstance(message, dict) or "id" not in message:
+                    if not isinstance(message, dict):
                         raise
-                    if message["method"] in ("tools/list", "initialize"):
-                        log.warning(
-                            "door.verifier_unavailable",
-                            server=key,
-                            method=message["method"],
-                            error_type=type(error).__name__,
-                        )
-                    if message["method"] == "tools/list":
-                        return _reply(message["id"], {"tools": []})
-                    if message["method"] == "initialize":
+                    method = message["method"]
+                    answer: Response | None = None
+                    if "id" not in message:
+                        if method == "notifications/initialized":
+                            answer = Response(status_code=202)
+                    elif method == "tools/list":
+                        answer = _reply(message["id"], {"tools": []})
+                    elif method == "initialize":
                         answer = _handshake(message["id"], "initialize", key)
-                        assert answer is not None
-                        return answer
-                    raise
+                    if answer is None:
+                        raise
+                    log.warning(
+                        "door.verifier_unavailable",
+                        server=key,
+                        method=method,
+                        error_type=type(error).__name__,
+                    )
+                    return answer
             else:
                 access = await self._auth.verify_token(token)
         claims = access.claims if access is not None else {}
