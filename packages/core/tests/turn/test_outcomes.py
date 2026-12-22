@@ -299,7 +299,8 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
         return timeout(delay)
 
     monkeypatch.setattr(run_module, "run_turn", hold_provider)
-    monkeypatch.setattr(run_module, "_settle", AsyncMock())
+    settle = AsyncMock()
+    monkeypatch.setattr(run_module, "_settle", settle)
     monkeypatch.setattr(asyncio, "timeout", controlled_timeout)
     if retirement == "inner_timeout":
         release_lease = mux_state.PostgresStateStore.release_lease
@@ -379,6 +380,7 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
     assert sum(entry["event"] == "turn.ceiling_retirement_failed" for entry in logs) == (
         retirement in ("lock_timeout", "overall_timeout")
     )
+    settle.assert_awaited_once()
     if retirement == "inner_timeout":
         assert not ceiling.expired()
         assert status_at_release == ["dead"]
@@ -396,7 +398,7 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
             assert isinstance(active, tuple) and active[0] == newer_lease
 
 
-@pytest.mark.parametrize("holder", ["account", "shared", "expired"])
+@pytest.mark.parametrize("holder", ["account", "shared", "expired", "before_acquire"])
 async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
     db_committing_engine: AsyncEngine,
     db_clean: None,
@@ -447,12 +449,18 @@ async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
     turn_limit = 120.0
 
     async def hold_preparation(*args: object, **kwargs: object) -> None:
-        assert current_persistence.get() is None
+        persistence = current_persistence.get()
+        if holder == "before_acquire":
+            assert persistence is not None and not persistence.lease_acquired
+        else:
+            assert persistence is None
         probe.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(run_module, "confirmed_tools_for_tenant", hold_preparation)
-    monkeypatch.setattr(run_module, "_settle", AsyncMock())
+    stage = "run_turn" if holder == "before_acquire" else "confirmed_tools_for_tenant"
+    monkeypatch.setattr(run_module, stage, hold_preparation)
+    settle = AsyncMock()
+    monkeypatch.setattr(run_module, "_settle", settle)
     monkeypatch.setattr(
         asyncio, "timeout", lambda delay: ceiling if delay == turn_limit else timeout(delay)
     )
@@ -473,6 +481,7 @@ async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
         ceiling.reschedule(asyncio.get_running_loop().time())
         assert (await turn).termination is TerminationReason.CEILING
     assert len(lifecycle.terminal_failures) == 1
+    settle.assert_not_awaited()
     await drain_outcomes()
 
     async with sm() as session:
