@@ -282,6 +282,28 @@ async def get_thread_session_at(
     return None if orm is None else ThreadSessionRow.model_validate(orm)
 
 
+async def thread_had_receiver(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, thread_id: str
+) -> bool:
+    """Whether any stored session of the thread was given a signed receiver.
+
+    Whoever's session and whatever its status: what one session read can reach a later
+    one in ways no row records. Reads the stored JSON, so a configuration this version
+    can't parse still counts.
+    """
+    found = await session.scalar(
+        select(ThreadSession.id)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.platform == platform,
+            ThreadSession.thread_id == thread_id,
+            ThreadSession.effective_config["door_mount"].astext.is_not(None),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def list_live_session_channel_ids(
     session: AsyncSession,
     *,
