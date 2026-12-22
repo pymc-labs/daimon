@@ -167,7 +167,7 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
     guild = _make_guild(member=_make_member(admin=False))
     if mode == "revoked_owner":
         guild = _make_guild()
-        rest.member_error = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+        rest.member_error = discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
     guild.id = 710000099
     thread = _make_thread(guild=guild)
     thread.locked = False
@@ -180,7 +180,7 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
         thread.type = discord.ChannelType.private_thread
         if mode in {"private_removed", "private_manager"}:
             rest.membership_error = discord.NotFound(
-                MagicMock(status=404, reason="gone"), "Unknown Member"
+                MagicMock(status=404, reason="gone"), {"code": 10007}
             )
         if mode == "private_manager":
             rest.permissions.manage_threads = True
@@ -216,7 +216,7 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
 
         async def revoke_before_card(*args, **kwargs):
             rest.membership_error = discord.NotFound(
-                MagicMock(status=404, reason="gone"), "Unknown Member"
+                MagicMock(status=404, reason="gone"), {"code": 10007}
             )
             return await original_post(*args, **kwargs)
 
@@ -257,7 +257,7 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
         bound.append(prepared)
         if mode == "private_removed_after_bind":
             rest.membership_error = discord.NotFound(
-                MagicMock(status=404, reason="gone"), "Unknown Member"
+                MagicMock(status=404, reason="gone"), {"code": 10007}
             )
         return prepared
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+import pytest
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
 
 GUILD, USER, SALES, THREAD = "10", "20", "30", "40"
@@ -13,7 +14,9 @@ GUILD, USER, SALES, THREAD = "10", "20", "30", "40"
 ASKED: list[str] = []
 
 
-def _server(everyone: int = 0, **status: int) -> httpx.MockTransport:
+def _server(
+    everyone: int = 0, *, thread_error: bytes = b'{"code":10007}', **status: int
+) -> httpx.MockTransport:
     # The member sees the channel through their own overwrite; @everyone only through its role.
     channel: dict[str, Any] = {"id": SALES, "type": 0, "guild_id": GUILD, "parent_id": None,
                                "permission_overwrites": [
@@ -36,7 +39,7 @@ def _server(everyone: int = 0, **status: int) -> httpx.MockTransport:
                 return httpx.Response(code, json={})
         if path in answers:
             return httpx.Response(200, json=answers[path])
-        return httpx.Response(404, json={})
+        return httpx.Response(404, content=thread_error)
 
     return httpx.MockTransport(handle)
 
@@ -69,3 +72,8 @@ async def test_a_member_discord_will_not_give_is_asked_about_once() -> None:
         facts = RestNativeLeadPermissions(http, guild_id=GUILD, user_id=USER)
         assert await facts.channel(SALES) is None and await facts.channel(THREAD) is None
     assert sum(p.startswith(f"guilds/{GUILD}/members") for p in ASKED) == 1
+
+
+@pytest.mark.parametrize("body", [b'{"code":10004}', b'{"code":10013}', b"<html>not found</html>"])
+async def test_unavailable_private_thread_membership_is_not_a_view_refusal(body: bytes) -> None:
+    assert await _facts(_server(thread_error=body), THREAD) is None

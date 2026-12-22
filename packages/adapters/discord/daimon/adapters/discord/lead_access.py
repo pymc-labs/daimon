@@ -12,6 +12,7 @@ from uuid import UUID
 
 from cryptography.fernet import MultiFernet
 from daimon.core.authz import AgentRef, Place
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake import IntakeConfig
 from daimon.core.lead_intake_access import (
     LeadReader,
@@ -59,7 +60,12 @@ class GatewayNativeLeadPermissions:
                     try:
                         await channel.fetch_member(self.member.id)
                         member_of = True
-                    except discord.NotFound:
+                    except discord.NotFound as exc:
+                        if (
+                            classify_discord_member_404(exc.status, {"code": exc.code})
+                            != "not_member"
+                        ):
+                            raise
                         member_of = False
                 return NativeChannel(
                     id=str(channel.id),

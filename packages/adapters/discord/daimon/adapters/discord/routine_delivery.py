@@ -43,6 +43,7 @@ from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authori
 from daimon.core.channel_tidy import record_turn_post
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.delivery import RoutinePoster
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admits
 from daimon.core.fire.delivery import DeliveryJob, Poster, routine_poster
 from daimon.core.membership import MembershipResolver
@@ -157,7 +158,7 @@ async def channel_placement(
     return None
 
 
-async def creator_may_post(channel: object, permission_source: object, user_id: int) -> bool:
+async def creator_may_post(channel: object, permission_source: object, user_id: int) -> bool | None:
     """Whether the routine's creator, as a member of the channel's guild, may
     post in `channel` — the rule `send_message` applies to a caller.
 
@@ -172,7 +173,12 @@ async def creator_may_post(channel: object, permission_source: object, user_id: 
     guild = channel.guild
     try:
         member = guild.get_member(user_id) or await guild.fetch_member(user_id)
-    except discord.HTTPException:
+    except discord.HTTPException as exc:
+        if (
+            exc.status == 404
+            and classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member"
+        ):
+            return None
         return False
     perms = permission_source.permissions_for(member)
     is_thread = isinstance(channel, discord.Thread)
@@ -183,8 +189,12 @@ async def creator_may_post(channel: object, permission_source: object, user_id: 
         try:
             await channel.fetch_member(user_id)
             is_thread_member = True
-        except discord.HTTPException:
-            is_thread_member = False
+        except discord.HTTPException as exc:
+            if (
+                exc.status == 404
+                and classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member"
+            ):
+                return None
     return discord_creator_may_post(
         administrator=member.guild_permissions.administrator,
         view_channel=perms.view_channel,
@@ -569,11 +579,16 @@ def make_discord_poster(
             or gate.keeps_inside(held)
         )
         creator = job.created_by_user_id
-        if (
-            creator is None
-            or not creator.isdigit()
-            or not await creator_may_post(channel, permission_source, int(creator))
-        ):
+        may_post = (
+            await creator_may_post(channel, permission_source, int(creator))
+            if creator is not None and creator.isdigit()
+            else False
+        )
+        if may_post is None:
+            return DeliveryOutcome(
+                status="skipped", note="The owner's access could not be checked."
+            )
+        if not may_post:
             # A routine posts on its creator's behalf: never somewhere they
             # could not post themselves. Their own DM is still fine.
             log.info(

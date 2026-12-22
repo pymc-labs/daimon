@@ -140,7 +140,12 @@ async def test_explain_dm_on_discord_when_not_in_the_server_then_they_hold_no_ro
     tenant, agents = await _workspace(db_session_factory, platform="discord", workspace_id=GUILD)
 
     found = await _explain(
-        db_session_factory, DISCORD, lambda _: httpx.Response(404), tenant, agents, "11"
+        db_session_factory,
+        DISCORD,
+        lambda _: httpx.Response(404, json={"code": 10007}),
+        tenant,
+        agents,
+        "11",
     )
 
     assert found.groups == frozenset(), "a known answer: no roles"

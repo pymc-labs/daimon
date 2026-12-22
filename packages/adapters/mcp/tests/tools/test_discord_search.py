@@ -532,7 +532,9 @@ async def test_search_pre_validation_denies_private_thread_non_member(
                 return _thread_payload(thread_id="900", parent_id="222", thread_type=12)
             return _text_channel_payload(channel_id=str(ch_id))
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         if route.path == "/guilds/{guild_id}/messages/search":
             raise AssertionError("search route must not be hit when thread denied")
         raise AssertionError(f"unexpected route {route.method} {route.path}")
@@ -724,7 +726,9 @@ async def test_search_private_thread_hit_dropped_for_non_member(
                 return _thread_payload(thread_id="900", parent_id="222", thread_type=12)
             return _text_channel_payload(channel_id=str(ch_id))
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)

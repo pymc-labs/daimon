@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import discord
 import pytest
 from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
-from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.bot import DaimonBot, requester_membership
 from daimon.adapters.discord.membership import GatewayMembershipResolver, member_facts
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -58,6 +59,29 @@ async def test_gateway_live_fetch_excludes_everyone_and_ignores_sdk_member_cache
     assert member_facts(member).role_ids == ("123",)
     await resolver.resolve(tenant, "1", "2", require_fresh=True)
     assert guild.fetch_member.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"code": 10007}, False),
+        ({"code": 10004}, None),
+        ({"code": 10013}, None),
+        ("<html>not found</html>", None),
+    ],
+)
+async def test_sdk_membership_lookup_requires_unknown_member_code(
+    payload: dict[str, int] | str, expected: bool | None
+) -> None:
+    guild = _member().guild
+    error = discord.NotFound(MagicMock(status=404, reason="Not Found"), payload)
+    guild.fetch_member = AsyncMock(side_effect=error)
+    client = MagicMock(spec=discord.Client)
+    client.get_guild.return_value = None
+    client.fetch_guild = AsyncMock(return_value=guild)
+    resolver = GatewayMembershipResolver(client)
+    assert await resolver.resolve(uuid4(), "1", "2") == Membership(is_member=expected)
+    assert await requester_membership(guild, "2") == Membership(is_member=expected)
 
 
 async def test_member_update_remove_and_guild_unavailability_revoke_cached_grants() -> None:

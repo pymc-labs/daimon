@@ -784,7 +784,9 @@ async def test_get_message_thread_aware_denies_private_thread_non_member(
         if route.path == "/channels/{channel_id}/messages/{message_id}":
             raise AssertionError("must not fetch message when view denied")
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
@@ -1007,7 +1009,9 @@ async def test_read_thread_private_thread_denies_non_member(
                 return _thread_payload(thread_type=12)
             return _text_channel_payload(channel_id="222")
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
@@ -1107,9 +1111,11 @@ async def test_list_threads_private_thread_membership_check(
             }
         if route.path == "/channels/{channel_id}/threads/archived/public":
             return {"threads": [], "has_more": False}
-        # Private thread membership check — 404 = not a member
+        # Private thread membership check returns Unknown Member
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)

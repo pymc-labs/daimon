@@ -30,6 +30,7 @@ from daimon.core.channel_visibility import (
     send_refusal,
 )
 from daimon.core.discord_membership import discord_get
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_access import WRITE_FACTS_UNKNOWN, NativeChannel
 
 #: Text and announcement channels; forum and media channels; public, private and
@@ -147,11 +148,16 @@ class RestNativeLeadPermissions:
                 if joined is None:
                     path = f"channels/{channel_id}/thread-members/{self.user_id}"
                     response = await discord_get(self.client, path)
-                    if response.status_code == 403:
-                        raise _Unreadable  # Daimon may not list the thread: as the chat path
-                    if response.status_code != 404:
+                    if (
+                        classify_discord_member_404(response.status_code, response.content)
+                        == "not_member"
+                    ):
+                        joined = False
+                    else:
+                        if response.status_code in (403, 404):
+                            raise _Unreadable  # Discord did not establish membership.
                         response.raise_for_status()
-                    joined = response.status_code != 404
+                        joined = True
                 return joined
 
             manages = admin or bool(bits & DISCORD_MANAGE_THREADS)

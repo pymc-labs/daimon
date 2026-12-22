@@ -10,6 +10,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
 from daimon.core.authz import Place
 from daimon.core.channel_visibility import create_thread_refusal, send_refusal
+from daimon.core.discord_rest import classify_discord_member_404
 from fastmcp.exceptions import ToolError
 
 
@@ -192,7 +193,11 @@ async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
         try:
             await thread.fetch_member(int(user_id))
         except discord.NotFound as e:
-            raise ToolError("missing view_channel permission") from e
+            if classify_discord_member_404(e.status, {"code": e.code}) == "not_member":
+                raise ToolError("missing view_channel permission") from e
+            raise ToolError(
+                "Daimon couldn't check your Discord thread membership. Try again."
+            ) from e
 
 
 async def _require_discord_channel_writable(  # pyright: ignore[reportUnusedFunction]

@@ -14,6 +14,8 @@ import discord
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.outbound.mentions import ping_users
 from discord.channel import _guild_channel_factory  # pyright: ignore[reportPrivateUsage]
 from fastmcp.exceptions import ToolError
@@ -97,7 +99,7 @@ async def _resolve_member(  # pyright: ignore[reportUnusedFunction]  # used by _
         # builds the role cache from them, so no separate roles request is needed.
         guild = await c.fetch_guild(int(guild_id))
     except discord.NotFound as e:
-        raise ToolError("guild not found") from e
+        raise ToolFailedForNow("Daimon couldn't check your Discord membership. Try again.") from e
     # Register this hydrated guild in the connection-state cache so a subsequent
     # ``client.fetch_channel`` reuses it instead of minting a new (empty) guild
     # via ``_get_or_create_unavailable_guild`` — which would lose the role cache
@@ -106,7 +108,9 @@ async def _resolve_member(  # pyright: ignore[reportUnusedFunction]  # used by _
     try:
         member = await guild.fetch_member(int(user_id))
     except discord.NotFound as e:
-        raise ToolError("caller is not a member of this guild") from e
+        if classify_discord_member_404(e.status, {"code": e.code}) == "not_member":
+            raise ToolError("caller is not a member of this guild") from e
+        raise ToolFailedForNow("Daimon couldn't check your Discord membership. Try again.") from e
     return guild, member
 
 

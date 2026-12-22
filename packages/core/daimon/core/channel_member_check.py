@@ -26,6 +26,7 @@ from daimon.core.channel_post_check import (
 )
 from daimon.core.channel_visibility import discord_base_permissions, discord_can_view
 from daimon.core.config import Settings
+from daimon.core.discord_rest import classify_discord_member_404
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -49,7 +50,9 @@ async def _discord_reads(
             f"{DISCORD_API}/channels/{channel_id}/thread-members/{user_id}", headers=headers
         )
         if joined.status_code != 200:
-            return False
+            if classify_discord_member_404(joined.status_code, joined.content) == "not_member":
+                return False
+            raise PlatformUnreadable("could not check thread membership")
     if channel.get("type") in _THREADS:
         parent = str(channel.get("parent_id"))
         channel = as_dict(

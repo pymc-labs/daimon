@@ -44,6 +44,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake import (
     IntakeBusy,
     IntakeConfig,
@@ -144,7 +145,12 @@ class McpNativeLeadPermissions:
                         try:
                             await thread.fetch_member(self.member.id)
                             joined = True
-                        except discord.NotFound:
+                        except discord.NotFound as exc:
+                            if (
+                                classify_discord_member_404(exc.status, {"code": exc.code})
+                                != "not_member"
+                            ):
+                                raise
                             joined = False
                     return joined
 

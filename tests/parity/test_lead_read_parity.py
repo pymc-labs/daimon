@@ -244,7 +244,7 @@ async def _discord(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:
                 "join_timestamp": "2026-01-01T00:00:00+00:00",
                 "flags": 0,
             }
-        raise discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Member")
+        raise discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
     raise AssertionError(f"unexpected Discord request {route.method} {route.path}")
 
 
@@ -1262,7 +1262,7 @@ async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_plac
             return (
                 httpx.Response(200, json={"user_id": parts[3]})
                 if joined
-                else httpx.Response(404, json={})
+                else httpx.Response(404, json={"code": 10007})
             )
         raise AssertionError(f"unexpected Discord request {request.url.path}")
 

@@ -25,6 +25,7 @@ import structlog
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.continuity.scope_timers import DeliveryFailed, DeliveryRetry
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
 from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
@@ -106,7 +107,12 @@ async def _deliver[A](
     found = await after_turn(check)
     try:
         place = await after_turn(lambda: open_place(found))
-    except (discord.Forbidden, discord.NotFound, LookupError):
+    except (discord.Forbidden, discord.NotFound, LookupError) as error:
+        if (
+            isinstance(error, discord.NotFound)
+            and classify_discord_member_404(error.status, {"code": error.code}) != "not_member"
+        ):
+            raise DeliveryFailed("could not verify the DM recipient") from error
         log.info("timer.place_closed", row_id=str(row.id))
         raise AdmissionDenied(reason="invoker_not_allowed") from None
     try:
@@ -167,7 +173,11 @@ async def deliver_dm_timer(
         guild = int(tenant.external_id)
         try:
             present = await member_present(guild, int(owner))
-        except (discord.NotFound, discord.Forbidden):
+        except discord.NotFound as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
+                raise DeliveryRetry from exc
+            present = False
+        except discord.Forbidden:
             present = False
         if not present:
             raise AdmissionDenied(reason="invoker_not_allowed")
@@ -261,6 +271,12 @@ async def require_channel_timer_access(
                 raise BotAccessUnavailable
             raise ValueError("the channel is closed to the bot")
     except (discord.Forbidden, discord.NotFound, ValueError) as error:
+        if (
+            isinstance(error, discord.NotFound)
+            and error.code != 10003  # Unknown Channel
+            and classify_discord_member_404(error.status, {"code": error.code}) != "not_member"
+        ):
+            raise DeliveryRetry from error
         log.info("timer.access_lost", row_id=str(row.id), place="channel", error=str(error))
         raise AdmissionDenied(reason="invoker_not_allowed") from None
     return ChannelAccess(member=member, category_id=category_id)

@@ -171,7 +171,9 @@ def _handler(*, thread_guild: str = GUILD, thread_type: int = 11, member_of_thre
                     "join_timestamp": "2024-01-01T00:00:00+00:00",
                     "flags": 0,
                 }
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     return handler

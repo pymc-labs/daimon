@@ -25,6 +25,7 @@ from daimon.adapters.mcp.tools.discord._client import (
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.agent_files import get_agent_file
@@ -120,8 +121,10 @@ async def share_secret_with_impl(
         try:
             member = await guild.fetch_member(int(recipient))
             card_to = await guild.fetch_member(int(asker)) if held else member
-        except discord.NotFound:
-            raise ToolError(words.NOT_A_PERSON) from None
+        except discord.NotFound as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+                raise ToolError(words.NOT_A_PERSON) from None
+            raise ToolError("Daimon couldn't check Discord membership. Try again.") from exc
         if member.bot:
             raise ToolError(words.NOT_A_PERSON)
 

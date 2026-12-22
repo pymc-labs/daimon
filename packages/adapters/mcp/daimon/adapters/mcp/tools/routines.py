@@ -67,6 +67,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize, build_subject
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.discord_membership import verify_discord_source
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.errors import RoutineMoved, StoreError
 from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
@@ -186,8 +187,11 @@ async def _discord_caller_may_post(
             try:
                 await channel.fetch_member(int(caller))
                 is_thread_member = True
-            except discord.NotFound:
-                is_thread_member = False
+            except discord.NotFound as exc:
+                if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
+                    raise ToolError(
+                        "Daimon couldn't check your Discord thread membership. Try again."
+                    ) from exc
     else:
         perms = channel.permissions_for(member)
     return discord_creator_may_post(

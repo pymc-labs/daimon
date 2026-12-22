@@ -944,7 +944,7 @@ def _private_thread(*, parent: object, caller_is_member: bool) -> object:
         thread.fetch_member = AsyncMock(return_value=object())
     else:
         thread.fetch_member = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "no")
+            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         )
     return thread
 
