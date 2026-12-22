@@ -35,10 +35,16 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure, sqlstate
 from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_decision import ReadDecision, ReadRefusalReason, ReadRefused, decide_read
+from daimon.core.door_decision import (
+    ReadDecision,
+    ReadRefusalReason,
+    ReadRefused,
+    confirm_private_read_release,
+    decide_read,
+)
 from daimon.core.door_execution import Sessions
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
-from daimon.core.door_routine import RoutineReadDecision
+from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
     agent_arrays,
     door_declaration,
@@ -317,7 +323,7 @@ def _call_inputs(admitted: DoorRequest) -> tuple[str, dict[str, JsonValue]] | No
     return name, arguments
 
 
-def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision | RoutineReadDecision) -> bool:
+def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision | PrivateReadDecision) -> bool:
     current = _call_inputs(admitted)
     if current is None or current[0] != dispatch.tool:
         return False
@@ -330,7 +336,7 @@ def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision | RoutineRea
     return arguments_json == dispatch.arguments_json
 
 
-def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision | RoutineReadDecision) -> bool:
+def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision | PrivateReadDecision) -> bool:
     try:
         return (
             bool(buffered.call_id_digest)
@@ -640,6 +646,28 @@ def build_door_handler(
 
                 if expiry := _expiry_reason(monotonic(), request_deadline):
                     return refuse(503, expiry)
+                if (
+                    isinstance(dispatch, PrivateReadDecision)
+                    and dispatch.confirm_release is not None
+                ):
+                    try:
+                        authority_deadline = await confirm_private_read_release(
+                            dispatch.confirm_release, ready_by=sign_by
+                        )
+                    except ReadRefused as refusal:
+                        return _read_refusal(
+                            refusal.reason,
+                            admitted,
+                            server,
+                            by_session=by_session,
+                            detail=(
+                                "This run was stopped before I could return the answer."
+                                if refusal.reason == "cancelled"
+                                else refusal.message
+                            ),
+                        )
+                    if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
+                        return refuse(503, expiry)
                 if call_id_digest is not None:
                     log.info("door.read_released", server=server, call_id_digest=call_id_digest)
                 return response

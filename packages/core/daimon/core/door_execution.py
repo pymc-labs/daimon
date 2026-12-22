@@ -134,6 +134,7 @@ class PrivateReadPin:
     origin_id: UUID
     grant: str
     lease: Lease
+    message_id: str | None = None
 
 
 async def read_private_stamp(
@@ -151,6 +152,7 @@ async def read_private_stamp(
     origin = await read_execution_origin(
         session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
     )
+    confirming = locked_lease is not None
     if locked_lease is None:
         active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
         if isinstance(active, str):
@@ -161,9 +163,24 @@ async def read_private_stamp(
         or origin.id != pin.origin_id
         or origin.thread_id != slot.thread.thread_id
         or not origin.own_dm_reach
-        or (origin.lease_holder, origin.lease_fence) != (locked_lease.holder, locked_lease.fence)
     ):
         raise ExecutionRefused("changed")
+    if pin.message_id is not None and (
+        origin.platform_message_id != pin.message_id
+        or origin.platform_channel_id != origin.parent_channel_id
+        or origin.direct_mention_message_id is not None
+        or origin.helper_key is not None
+    ):
+        raise ExecutionRefused("changed")
+    stamp = origin.lease_holder, origin.lease_fence
+    if stamp != (locked_lease.holder, locked_lease.fence):
+        # The same locked execution already had a live stamp. Stop can
+        # withdraw it before the turn loop records the cancellation.
+        raise ExecutionRefused(
+            "cancelled"
+            if confirming and pin.message_id is not None and stamp == (None, None)
+            else "changed"
+        )
     return origin
 
 
@@ -317,7 +334,12 @@ async def identify_private_read(
         _, lease = await _read_acquisition(
             session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
         )
-        pin = PrivateReadPin(origin.id, credential.grant, lease)
+        message_id = None
+        if credential.routine_execution is None:
+            message_id = origin.platform_message_id
+            if not message_id or not message_id.strip():
+                raise ExecutionRefused("invocation")
+        pin = PrivateReadPin(origin.id, credential.grant, lease, message_id)
         return pin, await read_private_stamp(session, pin=pin), mapping
 
 

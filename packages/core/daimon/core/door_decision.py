@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 from asyncio import sleep
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -22,6 +22,7 @@ from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import CallPlace
+from daimon.core.caller_proof import REFUSE_PERSONAL_GOOGLE_IN_ROOM
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -58,6 +59,7 @@ from daimon.core.door_release import (
     release_still_matches,
 )
 from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_TOOLS,
     DoorConnections,
     declared_door_choice,
     door_connections,
@@ -96,7 +98,7 @@ from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
-    from daimon.core.door_routine import RoutineReadDecision
+    from daimon.core.door_routine import PrivateReadDecision
 
 log = structlog.get_logger(__name__)
 
@@ -460,6 +462,14 @@ async def _readiness(ready_by: float) -> AsyncIterator[None]:
         raise
 
 
+async def confirm_private_read_release(
+    confirm: Callable[[float], Awaitable[float]], *, ready_by: float
+) -> float:
+    """Confirm a buffered private reply within its original signing window."""
+    async with _readiness(ready_by), _database_io():
+        return min(ready_by, await confirm(ready_by))
+
+
 async def decide_read(
     sessions: Sessions,
     *,
@@ -471,7 +481,7 @@ async def decide_read(
     tool_name: str,
     arguments: dict[str, JsonValue],
     previous: ReadDecision | None = None,
-) -> ReadDecision | RoutineReadDecision:
+) -> ReadDecision | PrivateReadDecision:
     """Check current permission for a signed read, retaining its original obligation.
 
     `token` is the receiver's own token, or the session's ordinary credential once verified.
@@ -481,13 +491,15 @@ async def decide_read(
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
     arguments_json, admitted_arguments = _freeze_arguments(arguments)
-    if isinstance(token, SessionCredential) and token.routine_execution is not None:
-        from daimon.core.door_routine import decide_routine_read
+    if isinstance(token, SessionCredential) and (
+        token.routine_execution is not None or token.session_kind == "private"
+    ):
+        from daimon.core.door_routine import decide_private_read
 
         if previous is not None:
             raise ReadRefused("invalid")
         async with _readiness(ready_by), _database_io():
-            return await decide_routine_read(
+            return await decide_private_read(
                 sessions,
                 settings=settings,
                 discord=discord,
@@ -499,6 +511,8 @@ async def decide_read(
                 arguments_json=arguments_json,
                 ready_by=ready_by,
             )
+    if tool_name in PERSONAL_GOOGLE_TOOLS:
+        raise ReadRefused("access", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
     phase: Phase = "dispatch" if previous is None else "release"
     prior = None
     if previous is not None:

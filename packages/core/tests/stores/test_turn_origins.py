@@ -1060,6 +1060,84 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
                 await binding.release()
 
 
+async def test_live_dm_stamp_requires_an_attended_message_from_the_bound_author(
+    origin_binding: _OriginBinding,
+) -> None:
+    binding = origin_binding
+    scope = "dm:private-chat"
+    slot = Slot(
+        thread=ThreadRef(channel=binding.lease.slot.thread.channel, thread_id=scope),
+        account_id=binding.lease.slot.account_id,
+    )
+    lease = await binding.store.acquire_lease(
+        slot,
+        holder="worker",
+        turn_id="dm-turn",
+        now=binding.clock.now(),
+        ttl=timedelta(seconds=150),
+    )
+    base = {
+        "tenant_id": binding.target.tenant_id,
+        "account_id": binding.target.account_id,
+        "platform": "discord",
+        "parent_channel_id": "dm-channel",
+        "thread_id": scope,
+        "configuration_target_ma_agent_id": None,
+        "configuration_target_name": None,
+        "platform_message_id": "message",
+        "platform_channel_id": "dm-channel",
+        "own_dm_reach": True,
+        "now": binding.clock.now(),
+        "expires_at": binding.clock.now() + timedelta(hours=1),
+    }
+    try:
+        async with binding.clock.sessions.begin() as db:
+            for origin_changes, bind_changes in (
+                ({"own_dm_reach": False}, {}),  # A watch or timer in a DM.
+                ({"platform_message_id": None}, {}),  # A wake.
+                ({"platform_message_id": " "}, {}),
+                ({"helper_of": binding.target.id}, {}),
+                ({"platform_channel_id": "another-channel"}, {}),
+                ({"shared_channel": True}, {}),
+                ({"sender_foreign": True}, {}),
+                ({"attended": False}, {}),
+                ({}, {"human_invocation": False}),
+                ({}, {"private_user_id": "someone-else"}),
+                ({}, {"attended": False}),
+            ):
+                origin = await _origin(db, **(base | origin_changes))
+                bind = {
+                    "origin_id": origin.id,
+                    "chat_session_id": "private-grant",
+                    "lease": lease,
+                    "private_user_id": "101",
+                    "attended": True,
+                    "human_invocation": True,
+                }
+                assert await bind_origin_session(db, **(bind | bind_changes)) is None
+            origin = await _origin(db, **base)
+            assert await bind_origin_session(
+                db,
+                origin_id=origin.id,
+                chat_session_id="private-grant",
+                lease=lease,
+                private_user_id="101",
+                attended=True,
+                human_invocation=True,
+            ) == ("private-grant", lease.holder, lease.fence)
+            assert (
+                await read_stamp_in(
+                    db,
+                    origin_id=origin.id,
+                    grant="private-grant",
+                    lease=lease,
+                )
+                is None
+            )
+    finally:
+        await binding.store.release_lease(lease)
+
+
 @pytest.mark.parametrize("operation", ["read", "confirmation", "qualified", "unqualified"])
 async def test_origin_requires_the_exact_acquisition(
     origin_binding: _OriginBinding, operation: str

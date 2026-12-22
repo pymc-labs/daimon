@@ -2415,10 +2415,8 @@ async def run_prepared_turn_impl(
                         ):
                             grant = prepared.native_chat_session_id
                         human = admission.grant is not None and admission.grant.human_invocation
-                        expected_message_id = (
-                            direct_mention_message_id
-                            if direct_mention_message_id is not None
-                            and allow_read_stamp
+                        can_stamp_person = (
+                            allow_read_stamp
                             and not unattended
                             and mapping is not None
                             and mapping.status == "live"
@@ -2429,10 +2427,21 @@ async def run_prepared_turn_impl(
                             and not attempt_cancel.is_set()
                             and not cancel.is_set()
                             and admission.grant is not None
-                            and external_user_id
-                            and external_user_id.strip()
+                            and bool(external_user_id.strip())
                             and admission.grant.subject.platform_user_id == external_user_id
+                        )
+                        expected_message_id = (
+                            direct_mention_message_id
+                            if can_stamp_person
+                            and direct_mention_message_id is not None
                             and is_direct_mention_admission(admission, thread_id=thread_id)
+                            else None
+                        )
+                        private_user_id = (
+                            external_user_id
+                            if can_stamp_person
+                            and direct_mention_message_id is None
+                            and private_receiver_listing(admission, thread_id)
                             else None
                         )
                         stamped_binding = await bind_origin_session(
@@ -2450,6 +2459,7 @@ async def run_prepared_turn_impl(
                                 external_user_id if expected_message_id is not None else None
                             ),
                             mention_check=mention_check,
+                            private_user_id=private_user_id,
                             private_owner_id=(
                                 external_user_id
                                 if unattended

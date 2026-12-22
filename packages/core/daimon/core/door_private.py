@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
 from uuid import UUID
 
 import structlog
@@ -21,12 +20,12 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_document import document_person, member_space
 from daimon.core.mcp_auth import SessionCredential
-from daimon.core.mcp_identity import RelayBinding
 from daimon.core.personal_access import private_history
 from daimon.core.place_decision import calculate_place_in, room_maps
 from daimon.core.signed_contents import is_canonical_id
 from daimon.core.signed_evidence import (
     EvidenceRefused,
+    certified_platform_admin,
     evidence_base_in,
     evidence_publication_in,
     evidence_window_live,
@@ -54,34 +53,20 @@ class PrivateReadScope:
     spaces: tuple[Space, ...]
     history: History
     live: LiveGuild
+    asker_platform_admin: bool = False
 
 
-async def gather_live_private_evidence(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    credential: SessionCredential,
-    agent_name: str,
-    session_key: UUID,
-    now: datetime,
+async def live_private_turn_evidence(
+    session: AsyncSession, *, credential: SessionCredential, turn: caller.SessionTurn
 ) -> TurnEvidence:
-    """Gather turn facts for a verified session credential with no routine claim."""
-    turn = await caller.session_turn(
-        sessions,
-        RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
-        tenant_id=credential.tenant_id,
-        account_id=credential.account_id,
-        agent_id=credential.agent_id,
-        platform="discord",
-        now=now,
-    )
+    """Check current ownership for the Discord author of the bound private turn."""
     asker = credential.asker_user_id
     principal = None
     if asker and asker.strip():
-        async with sessions() as session:
-            with suppress(MultipleResultsFound):
-                principal = await find_platform_principal(
-                    session, tenant_id=credential.tenant_id, platform="discord", external_id=asker
-                )
+        with suppress(MultipleResultsFound):
+            principal = await find_platform_principal(
+                session, tenant_id=credential.tenant_id, platform="discord", external_id=asker
+            )
     return TurnEvidence(
         turn=turn,
         person=credential.account_id,
@@ -139,6 +124,9 @@ async def private_read_scope(
             if bot is None or bot.is_bot is not True:
                 return _UNAVAILABLE
 
+            asker_platform_admin = proof.caller_kind == "live" and certified_platform_admin(
+                asker, raw=publication.raw.facts
+            )
             room_facts, public_threads = room_maps(publication.rows)
             try:
                 calculation = await calculate_place_in(
@@ -174,20 +162,13 @@ async def private_read_scope(
             except (AccessPolicyUnreadable, LookupError, ValueError):
                 return _UNAVAILABLE
 
-            try:
-                person = await document_person(
-                    session,
-                    tenant_id=place.tenant_id,
-                    account_id=proof.person,
-                    platform_user_id=asker.id,
-                )
-            except PersonalEmailUnreadable:
-                log.warning(
-                    "door.address_contradictory",
-                    workspace_id=base.guild_id,
-                    account_id=str(proof.person),
-                )
-                person = Person(str(proof.person))
+            person = await private_document_person(
+                session,
+                tenant_id=place.tenant_id,
+                account_id=proof.person,
+                asker_user_id=asker.id,
+                guild_id=base.guild_id,
+            )
     except TimeoutError:
         if not timeout.expired():
             raise
@@ -195,7 +176,28 @@ async def private_read_scope(
 
     if not evidence_window_live(live.ready_by):
         return _UNAVAILABLE
-    return PrivateReadScope(proof, server, person, base.base.rev, attached, history[0], live)
+    return PrivateReadScope(
+        proof,
+        server,
+        person,
+        base.base.rev,
+        attached,
+        history[0],
+        live,
+        asker_platform_admin=asker_platform_admin,
+    )
+
+
+async def private_document_person(
+    session: AsyncSession, *, tenant_id: UUID, account_id: UUID, asker_user_id: str, guild_id: str
+) -> Person:
+    try:
+        return await document_person(
+            session, tenant_id=tenant_id, account_id=account_id, platform_user_id=asker_user_id
+        )
+    except PersonalEmailUnreadable:
+        log.warning("door.address_contradictory", workspace_id=guild_id, account_id=str(account_id))
+        return Person(str(account_id))
 
 
 def private_read_document(scope: PrivateReadScope) -> Document:
