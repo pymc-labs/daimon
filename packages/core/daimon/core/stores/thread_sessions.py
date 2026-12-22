@@ -43,7 +43,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -282,6 +282,24 @@ async def get_thread_session_at(
     return None if orm is None else ThreadSessionRow.model_validate(orm)
 
 
+async def thread_id_for_chat_grant(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, account_id: _uuid.UUID, grant: str
+) -> str | None:
+    """Find the newest conversation row recorded for this account's session grant."""
+    return (
+        await session.execute(
+            select(ThreadSession.thread_id)
+            .where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.account_id == account_id,
+                ThreadSession.effective_config["chat_session_id"].astext == grant,
+            )
+            .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
 async def thread_had_receiver(
     session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, thread_id: str
 ) -> bool:
@@ -297,7 +315,10 @@ async def thread_had_receiver(
             ThreadSession.tenant_id == tenant_id,
             ThreadSession.platform == platform,
             ThreadSession.thread_id == thread_id,
-            ThreadSession.effective_config["door_mount"].astext.is_not(None),
+            or_(
+                ThreadSession.effective_config.contains({"has_declared_receiver": True}),
+                ThreadSession.effective_config["door_mount"].astext.is_not(None),
+            ),
         )
         .limit(1)
     )

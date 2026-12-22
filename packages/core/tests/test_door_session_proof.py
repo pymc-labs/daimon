@@ -12,7 +12,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from daimon.core._models import AgentMcpCredential, MuxOperation
+from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import listed_reads
@@ -25,7 +25,6 @@ from daimon.core.mcp_auth import (
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.ma_models import ma_agent
 from sqlalchemy import update
 
 from . import test_door_decision as receiver
@@ -39,7 +38,7 @@ from .test_door_decision import (
     _refused,
 )
 from .test_door_decision import api as api
-from .test_signed_evidence import AGENT, ASKER, GENERAL, _policy, _set_tool
+from .test_signed_evidence import ASKER, GENERAL
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -310,121 +309,79 @@ async def test_a_read_ends_with_the_credential(api, read_setup, monkeypatch):
         await _refused(setup, api, "access")
 
 
-async def test_a_tool_list_follows_the_running_turns_place(read_setup):
-    setup = read_setup
-    assert await _list(setup) == ("read", "summary")
-    # A reply that is not a mention is in the same place, so the list does not change.
-    await setup.change_origin(direct_mention_message_id=None, lease_holder=None, lease_fence=None)
-    assert await _list(setup) == ("read", "summary")
-    await _set_tool(setup.room, "tools/read", "deny")
-    assert await _list(setup) == ("summary",)
-
-
 @pytest.mark.parametrize(
-    "case",
+    ("stored_kind", "claim", "private"),
     [
-        "held",
-        "outside-every-space",
-        "private-thread",
-        "unattended",
-        "foreign-sender",
-        "shared-channel",
-        "another-agent",
-        "undeclared-agent",
-        "own-server",
-        "own-sign-in",
-        "scoped-relay",
-        "web",
-        "slack",
-        "unknown-person",
+        (None, "private", True),
+        (None, None, False),
+        ("room", "private", False),
+        ("private", "room", True),
+        ("replacement", "room", True),
     ],
 )
-async def test_a_tool_list_is_empty_where_the_receiver_would_not_be_installed(read_setup, case):
+async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
+    read_setup, stored_kind, claim, private
+):
     setup = read_setup
-    changes, agent = {}, None
-    upstream = setup.request["registration"].upstream_url
-    if case == "held":
-        changes["hold"] = TurnHold("discord", GENERAL, client=False)
-    elif case == "outside-every-space":
-        async with setup.sessions.begin() as writer:
-            await _policy(writer, setup.room.tenant_id, attached=())
-    elif case == "private-thread":
-        await setup.change_origin(public_thread=False)
-    elif case == "unattended":
-        await setup.change_origin(attended=False)
-    elif case == "foreign-sender":
-        await setup.change_origin(sender_foreign=True)
-    elif case == "shared-channel":
-        await setup.change_origin(shared_channel=True)
-    elif case == "another-agent":
-        await setup.change_origin(responder_ma_agent_id="agent_other")
-    elif case == "own-sign-in":
-        async with setup.sessions.begin() as writer:
-            writer.add(
-                AgentMcpCredential(
-                    tenant_id=setup.room.tenant_id,
-                    agent_id=setup.request["token"].agent_id,
-                    mcp_server_url=upstream,
-                    encrypted_token=b"example",
-                )
-            )
-    elif case in {"web", "slack"}:
-        await setup.change_origin(platform=case)
-    elif case == "unknown-person":
-        changes["asker_user_id"] = None
-    else:
-        name, server = {
-            "undeclared-agent": ("other", None),
-            "own-server": ("reader", ("tools", "https://own.example/mcp")),
-            "scoped-relay": ("reader", ("scoped", "https://app.example/mcp-identity/scoped")),
-        }[case]
-        agent = _agent(setup, name=name, server=server)
-    assert await _list(setup, agent=agent, **changes) == ()
-    assert not setup.script.requests and setup.discord.bot_reads == 0
-
-
-@pytest.mark.parametrize(
-    ("case", "expected"),
-    [
-        ("session", ("read", "summary")),
-        ("operator-denied", ("summary",)),
-        ("held", ()),
-        ("undeclared-agent", ()),
-        ("own-server", ()),
-        ("expired-turn", ("read", "summary")),
-    ],
-)
-async def test_a_tool_list_with_no_turn_running_follows_the_declaration(read_setup, case, expected):
-    """A list made while the session is being created comes before its turn."""
-    setup = read_setup
-    changes, agent = {}, None
-    if case == "expired-turn":
-        await setup.change_origin(expires_at=_at(2))
-    else:
-        await setup.change_origin(chat_session_id=None, lease_holder=None, lease_fence=None)
-    if case == "operator-denied":
-        policy = setup.request["settings"].tool_safety.model_validate({"denied": ["tools/read"]})
-        setup.request["settings"].tool_safety = policy
-    elif case == "held":
-        changes["hold"] = TurnHold("discord", GENERAL, client=False)
-    elif case == "undeclared-agent":
-        agent = _agent(setup, name="other")
-    elif case == "own-server":
-        agent = _agent(setup, server=("tools", "https://own.example/mcp"))
-    assert await _list(setup, agent=agent, **changes) == expected
-
-
-def _agent(setup, *, name="reader", server=None):
-    servers = [] if server is None else [{"type": "url", "name": server[0], "url": server[1]}]
-    return ma_agent(id=AGENT, tenant_id=setup.room.tenant_id, name=name, mcp_servers=servers)
-
-
-async def _list(setup, *, agent=None, **changes):
-    return await listed_reads(
-        setup.sessions,
-        settings=setup.request["settings"],
-        registration=setup.request["registration"],
-        credential=replace(setup.request["token"], **changes),
-        agent=agent or _agent(setup),
-        clock=lambda: _at(3),
+    personal = (
+        "google_mail_find",
+        "google_mail_labels",
+        "google_mail_settings",
+        "google_calendar_events",
+        "google_calendar_event",
+        "google_calendar_free_busy",
+        "google_tasks_read",
     )
+    declaration = setup.request["settings"].mcp_identity.doors[0]
+    declaration = declaration.model_copy(
+        update={
+            "door": declaration.door.model_copy(
+                update={
+                    "tools": (
+                        ("read", "read"),
+                        ("write", "write"),
+                        *((name, "read") for name in personal),
+                    )
+                }
+            )
+        }
+    )
+    credential = replace(setup.request["token"], session_kind=claim)
+    if stored_kind is None:
+        credential = replace(credential, grant=str(uuid4()))
+    elif stored_kind == "private":
+        await setup.change_mapping(thread_id="dm:one-person")
+    elif stored_kind == "replacement":
+        from daimon.testing.builders import new_thread_session
+
+        async with setup.sessions.begin() as writer:
+            await new_thread_session(
+                writer,
+                tenant_id=setup.mapping.tenant_id,
+                account_id=setup.mapping.account_id,
+                thread_id="dm:newest",
+                ma_session_id="session_newest",
+                effective_config=setup.snapshot,
+                created_at=setup.mapping.created_at + timedelta(seconds=1),
+            )
+    expected = ("read", *personal) if private else ("read",)
+    assert (
+        await listed_reads(
+            setup.sessions,
+            declaration=declaration,
+            credential=credential,
+            policy=setup.request["settings"].tool_safety,
+        )
+        == expected
+    )
+    await setup.change_origin(direct_mention_message_id=None, expires_at=_at(2))
+    assert (
+        await listed_reads(
+            setup.sessions,
+            declaration=declaration,
+            credential=credential,
+            policy=setup.request["settings"].tool_safety,
+        )
+        == expected
+    )
+    assert not setup.script.requests and setup.discord.bot_reads == 0

@@ -5471,8 +5471,15 @@ class _FakeVaults:
         if len(parts) == 5 and parts[3] == "credentials" and method == "POST":
             body = json.loads(request.content)
             old = next(c for c in self.credentials[vault_id] if c["id"] == parts[4])
+            metadata = {
+                key: value
+                for key, value in {**old["metadata"], **body.get("metadata", {})}.items()
+                if value is not None
+            }
             slot = self._slot(
-                vault_id, old["id"], {**old, **body, "auth": {**old["auth"], **body["auth"]}}
+                vault_id,
+                old["id"],
+                {**old, **body, "metadata": metadata, "auth": {**old["auth"], **body["auth"]}},
             )
             self.credentials[vault_id][self.credentials[vault_id].index(old)] = slot
             return httpx.Response(200, json=slot)
@@ -5613,7 +5620,12 @@ class _ReceiverVaults(_FakeVaults):
 
     @staticmethod
     def _slot(vault_id: str, credential_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        slot = _FakeVaults._slot(vault_id, f"{vault_id}_{credential_id}", body)
+        slot_id = (
+            credential_id
+            if credential_id.startswith(f"{vault_id}_")
+            else f"{vault_id}_{credential_id}"
+        )
+        slot = _FakeVaults._slot(vault_id, slot_id, body)
         slot["auth"].pop("token")
         return slot
 
@@ -5642,8 +5654,16 @@ async def _receiver_creation_world(
     from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.spaces import put_named_spaces
     from daimon.core.stores.thread_sessions import mark_dead
+    from daimon.core.turn import prepare
     from daimon.core.turn.admission import AdmissionGrant
     from daimon.testing.factories import make_platform_principal, make_thread_session
+
+    create_legacy_session = prepare.create_session
+
+    async def legacy_create(*args, **kwargs):
+        return await create_legacy_session(*args, **(kwargs | {"session_kind": None}))
+
+    monkeypatch.setattr(prepare, "create_session", legacy_create)
 
     monkeypatch.setattr(sessions, "_door_now", lambda: _NOW, raising=False)
     settings = Settings.model_validate(

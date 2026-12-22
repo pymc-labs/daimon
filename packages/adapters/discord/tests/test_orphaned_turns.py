@@ -1082,6 +1082,7 @@ async def test_two_workers_close_an_orphan_card_once(
         ("retired", True),
         ("other-account", False),
         ("unreadable", True),
+        ("retired-without-mount", True),
     ],
 )
 async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
@@ -1101,16 +1102,21 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     signed = SessionSnapshot.model_validate(receiver_snapshot)
     if case not in ("ordinary", "own"):
         elsewhere = await make_tenant(db_session) if case == "other-tenant" else tenant
+        earlier_config = signed
+        if case == "retired-without-mount":
+            earlier_config = signed.model_copy(
+                update={"door_mount": None, "has_declared_receiver": True}
+            )
         earlier = await new_thread_session(
             db_session,
             tenant_id=elsewhere.id,
             account_id=uuid.uuid4() if case == "other-account" else account_id,
             thread_id="556" if case == "other-thread" else "555",
             ma_session_id="sesn_earlier",
-            effective_config=signed,
+            effective_config=earlier_config,
             created_at=now - timedelta(seconds=3),
         )
-        if case == "retired":
+        if case in ("retired", "retired-without-mount"):
             await mark_retired(db_session, id=earlier.id)
     if case == "unreadable":
         await db_session.execute(

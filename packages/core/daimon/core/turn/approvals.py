@@ -78,7 +78,7 @@ if TYPE_CHECKING:
     from daimon.core.door_execution import ExecutionPin
     from daimon.core.door_selection import DoorChoice
     from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
+    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon_door import ToolKind
     from mux.state.lease import Lease
@@ -441,7 +441,7 @@ _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use t
 def door_pause(
     call: ToolCall,
     *,
-    slot: DoorSlot,
+    slot: DeclaredReceiver,
     settings: Settings,
     choice: DoorChoice | None,
     policy: ToolSafetyPolicy,
@@ -509,13 +509,16 @@ def door_pause(
 def door_posture(
     posture: PolicyApproval,
     *,
-    mount: DoorMount,
-    decide: Callable[[ToolCall, DoorSlot], Awaitable[ToolConfirmationResult]],
+    mount: DoorMount | None = None,
+    receivers: tuple[DeclaredReceiver, ...] = (),
+    decide: Callable[[ToolCall, DeclaredReceiver], Awaitable[ToolConfirmationResult]],
 ) -> PolicyApproval:
+    bindings = mount.slots if mount is not None else receivers
+
     async def decide_call(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
             return _unseen_refusal(call)
-        for slot in mount.slots:
+        for slot in bindings:
             if slot.name == call.server_name:
                 return await decide(call, slot)
         return await posture.decide(call)
@@ -555,7 +558,7 @@ async def read_pause_stamp(
 
 async def decide_door_pause(
     call: ToolCall,
-    slot: DoorSlot,
+    slot: DeclaredReceiver,
     *,
     sessions: async_sessionmaker[AsyncSession],
     settings: Settings | None,
@@ -567,7 +570,7 @@ async def decide_door_pause(
 ) -> ToolConfirmationResult:
     """Decide this generated call using the executing attempt's original invocation."""
     from daimon.core.call_place import of_turn
-    from daimon.core.door_comparison import effective_session_matches
+    from daimon.core.door_comparison import effective_session_matches, recorded_door_registration
     from daimon.core.door_execution import ExecutionRefused, stamped_execution_in
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import (
@@ -579,12 +582,7 @@ async def decide_door_pause(
 
     if _is_unseen(call):
         return _unseen_refusal(call)
-    if (
-        settings is None
-        or call.server_name != slot.name
-        or snapshot.door_mount is None
-        or slot not in snapshot.door_mount.slots
-    ):
+    if settings is None or call.server_name != slot.name or slot not in snapshot.receiver_bindings:
         return _DOOR_ACCESS
     if pin is None:
         return door_pause(
@@ -605,12 +603,14 @@ async def decide_door_pause(
         if len(registrations) != 1:
             return _DOOR_ACCESS
         (registration,) = registrations
+        live_registration = recorded_door_registration(settings, snapshot, registration)
         declaration = door_declaration(settings, registration)
         if (
             declaration is None
             or execution.agent_name not in declaration.agents
             or registration.digest != slot.digest
-            or registration.local_url != slot.local_url
+            or live_registration is None
+            or live_registration.local_url != slot.local_url
             or slot.channel_scoped is not False
             or declaration.channel_scoped is not False
             or snapshot.ma_agent_id != execution.ma_agent_id
@@ -629,6 +629,9 @@ async def decide_door_pause(
         if (
             current is None
             or current.door_mount != snapshot.door_mount
+            or current.receiver_bindings != snapshot.receiver_bindings
+            or current.receiver_vault_id != snapshot.receiver_vault_id
+            or current.receiver_only != snapshot.receiver_only
             or current.agent_version != snapshot.agent_version
             or current.vault_id != snapshot.vault_id
             or current.mcp_hold is not None
@@ -645,7 +648,7 @@ async def decide_door_pause(
         ):
             return _DOOR_ACCESS
         choice = installed_door_choice(
-            registration,
+            live_registration,
             declaration,
             servers=live.agent.mcp_servers,
             tools=live.agent.tools,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TypeGuard, cast
 from uuid import UUID
@@ -61,6 +61,7 @@ from daimon.core.permissions import limiting_ids_at
 from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
+    DeclaredReceiver,
     DoorMount,
     DoorSlot,
     MaTool,
@@ -127,7 +128,7 @@ def _validated_mount(snapshot: SessionSnapshot) -> DoorMount | None:
 
 
 def _slot_matches(
-    slot: DoorSlot,
+    slot: DeclaredReceiver,
     registration: DoorRegistration,
     declaration: DoorServer,
 ) -> bool:
@@ -137,6 +138,24 @@ def _slot_matches(
         and slot.channel_scoped is False
         and declaration.channel_scoped is False
     )
+
+
+def recorded_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> DoorRegistration | None:
+    """Resolve the live address from the exact receiver binding recorded at creation."""
+    root = settings.mcp.public_url
+    if snapshot.declared_receivers and root is not None:
+        registration = registration.for_session(str(root))
+    declaration = door_declaration(settings, registration)
+    if declaration is not None and any(
+        slot.name == registration.name and _slot_matches(slot, registration, declaration)
+        for slot in snapshot.receiver_bindings
+    ):
+        return registration
+    return None
 
 
 def installed_slot(
@@ -154,7 +173,9 @@ def installed_slot(
     mount = _validated_mount(snapshot)
     if mount is None:
         return None
-    slots = [slot for slot in mount.slots if slot.name == registration.name]
+    slots = [
+        slot for slot in snapshot.active_legacy_receiver_slots if slot.name == registration.name
+    ]
     if len(slots) != 1:
         return None
     (slot,) = slots
@@ -605,6 +626,9 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
         (first_mount is None) == (first.door_mount is None)
         and (latest_mount is None) == (latest.door_mount is None)
         and first_mount == latest_mount
+        and first.receiver_bindings == latest.receiver_bindings
+        and first.receiver_vault_id == latest.receiver_vault_id
+        and first.receiver_only == latest.receiver_only
         and (
             original.id,
             original.tenant_id,
@@ -666,6 +690,7 @@ def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> boo
     return (
         len(members) == len(ids)
         and snapshot.vault_id in members
+        and (snapshot.receiver_vault_id is None or snapshot.receiver_vault_id in members)
         and (
             mount is None
             or (
@@ -910,6 +935,11 @@ def relay_scope_clear(
         public_url = str(settings.mcp.public_url)
         proved_indices: set[int] = set()
         for registration in eligible:
+            if snapshot.declared_receivers:
+                recorded = recorded_door_registration(settings, snapshot, registration)
+                if recorded is None:
+                    continue
+                registration = recorded
             name = registration.name
             declaration = door_declaration(settings, registration)
             if (
@@ -919,7 +949,7 @@ def relay_scope_clear(
                     mount is not None
                     and not any(
                         slot.name == name and _slot_matches(slot, registration, declaration)
-                        for slot in mount.slots
+                        for slot in snapshot.active_legacy_receiver_slots
                     )
                 )
                 or saved.name != snapshot.agent_name
@@ -958,6 +988,7 @@ def installed_door_pairs(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
     """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
 
@@ -965,28 +996,30 @@ def installed_door_pairs(
     matches the current registration. A server the agent has under that name or address
     takes its place. Nothing is ever installed here.
     """
-    mount = _validated_mount(snapshot)
-    if mount is None:
+    if (snapshot.door_mount is not None and _validated_mount(snapshot) is None) or (
+        not snapshot.receiver_bindings
+    ):
         return ()
     try:
         live_servers, live_tools = _effective_arrays(session)
     except ValueError:
         return ()
-    slots = {slot.name: slot for slot in mount.slots}
+    slots = {slot.name: slot for slot in snapshot.receiver_bindings}
     offered = {
         tool.mcp_server_name: tool.configs[0].name
         for tool in live_tools
         if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.configs
     }
     kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
-    for registration in eligible_door_registrations(settings):
-        slot, tool_name = slots.get(registration.name), offered.get(registration.name)
+    for candidate in eligible_door_registrations(settings):
+        registration = recorded_door_registration(settings, snapshot, candidate)
+        if registration is None:
+            continue
+        tool_name = offered.get(registration.name)
         declaration = door_declaration(settings, registration)
         if (
-            slot is None
-            or tool_name is None
+            tool_name is None
             or declaration is None
-            or not _slot_matches(slot, registration, declaration)
             or snapshot.agent_name not in declaration.agents
         ):
             continue
@@ -999,6 +1032,7 @@ def installed_door_pairs(
             servers=servers,
             tools=tools,
             connections=DoorConnections(frozenset(), frozenset()),
+            on_name_conflict=on_name_conflict,
         ):
             kept.append(door_pair(choice))
     if dropped := sorted(slots.keys() - {server.name for server, _ in kept}):

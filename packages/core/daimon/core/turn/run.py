@@ -79,7 +79,7 @@ from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.session_preparation_stages import lock_preparation
-from daimon.core.session_snapshot import DoorSlot, SessionSnapshot, session_mcp_servers
+from daimon.core.session_snapshot import DeclaredReceiver, SessionSnapshot, session_mcp_servers
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -2206,7 +2206,9 @@ async def run_prepared_turn_impl(
                 await legacy_call(reads.read_native(admitted, ref))
             )
 
-        async def decide_generated(call: ToolCall, slot: DoorSlot) -> ToolConfirmationResult:
+        async def decide_generated(
+            call: ToolCall, slot: DeclaredReceiver
+        ) -> ToolConfirmationResult:
             assert snapshot is not None
             owner = READ_BINDING_OWNER.get()
             active = (
@@ -2404,7 +2406,7 @@ async def run_prepared_turn_impl(
                             and lease is not None
                             and mapping_id is not None
                             and snapshot is not None
-                            and snapshot.door_mount is not None
+                            and snapshot.receiver_bindings
                             and snapshot.chat_session_id == stamped_binding[0]
                             and admission.grant is not None
                             and admission.hold is None
@@ -2687,11 +2689,11 @@ async def run_prepared_turn_impl(
                 active_persistence_cell[0] = persistence
                 if (
                     snapshot is not None
-                    and snapshot.door_mount is not None
+                    and snapshot.receiver_bindings
                     and isinstance(posture, PolicyApproval)
                 ):
                     posture = door_posture(
-                        posture, mount=snapshot.door_mount, decide=decide_generated
+                        posture, receivers=snapshot.receiver_bindings, decide=decide_generated
                     )
                 with persistence.activate():
                     yield posture

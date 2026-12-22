@@ -25,6 +25,7 @@ import datetime as dt
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TypedDict, cast
 
 import structlog
@@ -49,13 +50,19 @@ from daimon.core.agent_mcp_credentials import (
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings, Settings
+from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.credential_env import assemble_env_bytes, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
 from daimon.core.mcp_identity import identity_relay_urls, relay_base
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
-from daimon.core.mcp_vault import GITHUB_ROUTER_SESSION_TTL, refresh_mounted_mcp_vaults
+from daimon.core.mcp_vault import (
+    GITHUB_ROUTER_SESSION_TTL,
+    promote_receiver_session_credentials,
+    refresh_mounted_mcp_vaults,
+    refresh_restricted_receiver_credentials,
+)
 from daimon.core.session_compat import (
     ChangeReason,
     RemirrorVaultCredentials,
@@ -75,9 +82,11 @@ from daimon.core.session_ports_compat import (
 from daimon.core.session_snapshot import (
     MaTool,
     SessionSnapshot,
+    has_daimon_toolset,
     hash_env_bytes,
     hash_mcp_servers,
     hash_tools,
+    needs_chat_session,
     refreshed_unavailable_state,
     session_mcp_servers,
     session_tools,
@@ -103,6 +112,8 @@ _RUNNING_MARKER = "while session is running"
 class _ReceiverRefreshArgs(TypedDict, total=False):
     receiver_vault_id: str
     receiver_urls: tuple[str, ...]
+    receiver_session_vault_id: str
+    receiver_session_urls: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +295,12 @@ async def apply_update_ops(
         tenant_id=tenant_id, account_id=account_id, call_site="session_update_ops:apply_update_ops"
     )
     snapshot = recorded
+    receiver_only = recorded.receiver_only
+    door_mount = recorded.door_mount
+    receiver_vault_id = recorded.receiver_vault_id
+    chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
+    scoped_vault: str | None = None
 
     if recorded.github_transport == "router":
         # A refresh point for the router record, like the vault refresh below.
@@ -309,10 +325,44 @@ async def apply_update_ops(
             live = await retrieve_session_record(anthropic, session_id, scope=scope)
             mounted_vaults = tuple(dict.fromkeys(live.vault_ids))
         receiver: _ReceiverRefreshArgs = {}
-        if recorded.door_mount is not None:
+        if receiver_only:
+            scoped_vault = receiver_vault_id
+            grant = chat_session_id
+            if scoped_vault is None or scoped_vault not in mounted_vaults or grant is None:
+                raise ValueError("receiver execution vault unavailable")
+            root = str(mcp.public_url)
+            await refresh_restricted_receiver_credentials(
+                anthropic,
+                vault_id=scoped_vault,
+                account_id=account_id,
+                agent_id=agent_uuid,
+                jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+                public_url=root,
+                grant=grant,
+                receivers={
+                    item.name: item.local_url
+                    for item in recorded.declared_receivers
+                    if item.local_url == connector_url(root, item.name)
+                },
+                now=now,
+                session_factory=sessionmaker,
+                scope=scope,
+                hold=hold,
+            )
+            mounted_vaults = tuple(
+                vault_id for vault_id in mounted_vaults if vault_id != scoped_vault
+            )
+        elif door_mount is not None:
             receiver = {
-                "receiver_vault_id": recorded.door_mount.relay_vault_id,
-                "receiver_urls": recorded.door_mount.receiver_urls,
+                "receiver_vault_id": door_mount.relay_vault_id,
+                "receiver_urls": door_mount.receiver_urls,
+            }
+        elif receiver_vault_id is not None:
+            receiver = {
+                "receiver_session_vault_id": receiver_vault_id,
+                "receiver_session_urls": tuple(
+                    item.local_url for item in recorded.declared_receivers
+                ),
             }
         await refresh_mounted_mcp_vaults(
             anthropic,
@@ -372,22 +422,30 @@ async def apply_update_ops(
                     tools=[tool.model_dump(mode="json") for tool in tools],
                     agent_version=agent.version,
                 )
+                promotes_receiver = scoped_vault is not None and needs_chat_session(
+                    agent, uses_receiver_session_credentials=True, toolset=toolset, hidden=hidden
+                )
                 servers = session_mcp_servers(
                     agent,
                     hidden,
                     tool_safety=tool_safety,
                     public_url=public_url,
                     confirmed_tools=confirmed_tools,
-                    chat_session_id=recorded.chat_session_id,
+                    chat_session_id=(
+                        None if receiver_only and not promotes_receiver else chat_session_id
+                    ),
                     # The session's own mode: an in-place update never flips it.
                     github_transport=recorded.github_transport,
                     toolset=toolset,
                 )
+                if promotes_receiver and not has_daimon_toolset(servers, tools):
+                    raise ValueError("the session credential requires Daimon's toolset")
                 # The update replaces both arrays, so an installed receiver is sent again.
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
-                if recorded.door_mount is not None and settings is not None:
+                if recorded.receiver_bindings and settings is not None:
                     from daimon.core.door_comparison import installed_door_pairs
+                    from daimon.core.door_selection import report_receiver_name_conflict
 
                     pairs = installed_door_pairs(
                         settings,
@@ -396,6 +454,9 @@ async def apply_update_ops(
                         await retrieve_session_record(anthropic, session_id, scope=scope),
                         servers=servers,
                         tools=tools,
+                        on_name_conflict=partial(
+                            report_receiver_name_conflict, sessionmaker, tenant_id, agent.id
+                        ),
                     )
                 try:
                     await update_session_record(
@@ -426,6 +487,47 @@ async def apply_update_ops(
                         "mcp_servers_sha256": hash_mcp_servers(servers),
                     }
                 )
+                kept = {server.name for server, _ in pairs}
+                if door_mount is not None:
+                    old_slots = recorded.active_legacy_receiver_slots
+                    active = tuple(slot.name for slot in old_slots if slot.name in kept)
+                    if len(active) != len(old_slots):
+                        snapshot = snapshot.model_copy(
+                            update={
+                                "legacy_receiver_names": active,
+                                "has_declared_receiver": True,
+                            }
+                        )
+                declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
+                if scoped_vault is not None and promotes_receiver:
+                    assert mcp.public_url is not None and mcp.jwt_secret is not None
+                    assert chat_session_id is not None
+                    await promote_receiver_session_credentials(
+                        anthropic,
+                        vault_id=scoped_vault,
+                        account_id=account_id,
+                        agent_id=agent_uuid,
+                        jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+                        public_url=str(mcp.public_url),
+                        grant=chat_session_id,
+                        receivers={item.name: item.local_url for item in declared},
+                        now=now,
+                        session_factory=sessionmaker,
+                        scope=scope,
+                        hold=hold,
+                    )
+                    snapshot = snapshot.model_copy(update={"receiver_only": False})
+                if recorded.declared_receivers or receiver_only:
+                    snapshot = snapshot.model_copy(
+                        update={
+                            "declared_receivers": declared,
+                            "receiver_vault_id": (
+                                recorded.receiver_vault_id
+                                if declared or snapshot.receiver_only
+                                else None
+                            ),
+                        }
+                    )
                 applied.extend(("tools", "mcp_servers"))
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):

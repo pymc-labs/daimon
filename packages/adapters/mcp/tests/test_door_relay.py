@@ -142,7 +142,7 @@ def _read_events(logs, name):
     return [(entry["server"], entry["call_id_digest"]) for entry in _events(logs, name)]
 
 
-def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
+def _settings(url="https://receiver.example/mcp", *, ca=None, other_servers=(), **changes):
     return Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
@@ -161,6 +161,7 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
                         "door": {"tools": [["read", "read"], ["summary", "read"]]},
                     }
                     | changes,
+                    *other_servers,
                 ]
             },
         }
@@ -934,13 +935,9 @@ def _session_credential(discovery, **changes):
     [
         "answered",
         "operator-denied",
-        "another-agent",
         "held",
-        "provider",
-        "slow-provider",
         "disconnected",
         "paginated",
-        "archived",
         "receiver",
         "receiver-error",
         "unreadable",
@@ -949,26 +946,14 @@ def _session_credential(discovery, **changes):
     ],
 )
 async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case):
-    """An error here would cost the session its connection, so the list is empty instead."""
-    endpoint, changes, options = discovery.entry, {}, {}
-    if case in {"provider", "archived", "another-agent"}:
-        status = {"status": 503} if case == "provider" else {}
-        archived = {"archived_at": "2026-01-01T00:00:00Z"} if case == "archived" else {}
-        name = {"name": "other"} if case == "another-agent" else {}
-        discovery.queue(cold=True, **status, **archived, **name)
-    else:
-        discovery.queue(cold=True)
-    if case == "slow-provider":
-        discovery.on_lookup = asyncio.Event().wait
-        # The request's own 70 seconds, nearly spent.
-        options["monotonic"] = lambda: asyncio.get_running_loop().time() - 69.95
-    elif case == "disconnected":
-        # The server goes away as the turn is looked up, after the agent was found.
+    """The wire provides schemas. Local discovery uses neither provider nor live turn."""
+    endpoint, changes = discovery.entry, {}
+    if case == "disconnected":
         engine = endpoint.sessions.kw["bind"].sync_engine
 
         @event.listens_for(engine, "before_cursor_execute")
         def drop(connection, cursor, statement, *_):
-            if "FROM turn_origins" in statement:
+            if "FROM thread_sessions" in statement:
                 connection.connection.driver_connection.terminate()
 
     elif case == "held":
@@ -985,9 +970,9 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
         b'{"name":"summary","inputSchema":{}},{"name":"unlisted","inputSchema":{}},'
         b'{"name":"read","inputSchema":{}}]}}'
     )
+    listed = {"answered", "operator-denied", "held"}
     replies = {
-        "answered": _json_reply(catalogue),
-        "operator-denied": _json_reply(catalogue),
+        **{name: _json_reply(catalogue) for name in listed},
         "receiver": web.Response(status=503),
         "receiver-error": _json_reply(PRIVATE_ERROR),
         "unreadable": _json_reply(b'{"jsonrpc":"2.0","id":9,"result":{}}'),
@@ -1000,31 +985,93 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
             LIST | ({"params": {"cursor": "2"}} if case == "paginated" else {}),
             path=RELAY,
             credential=_session_credential(discovery, **changes),
-            **options,
         )
     if case == "disconnected":
         event.remove(engine, "before_cursor_execute", drop)
-    tools = {
-        "answered": b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}',
-        "operator-denied": b'{"name":"summary","inputSchema":{}}',
-    }.get(case, b"")
+    tools = (
+        b'{"name":"summary","inputSchema":{}}'
+        if case == "operator-denied"
+        else (
+            b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}'
+            if case in listed
+            else b""
+        )
+    )
     assert (response.status_code, response.content) == (
         200,
         b'{"jsonrpc":"2.0","id":9,"result":{"tools":[' + tools + b"]}}",
     )
     assert len(wire.posts) == (case in replies)
-    failed = case not in {"answered", "operator-denied", "another-agent", "held"}
-    assert len(_events(logs, "door.list_unavailable")) == failed
+    assert len(_events(logs, "door.list_unavailable")) == (case not in listed)
+    assert not discovery.script.requests
     assert "private-error" not in repr(logs)
 
 
-async def test_a_malformed_session_call_reaches_nobody(discovery, wire):
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("access", "I can’t use this data server here."),
+        ("changed", "I can’t use this data server here."),
+        ("invalid", "I can’t use this data server here."),
+        ("invocation", "Please mention me once more in this thread so I can check the data."),
+        (
+            "incapable",
+            "I can’t use this data server in this conversation. "
+            "Please start a new conversation and mention me there.",
+        ),
+        (
+            "uncategorized",
+            "I can only use this data server in a channel with a confirmed category. "
+            "Please mention me in an eligible channel.",
+        ),
+        ("cancelled", "I couldn’t use this data server. Please try again."),
+        ("expired", "I couldn’t use this data server. Please try again."),
+        ("unavailable", "I couldn’t use this data server. Please try again."),
+    ],
+)
+async def test_a_session_call_returns_decision_refusals_as_tool_errors(
+    entry, monkeypatch, admitted_session_credential, reason, message
+):
+    async def refuse(*args, **kwargs):
+        raise door_relay.ReadRefused(reason)
+
+    monkeypatch.setattr(door_relay, "decide_read", refuse)
+    response = await entry.request(CALL, path=RELAY, credential=admitted_session_credential)
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": CALL["id"],
+        "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+    }
+
+
+@pytest.fixture
+def admitted_session_credential():
+    return SessionCredential(
+        tenant_id=uuid4(),
+        account_id=uuid4(),
+        agent_id=uuid4(),
+        grant="session-grant",
+        hold=None,
+        jti=uuid4(),
+        expires_at=_at(10),
+        asker_user_id=None,
+    )
+
+
+async def test_a_malformed_session_call_reaches_nobody(
+    entry, admitted_session_credential, monkeypatch
+):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("A malformed request reached the read decision")
+
+    monkeypatch.setattr(door_relay, "decide_read", unexpected)
     for params in ({"name": "read", "arguments": {}, "extra": 1}, {"arguments": {}}, []):
-        response = await discovery.entry.request(
-            CALL | {"params": params}, path=RELAY, credential=_session_credential(discovery)
+        response = await entry.request(
+            CALL | {"params": params}, path=RELAY, credential=admitted_session_credential
         )
-        assert (response.status_code, response.content) == (400, b"")
-    assert not wire.posts and not discovery.script.requests
+        assert response.status_code == 200
+        assert response.json()["result"]["isError"] is True
 
 
 @pytest.mark.parametrize("proof", ["receiver-token", "session"])
@@ -1064,7 +1111,18 @@ async def test_an_answer_recorded_during_the_read_stops_it(signed_call, read_set
     setup.interleave = record
     setup.queue()
     response = await signed_call.request(CALL, **options)
-    assert (response.status_code, response.content) == (200, MENTION)
+    assert response.status_code == 200
+    if proof == "session":
+        assert response.json() == {
+            "jsonrpc": "2.0",
+            "id": CALL["id"],
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": json.loads(MENTION)["error"]["message"]}],
+            },
+        }
+    else:
+        assert response.content == MENTION
     assert not wire.posts and not wire.signatures
 
     setup.interleave = None

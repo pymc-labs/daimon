@@ -4204,6 +4204,15 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         secret=b"a" * 32,
         now=datetime.now(UTC) - timedelta(hours=2),
     )
+    _, scoped_jti, _ = await mint_chat_mcp_token(
+        db_session,
+        account_id=account.id,
+        agent_id=uuid.uuid4(),
+        secret=b"a" * 32,
+        now=old,
+        chat_session_id=str(uuid.uuid4()),
+        receiver_name="reports",
+    )
     receiver_old, receiver_recent, receiver_live, user_label = (uuid.uuid4() for _ in range(4))
     now = datetime.now(UTC)
     for jti, expiry, label in (
@@ -4228,6 +4237,7 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         assert await get_mcp_token(session, jti=expired_jti) is None
         assert await get_mcp_token(session, jti=recent_jti) is not None
         assert await get_mcp_token(session, jti=receiver_old) is None
+        assert await get_mcp_token(session, jti=scoped_jti) is None
         for surviving in (receiver_recent, receiver_live, user_label):
             assert await get_mcp_token(session, jti=surviving) is not None
 

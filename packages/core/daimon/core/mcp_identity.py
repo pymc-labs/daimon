@@ -47,6 +47,24 @@ if TYPE_CHECKING:
     from daimon.core.stores.domain import WatchRow
     from daimon.core.stores.erasure_work import ErasureWorkRow
 
+type SessionKind = Literal["private", "room"]
+
+SESSION_KIND_CLAIM: Final = "session_kind"
+RECEIVER_SESSION_CLAIM: Final = "daimon_session_receiver"
+
+
+def session_kind_for_thread(thread_id: str) -> SessionKind:
+    return "private" if thread_id.startswith("dm:") else "room"
+
+
+def parse_session_kind(value: object) -> SessionKind | None:
+    if value == "private":
+        return "private"
+    if value == "room":
+        return "room"
+    return None
+
+
 #: Relay path under the app root; the server's configured name follows it.
 RELAY_PATH: Final = "/mcp-identity"
 #: Signed chat-credential claim binding a relay credential to one session.
@@ -136,6 +154,10 @@ def relay_url(public_url: str, name: str) -> str:
 
 
 _RELAY_NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+def parse_session_receiver(value: object) -> str | None:
+    return value if isinstance(value, str) and _RELAY_NAME.fullmatch(value) else None
 
 
 def relay_server_name(url: str, public_url: str) -> str | None:

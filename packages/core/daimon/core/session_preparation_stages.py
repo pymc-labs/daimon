@@ -51,6 +51,7 @@ from daimon.core.session_snapshot import (
     fingerprint_identity,
     fingerprint_mutable,
     hash_env_bytes,
+    needs_chat_session,
     snapshot_from_retrieved_session,
 )
 from daimon.core.stores.agent_files import list_agent_files
@@ -433,15 +434,28 @@ async def desired_snapshot_for(
     # still needs the helper when another installation refused its mint, and
     # one installation with several token groups gets it too (helper entries).
     has_multi_installation_tokens = bool(app_urls[2]) or bool(app_urls[3])
+    hidden = await resolve_hidden_mcp_server_names(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_uuid,
+        account_id=account_id,
+        server_urls={server.name: server.url for server in agent.mcp_servers},
+    )
+    requires_chat_session = requires_chat_session and needs_chat_session(
+        agent,
+        uses_receiver_session_credentials=(
+            recorded is not None
+            and (
+                recorded.uses_receiver_session_credentials or recorded.receiver_vault_id is not None
+            )
+        ),
+        toolset=toolset,
+        hidden=hidden,
+    )
+    grant = None if recorded is None else recorded.chat_session_id
     desired = desired_snapshot(
         agent,
-        hidden_mcp_server_names=await resolve_hidden_mcp_server_names(
-            sessionmaker,
-            tenant_id=tenant_id,
-            agent_id=agent_uuid,
-            account_id=account_id,
-            server_urls={server.name: server.url for server in agent.mcp_servers},
-        ),
+        hidden_mcp_server_names=hidden,
         environment_id=environment_id,
         github_mode="app",
         repo_urls=app_urls[1],
@@ -467,7 +481,11 @@ async def desired_snapshot_for(
         toolset=toolset,
         legacy_memory_servers=legacy_memory_servers,
         vault_id=None if recorded is None else recorded.vault_id,
-        chat_session_id=None if recorded is None else recorded.chat_session_id,
+        chat_session_id=(
+            None
+            if recorded is not None and recorded.receiver_only and not requires_chat_session
+            else grant
+        ),
         # The session's own mode, never the router setting's current value.
         github_transport="direct" if recorded is None else recorded.github_transport,
         env_file_id=None if recorded is None else recorded.env_file_id,
@@ -488,11 +506,5 @@ async def desired_snapshot_for(
         public_url=public_url,
     )
     return desired.model_copy(
-        update={
-            "chat_session_id": (
-                (recorded.chat_session_id if recorded is not None else None) or "required"
-            )
-            if requires_chat_session
-            else None
-        }
+        update={"chat_session_id": (grant or "required") if requires_chat_session else None}
     )

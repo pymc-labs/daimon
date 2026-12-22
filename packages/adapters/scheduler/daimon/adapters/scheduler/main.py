@@ -799,7 +799,9 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
         DOOR_TOKEN_LABEL_PREFIX,
         EPHEMERAL_TOKEN_RETENTION,
         HELD_CHAT_TOKEN_LABEL_PREFIX,
+        HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
         INTERNAL_TOKEN_LABEL_PREFIX,
+        RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
     )
     from daimon.core.stores.mcp_tokens import prune_expired_ephemeral_tokens
 
@@ -812,7 +814,9 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
                     CHAT_TOKEN_LABEL_PREFIX,
                     DOOR_TOKEN_LABEL_PREFIX,
                     HELD_CHAT_TOKEN_LABEL_PREFIX,
+                    HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
                     INTERNAL_TOKEN_LABEL_PREFIX,
+                    RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
                 ),
                 panel_label=BILLING_PANEL_TOKEN_LABEL,
             )

@@ -139,7 +139,7 @@ def _door_text(value: str) -> str:
 type _DoorText = Annotated[StrictStr, AfterValidator(_door_text)]
 
 
-class DoorSlot(BaseModel):
+class DeclaredReceiver(BaseModel):
     model_config = ConfigDict(
         frozen=True,
         extra="forbid",
@@ -151,6 +151,9 @@ class DoorSlot(BaseModel):
     digest: _DoorText
     local_url: _DoorText
     channel_scoped: StrictBool
+
+
+class DoorSlot(DeclaredReceiver):
     credential_id: _DoorText
     first_jti: _DoorText
 
@@ -204,6 +207,11 @@ class SessionSnapshot(BaseModel):
         for name in (
             "chat_session_id",
             "door_mount",
+            "has_declared_receiver",
+            "declared_receivers",
+            "receiver_vault_id",
+            "receiver_only",
+            "uses_receiver_session_credentials",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -223,6 +231,8 @@ class SessionSnapshot(BaseModel):
         ):
             if not data.get(name):
                 data.pop(name, None)
+        if self.legacy_receiver_names is None:
+            data.pop("legacy_receiver_names", None)
         # Absent means direct, so every snapshot written before routing existed,
         # and every direct one since, keeps its stored and compared JSON.
         if data.get("github_transport") == "direct":
@@ -272,6 +282,15 @@ class SessionSnapshot(BaseModel):
     vault_id: str | None
     chat_session_id: str | None = None
     door_mount: DoorMount | None = None
+    # Older snapshots offered every slot. An empty tuple records that none remain
+    # attached, while the mount still records the session's original vaults.
+    legacy_receiver_names: tuple[_DoorText, ...] | None = None
+    # Recovery needs this evidence even after another session replaces this one.
+    has_declared_receiver: bool = False
+    declared_receivers: tuple[DeclaredReceiver, ...] = ()
+    receiver_vault_id: _DoorText | None = None
+    receiver_only: StrictBool = False
+    uses_receiver_session_credentials: StrictBool = False
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -322,9 +341,50 @@ class SessionSnapshot(BaseModel):
     agent_version: int
     agent_name: str
 
+    @property
+    def receiver_bindings(self) -> tuple[DeclaredReceiver, ...]:
+        if self.door_mount is not None:
+            return self.active_legacy_receiver_slots
+        return self.declared_receivers
+
+    @property
+    def active_legacy_receiver_slots(self) -> tuple[DoorSlot, ...]:
+        if self.door_mount is None:
+            return ()
+        if self.legacy_receiver_names is None:
+            return self.door_mount.slots
+        return tuple(
+            slot for slot in self.door_mount.slots if slot.name in self.legacy_receiver_names
+        )
+
     @model_validator(mode="after")
     def _valid_door_mount(self) -> Self:
         mount = self.door_mount
+        active = self.legacy_receiver_names
+        if active is not None and (
+            mount is None
+            or len(set(active)) != len(active)
+            or not set(active).issubset(slot.name for slot in mount.slots)
+        ):
+            raise ValueError("invalid active legacy receivers")
+        if self.declared_receivers or self.receiver_only:
+            if (
+                mount is not None
+                or not self.has_declared_receiver
+                or self.receiver_vault_id is None
+                or self.vault_id is None
+                or any(receiver.channel_scoped for receiver in self.declared_receivers)
+                or len({receiver.name for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+                or len({receiver.local_url for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+            ):
+                raise ValueError("invalid declared receiver installation")
+            grant = self.chat_session_id
+            if grant is None or str(UUID(grant)) != grant:
+                raise ValueError("invalid receiver grant")
+        elif self.receiver_vault_id is not None:
+            raise ValueError("receiver vault without receivers")
         if mount is None:
             return self
         if self.vault_id is None or self.vault_id in (
@@ -780,6 +840,32 @@ def session_tools(
 def snapshot_has_skills(snapshot: SessionSnapshot) -> bool:
     """Whether the session `snapshot` records runs any skills."""
     return snapshot.skills_sha256 != hash_skills(())
+
+
+def has_daimon_toolset(
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition], tools: Sequence[MaTool]
+) -> bool:
+    return any(server.name == DAIMON_SERVER_NAME for server in servers) and any(
+        isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == DAIMON_SERVER_NAME
+        for tool in tools
+    )
+
+
+def needs_chat_session(
+    agent: BetaManagedAgentsAgent,
+    *,
+    uses_receiver_session_credentials: bool,
+    toolset: SessionToolset,
+    hidden: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether this configuration needs an ordinary per-session Daimon credential."""
+    if not uses_receiver_session_credentials:
+        return any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+    return (
+        toolset.daimon_tools
+        and DAIMON_SERVER_NAME not in hidden
+        and has_daimon_toolset(agent.mcp_servers, agent.tools)
+    )
 
 
 def session_mcp_servers(

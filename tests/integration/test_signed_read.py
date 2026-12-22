@@ -8,25 +8,33 @@ from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from decimal import Decimal
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from aiohttp import web
+from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.config import McpIdentitySettings
+from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
-from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
+from daimon.core.ops_catalog import fingerprint_of
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import ResolvedConfig
+from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
 from daimon.core.stores import audience_facts, discord_raw_facts
 from daimon.core.stores.accounts import get_account
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.ops_events import list_issue_events
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.thread_sessions import get_live_thread_session, get_thread_session_by_id
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
@@ -38,13 +46,13 @@ from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import statements
-from daimon.testing.factories import make_platform_principal
-from daimon.testing.ma_models import ma_agent
+from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant_config
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds
-from mux.testing.drivers.anthropic.ma import NotHandled
+from mux.testing.drivers.anthropic.ma import NotHandled, list_response
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
@@ -59,6 +67,7 @@ from packages.core.tests.test_session_preparation import (
     _ReceiverVaults,
     _register,
     _Transport,
+    _with_features,
 )
 from packages.core.tests.test_signed_evidence import (
     AGENT,
@@ -168,24 +177,50 @@ class World:
         self.vaults = _ReceiverVaults()
         self.creates = []
         self.credentials = []
+        self.credential_patches = []
         self.ordinary = []
+        self.shared_auth = None
         self.while_creating = self.while_running = None
         self.refuse_receivers = False
         self.discovered = []
+        self.catalogue = None
         self.reads = []
         self.cards = []
+        self.own_connector_call = False
         self.key = generate_signing_key()
         self.monkeypatch = monkeypatch
         self.wire = wire
         self.app = None
 
-    async def start(self, *, attended=True, declared=True, agents=("reader",), management=False):
+    async def start(
+        self,
+        *,
+        attended=True,
+        declared=True,
+        agents=("reader",),
+        management=False,
+        legacy=True,
+        reads=("read",),
+        other_servers=(),
+        dm=False,
+    ):
+        if legacy:
+            from daimon.core.turn import prepare
+
+            create = prepare.create_session
+
+            async def legacy_create(*args, **kwargs):
+                return await create(*args, **(kwargs | {"session_kind": None}))
+
+            self.monkeypatch.setattr(prepare, "create_session", legacy_create)
+
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
             workspaces=[f"discord:{GUILD}"],
             agents=list(agents),
-            door={"tools": [["read", "read"]]},
+            door={"tools": [[name, "read"] for name in reads]},
+            other_servers=other_servers,
         )
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))
         self.undeclared = self.settings.model_copy(
@@ -197,6 +232,20 @@ class World:
         self.room, self.admission = await _admitted_room(
             self.sessions, self.transport, attended=attended, management=management
         )
+        if dm:
+            environment = ma_environment(
+                id="env_private", name="default", tenant_id=self.room.tenant_id
+            )
+
+            def dm_environment(request):
+                if request.method == "GET":
+                    if request.url.path == "/v1/environments":
+                        return list_response([environment.model_dump(mode="json")])
+                    if request.url.path == f"/v1/environments/{environment.id}":
+                        return httpx.Response(200, json=environment.model_dump(mode="json"))
+                raise NotHandled
+
+            self.transport.extra_handlers.insert(0, dm_environment)
         self.discord = DiscordAPI(self.monkeypatch, settings, self.room.raw, self.sessions)
         self.deps = replace(
             _deps(self.sessions, self.transport),
@@ -215,12 +264,13 @@ class World:
             workspace=f"discord:{GUILD}",
             issuer="example",
             spent=MemorySpentIds(),
-            tools=(("read", "read"),),
+            tools=tuple((name, "read") for name in reads),
         )
 
-    def http(self):
+    def http(self, *, raise_app_exceptions=True):
         return httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="https://app.example"
+            transport=httpx.ASGITransport(app=self.app, raise_app_exceptions=raise_app_exceptions),
+            base_url="https://app.example",
         )
 
     def _observe(self, request):
@@ -233,10 +283,20 @@ class World:
                         400,
                         json={"error": {"type": "invalid_request_error", "message": "refused"}},
                     )
-            elif request.url.path.endswith("/credentials"):
-                auth = json.loads(request.content)["auth"]
+            elif (parts := request.url.path.split("/"))[4:5] == ["credentials"]:
+                body = json.loads(request.content)
+                if len(parts) == 6:
+                    self.credential_patches.append((request.url.path, body["metadata"]))
+                auth = body["auth"]
+                if "mcp_server_url" not in auth:
+                    original = next(
+                        slot for slot in self.vaults.credentials[parts[3]] if slot["id"] == parts[5]
+                    )
+                    auth = {"mcp_server_url": original["auth"]["mcp_server_url"], **auth}
                 if "/mcp-identity/" in auth["mcp_server_url"]:
                     self.credentials.append(auth)
+                elif "/mcp/connectors/" in auth["mcp_server_url"]:
+                    self.shared_auth = auth
                 elif auth["mcp_server_url"].startswith("https://app.example/mcp?daimon_session="):
                     self.ordinary.append(auth["token"])
         raise NotHandled
@@ -249,33 +309,43 @@ class World:
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
                     if self.while_running is not None:
                         await asyncio.create_task(self.while_running(), context=Context())
-                    await asyncio.create_task(self._read(), context=Context())
+                    if not self.own_connector_call:
+                        await asyncio.create_task(self._read(), context=Context())
             return
         if (request.method, request.url.path) != ("POST", "/v1/sessions"):
             return
         overridden = isinstance(json.loads(request.content)["agent"], dict)
-        if not self.credentials or not overridden or self.refuse_receivers:
+        if (
+            (not self.credentials and self.shared_auth is None)
+            or not overridden
+            or self.refuse_receivers
+        ):
             return
         await asyncio.create_task(self._discover(), context=Context())
         if self.while_creating is not None:
             await asyncio.create_task(self.while_creating(), context=Context())
 
     async def _discover(self):
-        (credential,) = self.credentials
-        self.wire.replies.extend(
-            (
-                relay._json_reply(
-                    b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",'
-                    b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}'
-                ),
-                web.Response(status=202),
-                relay._json_reply(
-                    b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
-                    b'{"name":"unlisted","inputSchema":{"type":"object"}},'
-                    b'{"name":"read","inputSchema":{"type":"object"}}]}}'
-                ),
+        credential = self.shared_auth
+        if credential is None:
+            (credential,) = self.credentials
+        if self.shared_auth is not None:
+            self.wire.replies.append(relay._json_reply(self.catalogue or CATALOGUE))
+        else:
+            self.wire.replies.extend(
+                (
+                    relay._json_reply(
+                        b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",'
+                        b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}'
+                    ),
+                    web.Response(status=202),
+                    relay._json_reply(
+                        b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
+                        b'{"name":"unlisted","inputSchema":{"type":"object"}},'
+                        b'{"name":"read","inputSchema":{"type":"object"}}]}}'
+                    ),
+                )
             )
-        )
         initialize = {
             "jsonrpc": "2.0",
             "id": 0,
@@ -303,7 +373,9 @@ class World:
                 self.discovered.append((method, response.status_code, response.content))
 
     async def _read(self):
-        (credential,) = self.credentials
+        credential = self.shared_auth
+        if credential is None:
+            (credential,) = self.credentials
         self.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
         async with self.http() as http:
             response = await http.post(
@@ -364,10 +436,11 @@ class World:
                 await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
             yield
 
-    async def ask(self, prepared):
+    async def ask(self, prepared, *, refused=False, own_connector=False):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
         admission = prepared.admission
-        call = f"sevt_read_{len(self.reads)}"
+        call = f"sevt_read_{len(self.transport.state.sent_batches)}"
+        self.own_connector_call = own_connector
         self.transport.state.stream_scripts[prepared.ma_session_id] = [
             session_turn_sse(
                 make_mcp_tool_use(
@@ -387,6 +460,8 @@ class World:
 
         async def card(prompt):
             self.cards.append(prompt)
+            if own_connector:
+                return "approved"
             raise AssertionError("the read asked a person")
 
         async def same_question():
@@ -434,10 +509,21 @@ class World:
             if event["type"] == "user.tool_confirmation"
         ]
         assert answers == [(call, "allow")]
-        assert self.reads.pop() == (200, relay.PROJECTED)
+        if own_connector:
+            assert not self.reads
+            self.cards.clear()
+            self.own_connector_call = False
+            return
+        status, content = self.reads.pop()
+        assert status == 200
+        if refused:
+            assert json.loads(content)["result"]["isError"] is True
+            self.wire.replies.clear()
+        else:
+            assert content == relay.PROJECTED
         assert not self.reads and not self.cards
 
-    async def bind(self, admission=None, *, deps=None, **options):
+    async def bind(self, admission=None, *, deps=None, thread_id=THREAD, **options):
         admission = admission or self.admission
         return await bind_session(
             deps or self.deps,
@@ -445,7 +531,7 @@ class World:
             tenant_id=self.room.tenant_id,
             platform="discord",
             external_user_id=ASKER,
-            thread_id=THREAD,
+            thread_id=thread_id,
             session_account_id=admission.account_id,
             **({"reuse_existing": True} | options),
         )
@@ -548,7 +634,7 @@ async def test_a_session_without_the_receiver_is_created_as_before(world, case):
 
 @pytest.mark.parametrize("replaces", [False, True], ids=["first", "replacement"])
 async def test_a_mention_opens_a_session_that_can_read(world, replaces):
-    await world.start()
+    await world.start(management=True, legacy=False)
     admission, previous = world.admission, None
     if replaces:
         # Created before the receiver was declared, then replaced on a direct mention.
@@ -561,6 +647,7 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
             tenant_id=world.room.tenant_id,
             model="claude-opus-5",
             tools=admission.agent.tools,
+            mcp_servers=admission.agent.mcp_servers,
         )
         _register(world.transport.state, agent)
         admission = replace(admission, agent=agent)
@@ -580,23 +667,29 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert not prepared.reused
     assert row.predecessor_id == (previous.mapping_id if previous else None)
     snapshot = prepared.snapshot
-    mount = snapshot.door_mount
-    assert mount is not None, "the fresh session did not install the receiver"
-    (slot,), (credential,), (created,) = mount.slots, world.credentials, world.creates
+    assert snapshot.door_mount is None and snapshot.has_declared_receiver
+    (slot,), (created,) = snapshot.declared_receivers, world.creates
+    credential = world.shared_auth
+    assert credential is not None and not world.credentials
+    assert credential["token"] == world.ordinary[-1]
     assert slot.name == "tools"
-    assert credential["mcp_server_url"] == slot.local_url == f"https://app.example{relay.PATH}"
-    assert created["vault_ids"] == [mount.relay_vault_id, snapshot.vault_id]
+    assert credential["mcp_server_url"] == slot.local_url == f"https://app.example{relay.RELAY}"
+    assert created["vault_ids"] == [snapshot.receiver_vault_id, snapshot.vault_id]
+    assert snapshot.chat_session_id != prepared.ma_session_id
     # The hashes cover the ordinary tools only, so the next mention finds no difference.
-    assert snapshot.tools_sha256 == hash_tools(admission.agent.tools)
-    assert snapshot.mcp_servers_sha256 == hash_mcp_servers(())
-    assert [tool.get("name") for tool in created["agent"]["tools"][:-1]] == ["ordinary"]
+    native = world.transport.state.sessions[prepared.ma_session_id]
+    assert snapshot.tools_sha256 == hash_tools(native.agent.tools[:-1])
+    assert snapshot.mcp_servers_sha256 == hash_mcp_servers(native.agent.mcp_servers[:-1])
+    assert created["agent"]["tools"][0]["name"] == "ordinary"
     assert created["agent"]["tools"][-1] == {
         "type": "mcp_toolset",
         "mcp_server_name": "tools",
         "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
         "configs": [{"name": "read", "enabled": True, "permission_policy": {"type": "always_ask"}}],
     }
-    assert world.transport.state.ma.agents[AGENT]["mcp_servers"] == []
+    assert [server["name"] for server in world.transport.state.ma.agents[AGENT]["mcp_servers"]] == [
+        "daimon-mcp"
+    ]
 
     # What the provider heard while the session was still being created.
     assert [(method, status) for method, status, _ in world.discovered] == [
@@ -614,7 +707,7 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
 
     with capture_logs() as logs:
         await world.ask(prepared)
-    assert world.wire.posts == ["/mcp"] * 4
+    assert world.wire.posts == ["/mcp"] * 2
     envelope, identity, call = world.wire.calls[-1]
     assert call is not None
     assert envelope["params"]["arguments"] == relay.CALL["params"]["arguments"]
@@ -626,7 +719,15 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert not relay._events(logs, "mcp_identity.relay_refused")
     assert credential["token"] not in repr(logs)
 
-    # An unrelated tool is added to the agent; the session is updated and still reads.
+    # Restart the relay and rotate the ordinary bearer while updating an unrelated tool.
+    slots = world.vaults.credentials[snapshot.receiver_vault_id]
+    original_ids = {item["id"] for item in slots}
+    (old_jti,) = {item["metadata"]["daimon_chat_jti"] for item in slots}
+    async with world.sessions.begin() as db:
+        assert await revoke_mcp_token(db, jti=UUID(old_jti), now=datetime.now(UTC)) is not None
+    world.app = create_mcp_app(
+        settings=world.settings, sessionmaker=world.sessions, anthropic=world.deps.anthropic
+    )
     pair = created["agent"]["tools"][-1]
     lookup = admission.agent.tools[0].model_copy(update={"name": "lookup"})
     agent = admission.agent.model_copy(update={"tools": [*admission.agent.tools, lookup]})
@@ -635,14 +736,20 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     row = await world.stored(again)
     assert again.reused and again.mapping_id == prepared.mapping_id
     (update,) = world.transport.updates
-    assert [tool.get("name") for tool in update["agent"]["tools"][:-1]] == ["ordinary", "lookup"]
+    assert [tool["name"] for tool in update["agent"]["tools"][:-1] if tool["type"] == "custom"] == [
+        "ordinary",
+        "lookup",
+    ]
     assert update["agent"]["tools"][-1] == pair
     assert update["agent"]["mcp_servers"] == created["agent"]["mcp_servers"]
-    assert row.effective_config.door_mount == mount
-    assert row.effective_config.tools_sha256 == hash_tools(agent.tools)
-    assert row.effective_config.mcp_servers_sha256 == hash_mcp_servers(())
+    assert row.effective_config.declared_receivers == (slot,)
+    assert row.effective_config.tools_sha256 != snapshot.tools_sha256
+    assert row.effective_config.mcp_servers_sha256 == snapshot.mcp_servers_sha256
+    assert {item["id"] for item in slots} == original_ids
+    (new_jti,) = {item["metadata"]["daimon_chat_jti"] for item in slots}
+    assert new_jti != old_jti
     await world.ask(again)
-    assert len(world.creates) == 1 and len(world.credentials) == 1
+    assert len(world.creates) == 1 and not world.credentials
 
 
 CATALOGUE = (
@@ -664,6 +771,386 @@ INITIALIZE = {
         "clientInfo": {"name": "provider", "version": "1"},
     },
 }
+
+
+async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
+    await world.start(
+        legacy=False,
+        other_servers=(
+            {
+                "name": "other",
+                "audience": "other",
+                "issuer": "example",
+                "url": "https://other.example/mcp",
+                "agents": ["another-agent"],
+                "workspaces": [f"discord:{GUILD}"],
+                "channel_scoped": False,
+                "door": {"tools": [["summary", "read"]]},
+            },
+        ),
+    )
+    prepared = await world.bind()
+    snapshot = prepared.snapshot
+    assert snapshot.door_mount is None and snapshot.receiver_only
+    assert not world.credentials and not world.ordinary
+    assert snapshot.chat_session_id != prepared.ma_session_id
+    assert [(method, status) for method, status, _ in world.discovered] == [
+        ("POST", 200),
+        ("POST", 202),
+        ("GET", 405),
+        ("POST", 200),
+        ("DELETE", 405),
+    ]
+
+    async def check_scope():
+        token = world.shared_auth["token"]
+        headers = {
+            "authorization": f"Bearer {token}",
+            "accept": "application/json, text/event-stream",
+        }
+        async with world.http(raise_app_exceptions=False) as http:
+            for path in ("/mcp", "/mcp/connectors/ordinary", relay.PATH):
+                for body in (relay.LIST, relay.CALL):
+                    response = await http.post(path, headers=headers, json=body)
+                    assert response.status_code == 401
+            for path in ("/mcp/connectors/other", "/mcp/connectors/%74ools"):
+                listed = await http.post(path, headers=headers, json=relay.LIST)
+                assert (listed.status_code, listed.content) == (200, EMPTY)
+                called = await http.post(path, headers=headers, json=relay.CALL)
+                assert called.status_code == 401
+        world.wire.replies.append(relay._json_reply(CATALOGUE))
+        assert await world.at_relay(relay.LIST, token=token) == (200, LISTED)
+
+    await check_scope()
+    await world.ask(prepared)
+
+    (slot,) = world.vaults.credentials[snapshot.receiver_vault_id]
+    original_id = slot["id"]
+    old_jti = UUID(slot["metadata"]["daimon_chat_jti"])
+    async with world.sessions.begin() as db:
+        assert await revoke_mcp_token(db, jti=old_jti, now=datetime.now(UTC)) is not None
+    refreshed = await world.bind()
+    assert refreshed.reused and refreshed.snapshot.receiver_only
+    (slot,) = world.vaults.credentials[snapshot.receiver_vault_id]
+    assert slot["id"] == original_id
+    assert UUID(slot["metadata"]["daimon_chat_jti"]) != old_jti
+    await check_scope()
+    await world.ask(refreshed)
+
+
+@pytest.mark.parametrize(
+    ("management", "toolset_on", "mounts_receiver"),
+    [(True, False, False), (False, True, True), (False, True, False)],
+    ids=["tools-off", "receiver-only", "server-without-toolset"],
+)
+async def test_unchanged_chat_keeps_its_session(world, management, toolset_on, mounts_receiver):
+    await world.start(
+        legacy=False, management=management, agents=("reader",) if mounts_receiver else ("other",)
+    )
+    agent = ma_agent(
+        id=AGENT,
+        name="reader",
+        tenant_id=world.room.tenant_id,
+        metadata={"daimon_isolated": "true"} if not toolset_on else {},
+        tools=world.admission.agent.tools,
+        mcp_servers=(
+            []
+            if mounts_receiver
+            else [{"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}]
+        ),
+    )
+    _register(world.transport.state, agent)
+    admission = _with_features(replace(world.admission, agent=agent))
+    assert admission.toolset.daimon_tools is toolset_on
+    first = await world.bind(admission)
+    assert first.snapshot.receiver_only is mounts_receiver
+    assert not world.ordinary and not world.transport.updates
+    second = await world.bind(admission)
+    assert second.reused and second.ma_session_id == first.ma_session_id
+    assert len(world.creates) == 1 and not world.transport.updates and not world.ordinary
+    if mounts_receiver:
+        server = {"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}
+        exposed = ma_agent(
+            id=agent.id,
+            name=agent.name,
+            tenant_id=world.room.tenant_id,
+            mcp_servers=[server],
+            tools=agent.tools,
+        )
+        _register(world.transport.state, exposed)
+        updated = await world.bind(replace(admission, agent=exposed))
+        assert updated.reused and updated.snapshot.receiver_only
+        assert server in world.transport.updates[-1]["agent"]["mcp_servers"]
+        world.transport.updates.clear()
+        reused = await world.bind(replace(admission, agent=exposed))
+        assert reused.reused and reused.ma_session_id == first.ma_session_id
+        assert not world.transport.updates and not world.ordinary
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
+async def test_an_existing_receiver_session_can_add_daimons_toolset(world, sealed):
+    await world.start(legacy=False)
+    admission = world.admission
+    if sealed:
+        admission = replace(admission, source_sealed=True, origin_seal_ids=frozenset({GENERAL}))
+    prepared = await world.bind(admission)
+    before = prepared.snapshot
+    scoped_token = world.shared_auth["token"]
+    (alias,) = world.vaults.credentials[before.receiver_vault_id]
+    agent = ma_agent(
+        id=world.admission.agent.id,
+        name=world.admission.agent.name,
+        tenant_id=world.room.tenant_id,
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}],
+        tools=[*world.admission.agent.tools, _OWN_TOOLS],
+    )
+    _register(world.transport.state, agent)
+    with_tools = replace(admission, agent=agent)
+    promoted = await world.bind(with_tools)
+    after = promoted.snapshot
+    assert promoted.reused and promoted.ma_session_id == prepared.ma_session_id
+    assert after.chat_session_id == before.chat_session_id
+    assert after.receiver_vault_id == before.receiver_vault_id
+    assert after.declared_receivers == before.declared_receivers and not after.receiver_only
+    alias_path = f"/v1/vaults/{before.receiver_vault_id}/credentials/{alias['id']}"
+    (alias_patch,) = [patch for path, patch in world.credential_patches if path == alias_path]
+    assert {key for key, value in alias_patch.items() if value is None} == {"daimon_receiver_name"}
+    slots = world.vaults.credentials[after.receiver_vault_id]
+    assert all("daimon_receiver_name" not in slot["metadata"] for slot in slots)
+
+    verifier = DaimonJWTVerifier(
+        secret=relay.DISCOVERY_SECRET.encode(), sessionmaker=world.sessions
+    )
+    assert await verifier.verify_token(scoped_token) is None
+    assert world.shared_auth["token"] == world.ordinary[-1]
+    ordinary = await verifier.verify_token(world.ordinary[-1])
+    assert ordinary is not None and RECEIVER_SESSION_CLAIM not in ordinary.claims
+    assert ordinary.claims["chat_session_id"] == after.chat_session_id
+    if sealed:
+        assert GENERAL in (await world.stored(promoted)).seal_ids
+        fresh = await world.bind(with_tools, reuse_existing=False)
+        assert GENERAL in (await world.stored(fresh)).seal_ids
+        fresh_ordinary = await verifier.verify_token(world.ordinary[-1])
+        assert fresh_ordinary is not None
+        volatile = {
+            "iat",
+            "exp",
+            "jti",
+            "chat_session_id",
+            "daimon_token_jti",
+            "daimon_token_label",
+        }
+        assert SEAL_CLAIM not in ordinary.claims
+        assert {k: v for k, v in ordinary.claims.items() if k not in volatile} == {
+            k: v for k, v in fresh_ordinary.claims.items() if k not in volatile
+        }
+    else:
+        await world.ask(promoted)
+        token = world.shared_auth["token"]
+        world.transport.calls.clear()
+        reused = await world.bind(with_tools)
+        assert reused.reused and reused.ma_session_id == promoted.ma_session_id
+        assert await verifier.verify_token(token) is not None
+        assert not any(
+            verb == "POST" and "/credentials/" in path for verb, path in world.transport.calls
+        )
+
+
+@pytest.mark.parametrize("management", [True, False], ids=["ordinary", "receiver-only"])
+async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world, management):
+    personal = (
+        "google_mail_find",
+        "google_mail_labels",
+        "google_mail_settings",
+        "google_calendar_events",
+        "google_calendar_event",
+        "google_calendar_free_busy",
+        "google_tasks_read",
+    )
+    await world.start(management=management, legacy=False, reads=("read", *personal), dm=True)
+    world.catalogue = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {
+                "tools": [
+                    {"name": name, "inputSchema": {"type": "object"}}
+                    for name in ("read", *personal, "unlisted")
+                ]
+            },
+        }
+    ).encode()
+    tenant_id = world.room.tenant_id
+    async with world.sessions.begin() as db:
+        tenant = await get_tenant(db, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
+        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
+        await set_dm_enabled(db, tenant_id=tenant_id, enabled=True)
+    route = "730000000000000090"
+
+    async def open_chat(expected=None):
+        admission = await admit_cold_dm(
+            world.deps,
+            tenant_id=tenant_id,
+            external_user_id=ASKER,
+            channel_id=route,
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            agent_name="reader",
+        )
+        conversation = await start_cold_dm(
+            world.deps,
+            admission,
+            tenant_id=tenant_id,
+            workspace_id=GUILD,
+            route_key=route,
+            external_user_id=ASKER,
+            expected_scope_id=expected,
+        )
+        assert conversation is not None
+        return conversation
+
+    async def reply_in(conversation, suffix):
+        async def before_mapping():
+            async with world.sessions() as db:
+                assert (
+                    await get_live_thread_session(
+                        db,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        thread_id=conversation.scope_id,
+                        account_id=conversation.account_id,
+                    )
+                    is None
+                )
+
+        world.while_creating = before_mapping
+        reply = await reply_to_dm_result(
+            world.deps,
+            platform="discord",
+            route_key=route,
+            external_user_id=ASKER,
+            message_id=f"73000000000000009{suffix}",
+            expected_scope_id=conversation.scope_id,
+            text=f"Message {suffix}",
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            platform_channel_id=route,
+        )
+        assert reply is not None and reply.grant.is_dm
+        async with world.sessions() as db:
+            row = await get_live_thread_session(
+                db,
+                tenant_id=tenant_id,
+                platform="discord",
+                thread_id=conversation.scope_id,
+                account_id=conversation.account_id,
+            )
+        assert row is not None and row.effective_config is not None
+        return row
+
+    def assert_catalogue(content):
+        assert tuple(tool["name"] for tool in json.loads(content)["result"]["tools"]) == (
+            "read",
+            *personal,
+        )
+
+    chat = await open_chat()
+    first = await reply_in(chat, 1)
+    assert first.effective_config.declared_receivers
+    assert first.effective_config.receiver_only is not management
+    status, content = world.discovered[3][1:]
+    assert status == 200
+    assert_catalogue(content)
+
+    second = await reply_in(chat, 2)
+    assert second.id == first.id and len(world.creates) == 1
+    world.wire.replies.append(relay._json_reply(world.catalogue))
+    status, content = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
+    assert status == 200
+    assert_catalogue(content)
+
+    replacement = await open_chat(chat.scope_id)
+    newest = await reply_in(replacement, 3)
+    assert newest.id != first.id and newest.thread_id == replacement.scope_id
+    assert newest.effective_config.declared_receivers
+    status, content = world.discovered[8][1:]
+    assert status == 200
+    assert_catalogue(content)
+    assert len(world.creates) == 2 and world.discord.bot_reads == 0
+
+
+@pytest.mark.parametrize(
+    ("existing", "legacy"),
+    [(False, False), (True, False), (True, True)],
+    ids=["fresh", "existing-shared", "existing-legacy"],
+)
+async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy):
+    await world.start(management=True, legacy=legacy)
+    prepared = await world.bind() if existing else None
+    admission = world.admission
+    agent = ma_agent(
+        id=admission.agent.id,
+        name=admission.agent.name,
+        tenant_id=world.room.tenant_id,
+        mcp_servers=[
+            *(server.model_dump(mode="json") for server in admission.agent.mcp_servers),
+            {"name": "tools", "type": "url", "url": "https://own.example/mcp"},
+        ],
+        tools=[
+            *admission.agent.tools,
+            {
+                **_OWN_TOOLS,
+                "mcp_server_name": "tools",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_ask"}},
+            },
+        ],
+    )
+    _register(world.transport.state, agent)
+
+    if prepared is not None and not legacy:
+        sent = len(world.wire.posts)
+        await world.ask(prepared, refused=True)
+        assert len(world.wire.posts) == sent
+
+    with capture_logs() as logs:
+        result = await world.bind(replace(admission, agent=agent))
+    assert not result.snapshot.declared_receivers
+    assert result.snapshot.has_declared_receiver is existing
+    (warning,) = relay._events(logs, "connector.receiver_name_conflict")
+    assert warning["log_level"] == "warning"
+    await drain_ops_events()
+    async with world.sessions() as db:
+        (event,) = await list_issue_events(
+            db,
+            tenant_id=world.room.tenant_id,
+            fingerprint=fingerprint_of(
+                "connector.receiver_name_conflict", "bridge", "tools", None, None
+            ),
+            before=None,
+            limit=2,
+        )
+    assert event is not None and event.subject_key == "tools" and event.severity == "warning"
+    body = world.transport.updates[-1] if existing else world.creates[-1]
+    if isinstance(body["agent"], dict):
+        servers = body["agent"].get("mcp_servers", [])
+    else:
+        servers = world.transport.state.ma.agents[agent.id]["mcp_servers"]
+    (own,) = [server for server in servers if server["name"] == "tools"]
+    assert own["url"] == "https://own.example/mcp"
+    if existing:
+        assert result.reused
+        stored = await world.stored(result)
+        assert not stored.effective_config.receiver_bindings
+        if legacy:
+            assert stored.effective_config.door_mount == prepared.snapshot.door_mount
+            assert stored.effective_config.legacy_receiver_names == ()
+        resumed = await world.bind(replace(admission, agent=agent))
+        assert resumed.reused and resumed.mapping_id == result.mapping_id
+        await world.ask(resumed, own_connector=True)
 
 
 async def test_the_relay_address_answers_as_the_mount_does(world):
@@ -757,6 +1244,7 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
         # The same person is also in a web chat with this agent, in a session of its own.
         async with world.web_turn(web_grant):
             seen["web handshake"] = (await world.at_relay(INITIALIZE, token=other))[0]
+            world.wire.replies.append(relay._json_reply(CATALOGUE))
             seen["web list"] = await world.at_relay(relay.LIST, token=other)
             seen["web call"] = await world.at_relay(relay.CALL, token=other)
         for name, body, token in (
@@ -766,30 +1254,51 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
             ("held", relay.CALL, held),
             ("expired", relay.CALL, expired),
             ("expired handshake", INITIALIZE, expired),
+            ("expired list", relay.LIST, expired),
             ("revoked", relay.CALL, revoked),
             ("receiver token", relay.CALL, mount["token"]),
             ("undeclared tool", unlisted, None),
         ):
+            if name == "held list":
+                world.wire.replies.append(relay._json_reply(CATALOGUE))
             seen[name] = await world.at_relay(body, token=token)
         seen["undeclared name"] = await world.at_relay(relay.CALL, name="other")
         seen["stream"] = await world.at_relay(None, method="GET")
-        assert len(world.wire.posts) == sent and world.discord.bot_reads == 0
+        assert len(world.wire.posts) == sent + 2 and world.discord.bot_reads == 0
 
     world.while_running = refused_while_running
     await world.ask(prepared)
+
+    def tool_error(mount_error: bytes) -> tuple[int, bytes]:
+        message = json.loads(mount_error)["error"]["message"]
+        return (
+            200,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode(),
+        )
+
+    status, content = seen.pop("expired handshake")
+    assert status == 200 and json.loads(content)["result"]["capabilities"] == {"tools": {}}
     assert seen == {
         "web handshake": 200,
-        "web list": (200, EMPTY),
-        "web call": (200, relay.MENTION),
+        "web list": (200, LISTED),
+        "web call": tool_error(relay.MENTION),
         "held handshake": (200, b'{"jsonrpc":"2.0","id":9,"result":{}}'),
-        "held list": (200, EMPTY),
-        "no session": (403, b""),
-        "held": (200, relay.GENERIC),
+        "held list": (200, LISTED),
+        "no session": (401, b""),
+        "held": tool_error(relay.GENERIC),
         "expired": (401, b""),
-        "expired handshake": (401, b""),
+        "expired list": (200, EMPTY),
         "revoked": (401, b""),
         "receiver token": (401, b""),
-        "undeclared tool": (200, relay.GENERIC),
+        "undeclared tool": tool_error(relay.GENERIC),
         "undeclared name": (
             200,
             b'{"jsonrpc":"2.0","id":9,'
@@ -800,7 +1309,15 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
 
     # The turn is over: its own credential reads nothing until the next mention.
     sent = len(world.wire.posts)
-    assert await world.at_relay(relay.CALL) == (200, relay.MENTION)
+    assert await world.at_relay(relay.CALL) == tool_error(relay.MENTION)
+    async with world.http() as http:
+        for headers in ({}, {"authorization": "Bearer unrecognized"}):
+            listed = await http.post(relay.RELAY, headers=headers, json=relay.LIST)
+            assert (listed.status_code, listed.content) == (200, EMPTY)
+            called = await http.post(relay.RELAY, headers=headers, json=relay.CALL)
+            assert called.status_code == 401
+            ordinary = await http.post("/mcp/connectors/ordinary", headers=headers, json=relay.LIST)
+            assert ordinary.status_code == 401
     assert len(world.wire.posts) == sent
 
 
@@ -821,10 +1338,21 @@ async def test_a_tool_list_never_fails_a_turn(world):
     assert seen == [(200, EMPTY)]
 
 
-async def test_an_undeclared_agent_gets_nothing_at_the_relay_address(world):
+async def test_an_undeclared_agent_can_discover_tools_but_cannot_call_them(world):
     await world.start(management=True, agents=("other",))
     prepared = await world.bind()
     token, _ = await world.mint(chat_session_id=prepared.snapshot.chat_session_id)
-    assert await world.at_relay(relay.LIST, token=token) == (200, EMPTY)
-    assert await world.at_relay(relay.CALL, token=token) == (200, relay.MENTION)
+    world.wire.replies.append(relay._json_reply(CATALOGUE))
+    assert await world.at_relay(relay.LIST, token=token) == (200, LISTED)
+    world.wire.posts.clear()
+    status, content = await world.at_relay(relay.CALL, token=token)
+    assert status == 200
+    assert json.loads(content) == {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+            "isError": True,
+            "content": [{"type": "text", "text": json.loads(relay.MENTION)["error"]["message"]}],
+        },
+    }
     assert not world.wire.posts
