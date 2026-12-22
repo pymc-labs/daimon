@@ -89,7 +89,7 @@ class PersonalRefused(Exception):
         detail: Response | dict[str, JsonValue] | None = None,
     ) -> None:
         super().__init__(reason)
-        self.reason = reason
+        self.reason: Reason = reason
         self.detail = detail
 
 

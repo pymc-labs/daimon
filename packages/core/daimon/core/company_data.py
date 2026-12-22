@@ -6,7 +6,7 @@ from typing import Literal
 
 from daimon.core.config import SignedServerName
 from daimon.core.signed_contents import is_canonical_id
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator
+from pydantic import TypeAdapter, ValidationError
 
 _SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
 _EMPTY = "You have no company-data connections available."
@@ -35,19 +35,6 @@ class CompanyConnection:
             _SERVER_NAME.validate_python(self.server, strict=True)
         except ValidationError:
             raise ValueError("invalid company-data connection") from None
-
-
-class CompanyCheck(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    workspace_id: str
-    server: SignedServerName
-
-    @field_validator("workspace_id")
-    @classmethod
-    def _workspace(cls, value: str) -> str:
-        if not is_canonical_id(value):
-            raise ValueError("invalid workspace ID")
-        return value
 
 
 def _ordered_connections_with_reads(
