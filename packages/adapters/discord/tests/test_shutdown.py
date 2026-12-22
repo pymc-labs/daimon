@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from secrets import randbits
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import discord
@@ -24,14 +29,18 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.core.config import McpSettings
 from daimon.core.confirmation import prompt_for_tool_call
+from daimon.core.logging_setup import is_shutting_down
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
+from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.turn_fakes import deps_for
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy import Engine, text
+from sqlalchemy import event as sa_event
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from .harness import make_bot
 
@@ -138,91 +147,123 @@ async def test_drain_tells_the_cogs_to_answer_what_they_hold() -> None:
     assert call("drain") in bot.dispatch.call_args_list, "the DM cog's on_drain must fire"
 
 
+@pytest.fixture
+async def process_environment(
+    db_clean: None,
+    db_nullpool_engine: AsyncEngine,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> AsyncIterator[int]:
+    """What a real `main()` reads from outside: its environment, and a database whose every
+    new connection is on this worker's schema. Yields the gateway lock key it will use."""
+    for name, value in {
+        "DATABASE__URL": db_nullpool_engine.url.render_as_string(hide_password=False),
+        "ANTHROPIC__API_KEY": "offline-test-key",
+        "ANTHROPIC__BASE_URL": "http://127.0.0.1:9",
+        "CRYPTO__ALLOW_PLAINTEXT": "true",
+        "DISCORD__BOT_TOKEN": "offline-test-token",
+        "DISCORD__HEALTH_PORT": "0",
+        "OBSERVABILITY__HEALTH_INTERVAL_S": "0",
+        "DEFAULTS_ROOT": str(Path("defaults").resolve()),
+    }.items():
+        monkeypatch.setenv(f"DAIMON_{name}", value)
+    monkeypatch.chdir(tmp_path)  # no `.env` of the checkout is read
+    # Advisory locks are database-wide: other test workers must not hold this one.
+    lock_key = randbits(30)
+    defaults = GatewayLease.__init__.__kwdefaults__
+    assert defaults is not None
+    monkeypatch.setitem(defaults, "lock_key", lock_key)
+
+    def on_schema(_dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
+        params.setdefault("server_settings", {"search_path": f"{db_schema}, public"})
+
+    sa_event.listen(Engine, "do_connect", on_schema)
+    try:
+        yield lock_key
+    finally:
+        sa_event.remove(Engine, "do_connect", on_schema)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().remove_signal_handler(sig)
+
+
 @pytest.mark.parametrize("phase", ["running", "standby", "acquisition_race"])
-async def test_a_signal_drains_a_running_bot_and_ends_a_waiting_one(monkeypatch, phase):
+async def test_a_signal_drains_a_running_bot_and_ends_a_waiting_one(
+    db_nullpool_engine: AsyncEngine,
+    process_environment: int,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
     """Before the gateway connection there is nothing to drain: the process just ends, giving
-    back a lease it had only then taken."""
+    back a lease it had only then taken. Only discord.py's connection is a stand-in."""
     from daimon.adapters.discord import __main__ as entry
 
-    events = []
-    callbacks = {}
-    acquisition, connected, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    runtime = _make_runtime()
-    runtime.sessionmaker.kw = {"bind": MagicMock()}
-    lease = MagicMock(spec=GatewayLease)
+    events: list[str] = []
+    waiting, connected, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_close, real_commit = discord.Client.close, AsyncConnection.commit
+    taken: list[AsyncConnection] = []
 
-    class Bot(DaimonBot):
-        async def start(self, _token):
-            connected.set()
-            await closed.wait()
-
-        async def close(self):
-            closed.set()
-
-        def is_closed(self):
-            return closed.is_set()
-
-        async def _drain_and_close(self):
+    async def connect(bot: DaimonBot, _token: str, *, reconnect: bool = True) -> None:
+        async def on_drain() -> None:
             events.append("drain entry")
-            await super()._drain_and_close()
 
-    async def acquire(_lost):
-        acquisition.set()
-        if phase == "standby":
-            await asyncio.Event().wait()
-        if phase == "acquisition_race":
-            callbacks[signal.SIGTERM]()
-        return 0
+        await bot._async_setup_hook()  # as discord.py's own login does first
+        bot.add_listener(on_drain, "on_drain")
+        connected.set()
+        await closed.wait()
 
-    async def release():
-        events.append("release")
-
-    lease.acquire = acquire
-    lease.release = release
-    runtime = replace(runtime, gateway_lease=lease)
-
-    @contextlib.asynccontextmanager
-    async def installed(_settings):
-        yield runtime
-
-    @contextlib.asynccontextmanager
-    async def health(*args):
-        yield
-
-    monkeypatch.setattr(entry, "DaimonBot", Bot)
-    monkeypatch.setattr(entry, "load_settings", lambda: runtime.settings)
-    monkeypatch.setattr(entry, "build_runtime", installed)
-    monkeypatch.setattr(entry, "runtime_health", health)
-    monkeypatch.setattr(entry, "configure_logging", MagicMock())
-    monkeypatch.setattr(entry, "init_sentry", MagicMock())
-    monkeypatch.setattr(entry, "mark_shutting_down", MagicMock())
-    monkeypatch.setattr(
-        entry,
-        "start_liveness_responder",
-        AsyncMock(return_value=MagicMock(wait_closed=AsyncMock())),
-    )
-    monkeypatch.setattr(entry, "start_confirm_click_server", AsyncMock(return_value=None))
-    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", callbacks.__setitem__)
-    main = asyncio.create_task(entry.main())
-    try:
-        await asyncio.wait_for(acquisition.wait(), 5)
-        if phase == "running":
-            await asyncio.wait_for(connected.wait(), 5)
-            callbacks[signal.SIGTERM]()
-        if phase == "standby":
-            callbacks[signal.SIGTERM]()
-            assert not connected.is_set()
-        await asyncio.wait_for(main, 5)
-        if phase == "running":
-            assert events == ["drain entry", "release"]
-        else:
-            assert not connected.is_set(), "a stopped process never opens the gateway"
-            assert events == (["release"] if phase == "acquisition_race" else [])
-    finally:
+    async def close(bot: DaimonBot) -> None:
+        await real_close(bot)
         closed.set()
-        if not main.done():
-            main.cancel()
-            await asyncio.gather(main, return_exceptions=True)
+
+    def on_statement(conn: Any, _cursor: Any, statement: str, params: Any, *_rest: Any) -> None:
+        if "pg_try_advisory_lock" in statement and process_environment in params:
+            waiting.set()
+        if "INSERT INTO discord_gateway_lease" in statement:
+            taken.append(conn)
+        if "SET released_at" in statement:
+            events.append("release")
+
+    async def commit(connection: AsyncConnection) -> None:
+        await real_commit(connection)
+        if phase == "acquisition_race" and taken and taken[0] is connection.sync_connection:
+            taken.clear()
+            # The stop arrives between taking the lease and opening the gateway.
+            os.kill(os.getpid(), signal.SIGTERM)
+            while not is_shutting_down():
+                await asyncio.sleep(0)
+
+    monkeypatch.setattr(discord.Client, "start", connect)
+    monkeypatch.setattr(discord.Client, "close", close)
+    monkeypatch.setattr(AsyncConnection, "commit", commit)
+    sa_event.listen(Engine, "before_cursor_execute", on_statement)
+    async with db_nullpool_engine.connect() as holder:
+        if phase == "standby":
+            await holder.execute(
+                text("SELECT pg_advisory_lock(:key)"), {"key": process_environment}
+            )
+            await holder.commit()
+        main = asyncio.create_task(entry.main())
+        try:
+            if phase == "running":
+                await asyncio.wait_for(connected.wait(), 10)
+                os.kill(os.getpid(), signal.SIGTERM)
+            if phase == "standby":
+                await asyncio.wait_for(waiting.wait(), 10)
+                assert not connected.is_set()
+                os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.wait_for(main, 10)
+        finally:
+            closed.set()
+            if not main.done():
+                main.cancel()
+                await asyncio.gather(main, return_exceptions=True)
+            sa_event.remove(Engine, "before_cursor_execute", on_statement)
+    if phase == "running":
+        assert events == ["drain entry", "release"]
+    else:
+        assert not connected.is_set(), "a stopped process never opens the gateway"
+        assert events == (["release"] if phase == "acquisition_race" else [])
 
 
 @pytest.mark.asyncio

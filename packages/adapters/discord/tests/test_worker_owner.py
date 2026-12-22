@@ -15,7 +15,7 @@ import pytest
 from asyncpg import CannotConnectNowError  # pyright: ignore[reportMissingTypeStubs]
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
-from daimon.core.config import Settings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.stores.discord_message_admissions import claim_message
 from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
@@ -26,6 +26,7 @@ from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine, wipe_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -395,20 +396,33 @@ async def test_owner_teardown_frees_the_owner_key_even_when_a_step_fails(
         ), "a successor can take the owner key at once"
 
 
-async def test_a_lease_lost_on_reconnect_drains_and_the_runtime_still_cleans_up(
-    worker_settings, db_nullpool_engine, owner_key, monkeypatch, owner_probe
-):
+async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process took the gateway while this one had no database: it drains, closes its
+    Discord client and ends with status 1."""
     from daimon.adapters.discord import __main__ as entry
 
-    monkeypatch.setattr(
-        runtime_module,
-        "GatewayLease",
-        partial(runtime_module.GatewayLease, lock_key=owner_key + (1 << 30)),
+    engine, gateway_key = db_nullpool_engine, owner_key + (1 << 30)
+    settings = MagicMock()
+    settings.mcp = McpSettings()
+    settings.discord.max_concurrent_turns_per_tenant = 3
+    settings.discord.thread_open_notice_after_s = 3.0
+    bot = make_bot(
+        discord_runtime(
+            settings=settings,
+            anthropic=AsyncMock(),
+            sessionmaker=async_sessionmaker(engine),
+            owner_key=owner_key,
+        )
     )
-    phases = []
-    exit_process = MagicMock()
+    exits = []
     deadline = MagicMock()
     schedule_exit = MagicMock(return_value=deadline)
+
+    def exit_process(status: int) -> None:
+        exits.append((status, bot.draining, bot.is_closed()))
+
     monkeypatch.setattr(entry, "os", SimpleNamespace(_exit=exit_process))
     monkeypatch.setattr(
         entry,
@@ -420,61 +434,29 @@ async def test_a_lease_lost_on_reconnect_drains_and_the_runtime_still_cleans_up(
             )
         ),
     )
-    dispose = AsyncEngine.dispose
-
-    async def record_disposal(engine, *args, **kwargs):
-        phases.append(engine)
-        return await dispose(engine, *args, **kwargs)
-
-    monkeypatch.setattr(AsyncEngine, "dispose", record_disposal)
-    async with runtime_module.build_runtime(worker_settings) as runtime:
-        lease, deps = runtime.gateway_lease, runtime.turn_deps
-        assert lease is not None
-        await asyncio.wait_for(lease.acquire(runtime.ownership_lost), 5)
-        bot = make_bot(runtime)
-
-        def watch_provider(provider, label):
-            close = type(provider).aclose
-
-            async def observed(actual, *args, **kwargs):
-                if actual is provider:
-                    phases.append(label)
-                return await close(actual, *args, **kwargs)
-
-            monkeypatch.setattr(type(provider), "aclose", observed)
-
-        watch_provider(deps.context_providers, "context")
-        watch_provider(deps.provider_clients, "clients")
-        ordinary_engine = runtime.sessionmaker.kw["bind"]
-        original_scalar = AsyncConnection.scalar
-
-        async def no_restoration(connection, statement, params=None, **kwargs):
-            if params and "acquired" in params:
-                phases.append("lease refused")
-                return False
-            return await original_scalar(connection, statement, params, **kwargs)
-
-        async def drain():
-            phases.append("drain")
-
-        monkeypatch.setattr(AsyncConnection, "scalar", no_restoration)
-        monkeypatch.setattr(bot, "_drain_and_close", drain)
+    lost = bot.runtime.ownership_lost
+    async with hold_worker_owner(
+        engine, owner_key=owner_key, ownership_lost=lost, gateway_lock_key=gateway_key
+    ) as lease:
+        await asyncio.wait_for(lease.acquire(lost), 5)
         watcher = asyncio.create_task(entry.drain_on_owner_loss(bot))
         try:
-            await _terminate_owner(db_nullpool_engine, runtime.owner_key)
-            (await owner_probe()).set()
-            await asyncio.wait_for(watcher, 5)
+            await _terminate_owner(engine, owner_key)
+            async with engine.connect() as thief:
+                assert await thief.scalar(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": gateway_key}
+                ), "another process takes the gateway"
+                await thief.commit()
+                assert not bot.draining and not bot.is_closed()
+                (await owner_probe()).set()
+                await asyncio.wait_for(watcher, 5)
         finally:
             if not watcher.done():
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
-        assert phases == ["lease refused", "drain"]
-        schedule_exit.assert_called_once_with(entry.OWNER_HARD_EXIT_S, exit_process, 1)
-        deadline.cancel.assert_called_once()
-        exit_process.assert_called_once_with(1)
-        assert lease._connection() is None, "no owner connection is available at teardown"
-    assert phases[2:4] == ["context", "clients"], "the providers close before their database"
-    assert len(phases) == 6 and phases[-1] is ordinary_engine, "both engines were disposed"
+    assert exits == [(1, True, True)], "status 1, once, after the drain closed the client"
+    schedule_exit.assert_called_once_with(entry.OWNER_HARD_EXIT_S, exit_process, 1)
+    deadline.cancel.assert_called_once()
 
 
 async def test_connection_loss_cannot_reclaim_live_pending_message(

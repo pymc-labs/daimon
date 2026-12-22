@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,16 +18,27 @@ import pytest
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.__main__ import connect_gateway, start_when_leased
 from daimon.adapters.discord.runtime import DiscordRuntime, hold_worker_owner
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import McpSettings
+from daimon.core.stores import audience_facts as audience_store
 from daimon.core.stores import discord_gateway_lease
+from daimon.core.stores import workspace_members as members_store
+from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.worker_ownership import OWNER_LOSS_GRACE_S
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import wipe_schema
 from daimon.testing.discord_builders import discord_runtime
+from daimon.testing.factories import make_tenant
 from discord.ext import commands
+from sqlalchemy import event as sa_event
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
 from .harness import make_bot
 from .shared_fakes import controlled_waits
@@ -691,60 +703,120 @@ async def test_the_members_intent_swap_reaches_a_real_bots_intents() -> None:
     bot.connect.assert_awaited_once()
 
 
+async def _seed_loaded_server(factory: async_sessionmaker[AsyncSession]) -> uuid.UUID:
+    """A Discord server with a loaded list of seven members and a usable set of room facts."""
+    now = datetime.now(UTC)
+    async with factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="1")
+        await members_store.replace_members(
+            session,
+            tenant_id=tenant.id,
+            members={str(user_id): False for user_id in range(11, 18)},
+            workspace_name="Example",
+            now=now,
+        )
+        await audience_store.publish_facts(
+            session,
+            tenant_id=tenant.id,
+            rooms={"5": StoredRoom(RoomFacts(contained=True, narrow=False))},
+            now=now,
+            fresh_until=now + timedelta(minutes=3),
+        )
+        return tenant.id
+
+
+@pytest.mark.usefixtures("db_clean")
 @pytest.mark.parametrize("fail_at", [None, "clear", "unknown", "commit"])
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
 async def test_the_intent_fallback_identifies_again_only_after_its_clearing_commits(
-    monkeypatch, fail_at, failure
-):
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_at: str | None,
+    failure: type[BaseException],
+) -> None:
     """Lists and room facts from the refused connection must be gone before the bot connects
     without the events that keep them current."""
-    from daimon.adapters.discord import __main__ as entry
-
-    events = []
-    bot = make_bot(_runtime(_fake_lease(events)))
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id = await _seed_loaded_server(factory)
+    runtime = dataclasses.replace(_runtime(_fake_lease([])), sessionmaker=factory)
+    bot = make_bot(runtime)
     bot._connection._intents.members = True
     original = bot._connection._intents
-    session = MagicMock()
+    real_begin = factory.begin
+    events: list[str] = []
 
-    def step(name):
-        assert bot._connection._intents is original and bot.intents.members, (
-            "the SDK keeps the refused intents until the clearing commits"
-        )
+    async def stored() -> Any:
+        async with factory() as session:  # never commits, so `on_commit` sees only the clearing
+            return (
+                await session.execute(
+                    text("""SELECT generation, complete, fresh_until,
+                              (SELECT count(*) FROM workspace_members
+                               WHERE tenant_id = :tenant) AS members,
+                              (SELECT count(*) FROM workspace_member_syncs
+                               WHERE tenant_id = :tenant) AS syncs
+                         FROM discord_audience_state WHERE tenant_id = :tenant"""),
+                    {"tenant": tenant_id},
+                )
+            ).one()
+
+    before = await stored()
+    assert before.generation == 1 and before.complete and before.fresh_until is not None
+    assert (before.members, before.syncs) == (7, 1)
+
+    def step(name: str) -> None:
+        events.append(name)
         if fail_at == name:
             raise failure(name)
-        events.append(name)
+
+    def on_statement(_conn, _cursor, statement, _params, _context, _many) -> None:
+        if statement.startswith("DELETE FROM workspace_members "):
+            step("clear")
+        elif statement.startswith("UPDATE discord_audience_state "):
+            step("unknown")
+
+    def on_commit(_conn) -> None:
+        if events[-1:] == ["unknown"]:
+            step("commit")
 
     @asynccontextmanager
-    async def transaction():
-        yield session
-        step("commit")
+    async def begin():
+        async with real_begin() as session:
+            yield session
+            assert await stored() == before, "nothing is visible before the commit"
+            assert bot._connection._intents is original and bot.intents.members, (
+                "the SDK keeps the refused intents until the clearing commits"
+            )
 
-    async def clear(actual, *, platform):
-        assert actual is session and platform == "discord"
-        step("clear")
-
-    async def unknown(actual, *, now):
-        assert actual is session and now.tzinfo is not None
-        step("unknown")
-
-    async def reconnect():
+    async def reconnect() -> None:
+        after = await stored()
+        assert (after.generation, after.complete, after.fresh_until) == (2, False, None)
+        assert (after.members, after.syncs) == (0, 0)
         assert not bot.intents.members
         events.append("connect")
 
-    monkeypatch.setattr(bot.runtime.sessionmaker, "begin", transaction)
-    monkeypatch.setattr(entry.members_store, "clear_platform_lists", clear)
-    monkeypatch.setattr(entry.audience_store, "mark_all_unknown", unknown)
+    monkeypatch.setattr(factory, "begin", begin)
     monkeypatch.setattr(
         bot, "start", AsyncMock(side_effect=discord.PrivilegedIntentsRequired(None))
     )
     monkeypatch.setattr(bot, "connect", reconnect)
+    engine = db_committing_engine.sync_engine
+    sa_event.listen(engine, "before_cursor_execute", on_statement)
+    sa_event.listen(engine, "commit", on_commit)
+    try:
+        if fail_at is None:
+            await connect_gateway(bot, "token")
+        else:
+            with pytest.raises(failure):
+                await connect_gateway(bot, "token")
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", on_statement)
+        sa_event.remove(engine, "commit", on_commit)
     if fail_at is None:
-        await connect_gateway(bot, "token")
         assert events == ["clear", "unknown", "commit", "connect"]
         return
-    with pytest.raises(failure, match=fail_at):
-        await connect_gateway(bot, "token")
-    assert "connect" not in events and bot._connection._intents is original
+    assert events[-1] == fail_at, "a failed clearing never connects"
+    assert bot._connection._intents is original and bot.intents.members
+    assert await stored() == before, "a failed clearing leaves the stored state as it was"
 
 
 async def _acquired_at(executor: AsyncConnection, /):

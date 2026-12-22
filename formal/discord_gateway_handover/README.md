@@ -36,8 +36,9 @@ lease revalidation and the owner connection checks complete.
 - The readiness wait in the graceful deployment configurations keeps the runtime
   build outside the gap. The model omits gateway handshake latency, rate limits
   and the interval between a release and the next lease poll.
-- Server lock loss and client disposal have separate actions. Progress assumes fair
-  protocol steps and eventual server detection of terminated connections.
+- When a process exits or is killed, the model drops its database connection and its
+  locks in the same step. It does not cover the time the server takes to notice a
+  dead connection. Progress assumes fair protocol steps.
 
 ## Counterexamples
 

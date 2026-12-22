@@ -374,6 +374,53 @@ async def test_facts_another_process_replaced_are_no_longer_renewed_but_read_aga
     assert world.server.reads["guild"] == 3, "the refused renewal asked for a read"
 
 
+async def test_a_refused_renewal_leaves_the_set_that_replaced_its_own(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renewal that loses to a newer publish drops only the set it was renewing."""
+    clock, world = Clock(), World()
+    audience, newer = world.sync(pooled, clock), world.sync(pooled, clock)
+    assert await audience.reconcile(world.guild)
+    original = audience._published[TENANT]
+    begin = pooled.begin
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def held():
+        async with begin() as session:
+            if asyncio.current_task() is not renewal:
+                yield session
+                return
+            execute = session.execute
+
+            async def execute_held(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(statement).startswith("UPDATE discord_audience_state "):
+                    entered.set()
+                    await release.wait()
+                return await execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(session, "execute", execute_held)
+            yield session
+
+    monkeypatch.setattr(pooled, "begin", held)
+    clock.now += timedelta(seconds=60)
+    renewal = asyncio.create_task(audience._renew_one(TENANT, original))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await newer.reconcile(world.guild)
+        replacement = newer._published[TENANT]
+        audience._published[TENANT] = replacement
+    finally:
+        release.set()
+        await asyncio.wait_for(renewal, 5)
+    assert audience._published.get(TENANT) is replacement, "only the refused set is dropped"
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete and status.generation == 2
+    await audience.tick([world.guild])
+    await audience.settle()
+    assert world.server.reads["guild"] == 2, "the newer set is current: nothing is read again"
+
+
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
