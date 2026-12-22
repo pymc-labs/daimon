@@ -23,14 +23,24 @@ from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_PERSONAL_GOOGLE_IN_ROOM,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
+    REFUSE_UNVERIFIED_PRIVATE_CHAT,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
 from daimon.core.config import McpIdentitySettings
-from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
+from daimon.core.direct_messages import (
+    DirectMessageAccessRevoked,
+    admit_cold_dm,
+    reply_to_dm_result,
+    start_cold_dm,
+    start_dm,
+)
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_execution import LEASE_MARGIN, identify_private_read
 from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
@@ -51,14 +61,16 @@ from daimon.core.session_snapshot import (
 from daimon.core.stores import audience_facts, discord_raw_facts, mux_state
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.direct_messages import get_conversation, set_dm_enabled
 from daimon.core.stores.discord_admission_kv import DiscordAdmissionStore, mark_material_change
 from daimon.core.stores.domain import Role
+from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.ops_events import list_issue_events
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
@@ -1779,9 +1791,8 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
 
 @pytest.mark.parametrize("management", [True, False], ids=["ordinary", "receiver-only"])
 @pytest.mark.parametrize("existing", [False, True], ids=["first", "replacement"])
-async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
-    world, management, existing
-):
+@pytest.mark.parametrize("sourced", [False, True], ids=["cold", "dm-me"])
+async def test_private_dm_lists_and_reads_in_its_next_message(world, management, existing, sourced):
     personal = (
         "google_mail_find",
         "google_mail_labels",
@@ -1811,9 +1822,45 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
         await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
         await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
         await set_dm_enabled(db, tenant_id=tenant_id, enabled=True)
+    spaces = {
+        "member": {
+            "member_roles": [TEAM],
+            "mcp_servers": {"tools": {"integrations": ["google"]}},
+        },
+        "guest": {"member_roles": ["721"], "guest_roles": [TEAM], "mcp_servers": ["tools"]},
+    }
+    await _set_spaces(world.room, spaces)
+    await _tie_address(world.room)
     route = "730000000000000090"
 
-    async def open_chat(expected=None):
+    async def open_chat(expected=None, *, from_channel=sourced):
+        if from_channel:
+            admission = await admit_chat(
+                world.deps,
+                tenant_id,
+                external_user_id=ASKER,
+                channel_id=GENERAL,
+                role=Role.USER,
+                role_ids=(TEAM,),
+                verified_membership=True,
+                is_dm=True,
+                dm_source_channel_id=GENERAL,
+                now=datetime.now(UTC),
+            )
+            return await start_dm(
+                world.deps,
+                admission,
+                tenant_id=tenant_id,
+                platform="discord",
+                workspace_id=GUILD,
+                route_key=route,
+                channel_id=route,
+                external_user_id=ASKER,
+                source_url="https://discord.com/channels/source",
+                source_channel_id=GENERAL,
+                source_thread_id=None,
+                context=[],
+            )
         admission = await admit_cold_dm(
             world.deps,
             tenant_id=tenant_id,
@@ -1824,6 +1871,7 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
             verified_membership=True,
             agent_name="reader",
         )
+        assert admission.budget_channel_id is None
         conversation = await start_cold_dm(
             world.deps,
             admission,
@@ -1836,8 +1884,11 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
         assert conversation is not None
         return conversation
 
-    async def reply_in(conversation, suffix, *, deps=None, previous=None):
+    async def reply_in(conversation, suffix, *, deps=None, previous=None, check_creation=True):
+        bot_reads = world.discord.bot_reads
+
         async def before_mapping():
+            assert world.discord.bot_reads == bot_reads
             async with world.sessions() as db:
                 current = await get_live_thread_session(
                     db,
@@ -1848,7 +1899,7 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
                 )
                 assert (current.id if current else None) == previous
 
-        world.while_creating = before_mapping
+        world.while_creating = before_mapping if check_creation else None
         reply = await reply_to_dm_result(
             deps or world.deps,
             platform="discord",
@@ -1888,7 +1939,58 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
     )
     if old is not None:
         assert not old.effective_config.receiver_bindings
+
+    stamps = []
+    checked = set()
+
+    async def read_during_message():
+        from daimon.core._models import TurnOrigin
+        from sqlalchemy import select
+
+        if world.shared_auth is not None:
+            async with world.sessions() as db:
+                stamp = (
+                    await db.execute(
+                        select(
+                            TurnOrigin.platform_message_id,
+                            TurnOrigin.lease_holder,
+                            TurnOrigin.lease_fence,
+                            TurnOrigin.direct_mention_message_id,
+                            TurnOrigin.direct_mention_user_id,
+                        ).where(
+                            TurnOrigin.thread_id == chat.scope_id,
+                            TurnOrigin.chat_session_id.is_not(None),
+                        )
+                    )
+                ).one()
+                stamps.append(stamp)
+            await world._read()
+            if len(stamps) == 1:
+                world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+                assert await world.at_relay(
+                    relay.CALL | {"params": {"name": "google_mail_find", "arguments": {}}},
+                    token=world.shared_auth["token"],
+                ) == (200, relay.PROJECTED)
+                if not sourced and not existing and management:
+                    await _live_dm_read_refusals(world, spaces)
+                    checked.add("dispatch refusals")
+            elif not existing and management:
+                await _withhold_private_dm_reply(world, cancel=sourced)
+                checked.add("release refusal")
+
+    world.while_routine_running = read_during_message
     first = await reply_in(chat, 1, previous=old.id if old else None)
+    assert world.reads == [(200, relay.PROJECTED)]
+    envelope, _, _ = world.wire.calls[-1]
+    document = read_document(envelope["params"]["_meta"]["daimon/audience"])
+    assert document.place.kind == "private"
+    assert document.caller.entry == "turn"
+    assert document.caller.person.account == str(chat.account_id)
+    assert document.caller.person.email == "reader@example.test"
+    assert document.caller.person.email_how == "imported"
+    assert [(space.name, space.standing) for space in document.place.spaces] == [
+        ("member", "member")
+    ]
     assert first.predecessor_id == (old.id if old else None)
     assert first.effective_config.declared_receivers
     assert first.effective_config.receiver_only is not management
@@ -1896,21 +1998,272 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(
     assert status == 200
     assert_catalogue(content)
 
+    if not existing and not sourced and management:
+        sends = len(world.wire.calls)
+        status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
+        assert status == 200 and json.loads(content)["result"] == {
+            "isError": True,
+            "content": [{"type": "text", "text": REFUSE_UNVERIFIED_PRIVATE_CHAT}],
+        }
+        assert len(world.wire.calls) == sends
+
     second = await reply_in(chat, 2)
     assert second.id == first.id and len(world.creates) == 1 + existing
+    assert world.reads == [(200, relay.PROJECTED)] * 2
+    assert [stamp[0] for stamp in stamps] == ["730000000000000091", "730000000000000092"]
+    assert all(
+        holder and fence and mention is None and author is None
+        for _, holder, fence, mention, author in stamps
+    )
+    assert stamps[0][2] != stamps[1][2]
+    if not existing and management:
+        assert "release refusal" in checked
+        if not sourced:
+            assert "dispatch refusals" in checked
+    world.while_routine_running = None
     world.wire.replies.append(relay._json_reply(world.catalogue))
     status, content = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
     assert status == 200
     assert_catalogue(content)
 
-    replacement = await open_chat(chat.scope_id)
+    compare_sources = not existing and not management
+    rebuilt = compare_sources and not sourced
+    if rebuilt:
+        world.lose_first_send = True
+
+        async def read_during_recovery():
+            if len(world.creates) == 2:
+                await world._read(expect_dispatch=False)
+
+        world.while_routine_running = read_during_recovery
+        recovered = await reply_in(chat, 4, check_creation=False)
+        assert recovered.id != first.id
+        assert len(world.reads) == 3
+        status, content = world.reads[-1]
+        assert status == 200 and json.loads(content)["result"] == {
+            "isError": True,
+            "content": [{"type": "text", "text": REFUSE_UNVERIFIED_PRIVATE_CHAT}],
+        }
+        world.lose_first_send = False
+        world.while_routine_running = read_during_message
+        await reply_in(chat, 5, previous=recovered.id)
+        assert world.reads[-1] == (200, relay.PROJECTED)
+        world.while_routine_running = None
+
+    before = len(world.wire.calls)
+    creates_before_move = len(world.creates)
+
+    async def read_after_moving():
+        await world._read()
+
+    if compare_sources:
+        world.while_routine_running = read_after_moving
+    replacement = await open_chat(
+        chat.scope_id, from_channel=not sourced if compare_sources else sourced
+    )
     newest = await reply_in(replacement, 3)
     assert newest.id != first.id and newest.thread_id == replacement.scope_id
     assert newest.effective_config.declared_receivers
-    status, content = world.discovered[8][1:]
+    status, content = world.discovered[-2][1:]
     assert status == 200
     assert_catalogue(content)
-    assert len(world.creates) == 2 + existing and world.discord.bot_reads == 0
+    assert len(world.creates) == creates_before_move + 1
+    if compare_sources:
+        assert len(world.reads) == 3 + 2 * rebuilt and world.reads[-1] == (200, relay.PROJECTED)
+        (moved_envelope,) = [
+            body for body, _, _ in world.wire.calls[before:] if body["method"] == "tools/call"
+        ]
+        assert (
+            moved_envelope["params"]["_meta"]["daimon/audience"]
+            == envelope["params"]["_meta"]["daimon/audience"]
+        )
+
+    if sourced and existing and management:
+        creates, sends = len(world.creates), len(world.wire.calls)
+        general = world.room.rows[GENERAL]
+        rows = world.room.rows | {
+            GENERAL: replace(general, facts=replace(general.facts, contained=True))
+        }
+        async with world.sessions.begin() as db:
+            now = await mux_state.database_clock(db)
+            await audience_facts.publish_facts(
+                db,
+                tenant_id=tenant_id,
+                rooms=rows,
+                now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )
+            await mark_channel_shared(
+                db, tenant_id=tenant_id, platform="discord", channel_id=GENERAL, source="client"
+            )
+        with pytest.raises(DirectMessageAccessRevoked, match="This DM was closed"):
+            await reply_in(replacement, 6)
+        async with world.sessions() as db:
+            assert (
+                await get_conversation(
+                    db, platform="discord", route_key=route, external_user_id=ASKER
+                )
+                is None
+            )
+        assert (len(world.creates), len(world.wire.calls)) == (creates, sends)
+
+
+async def _verified_dm_credential(world):
+    verifier = DaimonJWTVerifier(
+        secret=relay.DISCOVERY_SECRET.encode(), sessionmaker=world.sessions
+    )
+    verified = await verifier.verify_token(world.shared_auth["token"])
+    assert verified is not None
+    credential = session_credential(verified.claims)
+    assert credential is not None and credential.session_kind == "private"
+    return credential
+
+
+async def _live_dm_read_refusals(world, spaces):
+    credential = await _verified_dm_credential(world)
+    (registration,) = eligible_door_registrations(world.settings)
+
+    async def decide(*, token=credential, tool="read"):
+        return await decide_read(
+            world.sessions,
+            settings=world.settings,
+            discord=world.discord.reader,
+            client=world.deps.anthropic,
+            token=token,
+            registration=registration,
+            tool_name=tool,
+            arguments={},
+        )
+
+    async def refused(message, *, token=credential, tool="read"):
+        with pytest.raises(ReadRefused) as failure:
+            await decide(token=token, tool=tool)
+        assert failure.value.message == message
+
+    await refused(REFUSE_UNVERIFIED_PRIVATE_CHAT, token=replace(credential, account_id=uuid4()))
+    await refused(REFUSE_UNVERIFIED_PRIVATE_CHAT, token=replace(credential, asker_user_id="wrong"))
+    await refused(
+        REFUSE_UNVERIFIED_PRIVATE_CHAT,
+        token=replace(credential, hold=TurnHold("discord", GENERAL, client=True)),
+    )
+    bot_reads = world.discord.bot_reads
+    for tool in PERSONAL_GOOGLE_TOOLS:
+        await refused(
+            REFUSE_PERSONAL_GOOGLE_IN_ROOM,
+            token=replace(credential, session_kind="room"),
+            tool=tool,
+        )
+    assert world.discord.bot_reads == bot_reads
+
+    async with world.sessions.begin() as db:
+        await unlink(db, account_id=credential.account_id, kind="email")
+        tenant = await get_tenant(db, credential.tenant_id)
+        assert tenant is not None
+        other = await make_account(db, tenant=tenant)
+    await refused(REFUSE_UNVERIFIED_COMPANY_EMAIL, tool="google_mail_find")
+    assert (await decide()).document.caller.person.email is None
+
+    await _tie_address(world.room)
+    await _tie_address(world.room, account_id=other.id)
+    await refused(REFUSE_UNVERIFIED_COMPANY_EMAIL, tool="google_mail_find")
+    assert (await decide()).document.caller.person.email is None
+    async with world.sessions.begin() as db:
+        await unlink(db, account_id=other.id, kind="email")
+
+    async with world.sessions() as db:
+        _, _, mapping = await identify_private_read(db, credential=credential)
+    snapshot = mapping.effective_config
+    assert snapshot is not None
+    provider = world.transport.state.sessions[mapping.ma_session_id]
+    saved = provider.resources
+    shared = snapshot.memory_store_id or "shared-memory"
+    personal = snapshot.personal_memory_store_id or "personal-memory"
+
+    async def record(config):
+        async with world.sessions.begin() as db:
+            await record_snapshot(
+                db,
+                id=mapping.id,
+                snapshot=config,
+                identity_fingerprint=fingerprint_identity(config),
+                mutable_fingerprint=fingerprint_mutable(config),
+            )
+
+    await record(
+        snapshot.model_copy(
+            update={"memory_store_id": shared, "personal_memory_store_id": personal}
+        )
+    )
+    from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource import (
+        BetaManagedAgentsMemoryStoreResource,
+    )
+
+    mounted = [
+        BetaManagedAgentsMemoryStoreResource(
+            type="memory_store", memory_store_id=store, access="read_write"
+        )
+        for store in (shared, personal)
+    ]
+    provider.resources = [
+        resource
+        for resource in saved
+        if getattr(resource, "memory_store_id", None) not in (shared, personal)
+    ] + mounted
+    try:
+        await refused(REFUSE_NO_ELIGIBLE_SPACE)
+        mounted[0].access = "read_only"
+        assert (await decide()).document.place.kind == "private"
+    finally:
+        provider.resources = saved
+        await record(snapshot)
+
+    await _set_spaces(world.room, {"guest": spaces["guest"]})
+    await refused(REFUSE_NO_ELIGIBLE_SPACE)
+    await _set_spaces(world.room, spaces)
+
+
+async def _withhold_private_dm_reply(world, *, cancel):
+    credential = await _verified_dm_credential(world)
+    async with world.sessions() as db:
+        pin, _, _ = await identify_private_read(db, credential=credential)
+
+    buffer_reply = door_relay.buffer_door_reply
+
+    async def change_while_answer_is_buffered(*args, **kwargs):
+        answer = await buffer_reply(*args, **kwargs)
+        if cancel:
+            scope = resource_scope(
+                tenant_id=str(credential.tenant_id),
+                account_id=str(credential.account_id),
+                authorization_id="admitted-turn",
+            )
+            async with world.sessions.begin() as db:
+                await mux_state.begin_operation(
+                    db,
+                    scope,
+                    key=f"{pin.lease.turn_id}:cancel:0",
+                    request_digest="cancel",
+                    operation_id="cancel",
+                    now=await mux_state.database_clock(db),
+                    slot=pin.lease.slot,
+                )
+        else:
+            await mark_material_change(world.sessions, credential.tenant_id)
+        return answer
+
+    world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+    with world.monkeypatch.context() as patch:
+        patch.setattr(door_relay, "buffer_door_reply", change_while_answer_is_buffered)
+        status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
+    expected = (
+        "This run was stopped before reading company data."
+        if cancel
+        else REFUSE_DISCORD_ACCESS_UNAVAILABLE
+    )
+    assert status == 200 and json.loads(content)["result"] == {
+        "isError": True,
+        "content": [{"type": "text", "text": expected}],
+    }
 
 
 @pytest.mark.parametrize(
@@ -1985,7 +2338,7 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
 
 async def test_the_relay_address_answers_as_the_mount_does(world):
     """The key test: one person, agent and place, asked through both routes in one turn."""
-    await world.start(management=True)
+    await world.start(management=True, reads=("read", *sorted(PERSONAL_GOOGLE_TOOLS)))
     north = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
     await _set_spaces(
         world.room,
@@ -2000,9 +2353,14 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
     )
     await _tie_address(world.room, value="zq.reader.77@example.test")
     seen = {}
+    catalogue = json.loads(CATALOGUE)
+    catalogue["result"]["tools"].extend(
+        {"name": name, "inputSchema": {"type": "object"}} for name in sorted(PERSONAL_GOOGLE_TOOLS)
+    )
+    catalogue = json.dumps(catalogue).encode()
 
     async def list_while_creating():
-        world.wire.replies.append(relay._json_reply(CATALOGUE))
+        world.wire.replies.append(relay._json_reply(catalogue))
         seen["creating"] = await world.at_relay(relay.LIST)
 
     async def ask_the_relay():
@@ -2011,8 +2369,19 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
         seen["started"] = await world.at_relay(relay.NOTIFICATION)
         seen["ping"] = await world.at_relay(relay.PING)
         assert len(world.wire.posts) == sent, "Daimon answers these itself"
-        world.wire.replies.append(relay._json_reply(CATALOGUE))
+        world.wire.replies.append(relay._json_reply(catalogue))
         seen["list"] = await world.at_relay(relay.LIST)
+        bot_reads = world.discord.bot_reads
+        sent = len(world.wire.posts)
+        for tool in PERSONAL_GOOGLE_TOOLS:
+            status, content = await world.at_relay(
+                relay.CALL | {"params": {"name": tool, "arguments": {}}}
+            )
+            assert status == 200 and json.loads(content)["result"] == {
+                "isError": True,
+                "content": [{"type": "text", "text": REFUSE_PERSONAL_GOOGLE_IN_ROOM}],
+            }
+        assert world.discord.bot_reads == bot_reads and len(world.wire.posts) == sent
         world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
         with capture_logs() as logs:
             seen["call"] = await world.at_relay(relay.CALL)
@@ -2189,7 +2558,8 @@ async def test_an_undeclared_agent_can_discover_tools_but_cannot_call_them(world
 
 
 @pytest.mark.parametrize(
-    "scenario", ["read", "closed", "no receiver", "other agent", "install refused", "rebuild"]
+    "scenario",
+    ["read", "sourced", "closed", "no receiver", "other agent", "install refused", "rebuild"],
 )
 async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
     from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
@@ -2245,6 +2615,7 @@ async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
             timezone_="UTC",
             trigger_message="How many are there?",
             destination_kind="dm",
+            source_channel_id=GENERAL if scenario == "sourced" else None,
             source_provenance_known=True,
         )
     await run_now(
@@ -2275,7 +2646,7 @@ async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
                 # The provider never accepted the prompt in the missing session.
                 return
             await world._read(expect_dispatch=scenario != "rebuild")
-            if world.reads[-1] == (200, relay.PROJECTED):
+            if scenario == "read" and world.reads[-1] == (200, relay.PROJECTED):
                 await _routine_read_refusals(world)
 
     world.while_routine_running = read_during_fire
@@ -2303,7 +2674,7 @@ async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
     assert finished is not None and finished.last_error is None
     assert finished.delivery_payload is not None and finished.destination_id == ASKER
     assert opened == (
-        [ASKER] if scenario in ("read", "closed", "install refused", "rebuild") else []
+        [ASKER] if scenario in ("read", "sourced", "closed", "install refused", "rebuild") else []
     )
     if scenario == "install refused":
         first, fallback = world.creates
@@ -2321,7 +2692,7 @@ async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
         assert status == 200 and json.loads(content)["result"]["isError"]
         assert all(envelope["method"] != "tools/call" for envelope, _, _ in world.wire.calls)
         return
-    if scenario != "read":
+    if scenario not in ("read", "sourced"):
         assert world.shared_auth is None
         assert not world.reads and not world.wire.posts
         return
@@ -2410,7 +2781,11 @@ async def _routine_read_refusals(world):
     await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
     async with world.sessions.begin() as db:
         await set_turn_attendance(db, origin.id, attended=False)
-    await refused("invocation", token=replace(credential, routine_execution=None))
+    await refused(
+        "invocation",
+        REFUSE_UNVERIFIED_PRIVATE_CHAT,
+        token=replace(credential, routine_execution=None),
+    )
     await refused(
         "access",
         REFUSE_UNVERIFIED_ROUTINE_DESTINATION,

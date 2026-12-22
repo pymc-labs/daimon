@@ -500,7 +500,6 @@ def private_receiver_listing(admission: Admission, thread_id: str) -> bool:
             private_routine_receiver(admission, thread_id)
             or (
                 grant.human_invocation
-                and grant.dm_source is None
                 and not grant.act_for_creator
                 and admission.dm_routine_relay is None
                 and thread_id == grant.thread_id == admission.origin_thread_id
