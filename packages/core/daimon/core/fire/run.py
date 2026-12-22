@@ -344,23 +344,40 @@ async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | No
     return not is_isolated(agent)
 
 
-def _dm_routine_relay(
+async def _dm_routine_relay(
     deps: FireDeps, subject: Subject, owner: str
 ) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
-    """What this fire binds into its turn's relay credential, and how to open the owner's
-    DM, when any server is signed: the routine, its owner, this fire's execution and its
-    revision now. (None, None) otherwise: today's turn."""
+    """Bind the owner and execution when this fire can use a signed server."""
+    from daimon.core.db_transient import is_database_io_failure
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import routine_read_receivers
+    from daimon.core.stores.tenants import get_tenant
+
     execution = current_intake_execution.get()
     discord = deps.settings.discord
     held = execution is not None and execution[0] == subject.id
-    if (
-        not deps.settings.mcp_identity.needs_signing_key
-        or discord is None
-        or execution is None
-        or not held
-        or subject.revision is None
-    ):
+    if discord is None or execution is None or not held or subject.revision is None:
         return None, None
+    settings = deps.settings
+    if not settings.mcp_identity.needs_signing_key:
+        candidates = routine_read_receivers(
+            settings, eligible_door_registrations(settings), subject.agent_name
+        )
+        if not candidates:
+            return None, None
+        try:
+            async with deps.sm() as session:
+                tenant = await get_tenant(session, subject.tenant_id)
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            log.warning("routine.receiver_workspace_unavailable")
+            return None, None
+        if tenant is None or not any(
+            door.workspaces and f"discord:{tenant.external_id}" in door.workspaces
+            for _, door in candidates
+        ):
+            return None, None
     relay = DmRoutineRelay(
         routine_id=subject.id,
         owner=owner,
@@ -468,7 +485,7 @@ async def _fire_dm(
                 is_dm=True,
                 resolver=turn_deps.membership_resolver,
             )
-        relay, open_dm = _dm_routine_relay(deps, subject, owner_user_id)
+        relay, open_dm = await _dm_routine_relay(deps, subject, owner_user_id)
         reply = await deps.run_dm_routine(
             turn_deps,
             requester_org=standing,

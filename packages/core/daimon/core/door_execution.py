@@ -57,7 +57,6 @@ from daimon.core.stores.identity import (
     lock_platform_principal,
     valid_personal_key_owner,
 )
-from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.mcp_tokens import lock_personal_cli_key
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
@@ -134,16 +133,14 @@ class PrivateReadPin:
     origin_id: UUID
     grant: str
     lease: Lease
-    routine_execution: tuple[UUID, UUID]
 
 
 async def read_private_stamp(session: AsyncSession, *, pin: PrivateReadPin) -> TurnOriginRow:
     slot = pin.lease.slot
-    routine_id, execution_id = pin.routine_execution
     if (
         slot.account_id is None
         or slot.thread.channel.platform != "discord"
-        or slot.thread.thread_id != f"dm:{execution_id}"
+        or not slot.thread.thread_id.startswith("dm:")
     ):
         raise ExecutionRefused("changed")
     await _require_not_cancelled(session, pin=pin.lease)
@@ -157,10 +154,8 @@ async def read_private_stamp(session: AsyncSession, *, pin: PrivateReadPin) -> T
         or isinstance(active, str)
         or origin.id != pin.origin_id
         or origin.thread_id != slot.thread.thread_id
-        or origin.attended
-        or origin.human_invocation is not False
+        or not origin.own_dm_reach
         or (origin.lease_holder, origin.lease_fence) != (active[0].holder, active[0].fence)
-        or not await execution_is_active(session, tenant_id, routine_id, execution_id)
     ):
         raise ExecutionRefused("changed")
     return origin
@@ -278,6 +273,72 @@ async def _read_acquisition(
     if owner is not None and _acquisition(owner) != _acquisition(active):
         raise ExecutionRefused("changed")
     return binding, active
+
+
+async def identify_private_read(
+    session: AsyncSession, *, credential: SessionCredential
+) -> tuple[PrivateReadPin, TurnOriginRow, ThreadSessionRow]:
+    with _execution_errors():
+        origin = await read_execution_origin(
+            session,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            grant=credential.grant,
+            lock="none",
+        )
+        if isinstance(origin, str) or not origin.thread_id.startswith("dm:"):
+            raise ExecutionRefused("changed")
+        mapping = await read_execution_mapping(
+            session,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            thread_id=origin.thread_id,
+            lock=False,
+        )
+        if isinstance(mapping, str):
+            raise ExecutionRefused("changed")
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(credential.tenant_id),
+                    platform="discord",
+                    channel_id=mapping.channel_id or "",
+                ),
+                thread_id=origin.thread_id,
+            ),
+            account_id=str(credential.account_id),
+        )
+        _, lease = await _read_acquisition(
+            session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
+        )
+        pin = PrivateReadPin(origin.id, credential.grant, lease)
+        return pin, await read_private_stamp(session, pin=pin), mapping
+
+
+async def recheck_private_read(
+    session: AsyncSession, *, pin: PrivateReadPin, mapping: ThreadSessionRow
+) -> TurnOriginRow:
+    with _execution_errors():
+        await _read_acquisition(
+            session,
+            pin.lease.slot,
+            session_id=mapping.ma_session_id,
+            pin=None,
+            lock=True,
+            owner=pin.lease,
+        )
+        await lock_origin_grant(session, grant=pin.grant)
+        origin = await read_private_stamp(session, pin=pin)
+        current = await read_execution_mapping(
+            session,
+            tenant_id=origin.tenant_id,
+            account_id=origin.account_id,
+            thread_id=origin.thread_id,
+            lock=True,
+        )
+        if current != mapping:
+            raise ExecutionRefused("changed")
+        return origin
 
 
 async def _compare_execution(

@@ -29,11 +29,18 @@ from daimon.core.config import DoorServer, Settings, SignedServerName
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_AGENT_CHAT,
     MA_METADATA_KEY_CHANNEL,
+    MA_METADATA_KEY_PRIVATE_DM,
     MA_METADATA_KEY_SEALED,
     MA_METADATA_KEY_THREAD,
 )
 from daimon.core.door_document import member_space
-from daimon.core.door_execution import LEASE_MARGIN, ExecutionFacts, ExecutionPin, ExecutionRefused
+from daimon.core.door_execution import (
+    LEASE_MARGIN,
+    ExecutionFacts,
+    ExecutionPin,
+    ExecutionRefused,
+    PrivateReadPin,
+)
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_selection import (
     DoorChoice,
@@ -790,6 +797,32 @@ def effective_session_matches(
         return False
 
 
+def private_session_matches(
+    session: BetaManagedAgentsSession, pin: PrivateReadPin, mapping: ThreadSessionRow
+) -> bool:
+    snapshot, agent, metadata = mapping.effective_config, session.agent, session.metadata
+    thread = pin.lease.slot.thread
+    return (
+        snapshot is not None
+        and {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set
+        and {"id", "name", "version"} <= agent.model_fields_set
+        and session.id == mapping.ma_session_id
+        and agent.id == mapping.ma_agent_id == snapshot.ma_agent_id
+        and agent.name == snapshot.agent_name
+        and type(agent.version) is int
+        and agent.version == snapshot.agent_version
+        and recorded_vaults_present(snapshot, session.vault_ids)
+        and _string_metadata(metadata)
+        and metadata.get(MA_METADATA_KEY_TENANT) == thread.channel.tenant_id
+        and metadata.get(MA_METADATA_KEY_ACCOUNT) == pin.lease.slot.account_id
+        and metadata.get(MA_METADATA_KEY_CHAT_SESSION) == snapshot.chat_session_id == pin.grant
+        and metadata.get(MA_METADATA_KEY_PRIVATE_DM) == mapping.thread_id == thread.thread_id
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and _known_seals(mapping.seal_ids)
+        and seal_ids(metadata) == frozenset(mapping.seal_ids)
+    )
+
+
 def _installed_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
@@ -1102,10 +1135,37 @@ def memory_access_permitted(
         or inherited_memory_read_only(policy, agent, place, evidence.thread_id, seals)
     )
 
+    mounted = _recorded_memory_access(session, snapshot)
+    return mounted is not None and (
+        (not snapshot.memory_read_only and not required)
+        or all(access == "read_only" for access in mounted.values())
+    )
+
+
+def private_memory_access_permitted(
+    session: BetaManagedAgentsSession,
+    pin: PrivateReadPin,
+    mapping: ThreadSessionRow,
+    origin: TurnOriginRow,
+) -> bool:
+    snapshot = mapping.effective_config
+    if snapshot is None or origin.id != pin.origin_id or type(origin.memory_read_only) is not bool:
+        return False
+    mounted = _recorded_memory_access(session, snapshot)
+    if mounted is None:
+        return False
+    if snapshot.memory_read_only or origin.memory_read_only or mapping.seal_ids:
+        return all(access == "read_only" for access in mounted.values())
+    return snapshot.memory_store_id is None or mounted[snapshot.memory_store_id] == "read_only"
+
+
+def _recorded_memory_access(
+    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
+) -> dict[str, str] | None:
     mounted: dict[str, str] = {}
     try:
         if "resources" not in session.model_fields_set or type(session.resources) is not list:
-            return False
+            return None
         for resource in cast("list[object]", session.resources):
             if isinstance(resource, BetaManagedAgentsMemoryStoreResource):
                 if (
@@ -1115,7 +1175,7 @@ def memory_access_permitted(
                     or resource.memory_store_id in mounted
                     or resource.access not in ("read_only", "read_write")
                 ):
-                    return False
+                    return None
                 mounted[resource.memory_store_id] = resource.access
             elif not (
                 (isinstance(resource, BetaManagedAgentsFileResource) and resource.type == "file")
@@ -1124,9 +1184,9 @@ def memory_access_permitted(
                     and resource.type == "github_repository"
                 )
             ):
-                return False
+                return None
     except (AttributeError, RecursionError, TypeError, ValueError):
-        return False
+        return None
 
     recorded = [
         item
@@ -1134,12 +1194,10 @@ def memory_access_permitted(
         if item is not None
     ]
     if not all(_nonblank(item) for item in recorded):
-        return False
+        return None
     if len(recorded) != len(set(recorded)) or set(recorded) != mounted.keys():
-        return False
-    return (not snapshot.memory_read_only and not required) or all(
-        access == "read_only" for access in mounted.values()
-    )
+        return None
+    return mounted
 
 
 def read_document_for(evidence: SignedEvidence) -> Document:

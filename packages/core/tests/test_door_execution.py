@@ -16,7 +16,6 @@ import pytest
 from daimon.core import door_execution, session_fence_retry
 from daimon.core._models import (
     ErasedPrincipal,
-    LeadIntakeExecution,
     MuxOperation,
     PlatformPrincipal,
     Tenant,
@@ -43,7 +42,6 @@ from daimon.core.stores import (
     turn_origins,
 )
 from daimon.core.stores.domain import ReadStamp, Role
-from daimon.core.stores.routines import create_routine
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
@@ -307,9 +305,8 @@ def running_execution(origin_clock):
 
 async def test_owner_dm_stamp_pins_one_read(origin_clock: OriginClockFactory) -> None:
     api = door_execution
-    execution_id, other_execution_id = uuid4(), uuid4()
     routine_origin_id = uuid4()
-    scope_id, grant = f"dm:{execution_id}", str(uuid4())
+    scope_id, grant = f"dm:{uuid4()}", str(uuid4())
     async with origin_clock(INSTANT) as clock:
         async with clock.sessions.begin() as db:
             tenant = await make_tenant(db, platform="discord", workspace_id="1")
@@ -317,29 +314,6 @@ async def test_owner_dm_stamp_pins_one_read(origin_clock: OriginClockFactory) ->
             await make_platform_principal(
                 db, platform="discord", external_id="7", tenant=tenant, account=account
             )
-            routine_ids: list[UUID] = []
-            for identity in (execution_id, other_execution_id):
-                routine = await create_routine(
-                    db,
-                    tenant_id=tenant.id,
-                    created_by_user_id="7",
-                    agent_id="agent-1",
-                    agent_name="agent-a",
-                    cron_expr="0 * * * *",
-                    timezone_="UTC",
-                    trigger_message="Summarize",
-                    destination_kind="dm",
-                )
-                routine_ids.append(routine.id)
-                db.add(
-                    LeadIntakeExecution(
-                        tenant_id=tenant.id,
-                        id=identity,
-                        routine_id=routine.id,
-                        expires_at=datetime.now(UTC) + TTL,
-                    )
-                )
-            routine_id, other_routine_id = routine_ids
             slot = Slot(
                 thread=ThreadRef(
                     channel=ChannelRef(
@@ -385,22 +359,17 @@ async def test_owner_dm_stamp_pins_one_read(origin_clock: OriginClockFactory) ->
                 )
                 assert stamp == (None if attended else (grant, lease.holder, lease.fence))
                 if attended:
-                    live_pin = api.PrivateReadPin(
-                        origin.id, grant, lease, (routine_id, execution_id)
-                    )
+                    live_pin = api.PrivateReadPin(origin.id, grant, lease)
                     with pytest.raises(api.ExecutionRefused, match="^changed$"):
                         await api.read_private_stamp(db, pin=live_pin)
 
-        pin = api.PrivateReadPin(routine_origin_id, grant, lease, (routine_id, execution_id))
+        pin = api.PrivateReadPin(routine_origin_id, grant, lease)
         async with clock.sessions() as db:
             stamp = await turn_origins.read_stamp_in(
                 db, origin_id=routine_origin_id, grant=grant, lease=lease
             )
             assert (await api.read_private_stamp(db, pin=pin)).id == routine_origin_id
             assert stamp is None
-            for claim in ((other_routine_id, other_execution_id), (other_routine_id, execution_id)):
-                with pytest.raises(api.ExecutionRefused, match="^changed$"):
-                    await api.read_private_stamp(db, pin=replace(pin, routine_execution=claim))
 
         async with clock.sessions.begin() as db:
             await mux_state.begin_operation(

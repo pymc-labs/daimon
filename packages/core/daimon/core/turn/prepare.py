@@ -464,6 +464,25 @@ async def loadable_notice(
     return loadable_skills_notice([(skill.name, skill.description) for skill in found])
 
 
+def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
+    grant, relay = admission.grant, admission.dm_routine_relay
+    return (
+        grant is not None
+        and grant.act_for_creator
+        and not grant.human_invocation
+        and relay is not None
+        and bool(relay.channel)
+        and relay.routine_id is not None
+        and relay.execution is not None
+        and relay.owner == grant.subject.platform_user_id
+        # A cold routine records the private scope as its channel before it binds a session.
+        and thread_id == grant.channel_id == admission.origin_channel_id == admission.private_dm_id
+        and grant.thread_id in (None, thread_id)
+        and admission.origin_thread_id in (None, thread_id)
+        and admission.config.responder_ma_agent_id == admission.agent.id
+    )
+
+
 def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
     grant = admission.grant
     return (
@@ -471,12 +490,19 @@ def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
         and grant.platform == "discord"
         and grant.surface == Surface.DM
         and grant.is_dm
-        and grant.human_invocation
+        and (
+            private_routine_receiver(admission, thread_id)
+            or (
+                grant.human_invocation
+                and grant.dm_source is None
+                and not grant.act_for_creator
+                and admission.dm_routine_relay is None
+                and thread_id == grant.thread_id == admission.origin_thread_id
+            )
+        )
         and thread_id.startswith("dm:")
-        and thread_id == grant.thread_id == admission.origin_thread_id == admission.private_dm_id
-        and grant.dm_source is None
+        and thread_id == admission.private_dm_id
         and grant.asked_by is None
-        and not grant.act_for_creator
         and not grant.subject.via_agent_key
         and not grant.subject.operator
         and not grant.helper_here
@@ -488,7 +514,6 @@ def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
         and not admission.source_shared
         and not admission.relay_scoped
         and not admission.routine_sandbox_tools
-        and admission.dm_routine_relay is None
         and admission.slack_turn_context_id is None
         and admission.config.thread_binding_kind in (None, "handoff")
         and admission.config.responder_ma_agent_id == admission.agent.id
@@ -525,14 +550,27 @@ def _door_request(
         return None
 
     grant = admission.grant
+    relay = admission.dm_routine_relay
+    private_thread = (
+        admission.private_dm_id if relay is not None else (grant.thread_id if grant else None)
+    )
     if (
         platform == "discord"
         and grant is not None
         and grant.tenant_id == tenant_id
-        and grant.thread_id
+        and private_thread
         and grant.subject.platform_user_id
-        and _private_receiver_listing(admission, grant.thread_id)
+        and _private_receiver_listing(admission, private_thread)
     ):
+        if relay is not None:
+            from daimon.core.door_selection import routine_read_receivers
+
+            candidates = tuple(
+                item
+                for item, _ in routine_read_receivers(settings, candidates, admission.agent.name)
+            )
+            if not candidates:
+                return None
         return DoorRequest(
             settings,
             candidates,
@@ -544,8 +582,9 @@ def _door_request(
                 admission.account_id,
                 grant.subject.platform_user_id,
                 None,
-                grant.thread_id,
-                attended=True,
+                private_thread,
+                attended=relay is None,
+                routine_id=relay.routine_id if relay is not None else None,
             ),
         )
     if (
@@ -1002,7 +1041,11 @@ async def create_ma_session(
                 private_dm_id=admission.private_dm_id,
                 budget_channel_id=admission.budget_channel_id,
                 origin_channel_id=admission.origin_channel_id,
-                origin_thread_id=admission.origin_thread_id,
+                origin_thread_id=(
+                    request.caller.thread_id
+                    if request is not None and request.caller.routine_id is not None
+                    else admission.origin_thread_id
+                ),
                 origin_seal_ids=frozenset(seal),
                 before_create=fence,
                 on_app_access=capture_app_access,
@@ -1016,7 +1059,7 @@ async def create_ma_session(
                 identity=identity,
                 **door_kwargs,
                 session_kind=(
-                    session_kind_for_thread(admission.origin_thread_id or "")
+                    session_kind_for_thread(request.caller.thread_id or "")
                     if request is not None
                     else None
                 ),
@@ -1323,7 +1366,10 @@ async def create_fresh_session(
         if door_candidates
         and grant is not None
         and session_account_id == admission.account_id
-        and thread_id == admission.origin_thread_id == grant.thread_id
+        and (
+            thread_id == admission.origin_thread_id == grant.thread_id
+            or private_routine_receiver(admission, thread_id)
+        )
         else ()
     )
     original_deps = deps

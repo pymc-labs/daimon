@@ -37,6 +37,7 @@ from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_decision import ReadDecision, ReadRefusalReason, ReadRefused, decide_read
 from daimon.core.door_execution import Sessions
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_routine import RoutineReadDecision
 from daimon.core.door_selection import (
     agent_arrays,
     door_declaration,
@@ -104,7 +105,12 @@ def receiver_tool_error(request_id: JsonValue, message: str) -> Response:
 
 
 def _read_refusal(
-    reason: ReadRefusalReason, admitted: DoorRequest, server: str, *, by_session: bool = False
+    reason: ReadRefusalReason,
+    admitted: DoorRequest,
+    server: str,
+    *,
+    by_session: bool = False,
+    detail: str | None = None,
 ) -> Response:
     match reason:
         case "credential":
@@ -112,7 +118,11 @@ def _read_refusal(
         case "cancelled" | "expired" | "unavailable":
             if not by_session:
                 return _refuse(503, reason, server)
-            message = _CALL_FAILED
+            message = (
+                "This run was stopped before reading company data."
+                if reason == "cancelled"
+                else _CALL_FAILED
+            )
         case "invocation":
             message = "Please mention me once more in this thread so I can check the data."
         case "incapable":
@@ -133,6 +143,7 @@ def _read_refusal(
     if "id" not in admitted.body:
         return _refuse(403, reason, server)
     if by_session:
+        message = detail or message
         return _refuse(
             200, reason, server, response=receiver_tool_error(admitted.body["id"], message)
         )
@@ -305,9 +316,9 @@ def _call_inputs(admitted: DoorRequest) -> tuple[str, dict[str, JsonValue]] | No
     return name, arguments
 
 
-def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision) -> bool:
+def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision | RoutineReadDecision) -> bool:
     current = _call_inputs(admitted)
-    if current is None or current[0] != dispatch.operation.tool:
+    if current is None or current[0] != dispatch.tool:
         return False
     try:
         arguments_json = json.dumps(
@@ -318,7 +329,7 @@ def _matches_dispatch(admitted: DoorRequest, dispatch: ReadDecision) -> bool:
     return arguments_json == dispatch.arguments_json
 
 
-def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision) -> bool:
+def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision | RoutineReadDecision) -> bool:
     try:
         return (
             bool(buffered.call_id_digest)
@@ -507,7 +518,11 @@ def build_door_handler(
                         )
                     except ReadRefused as refusal:
                         return _read_refusal(
-                            refusal.reason, admitted, server, by_session=by_session
+                            refusal.reason,
+                            admitted,
+                            server,
+                            by_session=by_session,
+                            detail=refusal.message,
                         )
                     document = dispatch.document
                     if not _matches_dispatch(admitted, dispatch):

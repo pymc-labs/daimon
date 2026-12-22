@@ -32,10 +32,10 @@ from daimon.core.mcp_auth import SessionCredential
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
-from daimon.core.stores.routines import create_routine, update_routine
+from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.core.stores.turn_origins import bind_origin_session, create_origin
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_session_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_platform_principal, make_routine
 from daimon_door import (
@@ -88,7 +88,7 @@ async def test_live_document_preserves_caller_refusal() -> None:
     discord.read.assert_not_awaited()
 
 
-def test_routine_private_document_keeps_its_wire_bytes() -> None:
+def test_routine_private_document_keeps_its_wire_bytes(certified_room: CertifiedRoom) -> None:
     proof = classify_caller(ROUTINE_DM, tool_name="summary", now=NOW)
     assert isinstance(proof, CallerProof)
     scope = PrivateReadScope(
@@ -98,6 +98,7 @@ def test_routine_private_document_keeps_its_wire_bytes() -> None:
         7,
         (Space("member", "member", {"enabled": True}),),
         History(),
+        _guild(certified_room, 0, "valid"),
     )
     assert document_text(private_read_document(scope)) == (
         '{"caller":{"entry":"routine","kind":"unattended","person":'
@@ -394,8 +395,24 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
             writer, origin_id=origin.id, chat_session_id=grant, human_invocation=state == "attended"
         )
     async with room.sessions() as reader:
+        current = await get_routine(reader, routine_id, tenant_id=room.tenant_id)
+        assert current is not None
+        bound = await get_session_origin(
+            reader,
+            tenant_id=room.tenant_id,
+            account_id=account_id,
+            platform="discord",
+            chat_session_id=grant,
+            now=now,
+        )
         evidence = await gather_routine_evidence(
-            reader, credential=credential, routine_execution=(routine_id, execution_id), now=now
+            reader,
+            credential=credential,
+            routine_execution=(routine_id, execution_id),
+            routine=current,
+            platform="discord",
+            origin=bound,
+            thread_parent=None,
         )
     assert evidence is not None
     assert (

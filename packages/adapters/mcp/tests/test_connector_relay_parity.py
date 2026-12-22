@@ -39,6 +39,7 @@ from daimon.adapters.mcp.connector_relay import (
     relay_token,
     relay_turn,
     route_github,
+    session_credential,
 )
 from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
@@ -1389,3 +1390,33 @@ async def test_a_credential_of_no_claude_session_is_refused(
     answer = await rig.send("tools/list", claims=claims, key="undeclared")
     assert (answer.status_code, answer.content) == (403, b"")
     assert not rig.signed
+
+
+def test_session_credential_keeps_only_a_complete_routine_claim() -> None:
+    routine, execution = uuid.uuid4(), uuid.uuid4()
+    claims = {
+        "sub": str(uuid.uuid4()),
+        "tenant_id": str(uuid.uuid4()),
+        "chat_agent_id": str(uuid.uuid4()),
+        "chat_session_id": "session-grant",
+        "platform": "discord",
+        "exp": 2_000_000_000,
+        CHAT_EXECUTION_CLAIM: True,
+        TOKEN_JTI_CLAIM: str(uuid.uuid4()),
+    }
+    complete = {"routine_id": str(routine), "execution_id": str(execution)}
+    for ordinary_claims in (
+        claims,
+        claims | {"workflow_run_id": str(uuid.uuid4()), "execution_id": str(execution)},
+    ):
+        ordinary = session_credential(ordinary_claims)
+        assert ordinary is not None and ordinary.routine_execution is None
+    credential = session_credential(claims | complete)
+    assert credential is not None and credential.routine_execution == (routine, execution)
+    for partial in (
+        {"routine_id": str(routine)},
+        {"execution_id": str(execution)},
+        complete | {"workflow_run_id": str(uuid.uuid4())},
+        complete | {"routine_id": "invalid"},
+    ):
+        assert session_credential(claims | partial) is None

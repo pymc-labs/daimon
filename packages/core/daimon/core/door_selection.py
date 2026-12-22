@@ -98,6 +98,20 @@ def door_declaration(settings: Settings, registration: DoorRegistration) -> Door
     )
 
 
+def routine_read_receivers(
+    settings: Settings, candidates: Collection[DoorRegistration], agent_name: str
+) -> tuple[tuple[DoorRegistration, DoorServer], ...]:
+    """A private routine can discover only declared, unscoped reads for its agent."""
+    return tuple(
+        (registration, door)
+        for registration in candidates
+        if (door := door_declaration(settings, registration)) is not None
+        and door.channel_scoped is False
+        and agent_name in door.agents
+        and any(kind == "read" for _, kind in door.door.tools)
+    )
+
+
 def declared_door_choice(registration: DoorRegistration, declaration: DoorServer) -> DoorChoice:
     """Every operation of this declaration that a session may be offered."""
     tools, public_card = declaration.door.tools, declaration.door.public_card
@@ -382,6 +396,19 @@ async def placed_doors(
     if not request.candidates or not (_personal_caller(request.caller) or private_listing):
         return ()
     requested = _agent_doors(request.settings, request.candidates, agent)
+    if private_listing and request.caller.routine_id is not None and requested:
+        from daimon.core.stores.tenants import get_tenant
+
+        async with read_only_snapshot(sessions) as db:
+            tenant = await get_tenant(db, request.caller.tenant_id)
+        if tenant is None:
+            return ()
+        workspace = f"discord:{tenant.external_id}"
+        requested = [
+            (registration, door)
+            for registration, door in requested
+            if door.workspaces and workspace in door.workspaces
+        ]
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
         if private_listing:
@@ -452,7 +479,10 @@ async def listed_reads(
         name
         for name, tool_kind in declaration.door.tools
         if tool_kind == "read"
-        and (kind == "private" or name not in PERSONAL_GOOGLE_TOOLS)
+        and (
+            (kind == "private" and credential.routine_execution is None)
+            or name not in PERSONAL_GOOGLE_TOOLS
+        )
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )
 
@@ -548,8 +578,10 @@ def _private_catalogue_caller(caller: CallPlace) -> bool:
         and caller.thread_id is not None
         and session_kind_for_thread(caller.thread_id) == "private"
         and caller.public_thread is False
-        and caller.attended is True
-        and caller.routine_id is None
+        and (
+            (caller.attended is True and caller.routine_id is None)
+            or (caller.attended is False and isinstance(caller.routine_id, uuid.UUID))
+        )
         and caller.reach is False
         and caller.held is None
     )

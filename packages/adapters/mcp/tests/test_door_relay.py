@@ -1024,7 +1024,7 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
             "I can only use this data server in a channel with a confirmed category. "
             "Please mention me in an eligible channel.",
         ),
-        ("cancelled", "I couldn’t use this data server. Please try again."),
+        ("cancelled", "This run was stopped before reading company data."),
         ("expired", "I couldn’t use this data server. Please try again."),
         ("unavailable", "I couldn’t use this data server. Please try again."),
     ],
