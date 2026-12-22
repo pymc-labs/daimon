@@ -36,7 +36,13 @@ from daimon.adapters.mcp.connector_relay import (
 )
 from daimon.core import host_calls
 from daimon.core.authz import Subject
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpIdentitySettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.connector_relay import (
     Connector,
@@ -47,8 +53,10 @@ from daimon.core.connector_relay import (
     relay_url,
     relay_verdict,
 )
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mcp_tool_call import (
@@ -85,6 +93,8 @@ from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from pydantic import HttpUrl, JsonValue, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .harness import auth_identity
@@ -205,6 +215,11 @@ class Rig:
     # Off by default (the provider receives what connectors return); these tests turn it on.
     features: dict[str, str] = field(default_factory=lambda: {"mcp_connector_relay": "on"})
     policy: ToolSafetyPolicy | None = None
+    receivers: tuple[dict[str, Any], ...] = ()
+    #: What the signed handler was given: the credential and the requested name.
+    signed: list[tuple[SessionCredential, str]] = field(
+        default_factory=list[tuple[SessionCredential, str]]
+    )
 
     def claims(self, **changes: Any) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -237,6 +252,14 @@ class Rig:
         settings = _settings(**self.features)
         if self.policy is not None:
             settings = settings.model_copy(update={"tool_safety": self.policy})
+        if self.receivers:
+            identity = McpIdentitySettings.model_validate({"servers": list(self.receivers)})
+            settings = settings.model_copy(update={"mcp_identity": identity})
+
+        async def signed_door(request: Request, credential: SessionCredential) -> Response:
+            self.signed.append((credential, request.path_params["server_key"]))
+            return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"signed": True}})
+
         return ConnectorRelay(
             auth=self.verifier,
             settings=settings,
@@ -246,6 +269,7 @@ class Rig:
             token_for=token_for,
             post_card=post_card,
             open_session=self.upstream.open,
+            signed_door=signed_door,
         )
 
     async def send(
@@ -1064,3 +1088,165 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
 
 async def _no_card(_turn: RelayTurn, _origin: object, _row: HostCallCardRow) -> bool:
     return False
+
+
+# --- a declared signed receiver ----------------------------------------------------
+
+
+def _receiver(name: str = _KEY, **changes: Any) -> dict[str, Any]:
+    return {
+        "name": name,
+        "audience": name,
+        "issuer": "example",
+        "url": "https://receiver.example.com/mcp",
+        "agents": ["Researcher"],
+        "workspaces": ["discord:guild-1"],
+        "channel_scoped": False,
+        "door": {"tools": [["read", "read"]]},
+        **changes,
+    }
+
+
+def _signed_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
+    return rig.claims(
+        external_id="guild-1",
+        platform_user_id=_USER,
+        exp=int(dt.datetime.now(dt.UTC).timestamp()) + 600,
+        **{TOKEN_JTI_CLAIM: str(uuid.uuid4())},
+        **changes,
+    )
+
+
+def _on_claude_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
+    return _signed_claims(rig, no_confirmation_surface=False, **changes)
+
+
+async def test_an_agents_own_connector_keeps_its_name(rig: Rig) -> None:
+    """A receiver is declared under a name the agent already uses: the connector stays."""
+    before = [
+        (response.status_code, response.json())
+        for response in (
+            await rig.send("tools/list", claims=_signed_claims(rig)),
+            await rig.send(
+                "tools/call", {"name": "read", "arguments": {}}, claims=_signed_claims(rig)
+            ),
+        )
+    ]
+    rig.receivers = (_receiver(),)
+    after = [
+        (response.status_code, response.json())
+        for response in (
+            await rig.send("tools/list", claims=_signed_claims(rig)),
+            await rig.send(
+                "tools/call", {"name": "read", "arguments": {}}, claims=_signed_claims(rig)
+            ),
+        )
+    ]
+    assert after == before and before[0][0] == 200
+    assert rig.upstream.calls == ["read", "read"] and not rig.signed
+
+
+@pytest.mark.parametrize("features", [{"mcp_connector_relay": "on"}, {}], ids=["on", "off"])
+async def test_a_declared_receiver_answers_a_name_no_connector_uses(
+    rig: Rig, features: dict[str, str]
+) -> None:
+    """Every request goes to the signed handler, whatever the connectors' own switch says."""
+    rig.receivers, rig.connectors, rig.features = (_receiver(),), {}, features
+    relay = rig.relay()
+    hold = {HOLD_CLAIM: {"platform": "discord", "channel_id": "channel-1", "client": False}}
+    for claims, one_turn, held in (
+        (_signed_claims(rig), True, False),
+        (_on_claude_claims(rig), False, False),
+        (_on_claude_claims(rig, **hold), False, True),
+        (_on_claude_claims(rig, anthropic_disabled=True), True, False),
+    ):
+        for method in ("initialize", "tools/list", "tools/call"):
+            answer = await rig.send(method, claims=claims, relay=relay)
+            assert _result(answer) == {"signed": True}
+            credential, name = rig.signed.pop()
+            assert name == _KEY and not rig.signed
+            assert (credential.tenant_id, credential.account_id, credential.agent_id) == (
+                rig.tenant_id,
+                rig.account_id,
+                rig.agent_id,
+            )
+            assert credential.grant == rig.grant and credential.asker_user_id == _USER
+            assert str(credential.jti) == claims[TOKEN_JTI_CLAIM]
+            assert int(credential.expires_at.timestamp()) == claims["exp"]
+            assert (credential.one_turn, credential.hold is not None) == (one_turn, held)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "another-agent",
+        "another-workspace",
+        "scoped",
+        "write-only",
+        "another-name",
+        "shared-thread",
+        "pressed-card",
+        "no-turn",
+        "no-expiry",
+        "bad-hold",
+        "bad-binding",
+    ],
+)
+@pytest.mark.parametrize("connected", [True, False], ids=["own-connector", "no-connector"])
+async def test_a_name_that_is_not_this_turns_receiver_answers_as_today(
+    rig: Rig, case: str, connected: bool
+) -> None:
+    claims = _signed_claims(rig)
+    receiver = _receiver()
+    if case == "another-agent":
+        receiver = _receiver(agents=["Other"])
+    elif case == "another-workspace":
+        receiver = _receiver(workspaces=["discord:guild-2"])
+    elif case == "scoped":
+        receiver = _receiver(channel_scoped=True)
+    elif case == "write-only":
+        receiver = _receiver(door={"tools": [["add", "write"]]})
+    elif case == "another-name":
+        receiver = _receiver("other")
+    elif case == "shared-thread":
+        claims["requester_account_id"] = str(rig.account_id)
+    elif case == "pressed-card":
+        claims["confirmed_call"] = str(uuid.uuid4())
+    elif case == "no-turn":
+        claims["chat_session_id"] = "grant-of-no-turn"
+    elif case == "no-expiry":
+        del claims["exp"]
+    elif case == "bad-binding":
+        claims["workflow_run_id"] = "not-an-id"
+    else:
+        claims[HOLD_CLAIM] = {"platform": "discord"}
+    if not connected:
+        rig.connectors = {}
+    before = await rig.send("tools/list", claims=claims)
+    rig.receivers = (receiver,)
+    after = await rig.send("tools/list", claims=claims)
+    assert (after.status_code, after.content) == (before.status_code, before.content)
+    assert not rig.signed
+
+
+async def test_claude_is_refused_under_a_name_that_is_no_receiver_there(rig: Rig) -> None:
+    rig.receivers = (_receiver(workspaces=["discord:guild-2"]), _receiver("other"))
+    answer = await rig.send("tools/list", claims=_on_claude_claims(rig))
+    assert (answer.status_code, answer.content) == (403, b"")
+    no_grant = _on_claude_claims(rig)
+    del no_grant["chat_session_id"]
+    rig.receivers = (_receiver(),)
+    assert (await rig.send("tools/list", claims=no_grant)).status_code == 403
+    not_chat = _on_claude_claims(rig, **{CHAT_EXECUTION_CLAIM: False})
+    assert (await rig.send("tools/list", claims=not_chat)).status_code == 403
+    assert not rig.signed
+
+
+async def test_an_eval_turn_never_reaches_a_receiver(rig: Rig) -> None:
+    """An eval's connectors are answered by its own simulated world."""
+    claims = _signed_claims(rig, tenant_id=str(EVAL_TENANT_ID))
+    before = await rig.send("tools/list", claims=claims)
+    rig.receivers = (_receiver(),)
+    after = await rig.send("tools/list", claims=claims)
+    assert (after.status_code, after.content) == (before.status_code, before.content)
+    assert not rig.signed

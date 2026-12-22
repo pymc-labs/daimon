@@ -29,11 +29,17 @@ from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.mcp_auth import DoorAuthority, mint_chat_mcp_token, mint_door_mcp_token
+from daimon.core.mcp_auth import (
+    DoorAuthority,
+    SessionCredential,
+    mint_chat_mcp_token,
+    mint_door_mcp_token,
+)
 from daimon.core.mcp_identity import IdentitySigner, RelayBinding, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.turn_hold import TurnHold
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -229,6 +235,7 @@ class Entry:
         content=None,
         scope_changes=None,
         raise_app_exceptions=True,
+        credential=None,
         **handler_options,
     ):
         handler = door_relay.build_door_handler(
@@ -243,6 +250,13 @@ class Entry:
         inner = Starlette(
             routes=[Route("/mcp-identity/{name:path}", handler, methods=["GET", "POST"])]
         )
+        if credential is not None:
+
+            async def relayed(request):
+                return await handler(request, credential)
+
+            route = Route("/mcp/connectors/{server_key}", relayed, methods=["GET", "POST"])
+            inner = Starlette(routes=[route])
         mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
 
         async def app(scope, receive, send):
@@ -883,6 +897,117 @@ async def _warm_discovery(discovery, wire):
     wire.posts.clear()
     wire.calls.clear()
     wire.signatures.clear()
+
+
+RELAY = "/mcp/connectors/tools"
+
+
+def _session_credential(discovery, **changes):
+    authority = discovery.issued.facts.authority
+    return SessionCredential(
+        **{
+            "tenant_id": authority.tenant_id,
+            "account_id": authority.account_id,
+            "agent_id": authority.agent_id,
+            "grant": authority.relay.grant,
+            "hold": None,
+            "jti": uuid4(),
+            "expires_at": datetime.now(UTC) + timedelta(minutes=5),
+            "asker_user_id": "1",
+            "one_turn": False,
+        }
+        | changes
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "answered",
+        "operator-denied",
+        "another-agent",
+        "held",
+        "provider",
+        "slow-provider",
+        "archived",
+        "receiver",
+        "receiver-error",
+        "unreadable",
+        "no-key",
+        "expired",
+    ],
+)
+async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case):
+    """A provider that gets an error for a tool list may fail the whole turn."""
+    endpoint, changes, options = discovery.entry, {}, {}
+    if case in {"provider", "archived", "another-agent"}:
+        status = {"status": 503} if case == "provider" else {}
+        archived = {"archived_at": "2026-01-01T00:00:00Z"} if case == "archived" else {}
+        name = {"name": "other"} if case == "another-agent" else {}
+        discovery.queue(cold=True, **status, **archived, **name)
+    else:
+        discovery.queue(cold=True)
+    if case == "slow-provider":
+        discovery.on_lookup = asyncio.Event().wait
+        options["list_seconds"] = 0.05
+    elif case == "held":
+        changes["hold"] = TurnHold("discord", GENERAL, client=False)
+    elif case == "expired":
+        changes["expires_at"] = datetime.now(UTC)
+    elif case == "operator-denied":
+        policy = endpoint.settings.tool_safety.model_validate({"denied": ["tools/read"]})
+        endpoint.settings.tool_safety = policy
+    elif case == "no-key":
+        endpoint.signer = IdentitySigner(generate_signing_key(), door_names=frozenset(), doors=())
+    catalogue = (
+        b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
+        b'{"name":"summary","inputSchema":{}},{"name":"unlisted","inputSchema":{}},'
+        b'{"name":"read","inputSchema":{}}]}}'
+    )
+    replies = {
+        "answered": _json_reply(catalogue),
+        "operator-denied": _json_reply(catalogue),
+        "receiver": web.Response(status=503),
+        "receiver-error": _json_reply(PRIVATE_ERROR),
+        "unreadable": _json_reply(b'{"jsonrpc":"2.0","id":9,"result":{}}'),
+    }
+    if case in replies:
+        wire.replies.append(replies[case])
+
+    with capture_logs() as logs:
+        response = await endpoint.request(
+            LIST, path=RELAY, credential=_session_credential(discovery, **changes), **options
+        )
+    tools = {
+        "answered": b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}',
+        "operator-denied": b'{"name":"summary","inputSchema":{}}',
+    }.get(case, b"")
+    assert (response.status_code, response.content) == (
+        200,
+        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[' + tools + b"]}}",
+    )
+    assert len(wire.posts) == (case in replies)
+    failed = case not in {"answered", "operator-denied", "another-agent", "held"}
+    assert len(_events(logs, "door.list_unavailable")) == failed
+    assert "private-error" not in repr(logs)
+
+
+async def test_a_session_request_is_checked_before_the_receiver(discovery, wire):
+    credential = _session_credential(discovery)
+    for body, path, method, status in (
+        (PING, RELAY + "?x=1", "POST", 503),
+        (PING, "/mcp/connectors/%74ools", "POST", 503),
+        (PING, "/mcp/connectors/other", "POST", 503),
+        (PING, RELAY, "GET", 503),
+        ([LIST], RELAY, "POST", 400),
+        (LIST | {"params": {"cursor": "2"}}, RELAY, "POST", 400),
+        (CALL | {"method": "resources/list"}, RELAY, "POST", 400),
+    ):
+        response = await discovery.entry.request(
+            body, path=path, method=method, credential=credential
+        )
+        assert (response.status_code, response.content) == (status, b"")
+    assert not wire.posts and not discovery.script.requests
 
 
 def _validation_error():

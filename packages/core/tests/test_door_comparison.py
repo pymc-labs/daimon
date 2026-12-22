@@ -1117,8 +1117,14 @@ def test_recorded_vaults_require_complete_distinct_membership(snapshot, vaults, 
         update={"door_mount": snapshot.door_mount.model_copy(update={"execution_vault_id": None})}
     )
     assert recorded_vaults_present(no_execution, ["ordinary", "relay"]) is True
+    # A session with no mount needs its own vault only; a damaged mount never counts as none.
+    unmounted = snapshot.model_copy(update={"door_mount": None})
+    assert recorded_vaults_present(unmounted, ["ordinary"]) is True
+    assert recorded_vaults_present(unmounted, ["caller"]) is False
+    damaged = snapshot.door_mount.model_copy(update={"slots": ()})
     assert (
-        recorded_vaults_present(snapshot.model_copy(update={"door_mount": None}), vaults) is False
+        recorded_vaults_present(snapshot.model_copy(update={"door_mount": damaged}), vaults)
+        is False
     )
 
 
@@ -1189,7 +1195,13 @@ def test_same_installation_keeps_the_first_security_facts(mapping, snapshot, cho
     ):
         missing = mapping.model_copy(update={field: None})
         assert same_installation(missing, missing) is False, field
-    for fields in ({"door_mount": None}, {"memory_read_only": 0}, {"agent_version": True}):
+    unmounted = mapping.model_copy(
+        update={"effective_config": snapshot.model_copy(update={"door_mount": None})}
+    )
+    assert same_installation(unmounted, unmounted) is True
+    assert same_installation(mapping, unmounted) is same_installation(unmounted, mapping) is False
+    damaged = mount.model_copy(update={"slots": ()})
+    for fields in ({"door_mount": damaged}, {"memory_read_only": 0}, {"agent_version": True}):
         malformed = mapping.model_copy(
             update={"effective_config": snapshot.model_copy(update=fields)}
         )
@@ -1511,6 +1523,7 @@ def test_relay_scope_clear_proves_each_effective_exclusion(settings, snapshot, c
     paired = snapshot.model_copy(
         update={"door_mount": mount.model_copy(update={"slots": (*mount.slots, sibling_slot)})}
     )
+    unmounted = snapshot.model_copy(update={"door_mount": None})
     target_only = _with_pairs(target)
     effective = _with_pairs(target, sibling)
     saved = ma_agent(name="reader", tenant_id=TENANT)
@@ -1576,7 +1589,16 @@ def test_relay_scope_clear_proves_each_effective_exclusion(settings, snapshot, c
             effective_with_scope,
             False,
         ),
-        (settings, paired.model_copy(update={"door_mount": None}), saved, effective, False),
+        (settings, unmounted, saved, effective, True),
+        (settings, unmounted, saved, effective_with_scope, False),
+        (settings, unmounted.model_copy(update={"agent_name": "other"}), saved, effective, False),
+        (
+            settings,
+            paired.model_copy(update={"door_mount": mount.model_copy(update={"slots": ()})}),
+            saved,
+            effective,
+            False,
+        ),
         (settings, paired, saved.model_copy(update={"mcp_servers": None}), effective, False),
         (settings, paired, saved, _arrays(effective, tools=None), False),
     ]

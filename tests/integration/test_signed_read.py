@@ -7,6 +7,7 @@ import json
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -14,18 +15,22 @@ from aiohttp import web
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.config import McpIdentitySettings
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.scope import ResolvedConfig
 from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
 from daimon.core.stores import audience_facts, discord_raw_facts
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
+from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.db import db_committing_engine as db_committing_engine
@@ -70,8 +75,15 @@ from packages.core.tests.turn.conftest import (
     make_status_idle,
 )
 
+_OWN_TOOLS = {
+    "type": "mcp_toolset",
+    "mcp_server_name": "daimon-mcp",
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    "configs": [],
+}
 
-async def _admitted_room(sessions, transport, *, attended):
+
+async def _admitted_room(sessions, transport, *, attended, management=False):
     raw = _publication()
     room = await _install(sessions, 1, raw)
     now = datetime.now(UTC)
@@ -97,14 +109,19 @@ async def _admitted_room(sessions, transport, *, attended):
         id=AGENT,
         name="reader",
         tenant_id=tenant.id,
-        mcp_servers=[],
+        mcp_servers=(
+            [{"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}]
+            if management
+            else []
+        ),
         tools=[
             {
                 "type": "custom",
                 "name": "ordinary",
                 "description": "Read an item",
                 "input_schema": {"type": "object"},
-            }
+            },
+            *([_OWN_TOOLS] if management else []),
         ],
     )
     _register(transport.state, agent)
@@ -145,6 +162,8 @@ class World:
         self.vaults = _ReceiverVaults()
         self.creates = []
         self.credentials = []
+        self.ordinary = []
+        self.while_creating = self.while_running = None
         self.refuse_receivers = False
         self.discovered = []
         self.reads = []
@@ -154,7 +173,7 @@ class World:
         self.wire = wire
         self.app = None
 
-    async def start(self, *, attended=True, declared=True, agents=("reader",)):
+    async def start(self, *, attended=True, declared=True, agents=("reader",), management=False):
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
@@ -170,7 +189,7 @@ class World:
         self.transport.extra_handlers.extend((self._observe, self.vaults.handler))
         self.transport.before_request = self._provider_connects
         self.room, self.admission = await _admitted_room(
-            self.sessions, self.transport, attended=attended
+            self.sessions, self.transport, attended=attended, management=management
         )
         self.discord = DiscordAPI(self.monkeypatch, settings, self.room.raw)
         self.deps = replace(
@@ -212,6 +231,8 @@ class World:
                 auth = json.loads(request.content)["auth"]
                 if "/mcp-identity/" in auth["mcp_server_url"]:
                     self.credentials.append(auth)
+                elif auth["mcp_server_url"].startswith("https://app.example/mcp?daimon_session="):
+                    self.ordinary.append(auth["token"])
         raise NotHandled
 
     async def _provider_connects(self, request):
@@ -220,13 +241,18 @@ class World:
         if request.method == "POST" and request.url.path.endswith("/events"):
             for event in json.loads(request.content)["events"]:
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
+                    if self.while_running is not None:
+                        await asyncio.create_task(self.while_running(), context=Context())
                     await asyncio.create_task(self._read(), context=Context())
             return
         if (request.method, request.url.path) != ("POST", "/v1/sessions"):
             return
-        if not isinstance(json.loads(request.content)["agent"], dict) or self.refuse_receivers:
+        overridden = isinstance(json.loads(request.content)["agent"], dict)
+        if not self.credentials or not overridden or self.refuse_receivers:
             return
         await asyncio.create_task(self._discover(), context=Context())
+        if self.while_creating is not None:
+            await asyncio.create_task(self.while_creating(), context=Context())
 
     async def _discover(self):
         (credential,) = self.credentials
@@ -281,6 +307,35 @@ class World:
                 | {"params": relay.CALL["params"] | {"_meta": {"progressToken": 2}}},
             )
         self.reads.append((response.status_code, response.content))
+
+    async def at_relay(self, body, *, token=None, name="tools", method="POST"):
+        """One request to the ordinary relay address, by default with the session's own token."""
+        async with self.http() as http:
+            response = await http.request(
+                method,
+                f"/mcp/connectors/{name}",
+                headers={"authorization": f"Bearer {token or self.ordinary[-1]}"},
+                json=body,
+            )
+        return response.status_code, response.content
+
+    async def mint(self, *, now=None, **changes):
+        """An ordinary chat credential of the same person and agent."""
+        admission = self.admission
+        async with self.sessions.begin() as db:
+            token, jti, _ = await mint_chat_mcp_token(
+                db,
+                **{
+                    "account_id": admission.account_id,
+                    "agent_id": derive_agent_uuid(
+                        tenant_id=self.room.tenant_id, ma_agent_id=admission.agent.id
+                    ),
+                    "secret": relay.DISCOVERY_SECRET.encode(),
+                    "now": now or datetime.now(UTC),
+                }
+                | changes,
+            )
+        return token, jti
 
     async def ask(self, prepared):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
@@ -561,3 +616,153 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert row.effective_config.mcp_servers_sha256 == hash_mcp_servers(())
     await world.ask(again)
     assert len(world.creates) == 1 and len(world.credentials) == 1
+
+
+CATALOGUE = (
+    b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
+    b'{"name":"unlisted","inputSchema":{"type":"object"}},'
+    b'{"name":"read","inputSchema":{"type":"object"}}]}}'
+)
+LISTED = (
+    b'{"jsonrpc":"2.0","id":9,"result":{"tools":[{"name":"read","inputSchema":{"type":"object"}}]}}'
+)
+EMPTY = b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'
+INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 0,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "provider", "version": "1"},
+    },
+}
+
+
+async def test_the_relay_address_answers_as_the_mount_does(world):
+    """The key test: one person, agent and place, asked through both routes in one turn."""
+    await world.start(management=True)
+    seen = {}
+
+    async def list_while_creating():
+        world.wire.replies.append(relay._json_reply(CATALOGUE))
+        seen["creating"] = await world.at_relay(relay.LIST)
+
+    async def ask_the_relay():
+        sent = len(world.wire.posts)
+        seen["initialize"] = await world.at_relay(INITIALIZE)
+        seen["started"] = await world.at_relay(relay.NOTIFICATION)
+        seen["ping"] = await world.at_relay(relay.PING)
+        assert len(world.wire.posts) == sent, "Daimon answers these itself"
+        world.wire.replies.append(relay._json_reply(CATALOGUE))
+        seen["list"] = await world.at_relay(relay.LIST)
+        world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+        with capture_logs() as logs:
+            seen["call"] = await world.at_relay(relay.CALL)
+        (_, digest) = relay._read_events(logs, "door.read_signed")[0]
+        assert relay._read_events(logs, "door.read_released") == [("tools", digest)]
+        assert world.ordinary[-1] not in repr(logs)
+
+    world.while_creating, world.while_running = list_while_creating, ask_the_relay
+    prepared = await world.bind()
+    await world.ask(prepared)  # It also reads through the mount, after the relay.
+
+    assert seen == {
+        "creating": (200, LISTED),
+        "initialize": (
+            200,
+            b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25",'
+            b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"0"}}}',
+        ),
+        "started": (202, b""),
+        "ping": (200, b'{"jsonrpc":"2.0","id":9,"result":{}}'),
+        "list": (200, LISTED),
+        "call": (200, relay.PROJECTED),
+    }
+    (by_session, _, first), (by_mount, _, second) = world.wire.calls[-2:]
+    assert by_session == by_mount, "the same arguments and byte-identical audience document"
+    assert first.document == second.document
+    assert list(by_session["params"]["_meta"]) == ["daimon/audience"]
+
+
+async def test_the_relay_address_refuses_what_the_mount_refuses(world):
+    """No refused request reaches the receiver, while the same turn may read."""
+    await world.start(management=True)
+    prepared = await world.bind()
+    grant = prepared.snapshot.chat_session_id
+    now = datetime.now(UTC)
+    other, _ = await world.mint(chat_session_id=str(uuid4()))
+    unbound, _ = await world.mint()
+    held, _ = await world.mint(
+        chat_session_id=grant, hold=TurnHold("discord", GENERAL, client=False)
+    )
+    expired, _ = await world.mint(chat_session_id=grant, now=now - timedelta(hours=2))
+    revoked, jti = await world.mint(chat_session_id=grant)
+    async with world.sessions.begin() as db:
+        assert await revoke_mcp_token(db, jti=jti, now=now) is not None
+    (mount,) = world.credentials
+    unlisted = relay.CALL | {"params": {"name": "unlisted", "arguments": {}}}
+    seen = {}
+
+    async def refused_while_running():
+        sent = len(world.wire.posts)
+        for name, body, token in (
+            ("another session", relay.CALL, other),
+            ("another session's list", relay.LIST, held),
+            ("no session", relay.CALL, unbound),
+            ("held", relay.CALL, held),
+            ("expired", relay.CALL, expired),
+            ("revoked", relay.CALL, revoked),
+            ("receiver token", relay.CALL, mount["token"]),
+            ("undeclared tool", unlisted, None),
+        ):
+            seen[name] = await world.at_relay(body, token=token)
+        seen["undeclared name"] = await world.at_relay(relay.CALL, name="other")
+        seen["stream"] = await world.at_relay(None, method="GET")
+        assert len(world.wire.posts) == sent and world.discord.bot_reads == 0
+
+    world.while_running = refused_while_running
+    await world.ask(prepared)
+    assert seen == {
+        "another session": (200, relay.MENTION),
+        "another session's list": (200, EMPTY),
+        "no session": (403, b""),
+        "held": (200, relay.GENERIC),
+        "expired": (401, b""),
+        "revoked": (401, b""),
+        "receiver token": (401, b""),
+        "undeclared tool": (200, relay.GENERIC),
+        "undeclared name": (403, b""),
+        "stream": (405, b""),
+    }
+
+    # The turn is over: its own credential reads nothing until the next mention.
+    sent = len(world.wire.posts)
+    assert await world.at_relay(relay.CALL) == (200, relay.MENTION)
+    assert len(world.wire.posts) == sent
+
+
+async def test_a_tool_list_never_fails_a_turn(world):
+    """`test_a_session_tool_list_answers_whatever_fails` has the other failures."""
+    await world.start(management=True)
+    prepared = await world.bind()
+    seen = []
+
+    async def list_while_failing():
+        world.wire.replies.append(web.Response(status=503))
+        with capture_logs() as logs:
+            seen.append(await world.at_relay(relay.LIST))
+        assert len(relay._events(logs, "door.list_unavailable")) == 1
+
+    world.while_running = list_while_failing
+    await world.ask(prepared)
+    assert seen == [(200, EMPTY)]
+
+
+async def test_an_undeclared_agent_gets_nothing_at_the_relay_address(world):
+    await world.start(management=True, agents=("other",))
+    prepared = await world.bind()
+    token, _ = await world.mint(chat_session_id=prepared.snapshot.chat_session_id)
+    assert await world.at_relay(relay.LIST, token=token) == (200, EMPTY)
+    assert await world.at_relay(relay.CALL, token=token) == (200, relay.MENTION)
+    assert not world.wire.posts
