@@ -24,7 +24,12 @@ def stub_managers(tmp_path: Path, *, failing: str = "", held: bool = False) -> N
     bin_.mkdir(exist_ok=True)
     for name in ("apt-get", "python3", "npm"):
         fail = f'echo "E: {name} could not fetch" >&2; exit 1' if name == failing else "exit 0"
-        gate = 'while [ ! -f "$TMPDIR/release-install" ]; do sleep 0.02; done\n' if held else ""
+        gate = (
+            'touch "$TMPDIR/install-started"\n'
+            'while [ ! -f "$TMPDIR/release-install" ]; do sleep 0.02; done\n'
+            if held
+            else ""
+        )
         (bin_ / name).write_text(f'#!/bin/sh\n{gate}echo "{name} $*" >>"$CALLS"\n{fail}\n')
     (bin_ / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
     for stub in bin_.iterdir():
@@ -104,13 +109,19 @@ def test_hook_when_install_is_slow_then_denies_within_the_wait_and_installs_on(
     clock = tmp_path / "bin" / "sleep"
     clock.write_text(
         "#!/bin/sh\n"
-        'if [ "$1" = 1 ]; then echo tick >>"$TMPDIR/hook-ticks"; exit 0; fi\n'
+        'if [ "$1" = 1 ]; then\n'
+        '  timeout 30 sh -c \'until [ -f "$TMPDIR/install-started" ]; do "$1" 0.02; done\' '
+        f"sh {shlex.quote(real_sleep)} || exit $?\n"
+        '  echo tick >>"$TMPDIR/hook-ticks"\n'
+        "  exit 0\n"
+        "fi\n"
         f'exec {shlex.quote(real_sleep)} "$@"\n'
     )
     clock.chmod(0o755)
     try:
         first = run_hook(tmp_path, monkeypatch, wait=1)
         assert first["decision"] == "deny" and "still installing" in first["reason"], "says why"
+        assert (tmp_path / "install-started").exists()
         assert (tmp_path / "hook-ticks").read_text().splitlines() == ["tick"]
         assert calls(tmp_path) == [], "the hook returns while the installer is still held"
     finally:

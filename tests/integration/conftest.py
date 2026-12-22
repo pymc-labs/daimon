@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from daimon.core.db import build_session_factory
 from daimon.core.stores import tenant_ledger
-from daimon.testing.db import build_test_engine, wipe_schema
+from daimon.testing.db import _drain_background_tasks, build_test_engine, wipe_schema
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_schema as db_schema
@@ -64,8 +64,12 @@ async def schema_engine(
         yield engine, sm, tenant_id
     finally:
         try:
-            assert engine.pool.checkedout() == 0, "scheduler test left a connection checked out"
-            await wipe_schema(engine, db_schema, lock_timeout="30s")
+            try:
+                await _drain_background_tasks()
+            finally:
+                leaked = engine.pool.checkedout()
+                await wipe_schema(engine, db_schema, lock_timeout="30s")
+                assert leaked == 0, f"scheduler test left {leaked} connections checked out"
         finally:
             await engine.dispose()
 

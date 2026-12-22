@@ -374,19 +374,21 @@ async def test_cancellation_during_the_backoff_wait_stops_without_another_send(
     monkeypatch.setattr(persistence, "_wait_to_retry", observe_backoff)
 
     async with transport.client() as client:
+
+        async def send_until_refused() -> anthropic.RateLimitError:
+            with pytest.raises(anthropic.RateLimitError) as caught:
+                await send(persistence, client)
+            return caught.value
+
         with stopped_clock("time.monotonic") as clock:
-
-            async def cancel_during_backoff() -> None:
-                await backing_off.wait()
-                cancel.set()
-
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(cancel_during_backoff())
-                with pytest.raises(anthropic.RateLimitError) as caught:
-                    await clock.finish(send(persistence, client))
+                sending = tasks.create_task(send_until_refused())
+                await clock.finish(backing_off.wait())
+                cancel.set()
+                refusal = await clock.finish(sending)
     transport.assert_consumed()
     assert len(transport.requests) == 1
-    assert "retry abandoned: cancelled" in notes(caught.value)
+    assert "retry abandoned: cancelled" in notes(refusal)
     assert await statuses(store) == ["failed", "pending", None, None, None, None]
 
 

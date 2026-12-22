@@ -20,7 +20,8 @@ import datetime as dt
 import os
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from functools import partial
 from typing import Any
@@ -55,6 +56,7 @@ from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import run as scheduler_run
 from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.config import Settings
+from daimon.core.features import deployment
 from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.domain import RoutineRow
@@ -80,15 +82,30 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 
+@contextmanager
+def _scheduler_settings_without_dotenv() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            scheduler_main, "load_settings", partial(scheduler_main.load_settings, _env_file=None)
+        )
+        patch.setattr(
+            deployment, "FeatureEnvSettings", partial(deployment.FeatureEnvSettings, _env_file=None)
+        )
+        deployment.env_features.cache_clear()
+        try:
+            yield
+        finally:
+            deployment.env_features.cache_clear()
+
+
 @pytest.fixture(autouse=True)
-def isolate_scheduler_process_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+def isolate_scheduler_process_setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Keep the live scheduler path while leaving the pytest worker's hooks alone."""
     monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
     monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
     monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
-    monkeypatch.setattr(
-        scheduler_main, "load_settings", partial(scheduler_main.load_settings, _env_file=None)
-    )
+    with _scheduler_settings_without_dotenv():
+        yield
 
 
 @pytest.fixture
@@ -131,6 +148,9 @@ def _set_required_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_DATABASE__URL", _test_dsn())
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "test-key")
     monkeypatch.setenv("DAIMON_MCP__JWT_SECRET", "x" * 32)
+    monkeypatch.delenv("DAIMON_DISCORD__BOT_TOKEN", raising=False)
+    monkeypatch.delenv("DAIMON_FEATURES__ROUTINES", raising=False)
+    monkeypatch.delenv("DAIMON_SCHEDULER__MAX_AGE_S", raising=False)
     # public_url makes _validate_mcp_settings pass and drives create_session
     # down the vault-attach branch. Set it explicitly so the test does not
     # depend on a local .env (absent in CI).
@@ -369,13 +389,14 @@ async def _run_replacement(schema: str, tenant_id: str) -> int:
         ),
     ]
     try:
-        return await scheduler_run(
-            ["--once"],
-            _anthropic_factory=_build_fake_anthropic_factory(
-                events, tenant_id=uuid.UUID(tenant_id)
-            ),
-            _engine_override=engine,
-        )
+        with _scheduler_settings_without_dotenv():
+            return await scheduler_run(
+                ["--once"],
+                _anthropic_factory=_build_fake_anthropic_factory(
+                    events, tenant_id=uuid.UUID(tenant_id)
+                ),
+                _engine_override=engine,
+            )
     finally:
         await engine.dispose()
 
