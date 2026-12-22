@@ -244,11 +244,9 @@ Only agents on Anthropic Managed Agents can use the relay.
 }
 ```
 
-An agent is offered a write only if the write has a card and the card is not
-`private`. A card does not enable the write.
-
 | Card member | Rule |
 | --- | --- |
+| `private` | An agent is offered a write only if the write has a card and this is `false`. A card does not enable the write. |
 | `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use letters of the Latin script, accented ones included (`Zapisz zmianę?`), digits and plain punctuation. |
 | `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
 | Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
