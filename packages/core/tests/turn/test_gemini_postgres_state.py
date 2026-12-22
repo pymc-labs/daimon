@@ -844,11 +844,10 @@ async def test_a_slow_provider_read_during_reconcile_never_holds_the_records_row
     reconcile = asyncio.create_task(driver.usage.reconcile(scope, session.ref))
     await reading.wait()
     try:
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        async with storage.transaction():  # another session's write, while the GET runs
-            pass
-        assert loop.time() - started < 1, "the write did not wait for the provider read"
+        # The read ends only below, so a write that waits for it never lands.
+        async with asyncio.timeout(10):
+            async with storage.transaction():  # another session's write, while the GET runs
+                pass
     finally:
         finish.set()
     observations = await reconcile
