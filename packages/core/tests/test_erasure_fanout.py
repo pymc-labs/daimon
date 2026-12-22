@@ -588,8 +588,6 @@ async def test_erasure_destination_must_be_unambiguous(
         )
     elif case == "unproved":
         entries.append(_ordinary("https://./mcp"))
-    elif case == "invalid-other-destination":
-        entries.append(_declaration(name="other", audience="other", url="https://./mcp"))
     elif case == "corrupt-empty":
         entries = []
     elif case == "issuer-with-collision":
@@ -600,9 +598,19 @@ async def test_erasure_destination_must_be_unambiguous(
 
     if case == "corrupt-empty":
         current.mcp_identity.servers.append(door)
-    elif case in ("duplicates-with-opt-out", "invalid-with-opt-out", "invalid-workspace"):
+    elif case in (
+        "duplicates-with-opt-out",
+        "invalid-other-destination",
+        "invalid-with-opt-out",
+        "invalid-workspace",
+    ):
         opted_out = _declaration(door={"tools": [], "erasure": False})
+        other = _declaration(name="other", audience="other", url="https://other.example/mcp")
         broken = {
+            "invalid-other-destination": (
+                door,
+                other.model_copy(update={"url": "https://./mcp"}),
+            ),
             "duplicates-with-opt-out": (opted_out, door),
             "invalid-with-opt-out": (opted_out.model_copy(update={"url": "https://./mcp"}),),
             "invalid-workspace": (door.model_copy(update={"workspaces": frozenset()}),),
