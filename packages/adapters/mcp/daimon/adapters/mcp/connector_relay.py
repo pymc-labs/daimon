@@ -27,7 +27,7 @@ from daimon.adapters.mcp.auth.verifier import (
     DaimonJWTVerifier,
 )
 from daimon.adapters.mcp.door_relay import SessionRequest, receiver_tool_error, served_receiver
-from daimon.adapters.mcp.door_transport import canonical_post
+from daimon.adapters.mcp.door_transport import canonical_path
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
@@ -300,7 +300,7 @@ class ConnectorRelay:
             if (
                 declared
                 and isinstance(self._auth, DaimonJWTVerifier)
-                and canonical_post(request, f"{self._route_prefix}/{key}")
+                and canonical_path(request, f"{self._route_prefix}/{key}")
             ):
                 access = await self._auth.verify_receiver_token(token, receiver=key)
             else:

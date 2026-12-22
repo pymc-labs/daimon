@@ -543,7 +543,7 @@ def door_bearer(request: Request) -> str | None:
 
 
 def canonical_door_path(request: Request, name: str) -> bool:
-    return _canonical_path(request, f"{RELAY_PATH}/{name}")
+    return canonical_path(request, f"{RELAY_PATH}/{name}")
 
 
 def canonical_door_post(request: Request, name: str) -> bool:
@@ -551,10 +551,10 @@ def canonical_door_post(request: Request, name: str) -> bool:
 
 
 def canonical_post(request: Request, path: str) -> bool:
-    return request.method == "POST" and _canonical_path(request, path)
+    return request.method == "POST" and canonical_path(request, path)
 
 
-def _canonical_path(request: Request, path: str) -> bool:
+def canonical_path(request: Request, path: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
     root = request.scope.get("root_path", "").rstrip("/")

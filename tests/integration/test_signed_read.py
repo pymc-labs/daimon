@@ -761,6 +761,13 @@ async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
     assert snapshot.door_mount is None and snapshot.receiver_only
     assert not world.credentials and not world.ordinary
     assert snapshot.chat_session_id != prepared.ma_session_id
+    assert [(method, status) for method, status, _ in world.discovered] == [
+        ("POST", 200),
+        ("POST", 202),
+        ("GET", 405),
+        ("POST", 200),
+        ("DELETE", 405),
+    ]
 
     async def check_scope():
         token = world.shared_auth["token"]
