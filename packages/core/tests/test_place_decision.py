@@ -1147,7 +1147,13 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
         assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
 
 
-def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: bool = False):
+def _receiver_settings(
+    *,
+    second: bool = False,
+    scoped: bool = False,
+    personal: bool = False,
+    writes: tuple[str, ...] = (),
+):
     from daimon.core.config import Settings
 
     def declaration(name: str) -> dict[str, object]:
@@ -1169,6 +1175,7 @@ def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: 
                     ["item-a", "read"],
                     ["item-b", "read"],
                     ["item-c", "read"],
+                    *([name, "write"] for name in writes),
                 ],
             },
         }
@@ -1304,6 +1311,97 @@ async def test_receiver_selection_keeps_only_permitted_declared_reads(
     assert tuple(choice.reads for choice in found) == (
         (("summary",),) if wildcard is None else ()
     ), "declared reads still obey explicit operator effects and Space restrictions"
+
+
+@pytest.mark.parametrize(
+    ("exact", "wildcard", "denied", "expected"),
+    [
+        (None, None, (), True),
+        ("allow", "allow", (), True),
+        ("ask", "allow", (), True),
+        ("allow", "ask", (), True),
+        ("ask", "deny", (), False),
+        ("deny", "ask", (), False),
+        ("allow", "deny", (), False),
+        ("deny", "allow", (), False),
+        ("allow", "allow", ("reports",), False),
+        ("allow", "allow", ("reports/toggl_log",), False),
+    ],
+)
+async def test_toggl_selection_requires_human_authority(
+    world: World,
+    committing_sessionmaker: Sessions,
+    exact: str | None,
+    wildcard: str | None,
+    denied: tuple[str, ...],
+    expected: bool,
+) -> None:
+    from daimon.core.door_selection import DoorRequest, door_pair, placed_doors
+
+    from .test_door_selection import _settings
+
+    held = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    settings = _settings(
+        reports={
+            "workspaces": [f"discord:{FACTS.guild_id}"],
+            "door": {
+                "tools": [
+                    ["toggl_log", "write"],
+                    ["send_mail", "needs_a_person"],
+                    ["submit", "write"],
+                ]
+            },
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    space = named_space_id(world.tenant_id, "north")
+    async with committing_sessionmaker.begin() as writer:
+        for tool, rule in (("toggl_log", exact), ("*", wildcard)):
+            if rule is not None:
+                writer.add(
+                    _rule(
+                        world.tenant_id,
+                        space,
+                        f"reports/{tool}",
+                        rule,
+                        url=registration.local_url,
+                    )
+                )
+
+    policy = ToolSafetyPolicy(
+        enabled=False,
+        denied=denied,
+        effects={"reports/toggl_log": "read"},
+        unattended_writes=("*",),
+    )
+    place = partial(
+        placed_doors,
+        committing_sessionmaker,
+        agent=ma_agent(id=AGENT, name="reader"),
+        policy=policy,
+        clock=_clock(),
+    )
+    assert held.held == GENERAL
+    assert await place(DoorRequest(settings, (registration,), held)) == (), (
+        "a session held to a room gets no write"
+    )
+    caller = dataclasses.replace(held, held=None)
+    found = await place(DoorRequest(settings, (registration,), caller))
+    assert bool(found) is expected
+    if not expected:
+        return
+    (choice,) = found
+    assert choice.reads == ()
+    assert choice.writes == ("toggl_log",)
+    _, toolset = door_pair(choice)
+    assert toolset.model_dump(exclude_unset=True) == {
+        "type": "mcp_toolset",
+        "mcp_server_name": "reports",
+        "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+        "configs": [
+            {"name": "toggl_log", "enabled": True, "permission_policy": {"type": "always_ask"}}
+        ],
+    }
 
 
 @pytest_asyncio.fixture

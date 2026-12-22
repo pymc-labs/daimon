@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
-from daimon.core.stores.domain import ProofDeclaration, WriteProofStatus
+from daimon.core.stores.domain import ProofDeclaration, WriteProofRow, WriteProofStatus
 
 type Kind = Literal[
     "calendar_change",
@@ -35,10 +35,17 @@ class Review:
 
 
 @dataclass(frozen=True)
+class Requester:
+    discord_id: str
+    name: str
+
+
+@dataclass(frozen=True)
 class Facts:
     """Verified independently of the proposed values. Times are recorded Unix seconds."""
 
     op: str
+    requester: Requester
     account: str
     action: str
     schema: str
@@ -103,6 +110,26 @@ class Card:
     warning: str
     decision: Notice
     buttons: tuple[Button, ...]
+
+
+@dataclass(frozen=True)
+class ThreadApproval:
+    thread_id: str
+    card: Card
+
+
+@dataclass(frozen=True)
+class DirectApproval:
+    """The card goes to the requester alone. The thread gets `THREAD_LINE` and nothing else."""
+
+    requester_id: str
+    private_card: Card
+    thread_id: str
+    requester: Quote
+
+
+#: The words around the requester's quoted name, which is never parsed as part of them.
+THREAD_LINE: Final = "waiting for {requester}'s approval"
 
 
 @dataclass(frozen=True)
@@ -311,6 +338,24 @@ def _text(value: object, *, prose: bool = False) -> Quote:
     return _quote(value)
 
 
+#: Characters that override or isolate direction, and could close the quote's own isolation.
+_DIRECTION = frozenset({"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"})
+
+
+def _requester_name(facts: Facts) -> str:
+    """The requester's name as their chat app shows it, in any script, for a `Quote`.
+
+    It is a person's own name and not a proposed value, so only what could leave the quote
+    is refused, and their address, which must not stand in for a name.
+    """
+    name = facts.requester.name
+    _require(bool(name.strip()) and facts.account.casefold() not in name.casefold())
+    for char in name:
+        _require(unicodedata.category(char) not in ("Cc", "Cs", "Zl", "Zp"))
+        _require(unicodedata.bidirectional(char) not in _DIRECTION)
+    return name
+
+
 def _address(value: object) -> str:
     if not isinstance(value, str) or not value.isascii():
         raise ValueError
@@ -429,14 +474,14 @@ def _invite(fields: dict[str, object], facts: Facts) -> tuple[tuple[Group, ...],
     return tuple(groups), f"{delivery} {_UNSEND_INVITE}"
 
 
-def _log(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
+def _log(fields: dict[str, object], requester: Line) -> tuple[Group, ...]:
     _require(type(fields["billable"]) is bool)
     billing = "billable" if fields["billable"] else "non-billable"
     description = Line("Description", _text(fields["description"]))
     start = Line("", f"({billing})", _instant(fields["start"]))
     project = Line("Project", _text(fields["project"]))
     team = Line("Team", _text(fields["team"]))
-    return Group((description, start)), Group((project, team, account))
+    return Group((description, start)), Group((project, team, requester))
 
 
 def _batch(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
@@ -563,7 +608,7 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
         duration = _minutes(fields["minutes"])
         heading = plan.heading.format(duration=duration)
         question = plan.question.format(duration=duration)
-        groups = _log(fields, account)
+        groups = _log(fields, Line("Requester", _quote(_requester_name(facts))))
     elif review.action == "shelves":
         groups = _batch(fields, account)
     else:
@@ -600,5 +645,34 @@ def render_write_face(
         _require(prepare_arguments(server, tool, arguments.ordered.encode()) == arguments)
         _require(arguments.op == facts.op)
         return _card(review, facts, arguments.ordered)
+    except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError):
+        return Refusal()
+
+
+def render_stored_approval(
+    row: WriteProofRow, *, reviews: tuple[Review, ...], facts: Facts
+) -> ThreadApproval | DirectApproval | Refusal:
+    """The first message of a pending approval, built from its own record and for one place."""
+    try:
+        _require(row.status == "pending" and not row.card.message_ids)
+        _require(row.platform_user_id == facts.requester.discord_id)
+        arguments = prepare_arguments(row.server, row.tool, row.arguments.encode())
+        _require(arguments.ordered == row.arguments)
+        face = render_write_face(
+            server=row.server,
+            tool=row.tool,
+            arguments=arguments,
+            declaration=row.evidence.declaration,
+            reviews=reviews,
+            facts=replace(facts, status=row.status, expires_at=int(row.expires_at.timestamp())),
+        )
+        if isinstance(face, Refusal):
+            return face
+        thread = row.evidence.source.thread_id
+        if facts.effect != "local":
+            name = Quote((_requester_name(facts),))
+            return DirectApproval(row.platform_user_id, face, thread, name)
+        _require(facts.action == "log")
+        return ThreadApproval(thread, face)
     except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError):
         return Refusal()

@@ -1412,6 +1412,49 @@ def test_installed_read_requires_the_effective_generated_pair(choices):
         assert installed_read_present(malformed, declaration, registration, "summary") is False
 
 
+def test_toggl_mixed_installation_keeps_the_read_boundary(snapshot):
+    settings = _settings(reports={"door": {"tools": [["summary", "read"], ["toggl_log", "write"]]}})
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+
+    # Build the provider response independently of the declaration classifier.
+    session = _with_pairs(DoorChoice(registration, ("summary", "toggl_log")))
+    assert door_comparison.installed_read_present(session, declaration, registration, "summary")
+    assert not door_comparison.installed_read_present(
+        session, declaration, registration, "toggl_log"
+    )
+    assert door_comparison.installed_write_present(session, declaration, registration, "toggl_log")
+    assert not door_comparison.installed_write_present(
+        session, declaration, registration, "summary"
+    )
+
+    saved = ma_agent(name="reader", tenant_id=TENANT)
+    mount = snapshot.door_mount.model_copy(update={"slots": (_slot(registration),)})
+    recorded = snapshot.model_copy(update={"door_mount": mount})
+    assert door_comparison.relay_scope_clear(settings, recorded, saved, session)
+    choice = DoorChoice(registration, ("summary",), ("toggl_log",))
+    connections = DoorConnections(frozenset(), frozenset())
+    for name in ("summary", "toggl_log"):
+        assert door_comparison.ordinary_connections_clear(session, saved, choice, name, connections)
+
+    (toolset,) = session.agent.tools
+    read, write = toolset.configs
+    for change in (
+        {"enabled": False},
+        {"permission_policy": {"type": "always_allow"}},
+        {"name": "other"},
+    ):
+        changed = toolset.model_copy(update={"configs": [read, write.model_copy(update=change)]})
+        malformed = _arrays(session, tools=[changed])
+        assert not door_comparison.installed_write_present(
+            malformed, declaration, registration, "toggl_log"
+        )
+        assert not door_comparison.installed_read_present(
+            malformed, declaration, registration, "summary"
+        )
+        assert not door_comparison.relay_scope_clear(settings, recorded, saved, malformed)
+
+
 def test_ordinary_connections_leave_every_competing_entry_visible(choices):
     from daimon.core.door_comparison import ordinary_connections_clear
 

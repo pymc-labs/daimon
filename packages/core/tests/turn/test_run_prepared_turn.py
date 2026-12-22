@@ -6791,6 +6791,8 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
         "wrong-message",
         "moved-origin",
         "wrong-grant",
+        "signed-write",
+        "signed-write-safety-off",
     ],
 )
 async def test_turn_uses_executing_door(
@@ -6864,7 +6866,8 @@ async def test_turn_uses_executing_door(
     assert caller.room_id is not None and caller.thread_id is not None
     parent, thread = caller.room_id, caller.thread_id
     author = places.ASKER
-    settings = places._receiver_settings()
+    signed_write = case.startswith("signed-write")
+    settings = places._receiver_settings(writes=("toggl_log",) if signed_write else ())
     (registration,) = eligible_door_registrations(settings)
     assert registration.local_url == SERVER["url"]
     slot = _slot(registration)
@@ -7005,6 +7008,13 @@ async def test_turn_uses_executing_door(
                     event_id="tu_totals", name="totals", mcp_server_name="reports"
                 ).model_dump(mode="json")
             )
+        if signed_write:
+            ids.append("tu_signed")
+            events.append(
+                make_mcp_tool_use(
+                    event_id="tu_signed", name="toggl_log", mcp_server_name="reports"
+                ).model_dump(mode="json")
+            )
         if mixed:
             ids.append("tu_write")
             events.append(
@@ -7057,6 +7067,8 @@ async def test_turn_uses_executing_door(
         toolset: dict[str, Any] = deepcopy(TOOLSET)
         if case == "batch":
             toolset["configs"].append({**toolset["configs"][0], "name": "totals"})
+        if signed_write:
+            toolset["configs"].append({**toolset["configs"][0], "name": "toggl_log"})
         if case == "removed" or (case == "second-pair" and decisions):
             toolset["configs"][0]["name"] = "totals"
         if case == "default-on":
@@ -7162,7 +7174,7 @@ async def test_turn_uses_executing_door(
         public_url=str(settings.mcp.public_url),
         mcp=settings.mcp,
         tool_safety=ToolSafetyPolicy(
-            enabled=True,
+            enabled=case != "signed-write-safety-off",
             effects={
                 "reports/summary": "write" if case in ("write-override", "unmounted") else "read",
                 "reports/totals": "read",
@@ -7289,12 +7301,14 @@ async def test_turn_uses_executing_door(
             current = await get_thread_session_by_id(db, id=row.id)
             assert current is not None and current.status == "live"
     expected: list[tuple[str, str, str | None]]
-    if case in ("member", "adopt", "injected", "unmounted") or repeat:
+    if signed_write or case in ("member", "adopt", "injected", "unmounted") or repeat:
         expected = [("tu_read_0", "allow", None)]
     else:
         expected = [("tu_read_0", "deny", mention_again if missing else access)]
     if case == "batch":
         expected.append(("tu_totals", "allow", None))
+    if signed_write:
+        expected.append(("tu_signed", "deny", access))
     if mixed:
         expected.append(("tu_write", "allow", None))
     if repeat:
