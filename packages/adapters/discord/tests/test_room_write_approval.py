@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import discord
 import pytest
-from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
+from daimon.adapters.discord.room_write_approval import RoomWriteApprovals, _stored_notice, _view
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.door_approval import run_id
@@ -19,14 +20,16 @@ from daimon.core.door_issue import IssuedApproval
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_write_face import Facts, Requester, ThreadApproval, render_stored_approval
 from daimon.core.stores import write_proofs as proofs
+from daimon.core.stores.access_policy import lock_policy_writes_exclusive
 from daimon.core.stores.domain import ProofEvidence
 from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.mux_state import fixed_clock
 from daimon.testing.factories import make_platform_principal
+from sqlalchemy import event as sql_event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from packages.core.tests.factories.write_proofs import proof_evidence
-from packages.core.tests.write_proof_support import Case, at, compare
+from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only
 
 
 def _text(view):
@@ -48,23 +51,40 @@ class DiscordTransport:
         self.edits = []
         self.enabled = asyncio.Event()
         self.before_enable_ack = None
+        self.before_send = None
+        self.before_edit = None
         self.message = SimpleNamespace(id=44, edit=self.edit)
 
     async def send(self, *, view, allowed_mentions):
         assert allowed_mentions.to_dict()["parse"] == []
-        assert view.to_components()[0]["type"] == 17
+        self.check_payload(view)
+        if self.before_send is not None:
+            await self.before_send(view)
         self.sent.append(view)
         self.message = SimpleNamespace(id=43 + len(self.sent), edit=self.edit)
         return self.message
 
     async def edit(self, *, view, allowed_mentions):
         assert allowed_mentions.to_dict()["parse"] == []
+        self.check_payload(view)
+        if self.before_edit is not None:
+            await self.before_edit(view)
         self.edits.append(view)
         if any(not button.disabled for button in _buttons(view)):
             if self.before_enable_ack is not None:
                 await self.before_enable_ack(view)
             self.enabled.set()
         return self.message
+
+    @staticmethod
+    def check_payload(view):
+        assert view.is_finished()
+        assert view.to_components()[0]["type"] == 17
+        assert len(_text(view).encode("utf-16-le")) // 2 <= 4000
+        assert view.total_children_count <= 40
+        for button in _buttons(view):
+            assert 0 < len(button.custom_id) <= 100
+            assert len(button.label.encode("utf-16-le")) // 2 <= 80
 
     def click(self, button, *, user=55, thread=None, message=None):
         return SimpleNamespace(
@@ -127,6 +147,8 @@ async def card_case(db_committing_engine, db_clean, request):
             {"name": "a ``` b", "n": 1}
             if mode == "fence"
             else {"name": "a" * 2500, "n": "b" * 2500}
+            if mode == "multipart"
+            else {"name": "a" * 7999 + "𐐀", "n": "b" * 3800}
         )
         issue = replace(case.issue(), arguments={"person": args})
         row = (await case.commit(issue)).row
@@ -146,19 +168,33 @@ class RunningCard:
     def __init__(self, card_case):
         self.case, self.issued, self.server = card_case
         self.transport = DiscordTransport()
-        self.cards = RoomWriteApprovals()
+        self.cards = RoomWriteApprovals(timeout_at=self.timeout_at)
+        self.timer = None
+        self.invalidate_on = None
         self.stopped = asyncio.Event()
         self.now: datetime = at(1)
+        self.db_available = True
         self.events = []
         self.ack = asyncio.Event()
 
+    def timeout_at(self, deadline):
+        self.timer = asyncio.timeout_at(deadline)
+        return self.timer
+
     async def apply_live(self, build):
         event = build(compare)
+        if isinstance(event, self.invalidate_on or ()):
+            event = build(only(LIVE, {self.issued.row.id: proofs.Unavailable.INVALIDATED}))
         self.events.append(event)
         result = await self.case.commit(event, clock=fixed_clock(self.now))
         if isinstance(event, proofs.EnableAck):
             self.ack.set()
         return result
+
+    async def db_clock(self, db):
+        if not self.db_available:
+            raise OSError("database unavailable")
+        return await fixed_clock(self.now)(db)
 
     async def run(self):
         return await self.cards.wait_for_answer(
@@ -168,8 +204,7 @@ class RunningCard:
             sessions=self.case.factory,
             apply_live=self.apply_live,
             stopped=self.stopped,
-            clock=lambda: self.now,
-            db_clock=lambda db: fixed_clock(self.now)(db),
+            db_clock=self.db_clock,
         )
 
     async def press(self, button, **route):
@@ -231,18 +266,36 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         ).outcome is not proofs.Outcome.CLAIMED
 
 
-@pytest.mark.parametrize("end", ["stop", "expiry"])
-async def test_turn_ends_with_the_stored_notice(card_case, end):
+@pytest.mark.parametrize("end", ["stop", "expiry", "early_expiry"])
+async def test_turn_ends_with_the_stored_notice(card_case, end, monkeypatch):
     card = RunningCard(card_case)
+    tick = timedelta(milliseconds=20)
+    sleeps = []
+    real_sleep = asyncio.sleep
 
-    async def end_on_enable(_view):
+    async def sleep_and_advance_db(delay):
+        if delay == tick.total_seconds():
+            sleeps.append(delay)
+            card.now += tick
+            await real_sleep(0)
+        else:
+            await real_sleep(delay)
+
+    if end == "early_expiry":
+        monkeypatch.setattr(asyncio, "sleep", sleep_and_advance_db)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
         if end == "stop":
             card.stopped.set()
         else:
+            assert card.timer is not None
             card.now = card.issued.row.expires_at
-
-    card.transport.before_enable_ack = end_on_enable
-    result = await card.run()
+            if end == "early_expiry":
+                card.now -= tick
+            card.timer.reschedule(asyncio.get_running_loop().time() - 1)
+    result = running.result()
+    assert sleeps == ([tick.total_seconds()] if end == "early_expiry" else [])
     assert not result.allow and result.deny_message is not None
     if end == "stop":
         assert result.deny_message == REFUSE_WRITE_NEEDS_PERSON
@@ -250,7 +303,7 @@ async def test_turn_ends_with_the_stored_notice(card_case, end):
         assert result.deny_message.startswith("Nobody approved ")
     assert not any(isinstance(event, proofs.Press) for event in card.events)
     assert (await card.stored()).status == ("retired" if end == "stop" else "expired")
-    notice = "This approval is no longer available." if end == "stop" else "Expired"
+    notice = "Nothing changed." if end == "stop" else "Expired"
     assert notice in _text(card.transport.edits[-1])
 
 
@@ -281,7 +334,10 @@ async def test_last_fragment_gets_controls_and_waits_for_enable_ack(card_case):
     assert "Approved." in _text(card.transport.edits[-1])
 
 
-async def test_stop_after_approval_retires_the_unsent_answer(card_case):
+@pytest.mark.parametrize("end", ["stop", "already_expired", "database_unavailable", "contended"])
+async def test_retire_unsent_always_replaces_approved(
+    card_case, end, db_committing_engine, monkeypatch
+):
     card = RunningCard(card_case)
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
@@ -291,12 +347,57 @@ async def test_stop_after_approval_retires_the_unsent_answer(card_case):
     approval = result.result()
     assert approval.allow and approval.on_card and approval.retire_unsent is not None
     assert (await card.stored()).status == "approved"
-    card.stopped.set()
-    await approval.retire_unsent()
-    assert (await card.stored()).status == "retired"
-    assert "This approval is no longer available." in _text(card.transport.edits[-1])
+    if end == "stop":
+        card.stopped.set()
+    elif end == "already_expired":
+        await card.case.commit(proofs.Expire(card.issued.row.id), seconds=20)
+        card.now = card.issued.row.expires_at
+    elif end == "database_unavailable":
+        card.db_available = False
+
+    if end == "contended":
+        # Hold the real PostgreSQL policy fence until the close first tries it.
+        # Remove jitter so the retry is driven by the lock release alone.
+        monkeypatch.setattr(random, "uniform", lambda *_args: 0)
+        attempted = asyncio.Event()
+        attempts = 0
+
+        def observe(_conn, _cursor, statement, params, *_args):
+            nonlocal attempts
+            if "pg_try_advisory_xact_lock_shared" in statement and any(
+                str(value).startswith("policy_writes:") for value in params
+            ):
+                attempts += 1
+                attempted.set()
+
+        engine = db_committing_engine.sync_engine
+        sql_event.listen(engine, "after_cursor_execute", observe)
+        try:
+            async with (
+                asyncio.timeout(4),
+                asyncio.TaskGroup() as tasks,
+                card.case.factory.begin() as db,
+            ):
+                await lock_policy_writes_exclusive(db, tenant_id=card.issued.row.tenant_id)
+                tasks.create_task(approval.retire_unsent())
+                await attempted.wait()
+            assert attempts >= 2
+        finally:
+            sql_event.remove(engine, "after_cursor_execute", observe)
+    else:
+        await approval.retire_unsent()
+
+    text = _text(card.transport.edits[-1])
+    assert "Approved." not in text
+    if end == "database_unavailable":
+        assert "This request has ended. Ask again." in text
+        assert "Nothing changed." not in text
+        assert (await card.stored()).status == "approved"
+        return
+    assert (await card.stored()).status == ("expired" if end == "already_expired" else "retired")
+    assert "Nothing changed." in text
     assert (
-        await card.case.commit(card.case.claim(), seconds=2)
+        await card.case.commit(card.case.claim(), seconds=21)
     ).outcome is not proofs.Outcome.CLAIMED
 
 
@@ -306,7 +407,26 @@ async def test_restarted_process_answers_privately_without_touching_the_row(card
         tasks.create_task(card.run())
         await card.ack.wait()
         pending = await card.stored()
-        click = card.transport.click(_buttons(card.transport.edits[0])[0])
+        button = _buttons(card.transport.edits[0])[0]
+        # Verify the SDK dispatches the component gateway event with no registered view.
+        client = discord.Client(intents=discord.Intents.none())
+        sdk = client._connection
+        dispatched = []
+        sdk.dispatch = lambda event, interaction: dispatched.append((event, interaction))
+        sdk.parse_interaction_create(
+            {
+                "version": 1,
+                "type": 3,
+                "id": "123",
+                "token": "test-token",
+                "application_id": "71",
+                "attachment_size_limit": 0,
+                "data": {"component_type": 2, "custom_id": button.custom_id},
+            }
+        )
+        ((event, interaction),) = dispatched
+        assert event == "interaction" and interaction.data["custom_id"] == button.custom_id
+        click = card.transport.click(button)
         restarted = RoomWriteApprovals()
         assert await restarted.handle_press(click)
         response = click.response.send_message.await_args.kwargs
@@ -328,3 +448,130 @@ async def test_unshowable_card_does_not_block_the_next_request(card_case):
         await card.case.issue_row(f"other-{index}", seconds=40)
     next_ask = card.case.issue("next")
     assert (await card.case.commit(next_ask, seconds=1)).outcome is proofs.Outcome.ISSUED
+
+
+@pytest.mark.parametrize("failure", ["send", "edit", "enable_authority", "press_authority"])
+async def test_failed_card_cannot_approve(card_case, failure):
+    card = RunningCard(card_case)
+    http_error = discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
+
+    async def refuse(_view):
+        raise http_error
+
+    async def early_press(view):
+        await card.press(_buttons(view)[0])
+
+    if failure == "send":
+        card.transport.before_send = refuse
+    elif failure == "edit":
+
+        async def refuse_enable(view):
+            if _buttons(view):
+                await refuse(view)
+
+        card.transport.before_edit = refuse_enable
+    elif failure == "enable_authority":
+        card.invalidate_on = proofs.EnableAck
+        card.transport.before_enable_ack = early_press
+    else:
+        card.invalidate_on = proofs.Press
+        card.transport.before_enable_ack = early_press
+
+    async with asyncio.timeout(4):
+        result = await card.run()
+
+    assert not result.allow
+    assert (await card.stored()).status == "retired"
+    assert sum(isinstance(event, proofs.Press) for event in card.events) == (
+        1 if failure == "press_authority" else 0
+    )
+    if failure != "send":
+        assert "Nothing changed." in _text(card.transport.edits[-1])
+        assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("during", ["enable", "approved"])
+async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
+    card = RunningCard(card_case)
+    approved_edit = asyncio.Event()
+    release_edit = asyncio.Event()
+
+    async def delay_approved(view):
+        reached = bool(_buttons(view)) if during == "enable" else "Approved." in _text(view)
+        if reached:
+            approved_edit.set()
+            await release_edit.wait()
+
+    card.transport.before_edit = delay_approved
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        if during == "approved":
+            await card.ack.wait()
+            await card.press(_buttons(card.transport.edits[0])[0])
+        await approved_edit.wait()
+        assert (await card.stored()).status == ("pending" if during == "enable" else "approved")
+        running.cancel()
+        release_edit.set()
+
+    assert running.cancelled()
+    assert _buttons(card.transport.edits[0])
+    assert (await card.stored()).status == "retired"
+    assert "Nothing changed." in _text(card.transport.edits[-1])
+    assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("card_case", ["multipart"], indirect=True)
+async def test_second_send_failure_keeps_first_page(card_case):
+    card = RunningCard(card_case)
+
+    async def refuse_second(_view):
+        if card.transport.sent:
+            raise discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
+
+    card.transport.before_send = refuse_second
+    async with asyncio.timeout(4):
+        assert not (await card.run()).allow
+    assert len(card.transport.sent) == 1
+    assert _text(card.transport.edits[-1]).startswith(_text(card.transport.sent[0]))
+    assert "b" * 2500 not in _text(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("card_case", ["largest"], indirect=True)
+async def test_long_field_preserves_every_character_in_discord_limits(card_case):
+    card = RunningCard(card_case)
+
+    async def press(view):
+        await card.press(_buttons(view)[0])
+
+    card.transport.before_enable_ack = press
+    async with asyncio.timeout(4):
+        assert (await card.run()).allow
+    expected = "a" * 7999 + "𐐀"
+    copied = "".join(
+        text.split("\u2069")[0]
+        for view in card.transport.sent
+        for text in _text(view).split("\u2068")[1:]
+        if text.startswith(('┃ "a', "a", "𐐀"))
+    )
+    assert copied == '┃ "' + expected + '"'
+    assert len(card.transport.sent) >= 4
+
+
+@pytest.mark.parametrize("state", ["done", "unknown_retirement"])
+async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
+    _, issued, server = card_case
+    assert issued.approval is not None
+    row = issued.row.model_copy(
+        update={
+            "status": "done" if state == "done" else "retired",
+            "claimed_at": at(1),
+            "finished_at": at(2),
+        }
+    )
+    notice = _stored_notice(row, server, issued.approval.card)
+    text = _text(_view("Request", notice=notice, proof=row.id))
+    if state == "done":
+        assert f"at <t:{int(at(2).timestamp())}:F>" in text
+    else:
+        assert "I couldn't confirm whether the change was saved." in text
+        assert "Nothing changed." not in text
