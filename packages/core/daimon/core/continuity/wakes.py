@@ -418,7 +418,7 @@ async def retry_admission_denial(
     row: TaskContinuationRow,
     denied: AdmissionDenied,
     *,
-    now: datetime,
+    now: Callable[[], datetime],
 ) -> bool:
     """Release a retryable refusal, or let the caller settle an exhausted wake."""
     if not is_transient_denial(denied):
@@ -426,7 +426,7 @@ async def retry_admission_denial(
     refund = denied.reason != "membership_unavailable"
     if not refund and claim.attempts >= WAKE_MAX_ATTEMPTS:
         return False
-    await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now), refund=refund)
+    await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()), refund=refund)
     return True
 
 

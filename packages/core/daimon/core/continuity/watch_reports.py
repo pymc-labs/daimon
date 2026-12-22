@@ -140,7 +140,7 @@ async def dispatch_watch_report(
         except SessionPreparationFailed:
             skip_reason = "blocked_preparation_failed"
         except AdmissionDenied as exc:
-            if await retry_admission_denial(sessionmaker, claim, row, exc, now=now()):
+            if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                 return
             skip_reason = f"admission_denied:{exc.reason}"
         except (DaimonError, anthropic_pkg.APIError, *dispatch_errors) as exc:
