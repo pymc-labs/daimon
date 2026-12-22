@@ -28,8 +28,6 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.post_transport import DiscordPostTransport
-from daimon.adapters.discord.signed_gateway import SignedGateway
-from daimon.adapters.discord.signed_worker import WorkerConfig
 from daimon.adapters.discord.thread_gone import (
     ThreadStopped,
     ThreadStops,
@@ -162,8 +160,6 @@ async def _world(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    observe_gateway: bool = False,
 ) -> _World:
     # One connection per query: the turn and a queued message talk to the database at once.
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -249,11 +245,6 @@ async def _world(
             billing_config=None,
         ),
     )
-    if observe_gateway:
-        from dataclasses import replace
-
-        observer = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
-        runtime = replace(runtime, signed_observer=observer)
     bot = make_bot(runtime)
 
     card = MagicMock(spec=discord.Message)
@@ -617,10 +608,8 @@ async def test_thread_delete_event_during_a_turn_interrupts_it_and_retires_sessi
 ) -> None:
     """The gateway can say so before any write fails; the thread still answers writes here."""
     _arm(mock_resolve, mock_create_session, mock_find_env, mock_find_agent)
-    world = await _world(db_session, db_committing_engine, monkeypatch, observe_gateway=True)
+    world = await _world(db_session, db_committing_engine, monkeypatch)
     bot = world.bot
-    observer = bot.runtime.signed_observer
-    assert observer is not None
     await bot._async_setup_hook()
     state = bot._connection
     state._add_guild(
@@ -643,8 +632,6 @@ async def test_thread_delete_event_during_a_turn_interrupts_it_and_retires_sessi
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
     socket = await DiscordWebSocket.from_client(bot, initial=True)
     bot.ws = socket
-    receipt = MagicMock(wraps=observer.frame)
-    monkeypatch.setattr(observer, "frame", receipt)
     retire = bot.on_raw_thread_delete
     handled = asyncio.Event()
     message = (
@@ -658,7 +645,6 @@ async def test_thread_delete_event_during_a_turn_interrupts_it_and_retires_sessi
     )
 
     async def observe_retirement(payload):
-        receipt.assert_called_once_with(message)
         await retire(payload)
         handled.set()
 

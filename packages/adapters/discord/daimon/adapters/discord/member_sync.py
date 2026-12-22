@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 import structlog
 from daimon.adapters.discord._guild_identity import tenant_of as tenant_of
 from daimon.adapters.discord.checks import is_member_guild_admin
-from daimon.adapters.discord.signed_events import guard_observation, observed_write
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.tenants import get_tenant
@@ -31,7 +30,6 @@ import discord
 
 if TYPE_CHECKING:
     from daimon.adapters.discord.audience_sync import AudienceSync
-    from daimon.adapters.discord.signed_events import SignedObservationHandle
 
 log = structlog.get_logger(__name__)
 
@@ -67,55 +65,35 @@ class MemberSync:
         sessionmaker: async_sessionmaker[AsyncSession],
         clock: Callable[[], datetime] = _utcnow,
         audience: AudienceSync | None = None,
-        *,
-        signed_observer: SignedObservationHandle | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._clock = clock
         self._audience = audience
-        self._signed_observer = signed_observer
         self._changes = ReloadChanges()
-
-    def _mirror_started(self, t: uuid.UUID) -> None:
-        observer = self._signed_observer
-        if observer is not None:
-            guard_observation(observer, lambda: observer.mirror_started(t))
-
-    def _mirror_finished(self, t: uuid.UUID, *, ok: bool, is_reload: bool) -> None:
-        observer = self._signed_observer
-        if observer is not None:
-            guard_observation(
-                observer, lambda: observer.mirror_finished(t, ok=ok, is_reload=is_reload)
-            )
 
     async def reload(self, guild: discord.Guild) -> None:
         """Replace the server's list with its full member list, for a live install."""
         tenant_id = tenant_of(guild.id)
-        ok = False
-        self._mirror_started(tenant_id)
+        if self._audience is not None:
+            # The server was joined or came back: its room facts come from a REST read,
+            # asked for now so a slow member chunk never holds it up.
+            self._audience.request_reconcile(guild)
+        self._changes.start(tenant_id)
         try:
-            if self._audience is not None:
-                # Ask for room facts now so a slow member chunk never holds up the read.
-                self._audience.request_reconcile(guild)
-            self._changes.start(tenant_id)
-            try:
-                loaded = await self._replace(guild, tenant_id)
-            finally:
-                late = self._changes.finish(tenant_id)
-            if loaded and late:
-                async with observed_write(self._sessionmaker, self._signed_observer) as session:
-                    await members_store.apply_changes(
-                        session, tenant_id=tenant_id, changes=late, now=self._clock()
-                    )
-            ok = loaded
+            loaded = await self._replace(guild, tenant_id)
         finally:
-            self._mirror_finished(tenant_id, ok=ok, is_reload=True)
+            late = self._changes.finish(tenant_id)
+        if loaded and late:
+            async with self._sessionmaker.begin() as session:
+                await members_store.apply_changes(
+                    session, tenant_id=tenant_id, changes=late, now=self._clock()
+                )
 
     async def _replace(self, guild: discord.Guild, tenant_id: uuid.UUID) -> bool:
         """Whether the server is installed, and so its list written."""
         if not guild.chunked:
             await asyncio.wait_for(guild.chunk(cache=True), CHUNK_TIMEOUT_S)
-        async with observed_write(self._sessionmaker, self._signed_observer) as session:
+        async with self._sessionmaker.begin() as session:
             tenant = await get_tenant(session, tenant_id)
             if tenant is None or tenant.archived_at is not None:
                 return False
@@ -153,38 +131,26 @@ class MemberSync:
         if member.bot:
             return
         tenant_id = tenant_of(member.guild.id)
-        ok = False
-        self._mirror_started(tenant_id)
-        try:
-            state = member_state(member.guild, member)
-            self._changes.note(tenant_id, str(member.id), state)
-            async with observed_write(self._sessionmaker, self._signed_observer) as session:
-                await members_store.upsert_member(
-                    session,
-                    tenant_id=tenant_id,
-                    platform_user_id=str(member.id),
-                    is_admin=state.is_admin,
-                    role_ids=state.role_ids,
-                    now=self._clock(),
-                )
-            ok = True
-        finally:
-            self._mirror_finished(tenant_id, ok=ok, is_reload=False)
+        state = member_state(member.guild, member)
+        self._changes.note(tenant_id, str(member.id), state)
+        async with self._sessionmaker.begin() as session:
+            await members_store.upsert_member(
+                session,
+                tenant_id=tenant_id,
+                platform_user_id=str(member.id),
+                is_admin=state.is_admin,
+                role_ids=state.role_ids,
+                now=self._clock(),
+            )
 
     async def left(self, guild_id: int, user_id: int) -> None:
         """A member left, was kicked or banned."""
         tenant_id = tenant_of(guild_id)
-        ok = False
-        self._mirror_started(tenant_id)
-        try:
-            self._changes.note(tenant_id, str(user_id), None)
-            async with observed_write(self._sessionmaker, self._signed_observer) as session:
-                await members_store.delete_member(
-                    session, tenant_id=tenant_id, platform_user_id=str(user_id)
-                )
-            ok = True
-        finally:
-            self._mirror_finished(tenant_id, ok=ok, is_reload=False)
+        self._changes.note(tenant_id, str(user_id), None)
+        async with self._sessionmaker.begin() as session:
+            await members_store.delete_member(
+                session, tenant_id=tenant_id, platform_user_id=str(user_id)
+            )
 
     async def admins_changed(self, guild: discord.Guild, members: Iterable[discord.Member]) -> None:
         """Recompute the admin flag and roles of `members` after a role or owner change."""
@@ -192,27 +158,14 @@ class MemberSync:
         if not states:
             return
         tenant_id = tenant_of(guild.id)
-        ok = False
-        self._mirror_started(tenant_id)
-        try:
-            for user_id, state in states.items():
-                self._changes.note(tenant_id, user_id, state)
-            async with observed_write(self._sessionmaker, self._signed_observer) as session:
-                await members_store.update_member_states(
-                    session, tenant_id=tenant_id, states=states, now=self._clock()
-                )
-            ok = True
-        finally:
-            self._mirror_finished(tenant_id, ok=ok, is_reload=False)
+        for user_id, state in states.items():
+            self._changes.note(tenant_id, user_id, state)
+        async with self._sessionmaker.begin() as session:
+            await members_store.update_member_states(
+                session, tenant_id=tenant_id, states=states, now=self._clock()
+            )
 
     async def removed(self, guild_id: int) -> None:
         """The bot left the server: forget its list."""
-        tenant_id = tenant_of(guild_id)
-        ok = False
-        self._mirror_started(tenant_id)
-        try:
-            async with observed_write(self._sessionmaker, self._signed_observer) as session:
-                await members_store.clear_members(session, tenant_id=tenant_id)
-            ok = True
-        finally:
-            self._mirror_finished(tenant_id, ok=ok, is_reload=False)
+        async with self._sessionmaker.begin() as session:
+            await members_store.clear_members(session, tenant_id=tenant_of(guild_id))

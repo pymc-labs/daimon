@@ -16,9 +16,6 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
     InternalClientError,
     PostgresError,
 )
-from daimon.adapters.discord.signed_events import SignedObservationHandle, guard_observation
-from daimon.adapters.discord.signed_gateway import SignedGateway
-from daimon.adapters.discord.signed_worker import WorkerConfig
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
@@ -70,7 +67,6 @@ async def hold_worker_owner(
     ownership_lost: asyncio.Event,
     probe_interval_s: float = OWNER_PROBE_INTERVAL_S,
     gateway_lock_key: int | None = None,
-    signed_observer: SignedObservationHandle | None = None,
 ) -> AsyncIterator[GatewayLease]:
     """Retry brief owner-connection loss; fail stop before reclaim becomes safe.
 
@@ -150,13 +146,9 @@ async def hold_worker_owner(
 
     async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
         connection = await acquire()
-    if signed_observer is not None:
-        guard_observation(signed_observer, signed_observer.ownership_restored)
 
     async def discard() -> None:
         nonlocal connection
-        if connection is not None and signed_observer is not None:
-            guard_observation(signed_observer, signed_observer.ownership_discarding)
         stale, connection = connection, None
         if stale is not None:
             try:
@@ -181,8 +173,6 @@ async def hold_worker_owner(
                     await connection.commit()
                 continue
             except Exception as err:
-                if signed_observer is not None:
-                    guard_observation(signed_observer, signed_observer.ownership_probe_failed)
                 log.warning("discord.worker_owner_probe_failed", error_type=type(err).__name__)
             deadline = asyncio.get_running_loop().time() + OWNER_RETRY_BUDGET_S
             try:
@@ -192,10 +182,6 @@ async def hold_worker_owner(
                         try:
                             async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
                                 connection = await acquire(reconnect=True)
-                            if signed_observer is not None:
-                                guard_observation(
-                                    signed_observer, signed_observer.ownership_restored
-                                )
                             log.info("discord.worker_owner_recovered")
                             break
                         except OwnershipExpired:
@@ -209,8 +195,6 @@ async def hold_worker_owner(
             except (TimeoutError, OwnershipExpired) as err:
                 log.error("discord.worker_owner_lost", error_type=type(err).__name__)
                 ownership_lost.set()
-                if isinstance(signed_observer, SignedGateway):
-                    guard_observation(signed_observer, signed_observer._retire)  # pyright: ignore[reportPrivateUsage]
                 await discard()
                 return
 
@@ -222,8 +206,6 @@ async def hold_worker_owner(
         with suppress(asyncio.CancelledError):
             await guard_task
         if connection is not None:  # pyright: ignore[reportUnnecessaryComparison]  # guard can discard it
-            if signed_observer is not None:
-                guard_observation(signed_observer, signed_observer.ownership_discarding)
             try:
                 # The lock: a lease call still on this connection must finish first.
                 async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S), connection_lock:
@@ -231,12 +213,10 @@ async def hold_worker_owner(
                         text("DELETE FROM discord_worker_heartbeats WHERE owner_key = :key"),
                         {"key": owner_key},
                     )
-                    unlocked = await connection.scalar(
+                    await connection.execute(
                         text("SELECT pg_advisory_unlock(:key)"), {"key": owner_key}
                     )
                     await connection.commit()
-                    if unlocked is True and isinstance(signed_observer, SignedGateway):
-                        guard_observation(signed_observer, signed_observer.stop)
                     await connection.close()
                 connection = None
             except failures:
@@ -263,26 +243,22 @@ class DiscordRuntime:
     # Decides which Discord process may hold the gateway during a deploy overlap.
     # None means "no lease to take" (tests, tools that never connect).
     gateway_lease: GatewayLease | None = None
-    signed_observer: SignedObservationHandle | None = None
 
 
 @asynccontextmanager
 async def build_runtime(
     settings: Settings,
 ) -> AsyncIterator[DiscordRuntime]:
-    url = str(settings.database.url)
-    keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
-    allow_plaintext = settings.crypto.allow_plaintext
     engine = build_engine(
-        url,
+        str(settings.database.url),
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
     )
     sessionmaker = build_session_factory(
         engine,
-        crypto_keys=keys,
-        allow_plaintext=allow_plaintext,
+        crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
+        allow_plaintext=settings.crypto.allow_plaintext,
     )
     deployment_default = parse_deployment_default(settings.defaults_root)
     resolver_cache = new_resolver_cache()
@@ -315,51 +291,34 @@ async def build_runtime(
         # Keep ownership outside the turn pool's preparation/mutation budget.
         # This pool opens one connection; its unused overflow satisfies the
         # shared builder's minimum capacity contract.
-        owner_engine = build_engine(url, pool_size=1, max_overflow=3)
-        signed_observer: SignedGateway | None = None
+        owner_engine = build_engine(str(settings.database.url), pool_size=1, max_overflow=3)
         try:
             turn_deps.start_context_providers()
-            signed_observer = guard_observation(
-                None,
-                lambda: SignedGateway(WorkerConfig(url, keys, allow_plaintext, owner_key)),
-            )
             async with hold_worker_owner(
-                owner_engine,
-                owner_key=owner_key,
-                ownership_lost=ownership_lost,
-                signed_observer=signed_observer,
+                owner_engine, owner_key=owner_key, ownership_lost=ownership_lost
             ) as gateway_lease:
-                try:
-                    yield DiscordRuntime(
-                        owner_key=owner_key,
-                        ownership_lost=ownership_lost,
-                        settings=settings,
-                        anthropic=anthropic,
-                        sessionmaker=sessionmaker,
-                        notebook_rate_limiter=notebook_rate_limiter,
-                        billing_config=billing_config,
-                        deployment_default=deployment_default,
-                        resolver_cache=resolver_cache,
-                        turn_deps=turn_deps,
-                        mcp_token_probe=probe_bearer_token,
-                        gateway_lease=gateway_lease,
-                        signed_observer=signed_observer,
-                    )
-                finally:
-                    if signed_observer is not None:
-                        guard_observation(signed_observer, signed_observer._retire)  # pyright: ignore[reportPrivateUsage]
-        finally:
-            try:
-                if signed_observer is not None:
-                    guard_observation(signed_observer, signed_observer._end_scheduling)  # pyright: ignore[reportPrivateUsage]
-            finally:
-                await finish_cleanup(
-                    turn_deps.context_providers.aclose,
-                    turn_deps.provider_clients.aclose,
-                    drain_outcomes,
-                    drain_ops_events,
-                    drain_budget_notices,
-                    lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
-                    owner_engine.dispose,
-                    engine.dispose,
+                yield DiscordRuntime(
+                    owner_key=owner_key,
+                    ownership_lost=ownership_lost,
+                    settings=settings,
+                    anthropic=anthropic,
+                    sessionmaker=sessionmaker,
+                    notebook_rate_limiter=notebook_rate_limiter,
+                    billing_config=billing_config,
+                    deployment_default=deployment_default,
+                    resolver_cache=resolver_cache,
+                    turn_deps=turn_deps,
+                    mcp_token_probe=probe_bearer_token,
+                    gateway_lease=gateway_lease,
                 )
+        finally:
+            await finish_cleanup(
+                turn_deps.context_providers.aclose,
+                turn_deps.provider_clients.aclose,
+                drain_outcomes,
+                drain_ops_events,
+                drain_budget_notices,
+                lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
+                owner_engine.dispose,
+                engine.dispose,
+            )

@@ -41,7 +41,6 @@ from daimon.core.place_decision import (
 from daimon.core.signed_contents import (
     ScanFacts,
     decode_scan_facts,
-    encode_scan_facts,
     preview_features,
     signed_contents,
 )
@@ -76,8 +75,6 @@ from daimon.core.stores.discord_raw_facts import (
 from daimon.core.stores.discord_signed_evidence import (
     ProofConfirmation,
     ProofReadRefusal,
-    grant,
-    withdraw,
 )
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
@@ -90,7 +87,14 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .stores.test_discord_raw_facts import CATEGORY, FACTS, GENERAL, GUILD, SMALL, TEAM, THREAD, VR
-from .stores.test_discord_signed_evidence import _at, _clock, _sample
+from .stores.test_discord_signed_evidence import (
+    _at,
+    _clock,
+    renew_certificate,
+    store_certificate,
+    stored_scan_facts,
+    withdraw_certificate,
+)
 from .stores.test_discord_signed_evidence import sessions as sessions
 from .test_place_decision import _rule, _switch
 
@@ -198,21 +202,18 @@ class CertifiedRoom:
         confirmed: int = 2,
     ) -> None:
         digest = sha256(signed_contents(raw, rows, bot_user_id=bot, scan_facts=scan_facts)).digest()
-        basis = await _sample(self.sessions, self.owner_key, started)
         async with self.sessions.begin() as writer:
-            await _clock(writer, confirmed)
-            refused = await grant(
+            await store_certificate(
                 writer,
                 tenant_id=self.tenant_id,
-                sample=basis,
                 generation=generation,
                 owner_key=self.owner_key,
                 bot_user_id=bot,
                 contents_sha256=digest,
                 scan_facts=scan_facts,
-                confirmed_at=_at(confirmed),
+                started=started,
+                confirmed=confirmed,
             )
-            assert refused is None, "the owner granted the publication"
 
     async def republish(
         self,
@@ -656,7 +657,7 @@ async def test_signed_destination_requires_certified_preview(certified_room, cas
 async def test_legacy_or_fabricated_scan_facts_never_qualify(certified_room, version):
     room = certified_room
     candidate = await room.candidate()
-    current = encode_scan_facts(SCAN_FACTS)
+    current = stored_scan_facts(SCAN_FACTS)
     if version == 1:
         old = dict(SCAN_FACTS.categories)
         old_digest = bytes.fromhex(
@@ -700,17 +701,7 @@ async def test_legacy_or_fabricated_scan_facts_never_qualify(certified_room, ver
     assert await room.read() == EvidenceRefused("invalid")
     async with room.sessions.begin() as writer:
         await _clock(writer, 4)
-        assert (
-            await discord_signed_evidence.renew(
-                writer,
-                tenant_id=room.tenant_id,
-                certification=candidate.proof.certification,
-                generation=room.generation,
-                owner_key=room.owner_key,
-                confirmed_at=_at(4),
-            )
-            is None
-        )
+        await renew_certificate(writer, room.tenant_id, 4)
     assert await room.read(seconds=5) == EvidenceRefused("invalid")
     if version == 2:
         await install({**old, "v": 3}, old_digest)
@@ -807,16 +798,9 @@ async def test_publication_gap_never_borrows_a_proof(
                 asker=ASKER,
             )
     elif case in ("withdrawn", "withdrawn zero"):
-        candidate = await room.candidate()
+        await room.candidate()
         async with room.sessions.begin() as writer:
-            assert (
-                await withdraw(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    certification=candidate.proof.certification + 1,
-                )
-                is None
-            ), "withdrawal commits a tombstone"
+            await withdraw_certificate(writer, room.tenant_id)
         if case == "withdrawn zero":
             await room.write(
                 "UPDATE discord_signed_evidence SET certification=0 WHERE tenant_id=:tenant"
@@ -2239,28 +2223,11 @@ async def test_exact_proof_survives_no_replacement(
     candidate = await room.candidate()
     if case == "withdraw":
         async with room.sessions.begin() as writer:
-            assert (
-                await withdraw(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    certification=candidate.proof.certification + 1,
-                )
-                is None
-            )
+            await withdraw_certificate(writer, room.tenant_id)
     elif case == "renew":
         async with room.sessions.begin() as writer:
             await _clock(writer, 4)
-            assert (
-                await discord_signed_evidence.renew(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    certification=candidate.proof.certification,
-                    generation=room.generation,
-                    owner_key=room.owner_key,
-                    confirmed_at=_at(4),
-                )
-                is None
-            )
+            await renew_certificate(writer, room.tenant_id, 4)
     elif case == "publication generation":
         await room.publish(room.raw, room.rows)
     elif case == "retire state":
@@ -2390,14 +2357,7 @@ async def test_strict_expiry_and_clock_pair(
         await _release_gateway(room)
     if "withdrawal" in case:
         async with room.sessions.begin() as writer:
-            assert (
-                await withdraw(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    certification=candidate.proof.certification + 1,
-                )
-                is None
-            )
+            await withdraw_certificate(writer, room.tenant_id)
     if case == "advance and withdrawal":
         await _advance_lease(room, 3)
     if "incomplete" in case:

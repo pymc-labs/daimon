@@ -2364,8 +2364,6 @@ class TestGuildInstallLifecycle:
         import asyncio
 
         from daimon.adapters.discord import bot as bot_module
-        from daimon.adapters.discord.signed_gateway import SignedGateway
-        from daimon.adapters.discord.signed_worker import WorkerConfig
         from daimon.core.defaults.provisioning import provision_tenant
         from daimon.core.ma_identity import derive_tenant_uuid
         from daimon.core.stores.tenants import get_tenant, set_provision_status
@@ -2377,8 +2375,6 @@ class TestGuildInstallLifecycle:
         guild.unavailable = False
         runtime = _make_runtime(db_session_factory)
         runtime.settings.billing = BillingSettings(signup_credit=Decimal("0"))
-        signed = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
-        runtime = replace(runtime, signed_observer=signed)
         bot = make_bot(runtime)
         await bot._async_setup_hook()
         await provision_tenant(db_session_factory, platform="discord", workspace_id=str(guild_id))
@@ -2440,11 +2436,9 @@ class TestGuildInstallLifecycle:
             bot.dispatch("guild_remove", guild)
             try:
                 await asyncio.wait_for(remove_entered.wait(), 5)
-                assert signed.gateway_state.allowed_available == frozenset()
                 # The SDK caches the returning guild before dispatching its join.
                 bot._connection._guilds[guild_id] = guild  # pyright: ignore[reportPrivateUsage]
                 bot.dispatch("guild_join", guild)
-                assert signed.gateway_state.allowed_available == {guild_id}
                 await asyncio.wait_for(join_waiting.wait(), 5)
                 assert not join_unarchived.is_set(), "the rejoin waits while the old write is held"
             finally:
@@ -2457,7 +2451,6 @@ class TestGuildInstallLifecycle:
         assert tenant is not None and tenant.archived_at is None, (
             "a completed rejoin must remain live after an earlier remove callback"
         )
-        assert signed.gateway_state.allowed_available == {guild_id}
 
     async def test_on_ready_revives_archived_known_guild_without_welcome_or_credit(
         self,
