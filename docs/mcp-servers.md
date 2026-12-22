@@ -251,11 +251,11 @@ An agent is offered a write only if the write has a card and the card is not
 
 | Card member | Rule |
 | --- | --- |
-| `question`, `button`, `done` | One question ending in `?`, the approving button and the words shown after success. Use Latin letters, digits and plain punctuation. |
+| `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use Latin letters, digits and plain punctuation. |
 | `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
-| Labels | Two labels must differ in their letters. A different number, case or punctuation is not enough. |
-| Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. |
-| Reserved words | Daimon adds the requester, the warning about undoing and the Cancel button. Card words cannot repeat them. |
+| Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
+| Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. So does a request too long for the card in any later state. |
+| Reserved words | Daimon adds a Requester line and a Cancel button. No label can read `Requester` and no button can read `Cancel`. |
 
 ```json
 {

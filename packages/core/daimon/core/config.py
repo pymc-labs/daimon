@@ -2599,19 +2599,14 @@ _CARD_WORDS = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9 ,
 _CARD_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
 #: One numbered list at most, whose items can each hold one more plain list.
 _CARD_PATH = re.compile(rf"{_CARD_KEY}(?:\.{_CARD_KEY})*(?:\[\](?:(?:\.{_CARD_KEY})+(?:\[\])?)?)?")
-#: What Daimon itself says on a card, and the characters that pass for its letters.
-_CARD_OWN = r"requester|\bundo(?:ne)?\b"
 _LOOK_ALIKES = str.maketrans("i10", "llo")
 
 
-def _card_words(text: str, *, own: str = _CARD_OWN) -> str:
-    """Return the letters a person tells words apart by. `own` words are Daimon's to say."""
-    if not _CARD_WORDS.fullmatch(text):
-        raise ValueError("invalid card words")
-    letters = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().casefold()
-    if re.search(own, letters.translate(_LOOK_ALIKES)):
-        raise ValueError("these card words belong to Daimon")
-    return re.sub(r"[^a-z]", "", letters)
+def _card_readings(words: str) -> set[str]:
+    """The letters a person may read: with `{n}` as `1`, and without any number."""
+    plain = unicodedata.normalize("NFKD", words).encode("ascii", "ignore").decode().casefold()
+    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
+    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
 
 
 class DoorCard(BaseModel):
@@ -2633,25 +2628,48 @@ class DoorCard(BaseModel):
 
     @model_validator(mode="after")
     def _unmistakable(self) -> DoorCard:
-        if not self.question.endswith("?") or re.search(r"\.(?: |$)", self.question[:-1]):
-            raise ValueError("a card asks one question")
-        _card_words(self.question[:-1])
-        _card_words(self.button, own=f"{_CARD_OWN}|cancel")
-        _card_words(self.done)
-        # Labels that differ only by a number or punctuation could make two requests look alike.
-        paths: set[str] = set()
-        labels = {""}
+        if not self.question.endswith("?"):
+            raise ValueError("the question must end with ?")
+        labels = (label.replace("{n}", "1") for _, label in self.fields)
+        for words in (self.question[:-1], self.button, self.done, *labels):
+            if not _CARD_WORDS.fullmatch(words):
+                raise ValueError(
+                    f"{json.dumps(words)} must start with a letter or digit "
+                    "and use only Latin letters, digits and plain punctuation"
+                )
+        if "cancel" in _card_readings(self.button):
+            raise ValueError(f'the button "{self.button}" reads like Daimon\'s own Cancel')
+        if len(dict(self.fields)) != len(self.fields):
+            raise ValueError("each argument path takes one label")
+        used = {"", "requester"}
         for path, label in self.fields:
             if not _CARD_PATH.fullmatch(path):
-                raise ValueError("invalid card path")
+                raise ValueError(
+                    f"{json.dumps(path)} must name one argument, inside one numbered list at most"
+                )
             if label.count("{n}") != int("[]" in path):
-                raise ValueError("only list labels use {n}, exactly once")
-            letters = _card_words(label.replace("{n}", "1"))
-            if path in paths or letters in labels:
-                raise ValueError("card labels must differ in their letters, one for each path")
-            paths.add(path)
-            labels.add(letters)
+                raise ValueError(
+                    f'the label "{label}" needs {{n}} once for a list and never for one value'
+                )
+            if used & (readings := _card_readings(label)):
+                raise ValueError(
+                    f'the label "{label}" must differ in its letters '
+                    "from every other label and from Requester"
+                )
+            used |= readings
         return self
+
+
+def card_refusal(error: ValidationError) -> str | None:
+    """Name the write whose card is refused, and the rule. Cards are reviewed words, not secrets."""
+    issue = error.errors(include_input=False)[0]
+    location = [str(part) for part in issue["loc"]]
+    if "cards" not in location[:2]:
+        return None
+    write, *member = location[location.index("cards") + 1 :] or [""]
+    subject = f"The card for {json.dumps(write)} is" if write else "The cards are"
+    place = f" at {json.dumps('.'.join(member))}" if member else ""
+    return f"{subject} refused{place}: {issue['msg'].removeprefix('Value error, ')}."
 
 
 class DoorSettings(BaseModel):
@@ -2711,8 +2729,9 @@ class DoorSettings(BaseModel):
         cls, cards: dict[str, DoorCard], info: ValidationInfo
     ) -> dict[str, DoorCard]:
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
-        if any(declared.get(name) not in ("write", "needs_a_person") for name in cards):
-            raise ValueError("invalid door cards")
+        for name in cards:
+            if declared.get(name) not in ("write", "needs_a_person"):
+                raise ValueError(f"{json.dumps(name)} is not a declared write")
         return cards
 
     def public_card(self, tool: str) -> DoorCard | None:
@@ -2787,6 +2806,8 @@ def _identity_server_item(raw: object) -> object:
     try:
         return DoorServer.model_validate(raw)
     except ValidationError as exc:
+        if refusal := card_refusal(exc):
+            raise ValueError(refusal) from None
         issue = exc.errors(include_input=False)[0]
         location = issue["loc"]
         message = issue["msg"]
@@ -2798,8 +2819,6 @@ def _identity_server_item(raw: object) -> object:
             category = "personal_claims"
         elif location[:2] == ("door", "private_answers"):
             category = "private_answers"
-        elif location[:2] == ("door", "cards"):
-            category = "cards"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):

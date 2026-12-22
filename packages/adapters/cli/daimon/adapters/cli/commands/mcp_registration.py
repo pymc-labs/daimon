@@ -21,6 +21,7 @@ from daimon.core.config import (
     McpIdentitySettings,
     Settings,
     SignedIdentityServer,
+    card_refusal,
     load_settings,
     valid_door_workspace,
 )
@@ -45,7 +46,6 @@ _FILE_READ = "Could not read the reviewed tool file. Check the path and its UTF-
 _FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
 _TOOLS = "Invalid tools. List each tool once with read, write or needs_a_person."
 _WARNINGS = "Invalid cannot_undo. List each irreversible write once."
-_CARDS = "Invalid cards. Check the write names and card words."
 _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
     "Invalid deployment choices. Check the required fields and remove unsupported fields."
@@ -177,8 +177,8 @@ def read_reviewed(data: bytes) -> DoorSettings:
             raise InvalidInput(_TOOLS) from None
         if location[:1] == ("cannot_undo",):
             raise InvalidInput(_WARNINGS) from None
-        if location[:1] == ("cards",):
-            raise InvalidInput(_CARDS) from None
+        if refusal := card_refusal(error):
+            raise InvalidInput(refusal) from None
         raise
 
 
