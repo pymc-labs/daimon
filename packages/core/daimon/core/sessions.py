@@ -1594,8 +1594,9 @@ async def create_session(
                                 tenant_id=tenant_id,
                                 agent_id=agent_uuid,
                                 agent_name=resource_agent.name,
-                                read_only=memory_read_only or shared_memory_read_only,
+                                read_only=memory_read_only,
                                 personal_mounted=personal_mount is not None,
+                                shared_memory_read_only=shared_memory_read_only,
                                 expected_memory_store_id=None,
                             )
                             resources.append(memory_resource)

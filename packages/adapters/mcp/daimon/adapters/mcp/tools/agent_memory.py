@@ -24,6 +24,7 @@ from daimon.core.host_memory import (
     choose_store,
 )
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_resource import PRIVATE_SHARED_MEMORY_READ_ONLY
 from daimon.core.memory_store import ANTHROPIC_MEMORY_UNAVAILABLE, keeps_daimon_memory
 from daimon.core.provider_routine import routine_of_scope
 from daimon.core.routines import mounts_personal_memory
@@ -118,15 +119,16 @@ async def open_host_memory(
                 )
                 or read_only
             )
-    read_only = read_only or (
-        not personal
-        and private_chat_shared_memory_read_only(channel_id=origin.parent_channel_id, is_dm=is_dm)
+    private_shared_read_only = not personal and private_chat_shared_memory_read_only(
+        channel_id=origin.parent_channel_id, is_dm=is_dm
     )
     if personal and chat is not None and not chat.personal_memory:
         # Mounted only for a conversation opened with it (the hub's), as on Claude.
         raise ToolError("This conversation was started without personal memory.")
     routine_posts = False
-    if personal and (routine_id := routine_of_scope(origin.thread_id)) is not None:
+    if (personal or (private_shared_read_only and not read_only)) and (
+        routine_id := routine_of_scope(origin.thread_id)
+    ) is not None:
         # As a Claude fire mounts it (`headless_runner`): only for a result nobody else sees.
         async with runtime.session_factory() as session:
             routine = await get_routine(session, routine_id, tenant_id=auth.tenant_id)
@@ -143,7 +145,7 @@ async def open_host_memory(
         account_id=auth.account_id,
         hold=auth.hold,
         shared_thread=auth.requester_account_id is not None,
-        read_only=read_only,
+        read_only=read_only or private_shared_read_only,
         routine_posts=routine_posts,
         daimon_memory=daimon_memory,
     )
@@ -157,7 +159,14 @@ async def open_host_memory(
         )
     except HostMemoryError as exc:
         raise ToolError(str(exc)) from exc
-    return HostMemory(runtime.client, runtime.session_factory, place, kind)
+    read_only_message = None
+    if kind == "shared" and private_shared_read_only and not read_only:
+        read_only_message = PRIVATE_SHARED_MEMORY_READ_ONLY
+        if features.on("memory_personal") and not (place.shared_thread or routine_posts):
+            read_only_message += " Use personal memory for durable details about this person."
+    return HostMemory(
+        runtime.client, runtime.session_factory, place, kind, read_only_message=read_only_message
+    )
 
 
 async def _open(
@@ -185,7 +194,7 @@ def register_agent_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Read a memory file, or list the memory paths under a directory.
 
         Memory persists across conversations. `personal` selects the caller's own
-        memory instead of the agent's shared memory.
+        memory instead of the agent's shared memory. Shared memory is read-only in private chats.
         """
         memory = await _open(ctx, runtime, origin_context_id, personal)
         return await _answer(memory.view(path))
@@ -194,7 +203,12 @@ def register_agent_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def memory_create(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, origin_context_id: str, path: str, content: str, personal: bool = False
     ) -> str:
-        """Save a new memory file at `path` (for example `/notes/project.md`)."""
+        """Save a new memory file at `path` (for example `/notes/project.md`).
+
+        Shared memory is read-only in private chats. Use `personal=True` for durable
+        details about this person when their personal memory is writable. Save shared
+        team knowledge from a room where shared memory is writable.
+        """
         memory = await _open(ctx, runtime, origin_context_id, personal)
         return await _answer(memory.create(path, content))
 
@@ -207,7 +221,7 @@ def register_agent_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         new_str: str,
         personal: bool = False,
     ) -> str:
-        """Replace the one occurrence of `old_str` in a memory file with `new_str`."""
+        """Replace the one occurrence of `old_str` with `new_str` in a writable memory file."""
         memory = await _open(ctx, runtime, origin_context_id, personal)
         return await _answer(memory.str_replace(path, old_str, new_str))
 
@@ -215,6 +229,6 @@ def register_agent_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def memory_delete(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, origin_context_id: str, path: str, personal: bool = False
     ) -> str:
-        """Delete a memory file."""
+        """Delete a file from writable memory."""
         memory = await _open(ctx, runtime, origin_context_id, personal)
         return await _answer(memory.delete(path))

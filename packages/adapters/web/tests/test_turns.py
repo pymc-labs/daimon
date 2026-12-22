@@ -133,8 +133,9 @@ async def test_a_turn_streams_its_answer_and_saves_it(
     assert turns.streams.running(thread.id) is None, "the stream closes with the turn"
 
 
+@pytest.mark.parametrize("personal_enabled", [True, False], ids=["personal", "shared-only"])
 async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_text(
-    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, personal_enabled: bool
 ) -> None:
     ws = await funded_workspace(db_session_factory)
     agent_uuid = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID)
@@ -158,11 +159,22 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
             set_by=None,
             surface="chat",
         )
+        if not personal_enabled:
+            await set_feature_value(
+                session,
+                tenant_id=ws.tenant_id,
+                target=FeatureTarget("workspace"),
+                key="memory_personal",
+                value="off",
+                set_by=None,
+                surface="chat",
+            )
         principal = await principal_of(session, ws.person, "member")
 
     sent: list[dict[str, Any]] = []
     hits: list[str] = []
     mounts: list[dict[str, str]] = []
+    shared_instructions: list[str] = []
     router = build_turn_router(
         str(ws.tenant_id), sent_event_bodies=sent, stream_hits=hits, fresh_event_ids=True
     )
@@ -171,6 +183,9 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         body = json_body(request)
         resources = body["resources"]
         mounts.append({r["memory_store_id"]: r["access"] for r in resources})
+        shared_instructions.append(
+            next(r["instructions"] for r in resources if r["memory_store_id"] == "mem_shared")
+        )
         if len(mounts) == 1:
             # The first response represents a session made by the previous deployment.
             for resource in resources:
@@ -211,7 +226,16 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         await send()
 
     assert hits == ["sess_web_1", "sess_web_2", "sess_web_2", "sess_web_2"]
-    assert mounts[1] == {"mem_shared": "read_only", "mem_personal": "read_write"}
+    assert mounts[1] == {
+        "mem_shared": "read_only",
+        **({"mem_personal": "read_write"} if personal_enabled else {}),
+    }
+    if personal_enabled:
+        assert "personal memory when it is writable" in shared_instructions[1]
+        assert "Do not attempt to save facts from this turn" not in shared_instructions[1]
+    else:
+        assert "Do not attempt to save facts from this turn" in shared_instructions[1]
+        assert "personal memory" not in shared_instructions[1]
     async with db_session_factory() as session:
         live = await get_live_thread_session(
             session,
@@ -222,7 +246,7 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         )
     assert live is not None and live.effective_config is not None
     assert live.effective_config.shared_memory_read_only
-    assert not live.effective_config.memory_read_only
+    assert live.effective_config.memory_read_only is not personal_enabled
 
     prompts = [
         "".join(block.get("text", "") for block in event["content"])

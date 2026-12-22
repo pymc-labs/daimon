@@ -1,7 +1,6 @@
 """Private hosted turns can write personal memory unless the whole turn is read-only."""
 
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -84,6 +83,7 @@ async def _open(
     parent: str = "channel",
     routine: bool = False,
     write: bool = False,
+    personal_on: bool = True,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -105,7 +105,9 @@ async def _open(
     async def read_mode(*_: object, **__: object) -> str:
         return mode
 
-    on: Callable[[str], bool] = lambda key: key != "dm_memory_read_only" or switch  # noqa: E731
+    def on(key: str) -> bool:
+        return {"dm_memory_read_only": switch, "memory_personal": personal_on}.get(key, True)
+
     monkeypatch.setattr(host_memory, "audience_mode", read_mode)
 
     def configured(_client: object) -> bool:
@@ -201,7 +203,9 @@ async def test_hosted_memory_writes_in_chats(
         )
 
     if private:
-        with pytest.raises(ToolError, match="Memory is read-only here"):
+        with pytest.raises(
+            ToolError, match="shared memory is read-only in private chats.*Use personal memory"
+        ):
             await write(personal=False)
         store.create.assert_not_awaited()
     else:
@@ -211,8 +215,21 @@ async def test_hosted_memory_writes_in_chats(
 
 
 @pytest.mark.parametrize("selfhosted", [False, True], ids=["provider", "selfhosted"])
+@pytest.mark.parametrize(
+    ("read_only", "personal_on", "refusal"),
+    [
+        (False, True, "shared memory is read-only in private chats.*Use personal memory"),
+        (False, False, r"shared memory is read-only in private chats\.$"),
+        (True, True, r"^Memory is read-only here\.$"),
+    ],
+    ids=["private", "personal-off", "all-read-only"],
+)
 async def test_web_memory_refuses_shared_writes_and_ignores_the_dm_only_switch(
-    monkeypatch: pytest.MonkeyPatch, selfhosted: bool
+    monkeypatch: pytest.MonkeyPatch,
+    selfhosted: bool,
+    read_only: bool,
+    personal_on: bool,
+    refusal: str,
 ) -> None:
     store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
     monkeypatch.setattr(host_memory.HostMemory, "_store", AsyncMock(return_value=store))
@@ -227,14 +244,23 @@ async def test_web_memory_refuses_shared_writes_and_ignores_the_dm_only_switch(
             switch=True,
             selfhosted=selfhosted,
             personal=personal,
+            read_only=read_only,
+            personal_on=personal_on,
             write=True,
         )
 
-    with pytest.raises(ToolError, match="Memory is read-only here"):
+    with pytest.raises(ToolError, match=refusal):
         await write(personal=False)
     store.create.assert_not_awaited()
-    await write(personal=True)
-    store.create.assert_awaited_once()
+    if read_only:
+        with pytest.raises(ToolError, match=refusal):
+            await write(personal=True)
+    elif not personal_on:
+        with pytest.raises(ToolError, match="Personal memory is off here"):
+            await write(personal=True)
+    else:
+        await write(personal=True)
+        store.create.assert_awaited_once()
 
 
 @pytest.mark.parametrize("destination", ["owner-dm", "room", "own-transcript"])
