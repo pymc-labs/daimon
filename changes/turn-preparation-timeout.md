@@ -1,3 +1,3 @@
-- **Keep usage with the request that ran.** When a request times out while
-  preparing, Daimon avoids charging the waiting person for a running
-  request's usage.
+- **Keep active conversations running when another request times out.** A
+  request that times out while preparing leaves the running request's session
+  open and avoids charging the waiting person for the running request's usage.

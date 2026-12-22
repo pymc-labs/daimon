@@ -28,7 +28,7 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
+from daimon.core._models import JournalSession, Tenant, ThreadSession, UsageEvent
 from daimon.core.errors import SessionRetired
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -43,9 +43,10 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
-from mux.state.lease import Lease
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Lease, Slot
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import DateTime, String, and_, func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -790,66 +791,75 @@ async def retire_ceiling_mapping(
     ma_session_id: str,
     lease: Lease | None,
 ) -> None:
-    """Retire the original mapping while its turn still owns it."""
+    """Retire the original mapping under its own lease or when its slots are idle."""
+    from daimon.core.stores import mux_erasure, mux_state
+
     matches = (
         ThreadSession.id == id,
         ThreadSession.status == "live",
         ThreadSession.ma_session_id == ma_session_id,
     )
     statement = update(ThreadSession).where(*matches).values(status="dead")
-    if lease is None:
-        # A ceiling in preparation can happen while an earlier turn owns the slot.
-        active = (
-            select(ThreadLease.id)
-            .where(
-                ThreadLease.tenant_id == ThreadSession.tenant_id,
-                ThreadLease.platform == ThreadSession.platform,
-                ThreadLease.channel_id == func.coalesce(ThreadSession.channel_id, ""),
-                ThreadLease.thread_id == ThreadSession.thread_id,
-                or_(
-                    ThreadLease.account_id.is_(None),
-                    ThreadLease.account_id == ThreadSession.account_id.cast(String),
-                ),
-                ThreadLease.active["expires_at"].astext.cast(DateTime(timezone=True))
-                > func.clock_timestamp(),
-            )
-            .exists()
-        )
-        statement = statement.where(~active)
-    else:
-        # Wait on the mapping first. A new holder can take over during that
-        # wait. Then lock the lease against changes for the rest of the write.
-        mapping = select(ThreadSession.id).where(*matches).with_for_update().cte()
-        slot = lease.slot
-        held = (
-            select(mapping.c.id, ThreadLease.last_fence, ThreadLease.active)
-            .select_from(
-                mapping.join(ThreadLease, ThreadLease.tenant_id == _uuid.UUID(slot.tenant_id))
-            )
-            .where(
-                ThreadLease.platform == slot.thread.channel.platform,
-                ThreadLease.channel_id == slot.thread.channel.channel_id,
-                ThreadLease.thread_id == slot.thread.thread_id,
-                ThreadLease.account_id.is_not_distinct_from(slot.account_id),
-            )
-            .with_for_update(read=True, of=ThreadLease)
-            .cte()
-        )
-        statement = statement.where(
-            select(held.c.id)
-            .where(
-                held.c.last_fence == lease.fence,
-                held.c.active.contains(
-                    {"holder": lease.holder, "turn_id": lease.turn_id, "fence": lease.fence}
-                ),
-                held.c.active["expires_at"].astext.cast(DateTime(timezone=True))
-                > func.clock_timestamp(),
-            )
-            .exists()
-        )
-
     async with asyncio.timeout(5), sessions.begin() as session:
         await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+        # Authorization locks the lease before the mapping. Hold that order even
+        # when this turn timed out before it could acquire a lease of its own.
+        if lease is not None:
+            current = await mux_state.current_lease(session, lease.slot, lock=True, expected=lease)
+            if isinstance(current, str):
+                return
+        else:
+            mapping = (
+                await session.execute(
+                    select(
+                        ThreadSession.tenant_id,
+                        ThreadSession.platform,
+                        ThreadSession.channel_id,
+                        ThreadSession.origin_channel_id,
+                        ThreadSession.thread_id,
+                        ThreadSession.account_id,
+                    ).where(*matches)
+                )
+            ).one_or_none()
+            if mapping is None:
+                return
+            tenant_id, platform, channel_id, origin_channel_id, thread_id, account_id = mapping
+            account = str(account_id) if account_id is not None else None
+            # Account erasure fences writers before deleting leases and mappings.
+            # Lock the tenant before inserting any lease rows that refer to it.
+            await mux_erasure.fence_writers(session, account)
+            await lock_execution_tenant(session, tenant_id=tenant_id)
+
+            def slot(channel_id: str, account_id: str | None = None) -> Slot:
+                channel = ChannelRef(
+                    tenant_id=str(tenant_id), platform=platform, channel_id=channel_id
+                )
+                return Slot(
+                    thread=ThreadRef(channel=channel, thread_id=thread_id), account_id=account_id
+                )
+
+            # Private turns use the mapped channel (including old channel-less
+            # mappings). Shared turns use the channel the conversation runs in.
+            mapped_channel = channel_id or ""
+            shared_channels = sorted({mapped_channel, origin_channel_id or mapped_channel})
+            slots = [slot(channel) for channel in shared_channels]
+            if account is not None:
+                slots.append(slot(mapped_channel, account))
+            states = [await mux_state.lock_lease_state(session, candidate) for candidate in slots]
+            now = await mux_state.database_clock(session)
+            if any(
+                state is None or (state.active is not None and state.active.expires_at > now)
+                for state in states
+            ):
+                return
+            statement = statement.where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.platform == platform,
+                ThreadSession.channel_id.is_not_distinct_from(channel_id),
+                ThreadSession.origin_channel_id.is_not_distinct_from(origin_channel_id),
+                ThreadSession.thread_id == thread_id,
+                ThreadSession.account_id.is_not_distinct_from(account_id),
+            )
         await session.execute(statement)
 
 

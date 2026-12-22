@@ -13,8 +13,15 @@ from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEv
 from daimon.core._models import ThreadSession, TurnOutcome
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import mux_state
+from daimon.core.stores.domain import SessionPlace
 from daimon.core.stores.thread_session_lineage import mark_superseded
-from daimon.core.stores.thread_sessions import create_thread_session, mark_dead, mark_turn_active
+from daimon.core.stores.thread_sessions import (
+    create_thread_session,
+    mark_dead,
+    mark_turn_active,
+    read_execution_mapping,
+    retire_ceiling_mapping,
+)
 from daimon.core.stores.turn_outcomes import OutcomeRecord, list_for_tenant, record
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import Admission
@@ -281,15 +288,16 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
 
         await persistence.run(hold_pump)
 
-    def observe_retirement(conn, cursor, statement, *args):
-        if "UPDATE thread_sessions SET status" in statement:
+    def observe_retirement(conn, cursor, statement, parameters, *args):
+        if statement == "SET LOCAL lock_timeout = '250ms'":
             # Only shorten the server deadline for the lock-timeout case. The
             # takeover test uses a PostgreSQL lock barrier to order both writers.
             if retirement == "lock_timeout":
-                cursor.execute("SET LOCAL lock_timeout = '1ms'")
+                return "SET LOCAL lock_timeout = '1ms'", parameters
             elif retirement in ("new_lease", "overall_timeout"):
-                cursor.execute("SET LOCAL lock_timeout = 0")
-            writer_pid.set_result(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+                writer_pid.set_result(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+                return "SET LOCAL lock_timeout = 0", parameters
+        return statement, parameters
 
     def controlled_timeout(delay: float | None) -> asyncio.Timeout:
         if delay == turn_limit:
@@ -316,7 +324,9 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
             await release_lease(store, lease)
 
         monkeypatch.setattr(mux_state.PostgresStateStore, "release_lease", read_then_release)
-    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", observe_retirement)
+    event.listen(
+        db_committing_engine.sync_engine, "before_cursor_execute", observe_retirement, retval=True
+    )
     now = datetime.now(UTC)
     try:
         with capture_logs() as logs:
@@ -334,12 +344,23 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
                     )
                 )
                 original_lease = await held
-                if retirement not in ("owned", "inner_timeout"):
+                if retirement in ("lock_timeout", "overall_timeout"):
                     await blocker.execute(
                         select(ThreadSession.id)
                         .where(ThreadSession.id == mapping.id)
                         .with_for_update()
                     )
+                if retirement == "new_lease":
+                    acquired_at = original_lease.expires_at + timedelta(seconds=1)
+                    newer_lease = await mux_state.acquire_lease(
+                        blocker,
+                        original_lease.slot,
+                        holder="newer",
+                        turn_id="new-turn",
+                        clock=mux_state.fixed_clock(acquired_at),
+                        ttl=timedelta(minutes=1),
+                    )
+                    assert newer_lease.fence > original_lease.fence
                 if retirement == "inner_timeout":
                     finish_work.set()
                 else:
@@ -352,16 +373,6 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
                 if retirement == "overall_timeout":
                     retirement_deadline.reschedule(loop.time())
                 if retirement == "new_lease":
-                    acquired_at = original_lease.expires_at + timedelta(seconds=1)
-                    newer_lease = await mux_state.acquire_lease(
-                        blocker,
-                        original_lease.slot,
-                        holder="newer",
-                        turn_id="new-turn",
-                        clock=mux_state.fixed_clock(acquired_at),
-                        ttl=timedelta(minutes=1),
-                    )
-                    assert newer_lease.fence > original_lease.fence
                     await mark_turn_active(
                         blocker,
                         id=mapping.id,
@@ -398,15 +409,11 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
             assert isinstance(active, tuple) and active[0] == newer_lease
 
 
-@pytest.mark.parametrize("holder", ["account", "shared", "expired", "before_acquire"])
-async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
-    db_committing_engine: AsyncEngine,
-    db_clean: None,
-    monkeypatch: pytest.MonkeyPatch,
-    holder: str,
+@pytest.mark.parametrize("first_writer", ["takeover", "first_acquisition", "authorization"])
+async def test_ceiling_retirement_waits_for_the_lease_before_the_mapping(
+    db_committing_engine: AsyncEngine, db_clean: None, first_writer: str
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    now = datetime.now(UTC)
     async with sm.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
@@ -421,6 +428,120 @@ async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
         slot = Slot(
             thread=ThreadRef(
                 channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id=""),
+                thread_id=mapping.thread_id,
+            ),
+            account_id=str(account.id),
+        )
+        now = await mux_state.database_clock(session)
+        if first_writer == "takeover":
+            await mux_state.acquire_lease(
+                session,
+                slot,
+                holder="expired",
+                turn_id="expired",
+                clock=mux_state.fixed_clock(now - timedelta(days=1)),
+                ttl=timedelta(minutes=1),
+            )
+        elif first_writer == "authorization":
+            lease = await mux_state.acquire_lease(
+                session,
+                slot,
+                holder="authorized",
+                turn_id="authorized-turn",
+                clock=mux_state.fixed_clock(now),
+                ttl=timedelta(minutes=1),
+            )
+
+    writer_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    def observe_retirement(conn, cursor, statement, parameters, *args):
+        if statement == "SET LOCAL lock_timeout = '250ms'":
+            # The PostgreSQL lock barrier orders the transactions.
+            writer_pid.set_result(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+            return "SET LOCAL lock_timeout = 0", parameters
+        return statement, parameters
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_retirement, retval=True)
+    try:
+        async with sm() as blocker, asyncio.timeout(5), asyncio.TaskGroup() as group:
+            if first_writer == "authorization":
+                # The authorization locks the active lease before reading the mapping.
+                active = await mux_state.current_lease(blocker, slot, lock=True, expected=lease)
+                assert isinstance(active, tuple) and active[0] == lease
+            else:
+                # The new active lease is invisible to an unlocked snapshot.
+                lease = await mux_state.acquire_lease(
+                    blocker,
+                    slot,
+                    holder="newer",
+                    turn_id="new-turn",
+                    clock=mux_state.fixed_clock(now),
+                    ttl=timedelta(minutes=1),
+                )
+                await blocker.execute(
+                    select(ThreadSession.id).where(ThreadSession.id == mapping.id).with_for_update()
+                )
+            retirement = group.create_task(
+                retire_ceiling_mapping(
+                    sm, id=mapping.id, ma_session_id=mapping.ma_session_id, lease=None
+                )
+            )
+            waiting = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:waiter))")
+            waiter = await writer_pid
+            while not await blocker.scalar(waiting, {"waiter": waiter}):
+                assert not retirement.done(), "retirement skipped the lease lock"
+            if first_writer == "authorization":
+                authorized = await read_execution_mapping(
+                    blocker,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    thread_id=mapping.thread_id,
+                    lock=True,
+                )
+                assert not isinstance(authorized, str) and authorized.id == mapping.id
+            await blocker.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_retirement)
+
+    async with sm() as session:
+        assert (
+            await session.scalar(select(ThreadSession.status).where(ThreadSession.id == mapping.id))
+            == "live"
+        )
+        active = await mux_state.current_lease(session, slot, lock=False)
+        assert isinstance(active, tuple) and active[0] == lease
+
+
+@pytest.mark.parametrize("holder", ["account", "shared", "expired", "before_acquire"])
+async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    holder: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    now = datetime.now(UTC)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        place = SessionPlace("discord", "shared-channel") if holder == "shared" else None
+        mapping = await create_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread",
+            account_id=account.id,
+            ma_session_id="session",
+            place=place,
+        )
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(tenant.id),
+                    platform="discord",
+                    channel_id="shared-channel" if holder == "shared" else "",
+                ),
                 thread_id=mapping.thread_id,
             ),
             account_id=None if holder == "shared" else str(account.id),

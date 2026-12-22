@@ -498,7 +498,8 @@ async def current_lease(
     return "expired" if expires_at <= now else (active, now)
 
 
-async def _locked_lease_state(session: AsyncSession, slot: Slot) -> LeaseState | None:
+async def lock_lease_state(session: AsyncSession, slot: Slot) -> LeaseState | None:
+    """Ensure the slot has a lease row and lock it for the transaction."""
     await session.execute(
         insert(ThreadLease).values(**_slot_values(slot), last_fence=0).on_conflict_do_nothing()
     )
@@ -541,7 +542,7 @@ async def acquire_lease(
     ttl: timedelta,
 ) -> Lease:
     await mux_erasure.fence_writers(session, slot.account_id)
-    state = await _locked_lease_state(session, slot)
+    state = await lock_lease_state(session, slot)
     new_state, acquired = leases.acquire(
         state, slot, holder=holder, turn_id=turn_id, now=await clock(session), ttl=ttl
     )
