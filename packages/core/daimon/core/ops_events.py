@@ -32,6 +32,7 @@ from daimon.core.ops_catalog import (
 )
 from daimon.core.release import current_release
 from daimon.core.stores.ops_events import OpsEventRecord, record_ops_events
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -152,18 +153,41 @@ async def _write(
     row = replace(
         window.record, count=window.count, occurred_at=window.last_at or window.record.occurred_at
     )
+    commit_pending = False
     try:
         # Always own a connection, even for a caller bound to a checked-out one.
         bind = sm.kw.get("bind")
         if isinstance(bind, AsyncConnection):
             sm = async_sessionmaker(bind.engine, expire_on_commit=False)
         async with asyncio.timeout(_WRITE_TIMEOUT_S):
-            async with sm() as session, session.begin():
-                await record_ops_events(session, tenant_id=tenant_id, events=[row])
+            for attempt in (1, 2):
+                async with sm() as session:
+                    try:
+                        await record_ops_events(session, tenant_id=tenant_id, events=[row])
+                    except DBAPIError:
+                        await session.rollback()
+                        if attempt == 2:
+                            raise
+                        continue
+                    # A dropped commit reply may mean the append already succeeded.
+                    commit_pending = True
+                    await session.commit()
+                    commit_pending = False
+                    return
+    except asyncio.CancelledError as exc:
+        if commit_pending:
+            log.warning(
+                "ops.event_commit_uncertain", code=window.event.code, error_class=type(exc).__name__
+            )
+        raise
     except Exception as exc:
         # Boundary: reporting must never break the failure path that called it.
         # Never log DB exception strings: SQL parameters can contain identifiers.
-        log.warning("ops.event_unrecorded", code=window.event.code, error_class=type(exc).__name__)
+        log.warning(
+            "ops.event_commit_uncertain" if commit_pending else "ops.event_unrecorded",
+            code=window.event.code,
+            error_class=type(exc).__name__,
+        )
 
 
 async def _flush(
