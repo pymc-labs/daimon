@@ -9,7 +9,13 @@ import pytest
 from daimon.core import signed_evidence
 from daimon.core._models import LeadIntakeExecution
 from daimon.core.call_place import CallPlace
-from daimon.core.caller_proof import CallerProof, CallerRefused, classify_caller
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_NO_ELIGIBLE_SPACE,
+    CallerProof,
+    CallerRefused,
+    classify_caller,
+)
 from daimon.core.discord_admission import LiveGuild
 from daimon.core.door_room import (
     RoomReadScope,
@@ -82,6 +88,14 @@ async def _read(
     async with room.snapshot() as db:
         return await routine_room_evidence_in(
             db, caller=_place(room), operation=OPERATION, live=live
+        )
+
+
+async def _scope(room: CertifiedRoom, *, live: LiveGuild) -> RoomReadScope | CallerRefused:
+    proof = CallerProof("routine", False, None, _place(room), "space", GENERAL, None, own=False)
+    async with room.snapshot() as db:
+        return await room_read_scope(
+            db, proof=proof, room_id=GENERAL, thread_id=None, operation=OPERATION, live=live
         )
 
 
@@ -244,11 +258,20 @@ async def test_routine_owner_must_read_and_belong(
                     "guest_roles": [TEAM],
                     "rooms": [GENERAL],
                     "mcp_servers": ["tools"],
-                }
+                },
+                # A member elsewhere passes placement, so only this Space's own rule refuses.
+                "south": {"member_roles": [TEAM], "rooms": [SMALL]},
             },
         )
     live = _guild(room, 120, "absent" if case == "gone" else "valid")
     assert await _read(room, live=live) == EvidenceRefused(reason)
+    # The person reads one of two sentences: this one, or that Discord can't be checked now.
+    assert await _scope(room, live=live) == CallerRefused(
+        "no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE
+    )
+    assert await _scope(room, live=_guild(room, 100, "valid")) == CallerRefused(
+        "discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
+    )
 
 
 @pytest.mark.parametrize(
