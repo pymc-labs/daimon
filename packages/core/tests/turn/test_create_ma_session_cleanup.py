@@ -438,6 +438,17 @@ async def test_recovery_adopting_another_turns_replacement_archives_nothing(
         rows = await _recovery_rows(sessionmaker, tenant.id, "thread-adopt")
 
     assert replacement.adopted and replacement.ma_session_id == "sess_other_turn"
+    assert replacement.admission is not None
+    assert replacement.can_carry_read_stamp(superseded=True, sent=[])
+    assert not replacement.can_carry_read_stamp(superseded=True, sent=[True])
+    assert not replacement.can_carry_read_stamp(superseded=True, sent=None)
+    assert not replacement.can_carry_read_stamp(superseded=False, sent=[])
+    assert not dataclasses.replace(replacement, adopted=False).can_carry_read_stamp(
+        superseded=True, sent=[]
+    )
+    assert not dataclasses.replace(replacement, admission=None).can_carry_read_stamp(
+        superseded=True, sent=[]
+    )
     assert upstream.session_bodies == [], "adopting creates no upstream session"
     assert upstream.archived == []
     assert sorted(r.ma_session_id for r in rows) == ["sess_old", "sess_other_turn"]

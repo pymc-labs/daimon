@@ -768,7 +768,9 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     last = {**first, "name": "detail"}
     installed = {**TOOLSET, "configs": [first, last]}
 
-    def inspect_pair(tool, *, servers=(SERVER,), tools=(installed,)):
+    def inspect_pair(
+        tool: str, *, servers: object = (SERVER,), tools: object = (installed,)
+    ) -> DoorChoice | None:
         checked_servers, checked_tools = door_selection.checked_door_arrays(
             servers=servers, tools=tools
         )
@@ -784,6 +786,9 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     assert inspect_pair("summary") == expected
     assert inspect_pair("detail") == expected
     assert inspect_pair("totals") is None
+    totals = {**TOOLSET, "configs": [{**first, "name": "totals"}]}
+    assert inspect_pair("totals", tools=(totals,)) == DoorChoice(registration, ("totals",))
+    assert inspect_pair("summary", tools=(totals,)) is None
     assert inspect_pair("submit") is None
     assert inspect_pair("summary", servers=(SERVER, SERVER)) is None
     assert inspect_pair("summary", tools=(installed, installed)) is None
@@ -792,6 +797,15 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     disabled = {**installed, "configs": [{**first, "enabled": False}, last]}
     assert inspect_pair("summary", tools=(with_write,)) is None
     assert inspect_pair("summary", tools=(disabled,)) is None
+
+
+def test_spaces_off_is_not_receiver_placement() -> None:
+    from daimon.core.door_selection import door_space_allows
+    from daimon.core.place_decision import Off, Operation
+
+    operation = Operation("ag_reader", "reports", REGISTRATION.local_url, "summary")
+    decision = Off(CALLER, operation)
+    assert door_space_allows(decision, "reports") is False
 
 
 def _selection_inputs(*, settings=None, native_id="ag_test"):

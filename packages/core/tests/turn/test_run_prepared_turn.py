@@ -6758,6 +6758,14 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
     "case",
     [
         "member",
+        "stamp-error",
+        "stamp-timeout",
+        "unconfirmed",
+        "relink-during-get",
+        "unmounted",
+        "injected",
+        "wrong-ref",
+        "batch",
         "adopt",
         "after-send",
         "missing",
@@ -6793,6 +6801,7 @@ async def test_turn_uses_executing_door(
     from daimon.core._models import PlatformPrincipal, Space, TurnOrigin
     from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
     from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mux_backend import managed_agents, resource_ref
     from daimon.core.session_snapshot import (
         DoorMount,
         SessionSnapshot,
@@ -6804,10 +6813,12 @@ async def test_turn_uses_executing_door(
     from daimon.core.stores.thread_sessions import create_thread_session, mark_dead
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.posture import approved_on_card
+    from daimon.core.turn.prepare import admitted_session_scope
     from daimon.core.turn_origin import turn_origin
+    from mux.contracts.ids import ResourceRef
     from mux.state.lease import Lease, Slot
     from mux.testing.drivers.anthropic.ma_models import ma_session
-    from sqlalchemy import update
+    from sqlalchemy import Connection, event, update
 
     from .. import test_place_decision as places
     from ..test_door_comparison import _slot
@@ -6831,6 +6842,14 @@ async def test_turn_uses_executing_door(
             platform="discord",
             external_id=places.ASKER,
         )
+        if case == "wrong-author":
+            await make_platform_principal(
+                db,
+                tenant=tenant,
+                account=account,
+                platform="discord",
+                external_id="other",
+            )
         workspace = workspace_space_id(tenant.id)
         db.add(Space(id=workspace, tenant_id=tenant.id, kind="workspace", label="workspace"))
 
@@ -6869,7 +6888,7 @@ async def test_turn_uses_executing_door(
     )
     initial = "sess_initial"
     successor = "sess_successor"
-    replacing = case in ("adopt", "after-send")
+    replacing = case in ("adopt", "after-send", "unmounted")
     executing = successor if replacing else initial
     grants = {initial: str(uuid.uuid4()), successor: str(uuid.uuid4())}
 
@@ -6899,8 +6918,8 @@ async def test_turn_uses_executing_door(
         )
         return frozen.model_copy(update={"door_mount": mount if mounted else None})
 
-    first = snapshot(initial, mounted=not replacing)
-    next_snapshot = snapshot(successor, mounted=True)
+    first = snapshot(initial, mounted=not replacing or case == "unmounted")
+    next_snapshot = snapshot(successor, mounted=case != "unmounted")
 
     async def insert(
         db: AsyncSession, session_id: str, frozen: SessionSnapshot
@@ -6963,11 +6982,13 @@ async def test_turn_uses_executing_door(
                 )
             )
 
-    if case in ("space-ask", "agent-deny"):
-        await restrict(agent_only=case == "agent-deny")
+    if case in ("space-ask", "agent-deny", "batch"):
+        await restrict(agent_only=case != "space-ask")
 
     repeat = case in ("second-pair", "second-rule")
-    mixed = case == "member"
+    lookup_failure = case in ("stamp-error", "stamp-timeout")
+    mixed = case == "member" or lookup_failure
+    concurrent_reads = asyncio.Barrier(2)
     events: list[dict[str, Any]] = []
     for index in range(2 if repeat else 1):
         tool_id = f"tu_read_{index}"
@@ -6977,13 +6998,20 @@ async def test_turn_uses_executing_door(
                 event_id=tool_id, name="summary", mcp_server_name="reports"
             ).model_dump(mode="json")
         )
+        if case == "batch":
+            ids.append("tu_totals")
+            events.append(
+                make_mcp_tool_use(
+                    event_id="tu_totals", name="totals", mcp_server_name="reports"
+                ).model_dump(mode="json")
+            )
         if mixed:
             ids.append("tu_write")
             events.append(
                 make_mcp_tool_use(
                     event_id="tu_write",
                     name="create_issue",
-                    mcp_server_name="linear",
+                    mcp_server_name="issues",
                     input={"title": "Bug"},
                 ).model_dump(mode="json")
             )
@@ -7023,7 +7051,12 @@ async def test_turn_uses_executing_door(
             metadata=metadata(session_id),
             vault_ids=["ordinary", "relay"],
         ).model_dump(mode="json", exclude_unset=True)
-        toolset = deepcopy(TOOLSET)
+        if case == "unmounted" and session_id == successor:
+            body["vault_ids"] = ["ordinary"]
+            return body
+        toolset: dict[str, Any] = deepcopy(TOOLSET)
+        if case == "batch":
+            toolset["configs"].append({**toolset["configs"][0], "name": "totals"})
         if case == "removed" or (case == "second-pair" and decisions):
             toolset["configs"][0]["name"] = "totals"
         if case == "default-on":
@@ -7051,8 +7084,18 @@ async def test_turn_uses_executing_door(
             f"/v1/sessions/{successor}",
         ):
             session_id = path.rsplit("/", 1)[1]
-            if sent and session_id == executing:
+            if executing in sent and (session_id == executing or case == "wrong-ref"):
                 reads.append(session_id)
+                if case == "batch":
+                    async with asyncio.timeout(1):
+                        await concurrent_reads.wait()
+                if case == "relink-during-get":
+                    async with sessions.begin() as db:
+                        await db.execute(
+                            update(PlatformPrincipal)
+                            .where(PlatformPrincipal.id == principal.id)
+                            .values(id=uuid.uuid4())
+                        )
                 if case == "unavailable":
                     return httpx.Response(503, json={"error": {"message": "unavailable"}})
             return httpx.Response(200, json=effective(session_id))
@@ -7061,6 +7104,18 @@ async def test_turn_uses_executing_door(
             batch = json.loads(request.content)["events"]
             if batch[0]["type"] == "user.message":
                 sent.append(session_id)
+                if lookup_failure or case in ("unconfirmed", "wrong-author"):
+                    async with sessions() as db:
+                        published = await db.get(TurnOrigin, origin.id)
+                        assert published is not None
+                        assert published.chat_session_id == grants[session_id]
+                        assert published.direct_mention_message_id == message
+                        if lookup_failure:
+                            assert published.lease_holder is not None
+                            assert published.lease_fence is not None
+                        else:
+                            assert published.lease_holder is None
+                            assert published.lease_fence is None
                 if session_id == initial and case == "after-send":
                     await publish_successor()
                     return not_found_response("session gone")
@@ -7096,9 +7151,8 @@ async def test_turn_uses_executing_door(
 
     client = anthropic.AsyncAnthropic(
         api_key="test",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(provider), base_url="https://api.anthropic.com"
-        ),
+        base_url="https://provider.invalid",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
         max_retries=0,
     )
     deps = plain_turn_deps(
@@ -7109,10 +7163,31 @@ async def test_turn_uses_executing_door(
         mcp=settings.mcp,
         tool_safety=ToolSafetyPolicy(
             enabled=True,
-            effects={"reports/summary": "write" if case == "write-override" else "read"},
+            effects={
+                "reports/summary": "write" if case in ("write-override", "unmounted") else "read",
+                "reports/totals": "read",
+            },
         ),
-        state_store=AdoptionStore(sessions) if case == "adopt" else None,
+        state_store=AdoptionStore(sessions) if case in ("adopt", "unmounted") else None,
     )
+    resolutions: list[str] = []
+    if case in ("injected", "wrong-ref"):
+        scope = admitted_session_scope(admission, tenant_id=tenant.id, session_id=initial)
+        backend = managed_agents(
+            client,
+            scope=scope,
+            resources=frozenset({("session", initial), ("session", successor)}),
+        )
+
+        def resolve(session_id: str, admitted: Scope) -> ResourceRef:
+            # The driver gets the correct ref. Change only the pause lookup.
+            if sent and not decisions:
+                if case == "wrong-ref":
+                    session_id = successor
+                resolutions.append(session_id)
+            return resource_ref(backend, "session", session_id, scope=admitted)
+
+        deps = dataclasses.replace(deps, backend=backend, backend_session_ref=resolve)
     prepared = dataclasses.replace(
         _prepared_turn(
             deps=deps,
@@ -7127,6 +7202,27 @@ async def test_turn_uses_executing_door(
     )
     message = "740000000000000001"
     mention = None if case == "missing" else message
+    failed_lookups: list[str] = []
+    engine = db_committing_engine.sync_engine
+
+    def fail_stamp_read(
+        connection: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        # The binding UPDATE also uses stamp_clock. Fail only the evidence SELECT.
+        if sent or "stamp_clock" not in statement or "UPDATE " in statement:
+            return
+        failed_lookups.append(case)
+        if case == "stamp-timeout":
+            raise TimeoutError("stamp lookup timed out")
+        connection.exec_driver_sql("SELECT 1 / 0")
+
+    if lookup_failure:
+        event.listen(engine, "before_cursor_execute", fail_stamp_read)
     try:
         async with turn_origin(
             sessions,
@@ -7153,10 +7249,19 @@ async def test_turn_uses_executing_door(
                 thread_id=thread,
                 external_user_id=author,
                 direct_mention_message_id="another" if case == "wrong-message" else mention,
-                mention_check=lambda: True,
+                mention_check=lambda: case != "unconfirmed",
                 confirm_write=card,
             )
+            if lookup_failure:
+                async with sessions() as db:
+                    cleared = await db.get(TurnOrigin, origin.id)
+                    assert cleared is not None
+                    assert cleared.chat_session_id is None
+                    assert cleared.lease_holder is None
+                    assert cleared.lease_fence is None
     finally:
+        if lookup_failure:
+            event.remove(engine, "before_cursor_execute", fail_stamp_read)
         await client.close()
 
     assert result.state.error is None, result.state.error
@@ -7165,17 +7270,40 @@ async def test_turn_uses_executing_door(
     assert sent == ([initial, successor] if case == "after-send" else [executing])
     access = "You can't use this tool here."
     mention_again = "Please mention me once more in this thread so I can check the data."
-    if case in ("member", "adopt", "second-pair", "second-rule"):
-        assert reads == [executing] * (2 if repeat else 1)
+    missing = lookup_failure or case in (
+        "missing",
+        "wrong-author",
+        "wrong-message",
+        "unconfirmed",
+        "after-send",
+    )
+    if missing or case in ("unmounted", "wrong-ref"):
+        assert reads == []
+    if case in ("member", "adopt", "injected", "batch", "relink-during-get") or repeat:
+        assert reads == [executing] * (2 if repeat or case == "batch" else 1)
+    if case in ("injected", "wrong-ref"):
+        assert resolutions == [successor if case == "wrong-ref" else executing]
+    if lookup_failure:
+        assert failed_lookups == [case]
+        async with sessions() as db:
+            current = await get_thread_session_by_id(db, id=row.id)
+            assert current is not None and current.status == "live"
+    expected: list[tuple[str, str, str | None]]
+    if case in ("member", "adopt", "injected", "unmounted") or repeat:
         expected = [("tu_read_0", "allow", None)]
     else:
-        missing = case in ("missing", "wrong-author", "wrong-message", "after-send")
         expected = [("tu_read_0", "deny", mention_again if missing else access)]
+    if case == "batch":
+        expected.append(("tu_totals", "allow", None))
     if mixed:
         expected.append(("tu_write", "allow", None))
     if repeat:
         expected.append(("tu_read_1", "deny", access))
     assert decisions == expected
-    assert len(cards) == int(mixed)
-    expected_cards = [frozenset({"tu_write"})] if mixed else [frozenset()] * (2 if repeat else 1)
-    assert approved == expected_cards
+    card_ids: frozenset[str] = frozenset()
+    if mixed:
+        card_ids = frozenset({"tu_write"})
+    elif case == "unmounted":
+        card_ids = frozenset({"tu_read_0"})
+    assert len(cards) == len(card_ids)
+    assert approved == [card_ids] * (2 if repeat else 1)
