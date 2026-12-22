@@ -21,7 +21,7 @@ import sentry_sdk
 import structlog
 import structlog.contextvars
 from daimon.adapters.discord import workflow_asks, workflow_cards
-from daimon.adapters.discord.admission_events import AdmissionEvents
+from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import (
     attached,
@@ -828,6 +828,7 @@ class DaimonBot(commands.Bot):
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
+        self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
             "live_gateway_message", default=None
@@ -2840,6 +2841,8 @@ class DaimonBot(commands.Bot):
         per-guild tree sync → background seed that flips ready/failed + posts the follow-up."""
         if not self._allows_guild(guild.id):
             return
+        self._admission_events.forget(guild.id)
+        await self._admission_invalidations.invalidate(guild.id, self._invalidate_admission)
         guild_id = str(guild.id)
         try:
             tenant_id = await self._provision_joined_guild(guild)
@@ -2880,6 +2883,8 @@ class DaimonBot(commands.Bot):
         self.membership_resolver.invalidate_guild(str(guild.id))
         if not self._allows_guild(guild.id):
             return
+        self._admission_events.forget(guild.id)
+        await self._admission_invalidations.invalidate(guild.id, self._invalidate_admission)
         guild_id = str(guild.id)
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=guild_id)
         async with self._guild_lifecycle_lock_for(guild.id):
@@ -5511,7 +5516,10 @@ class DaimonBot(commands.Bot):
         self._admission_events.clear()
         guilds = [guild for guild in self.guilds if self._allows_guild(guild.id)]
         await asyncio.gather(
-            *(self._invalidate_admission(guild.id) for guild in guilds),
+            *(
+                self._admission_invalidations.invalidate(guild.id, self._invalidate_admission)
+                for guild in guilds
+            ),
             self._audience_sync.disconnected(guilds),
         )
 
@@ -5529,7 +5537,7 @@ class DaimonBot(commands.Bot):
         if not self._allows_guild(guild.id):
             return
         self._admission_events.forget(guild.id)
-        await self._invalidate_admission(guild.id)
+        await self._admission_invalidations.invalidate(guild.id, self._invalidate_admission)
         if self.is_ready() and self.intents.members:
             self._spawn(self._member_sync.reload_all([guild]))
 
@@ -5537,7 +5545,9 @@ class DaimonBot(commands.Bot):
         if not self._allows_guild(guild_id):
             return
         if self._admission_events.is_material(event, guild_id, data):
-            self._spawn(self._invalidate_admission(guild_id))
+            self._spawn(
+                self._admission_invalidations.invalidate(guild_id, self._invalidate_admission)
+            )
         self._audience_sync.gateway_event(event, guild_id, data, self.get_guild(guild_id))
 
     async def _invalidate_admission(
@@ -5597,7 +5607,8 @@ class DaimonBot(commands.Bot):
             # Its cache is stale until the server's members load again.
             self._admission_events.forget(guild.id)
             await asyncio.gather(
-                self._invalidate_admission(guild.id), self._audience_sync.mark_unknown(guild)
+                self._admission_invalidations.invalidate(guild.id, self._invalidate_admission),
+                self._audience_sync.mark_unknown(guild),
             )
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:

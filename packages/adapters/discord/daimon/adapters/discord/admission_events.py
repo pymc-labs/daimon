@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
@@ -67,3 +69,45 @@ class AdmissionEvents:
         old_timeout = old_until if old_until is not None and old_until > now else None
         timeout = until if until is not None and until > now else None
         return old_roles != role_ids or old_timeout != timeout
+
+
+@dataclass
+class _PendingInvalidation:
+    task: asyncio.Task[None] | None = None
+    writing: bool = False
+    repeat: bool = False
+
+
+class AdmissionInvalidations:
+    """Share queued work per guild and bound concurrent database writers."""
+
+    def __init__(self) -> None:
+        self._slots = asyncio.Semaphore(4)
+        self._pending: dict[int, _PendingInvalidation] = {}
+
+    async def invalidate(self, guild_id: int, write: Callable[[int], Awaitable[None]]) -> None:
+        pending = self._pending.get(guild_id)
+        if pending is None:
+            pending = self._pending[guild_id] = _PendingInvalidation()
+            pending.task = asyncio.create_task(self._run(guild_id, pending, write))
+        elif pending.writing:
+            # The current write may already have sampled its timestamp. Cover newer
+            # events with one more write while sharing the same pending task.
+            pending.repeat = True
+        assert pending.task is not None
+        await asyncio.shield(pending.task)
+
+    async def _run(
+        self, guild_id: int, pending: _PendingInvalidation, write: Callable[[int], Awaitable[None]]
+    ) -> None:
+        try:
+            while True:
+                async with self._slots:
+                    pending.writing = True
+                    pending.repeat = False
+                    await write(guild_id)
+                    pending.writing = False
+                if not pending.repeat:
+                    return
+        finally:
+            del self._pending[guild_id]

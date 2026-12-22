@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.membership import GatewayMembershipResolver, member_facts
 from daimon.core.discord_card import component_text
@@ -71,6 +72,9 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
     host = SimpleNamespace(
         membership_resolver=resolver,
         _allows_guild=lambda _: True,
+        _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
+        _invalidate_admission=AsyncMock(),
         user=None,
         _member_sync=SimpleNamespace(joined=AsyncMock(), left=AsyncMock()),
         _audience_sync=SimpleNamespace(schedule=MagicMock(), mark_unknown=AsyncMock()),
@@ -87,6 +91,7 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
     resolver.observe(tenant, "1", "2", Membership(is_member=True, role_ids=("123",)))
     await DaimonBot.on_guild_unavailable(host, SimpleNamespace(id=1))  # type: ignore[arg-type]
     assert (await resolver.resolve(tenant, "1", "2")).is_member is None
+    host._invalidate_admission.assert_awaited_once_with(1)
 
 
 async def test_queued_member_snapshot_cannot_restore_a_removed_role(
