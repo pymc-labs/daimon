@@ -324,6 +324,13 @@ class ConnectorRelay:
                     message = await _read_message(request)
                     if not isinstance(message, dict) or "id" not in message:
                         raise
+                    if message["method"] in ("tools/list", "initialize"):
+                        log.warning(
+                            "door.verifier_unavailable",
+                            server=key,
+                            method=message["method"],
+                            error_type=type(error).__name__,
+                        )
                     if message["method"] == "tools/list":
                         return _reply(message["id"], {"tools": []})
                     if message["method"] == "initialize":
