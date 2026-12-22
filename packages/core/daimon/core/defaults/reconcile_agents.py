@@ -8,6 +8,7 @@ whether the resource exists.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -77,6 +78,7 @@ async def reconcile_agent(
     sessions: Sessions | None = None,
     settings: Settings | None = None,
     agents: list[BetaManagedAgentsAgent] | None = None,
+    on_provider_create: Callable[[str], None] | None = None,
 ) -> ResourceOutcome:
     """Reconcile a single agent against MA.
 
@@ -91,6 +93,9 @@ async def reconcile_agent(
     else's (a concurrent create of the same name).
 
     `references` is ignored; it is still accepted because some callers pass it.
+
+    `on_provider_create` receives the remote ID before feature writes, so a caller
+    with a database transaction can clean up the provider record if that write fails.
 
     `managed=True` (default) stamps `daimon_managed=true` in the agent's
     metadata so the sweep (defaults apply) can find and archive resources
@@ -254,6 +259,12 @@ async def reconcile_agent(
         resolved_skills=resolved_skills,
         door_names=door_names,
     )
+    if (
+        on_provider_create is not None
+        and outcome.action == Action.CREATED
+        and outcome.anthropic_id is not None
+    ):
+        on_provider_create(outcome.anthropic_id)
     await _sync_features(sessions, spec, tenant_id=tenant_id, dry_run=dry_run, outcome=outcome)
     return outcome
 

@@ -5,18 +5,19 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from daimon.adapters.web import channel_visibility
+import pytest
+from daimon.adapters.web import channel_visibility, channels
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import platform_names
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DiscordSettings, Settings, SupportSettings, TurnSettings
 from daimon.core.platform_names import ChannelSighting
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.platform_names import (
@@ -25,9 +26,11 @@ from daimon.core.stores.platform_names import (
     upsert_channel_names,
 )
 from daimon.core.stores.tenants import get_tenant
+from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import conftest
 from .chat_support import shown_trail, signed_in, visitor_of
 from .conftest import FakeUpstream, WebClientFactory
 from .test_admin_routes import COOKIE, Admin, signed_in_admin
@@ -108,6 +111,32 @@ async def test_admins_list_every_channel_and_members_only_what_they_can_read(
     )
     assert hidden.status_code == 404
     assert set(refused.values()) == {403}, refused
+
+
+async def test_keeping_an_agent_returns_503_when_policy_is_busy(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def busy(*_args: object, **_kwargs: object) -> None:
+        raise PolicyBusyError()
+
+    monkeypatch.setattr(channels, "keep_agent", busy)
+    create_app = conftest.create_app
+    async with build_stub_anthropic() as anthropic:
+        monkeypatch.setattr(
+            conftest,
+            "create_app",
+            lambda runtime: create_app(replace(runtime, anthropic=anthropic)),
+        )
+        async with _channels(web_client, db_session_factory, tmp_path) as admin:
+            response = await admin.client.post(
+                "/api/channels/c1/kept-agents",
+                json={"action": "add", "agent": "a", "expected": []},
+            )
+    assert response.status_code == 503
+    assert response.json()["detail"] == str(PolicyBusyError())
 
 
 async def test_unnamed_channels_are_asked_of_discord_and_a_deleted_one_leaves_the_list(

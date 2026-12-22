@@ -738,8 +738,8 @@ def _build_create_spec(
 async def _start_on_backend(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    origin: TurnOriginRow | None,
     name: str,
+    ma_agent_id: str,
     backend: Provider,
     model: str,
 ) -> str:
@@ -754,7 +754,9 @@ async def _start_on_backend(
     from daimon.core.turn.notices import provider_name
     from mux.contracts.ids import ModelRef
 
-    del origin  # A new agent answers nowhere yet: its own source is the one read.
+    actual = await agent_editing.load_tenant_agent(
+        _edit_deps(runtime), actor=_edit_actor(auth), ma_agent_id=ma_agent_id
+    )
     service = channel_backend.make_backend_service(
         runtime.session_factory,
         runtime.settings.turn,
@@ -768,7 +770,11 @@ async def _start_on_backend(
     )
     try:
         agent = await channel_backend.load_backend_agent(
-            runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, agent_name=name
+            runtime.client,
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            agent_name=name,
+            actual_agent=actual,
         )
         # Its owner (the creator, recorded above) or an admin, as the write re-checks
         # (from the latent audit's dsh patch: a plain refusal, not a write-time one).
@@ -852,10 +858,10 @@ async def _create_agent_impl(
     elif backend is not None:
         target, target_model = backend
 
-        async def start_there(_ma_agent_id: str) -> None:
+        async def start_there(ma_agent_id: str) -> None:
             nonlocal started
             started = await _start_on_backend(
-                runtime, auth, origin, spec.name, target, target_model
+                runtime, auth, spec.name, ma_agent_id, target, target_model
             )
 
         start = start_there
@@ -985,7 +991,7 @@ async def start_copy_on_source_backend(
         return None
     backend, model = carry
     try:
-        return await _start_on_backend(runtime, auth, None, copy_name, backend, model)
+        return await _start_on_backend(runtime, auth, copy_name, copy_ma_agent_id, backend, model)
     except BaseException as exc:
         if not archive_on_failure:
             raise  # the caller archives it (a channel's copy: `_archive_unused_copy`)

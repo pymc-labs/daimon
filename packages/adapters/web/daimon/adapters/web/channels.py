@@ -61,7 +61,7 @@ from daimon.core.channel_directory import (
 from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRuleRefused
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.platform_names import ChannelStatus
-from daimon.core.stores.access_policy import AccessPolicyUnreadable
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from daimon.core.stores.agent_tool_rules import list_channel_rule_history
 from daimon.core.stores.channel_budgets import get_channel_budget
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
@@ -823,6 +823,8 @@ def channel_refusals() -> Iterator[None]:
     except ChannelRuleRefused as exc:
         status = 403 if exc.reason in ("admin_required", "sealed_channel") else 422
         raise HTTPException(status, str(exc)) from exc
+    except PolicyBusyError as exc:
+        raise HTTPException(503, str(exc)) from exc
     except AccessPolicyUnreadable as exc:
         raise HTTPException(503, _UNREADABLE) from exc
     except DaimonError as exc:

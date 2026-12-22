@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -26,7 +29,7 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
-from daimon.core import agent_fork
+from daimon.core import agent_editing, agent_fork, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
 from daimon.core.config import McpIdentitySettings
@@ -6188,6 +6191,65 @@ async def test_create_agent_records_the_person_who_created_it_as_owner(
             session, tenant_id=tenant.id, agent_id=agent_id, tool_name="agent_owner"
         )
     assert [(row.operation, row.account_id) for row in rows] == [("create", creator.id)]
+
+
+async def test_create_refuses_to_start_a_replacement_with_the_same_name(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.testing.factories import make_account
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        creator = await make_account(session, tenant=tenant)
+    made = ma_agent(id="ag_original", name="demo", tenant_id=tenant.id)
+    replacement = ma_agent(id="ag_replacement", name="demo", tenant_id=tenant.id)
+    after_create = False
+    real_lock = agent_editing.agent_name_lock
+
+    @asynccontextmanager
+    async def lock(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal after_create
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as session:
+            yield session
+        after_create = True
+
+    archived = made.model_copy(update={"archived_at": datetime.now(UTC)})
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _r, _m: list_response([replacement.model_dump(mode="json")] if after_create else []),
+    )
+    router.add(
+        "POST", r"/v1/agents", lambda _r, _m: httpx.Response(200, json=made.model_dump(mode="json"))
+    )
+    router.add(
+        "GET",
+        r"/v1/agents/ag_original",
+        lambda _r, _m: httpx.Response(200, json=archived.model_dump(mode="json")),
+    )
+    router.add(
+        "POST",
+        r"/v1/agents/ag_original/archive",
+        lambda _r, _m: httpx.Response(200, json=archived.model_dump(mode="json")),
+    )
+    service = MagicMock(edit_refusal=AsyncMock(return_value="owner_or_admin_required"))
+    monkeypatch.setattr(agent_editing, "agent_name_lock", lock)
+    monkeypatch.setattr(channel_backend, "make_backend_service", lambda *_a, **_kw: service)
+    monkeypatch.setattr(channel_backend, "backend_selection_enabled", lambda _settings: True)
+    monkeypatch.setattr(agents_mod, "_require_selectable_model", AsyncMock())
+    auth = auth_identity(creator.id, tenant.id, role=Role.ADMIN, platform="discord")
+    async with build_fake_anthropic(router.dispatch) as client:
+        with pytest.raises(ToolError, match="No such agent"):
+            await _create_agent_impl(
+                _runtime(client, session_factory=db_session_factory),
+                auth,
+                AgentSpec(name="demo", model="claude-sonnet-4-6"),
+                backend=("openai", "gpt-6-astra"),
+            )
+    service.edit_refusal.assert_not_awaited()
 
 
 async def test_two_people_creating_one_name_get_one_agent_and_one_owner(
