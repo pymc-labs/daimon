@@ -282,6 +282,21 @@ async def get_thread_session_at(
     return None if orm is None else ThreadSessionRow.model_validate(orm)
 
 
+async def thread_id_for_chat_grant(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, account_id: _uuid.UUID, grant: str
+) -> str | None:
+    """Find the conversation recorded for this account's provider session grant."""
+    return (
+        await session.execute(
+            select(ThreadSession.thread_id).where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.account_id == account_id,
+                ThreadSession.effective_config["chat_session_id"].astext == grant,
+            )
+        )
+    ).scalar_one_or_none()
+
+
 async def thread_had_receiver(
     session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, thread_id: str
 ) -> bool:

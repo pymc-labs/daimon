@@ -107,7 +107,7 @@ from daimon.core.github_app_session import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
-from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, identity_relay_urls
+from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import github_router_url, same_mcp_url, session_mcp_url
 from daimon.core.mcp_vault import (
@@ -916,6 +916,7 @@ async def create_session(
     budget_channel_id: str | None = None,
     origin_channel_id: str | None = None,
     origin_thread_id: str | None = None,
+    session_kind: SessionKind | None = None,
     origin_seal_ids: Collection[str] = (),
     credential_seal_ids: Collection[str] = (),
     before_create: Callable[[], Awaitable[None]] | None = None,
@@ -1137,6 +1138,14 @@ async def create_session(
 
         caller = request.caller
         expected = request.settings.mcp
+        private_listing = (
+            session_kind == "private"
+            and caller.kind == "dm"
+            and caller.room_id is None
+            and not caller.public_thread
+            and caller.thread_id == private_dm_id
+            and hold is None
+        )
         return (
             bool(request.candidates)
             and before_create is not None
@@ -1154,15 +1163,21 @@ async def create_session(
             and caller.person == account_id
             and caller.entry == "turn"
             and caller.platform == "discord"
-            and caller.kind == "channel"
-            and caller.public_thread is True
+            and (
+                private_listing
+                or (
+                    caller.kind == "channel"
+                    and caller.public_thread is True
+                    and caller.room_id is not None
+                    and caller.room_id != caller.thread_id
+                    and caller.room_id == origin_channel_id
+                    and private_dm_id is None
+                )
+            )
             and caller.attended is True
             and caller.reach is False
             and caller.routine_id is None
-            and caller.room_id is not None
             and caller.thread_id is not None
-            and caller.room_id != caller.thread_id
-            and caller.room_id == origin_channel_id
             and caller.thread_id == origin_thread_id
             and caller.held == (hold.channel_id if hold else None)
             and hold == memory_hold
@@ -1193,7 +1208,6 @@ async def create_session(
             and not agent_chat
             and not relay_chat_grant
             and hide_personal_for is None
-            and private_dm_id is None
             and slack_turn_context_id is None
             and relay_routine_id is None
             and relay_owner is None
@@ -1244,12 +1258,10 @@ async def create_session(
         )
         vault_id: str | None = None
         caller_vault_id: str | None = None
-        chat_session_id = (
-            str(uuid.uuid4())
-            if caller_vault
-            and any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
-            else None
-        )
+        has_management = any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+        # A session without the management connector keeps its receiver-scoped credential.
+        use_session_credential = session_kind is not None and has_management
+        chat_session_id = str(uuid.uuid4()) if caller_vault and has_management else None
         execution_vault_id: str | None = None
         relay_vault_id: str | None = None
         router_session_id: uuid.UUID | None = None
@@ -1391,6 +1403,7 @@ async def create_session(
                     session_factory=session_factory,
                     slack_turn_context_id=slack_turn_context_id,
                     chat_session_id=chat_session_id,
+                    session_kind=session_kind,
                     hold=hold,
                     seal_ids=credential_seal_ids,
                     scope=scope,
@@ -1869,6 +1882,7 @@ async def create_session(
                             secret=mcp_settings.jwt_secret.get_secret_value().encode(),
                             attempt=door_attempt,
                             clock=_door_now,
+                            use_session_credential=use_session_credential,
                         )
 
                     on_receipt: Callable[[SessionReceipt], None] | None = None
@@ -1936,7 +1950,9 @@ async def create_session(
                             for tool in (*tools, *(tool for _, tool in pairs))
                         ]
                         agent_argument = mounted_overrides
-                        mounted_vault_ids = [installation.mount.relay_vault_id, *ordinary_vault_ids]
+                        mounted_vault_ids = list(ordinary_vault_ids)
+                        if installation.mount is not None:
+                            mounted_vault_ids.insert(0, installation.mount.relay_vault_id)
 
                     creator = (
                         functools.partial(create_session_record, on_receipt=on_receipt)
@@ -1958,7 +1974,10 @@ async def create_session(
                         check_forward(session_factory)
                         await before_door_create()
                         check_forward(session_factory)
-                        if _door_now() >= installation.expires_at:
+                        if (
+                            installation.expires_at is not None
+                            and _door_now() >= installation.expires_at
+                        ):
                             raise DoorFallback(
                                 "receiver installation failed", stage="registry"
                             ) from None

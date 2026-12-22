@@ -460,6 +460,38 @@ async def loadable_notice(
     return loadable_skills_notice([(skill.name, skill.description) for skill in found])
 
 
+def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
+    grant = admission.grant
+    return (
+        grant is not None
+        and grant.platform == "discord"
+        and grant.surface == Surface.DM
+        and grant.is_dm
+        and grant.human_invocation
+        and thread_id.startswith("dm:")
+        and thread_id == grant.thread_id == admission.origin_thread_id == admission.private_dm_id
+        and grant.dm_source is None
+        and grant.asked_by is None
+        and not grant.act_for_creator
+        and not grant.subject.via_agent_key
+        and not grant.subject.operator
+        and not grant.helper_here
+        and not grant.helper_owned
+        and grant.hold is None
+        and admission.hold is None
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not admission.source_shared
+        and not admission.relay_scoped
+        and not admission.routine_sandbox_tools
+        and admission.dm_routine_relay is None
+        and admission.slack_turn_context_id is None
+        and admission.config.thread_binding_kind is None
+        and admission.config.responder_ma_agent_id == admission.agent.id
+        and not admission.agent.id.startswith(DAIMON_ID_PREFIXES)
+    )
+
+
 def _door_request(
     deps: TurnDeps,
     admission: Admission,
@@ -489,6 +521,29 @@ def _door_request(
         return None
 
     grant = admission.grant
+    if (
+        platform == "discord"
+        and grant is not None
+        and grant.tenant_id == tenant_id
+        and grant.thread_id
+        and grant.subject.platform_user_id
+        and _private_receiver_listing(admission, grant.thread_id)
+    ):
+        return DoorRequest(
+            settings,
+            candidates,
+            CallPlace(
+                tenant_id,
+                "turn",
+                "discord",
+                "dm",
+                admission.account_id,
+                grant.subject.platform_user_id,
+                None,
+                grant.thread_id,
+                attended=True,
+            ),
+        )
     if (
         platform != "discord"
         or grant is None
@@ -625,7 +680,7 @@ async def _discard_door_session(
     *,
     tenant_id: uuid.UUID,
     session_id: str,
-    mount: DoorMount,
+    mount: DoorMount | None,
     app_chat_jti: uuid.UUID | None,
 ) -> None:
     from daimon.core.mux_compat import archive_vault
@@ -646,6 +701,7 @@ async def _discard_door_session(
             await close_for_ma_session(db, ma_session_id=session_id)
 
     async def revoke() -> None:
+        assert mount is not None
         await revoke_session_doors(
             sessions,
             jtis={uuid.UUID(slot.first_jti) for slot in mount.slots},
@@ -668,6 +724,7 @@ async def _discard_door_session(
             )
 
     async def archive_relay() -> None:
+        assert mount is not None
         scope = admitted_session_scope(
             admission,
             tenant_id=tenant_id,
@@ -676,7 +733,8 @@ async def _discard_door_session(
         await archive_vault(deps.anthropic, mount.relay_vault_id, scope=scope)
 
     await door_cleanup_step(sessions, "router", close_router)
-    await door_cleanup_step(sessions, "revoke", revoke)
+    if mount is not None:
+        await door_cleanup_step(sessions, "revoke", revoke)
     if app_chat_jti is not None:
         await door_cleanup_step(
             sessions,
@@ -684,7 +742,8 @@ async def _discard_door_session(
             functools.partial(revoke_app_chat, sessions, app_chat_jti),
         )
     await door_cleanup_step(sessions, "session", archive_session)
-    await door_cleanup_step(sessions, "relay_vault", archive_relay)
+    if mount is not None:
+        await door_cleanup_step(sessions, "relay_vault", archive_relay)
 
 
 async def create_ma_session(
@@ -721,6 +780,8 @@ async def create_ma_session(
     """
     if _admitted_profile(admission) != "anthropic.managed_agents":
         raise AdmissionDenied(reason="backend_unsupported")
+    from daimon.core.mcp_identity import session_kind_for_thread
+
     original_request = (
         _door_request(
             deps,
@@ -939,6 +1000,11 @@ async def create_ma_session(
                 relay_dm_routine=admission.dm_routine_relay,
                 identity=identity,
                 **door_kwargs,
+                session_kind=(
+                    session_kind_for_thread(admission.origin_thread_id or "")
+                    if request is not None
+                    else None
+                ),
             )
 
         while True:
@@ -1084,6 +1150,8 @@ async def create_ma_session(
                             **snapshot.model_dump(mode="python"),
                             "door_mount": evidence.door_mount,
                             "has_declared_receiver": True,
+                            "declared_receivers": evidence.declared_receivers,
+                            "receiver_vault_id": evidence.receiver_vault_id,
                             "tools_sha256": evidence.tools_sha256,
                             "mcp_servers_sha256": evidence.mcp_servers_sha256,
                         }
@@ -1269,7 +1337,7 @@ async def create_fresh_session(
             platform=platform,
         )
         mount = created.snapshot.door_mount
-        if mount is None:
+        if not created.snapshot.receiver_bindings:
             check_forward(guarded)
             if forwarded:
                 ordinary_factory(guarded)
@@ -1946,12 +2014,14 @@ async def bind_session_impl(
 
             return seed
 
-        # Only a person's own turn in an existing public Discord thread may open a session
-        # with a signed receiver, and only a declared one; `_door_request` decides the rest.
+        # A person's own room mention or private chat can discover a declared receiver.
         candidates = (
             eligible_door_registrations(deps.settings)
             if deps.settings is not None
-            and is_direct_mention_admission(current, thread_id=thread_id)
+            and (
+                is_direct_mention_admission(current, thread_id=thread_id)
+                or _private_receiver_listing(current, thread_id)
+            )
             else ()
         )
         # `SessionOps` is built here rather than at import time so that

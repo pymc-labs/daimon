@@ -6,7 +6,7 @@ import asyncio
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 import structlog
@@ -38,9 +38,17 @@ from daimon.core.mcp_vault import (
     inspect_door_slot,
     install_door_credentials,
     read_door_vault,
+    refresh_agent_mcp_vault,
 )
 from daimon.core.session_exit import ReleaseFailed, check_forward, check_release
-from daimon.core.session_snapshot import DoorMount, DoorSlot, MaTool, hash_mcp_servers, hash_tools
+from daimon.core.session_snapshot import (
+    DeclaredReceiver,
+    DoorMount,
+    DoorSlot,
+    MaTool,
+    hash_mcp_servers,
+    hash_tools,
+)
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
@@ -61,22 +69,21 @@ log = structlog.get_logger(__name__)
 @dataclass(frozen=True, slots=True)
 class SessionMount:
     ordinary_vault_id: str
-    door_mount: DoorMount
+    door_mount: DoorMount | None
     tools_sha256: str
     mcp_servers_sha256: str
     app_chat_jti: uuid.UUID | None = None
-
-    @property
-    def relay_vault_id(self) -> str:
-        return self.door_mount.relay_vault_id
+    declared_receivers: tuple[DeclaredReceiver, ...] = ()
+    receiver_vault_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class DoorInstallation:
     choices: tuple[DoorChoice, ...]
-    mount: DoorMount
+    mount: DoorMount | None
     grant: str
-    expires_at: dt.datetime
+    expires_at: dt.datetime | None
+    receiver_vault_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -179,6 +186,7 @@ async def install_session_doors(
     secret: bytes,
     attempt: DoorAttempt,
     clock: Callable[[], dt.datetime],
+    use_session_credential: bool = False,
 ) -> DoorInstallation | None:
     from daimon.core.door_selection import placed_doors, select_door_mount
 
@@ -202,8 +210,9 @@ async def install_session_doors(
                 tools=tools,
                 hidden=hidden,
                 vault_ids=ordinary_vault_ids,
+                use_session_credential=use_session_credential,
             )
-            if selected:
+            if selected and not use_session_credential:
                 grant = management_grant if management_grant is not None else str(uuid.uuid4())
                 relay = RelayBinding(agent_name=agent.name, session_key=mapping_id, grant=grant)
                 attempt.cleanup_required = True
@@ -225,6 +234,36 @@ async def install_session_doors(
                 attempt.issued_door_jtis = {issue.facts.jti for issue in issued}
                 attempt.mint_commit_uncertain = True
         check_forward(sessions)
+        if use_session_credential and selected:
+            root = request.settings.mcp.public_url
+            assert root is not None and execution_vault_id is not None
+            assert management_grant is not None
+            chosen = tuple(
+                replace(choice, registration=choice.registration.for_session(str(root)))
+                for choice in selected
+            )
+            attempt.cleanup_required = True
+            await refresh_agent_mcp_vault(
+                client,
+                vault_id=execution_vault_id,
+                account_id=account_id,
+                agent_id=agent_id,
+                jwt_secret=secret,
+                public_url=str(root),
+                now=clock(),
+                session_factory=sessions,
+                scope=scope,
+                hold=hold,
+                receiver_session_urls=tuple(choice.registration.local_url for choice in chosen),
+            )
+            check_forward(sessions)
+            return DoorInstallation(
+                choices=chosen,
+                mount=None,
+                grant=management_grant,
+                expires_at=None,
+                receiver_vault_id=execution_vault_id,
+            )
         if batch is None:
             return None
         relay, issued_at, grant = batch
@@ -236,7 +275,8 @@ async def install_session_doors(
     except Exception as error:
         check_forward(sessions)
         if attempt.cleanup_required:
-            raise DoorFallback("receiver installation failed", stage="mint") from None
+            stage = "session_credential" if use_session_credential else "mint"
+            raise DoorFallback("receiver installation failed", stage=stage) from None
         log.warning(
             "session.door_selection_failed",
             stage="selection",
@@ -493,6 +533,20 @@ def verify_session_mount(
         tools_sha256=hash_tools(ordinary_tools),
         mcp_servers_sha256=hash_mcp_servers(ordinary_servers),
         app_chat_jti=app_chat_jti,
+        declared_receivers=(
+            tuple(
+                DeclaredReceiver(
+                    name=choice.registration.name,
+                    digest=choice.registration.digest,
+                    local_url=choice.registration.local_url,
+                    channel_scoped=False,
+                )
+                for choice in installation.choices
+            )
+            if installation.mount is None
+            else ()
+        ),
+        receiver_vault_id=installation.receiver_vault_id,
     )
 
 

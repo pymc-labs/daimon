@@ -388,28 +388,14 @@ def build_door_handler(
         tools: list[JsonValue] = []
         try:
             async with asyncio.timeout_at(deadline):
-                saved = await _saved_agent(
-                    sessions,
-                    client=client,
-                    resolver=resolver,
-                    tenant_id=credential.tenant_id,
-                    agent_id=credential.agent_id,
-                )
-                if isinstance(saved, str):
-                    raise ValueError(saved)
-                reads = await listed_reads(
-                    sessions,
-                    settings=settings,
-                    registration=request.registration,
-                    credential=credential,
-                    agent=saved,
-                    clock=utc_now,
-                )
+                reads = await listed_reads(sessions, declaration=declaration, credential=credential)
                 if reads:
                     assert declaration.workspaces is not None
                     (workspace,) = declaration.workspaces
                     now = utc_now()
                     lifetime = (credential.expires_at - now).total_seconds()
+                    if lifetime <= 0:
+                        raise ValueError("expired listing credential")
                     admitted = request.admitted()
                     reply = await buffer_door_reply(
                         admitted,

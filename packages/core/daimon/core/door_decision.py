@@ -33,6 +33,7 @@ from daimon.core.door_comparison import (
     memory_access_permitted,
     ordinary_connections_clear,
     read_document_for,
+    recorded_door_registration,
     relay_scope_clear,
     require_current_permission,
     same_installation,
@@ -560,8 +561,18 @@ async def decide_read(
                 raise ReadRefused("access")
             _require_installation(settings, original_facts, original)
 
+            # The signed decision keeps its registered receiver. Only the provider's
+            # installed server and connector conflicts use the session's live address.
+            installed = registration
+            recorded = original.mapping.effective_config
+            if recorded is not None and recorded.declared_receivers:
+                address = recorded_door_registration(settings, recorded, registration)
+                if not original_facts.by_session or address is None:
+                    raise ReadRefused("access")
+                installed = address
+                choice = replace(choice, registration=installed)
             saved, session = await _fetch_provider_records(
-                client, pin, declaration, registration, tool_name, original
+                client, pin, declaration, installed, tool_name, original
             )
 
             live: LiveGuild | None = None

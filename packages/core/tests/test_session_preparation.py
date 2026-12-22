@@ -5613,7 +5613,12 @@ class _ReceiverVaults(_FakeVaults):
 
     @staticmethod
     def _slot(vault_id: str, credential_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        slot = _FakeVaults._slot(vault_id, f"{vault_id}_{credential_id}", body)
+        slot_id = (
+            credential_id
+            if credential_id.startswith(f"{vault_id}_")
+            else f"{vault_id}_{credential_id}"
+        )
+        slot = _FakeVaults._slot(vault_id, slot_id, body)
         slot["auth"].pop("token")
         return slot
 
@@ -5642,8 +5647,16 @@ async def _receiver_creation_world(
     from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.spaces import put_named_spaces
     from daimon.core.stores.thread_sessions import mark_dead
+    from daimon.core.turn import prepare
     from daimon.core.turn.admission import AdmissionGrant
     from daimon.testing.factories import make_platform_principal, make_thread_session
+
+    create_legacy_session = prepare.create_session
+
+    async def legacy_create(*args, **kwargs):
+        return await create_legacy_session(*args, **(kwargs | {"session_kind": None}))
+
+    monkeypatch.setattr(prepare, "create_session", legacy_create)
 
     monkeypatch.setattr(sessions, "_door_now", lambda: _NOW, raising=False)
     settings = Settings.model_validate(

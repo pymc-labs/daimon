@@ -6,8 +6,9 @@ import datetime as dt
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TypeGuard, cast
+from typing import Final, TypeGuard, cast
 
+import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
     BetaManagedAgentsAgent,
@@ -18,7 +19,7 @@ from anthropic.types.beta import (
 from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManagedAgentsCredential
 from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.call_place import CallPlace, of_turn
+from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
@@ -26,7 +27,7 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_auth import SessionCredential
-from daimon.core.mcp_identity import identity_relay_urls
+from daimon.core.mcp_identity import identity_relay_urls, session_kind_for_thread
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
 from daimon.core.mux_compat import list_credentials, retrieve_agent
@@ -42,7 +43,7 @@ from daimon.core.place_decision import (
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
 from pydantic import BaseModel, TypeAdapter
@@ -52,6 +53,7 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
     BetaManagedAgentsMCPServerURLDefinition
 )
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
+log = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +88,11 @@ class DoorConnections:
 
 
 def door_declaration(settings: Settings, registration: DoorRegistration) -> DoorServer | None:
-    if registration not in eligible_door_registrations(settings):
+    eligible = eligible_door_registrations(settings)
+    root = settings.mcp.public_url
+    if registration not in eligible and (
+        root is None or all(registration != entry.for_session(str(root)) for entry in eligible)
+    ):
         return None
     return next(
         (door for door in settings.mcp_identity.doors if door.name == registration.name), None
@@ -294,6 +300,7 @@ def door_conflicts(
     connections: DoorConnections,
     hidden: frozenset[str] = frozenset(),
     vault_urls: Collection[str] = (),
+    warn: bool = False,
 ) -> bool:
     try:
         saved_servers, saved_tools = agent_arrays(saved)
@@ -310,6 +317,10 @@ def door_conflicts(
         if isinstance(tool, BetaManagedAgentsMCPToolset)
     )
     if registration.name in names:
+        if warn:
+            log.warning(
+                "session.receiver_name_conflict", server=registration.name, agent_id=saved.id
+            )
         return True
     urls = connections.urls.union(vault_urls, (server.url for server in ordinary_servers))
     return any(
@@ -322,10 +333,7 @@ def door_conflicts(
 def _agent_doors(
     settings: Settings, candidates: Collection[DoorRegistration], agent: BetaManagedAgentsAgent
 ) -> list[tuple[DoorRegistration, DoorServer]]:
-    """The candidates this agent may ever read, before any question of place.
-
-    Split from `placed_doors` for `listed_reads`, which has no place when no turn is running.
-    """
+    """The candidates this agent may ever read, before any question of place."""
     eligible = eligible_door_registrations(settings)
     declarations = {door.name: door for door in settings.mcp_identity.doors}
     public_url = settings.mcp.public_url
@@ -362,11 +370,17 @@ async def placed_doors(
     policy: ToolSafetyPolicy,
     clock: Callable[[], dt.datetime],
 ) -> tuple[DoorChoice, ...]:
-    if not request.candidates or not _personal_caller(request.caller):
+    private_listing = _private_catalogue_caller(request.caller)
+    if not request.candidates or not (_personal_caller(request.caller) or private_listing):
         return ()
     requested = _agent_doors(request.settings, request.candidates, agent)
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
+        if private_listing:
+            reads = declared_door_choice(registration, declaration).reads
+            if reads:
+                choices.append(DoorChoice(registration, reads))
+            continue
         name = registration.name
         decision = await decide_operation(
             sessions,
@@ -397,67 +411,39 @@ async def placed_doors(
     return tuple(choices)
 
 
+PERSONAL_GOOGLE_TOOLS: Final = frozenset(
+    {
+        "google_mail_find",
+        "google_mail_labels",
+        "google_mail_settings",
+        "google_calendar_events",
+        "google_calendar_event",
+        "google_calendar_free_busy",
+        "google_tasks_read",
+    }
+)
+
+
 async def listed_reads(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    settings: Settings,
-    registration: DoorRegistration,
+    declaration: DoorServer,
     credential: SessionCredential,
-    agent: BetaManagedAgentsAgent,
-    clock: Callable[[], dt.datetime],
 ) -> tuple[str, ...]:
-    """The receiver's reads that a tool list shows for this credential; none is an answer.
-
-    With a turn running, on any platform, they are the ones `placed_doors` would install
-    there. That function needs a place, and a list made while the session is being created
-    has none. The list then follows the declaration alone: it holds no data, and every call
-    is decided on its own.
-    """
-    if credential.hold is not None:
-        return ()
+    """Filter the declaration using the stored conversation or the pre-create claim."""
     async with read_only_snapshot(sessions) as db:
-        origin = await get_session_origin(
+        thread_id = await thread_id_for_chat_grant(
             db,
             tenant_id=credential.tenant_id,
             account_id=credential.account_id,
-            platform=None,
-            chat_session_id=credential.grant,
-            now=clock(),
+            grant=credential.grant,
         )
-        connections = await door_connections(
-            db,
-            tenant_id=credential.tenant_id,
-            agent_id=credential.agent_id,
-            account_id=credential.account_id,
-        )
-    if door_conflicts(registration, saved=agent, servers=(), tools=(), connections=connections):
-        return ()
-    policy = settings.tool_safety
-    if origin is None:
-        return tuple(
-            tool
-            for _, declaration in _agent_doors(settings, (registration,), agent)
-            for tool in declared_door_choice(registration, declaration).reads
-            if operator_permits_door_read(
-                policy, server=registration.name, tool=tool, arguments=None
-            )
-        )
-    if origin.sender_foreign or origin.shared_channel or origin.responder_ma_agent_id != agent.id:
-        return ()
-    caller = of_turn(
-        origin,
-        person=credential.account_id,
-        asker_user_id=credential.asker_user_id,
-        held=None,
+    kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
+    return tuple(
+        name
+        for name, tool_kind in declaration.door.tools
+        if tool_kind == "read" and (kind == "private" or name not in PERSONAL_GOOGLE_TOOLS)
     )
-    choices = await placed_doors(
-        sessions,
-        DoorRequest(settings, (registration,), caller),
-        agent=agent,
-        policy=policy,
-        clock=clock,
-    )
-    return tuple(tool for choice in choices for tool in choice.reads)
 
 
 def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
@@ -536,6 +522,25 @@ def _personal_caller(caller: CallPlace) -> bool:
         and caller.routine_id is None
         and caller.reach is False
         and caller.held in (None, caller.room_id)
+    )
+
+
+def _private_catalogue_caller(caller: CallPlace) -> bool:
+    """A private session can discover the catalogue. It has no room read authority."""
+    return (
+        caller.entry == "turn"
+        and caller.platform == "discord"
+        and caller.kind == "dm"
+        and isinstance(caller.person, uuid.UUID)
+        and _nonblank(caller.asker_user_id)
+        and caller.room_id is None
+        and caller.thread_id is not None
+        and session_kind_for_thread(caller.thread_id) == "private"
+        and caller.public_thread is False
+        and caller.attended is True
+        and caller.routine_id is None
+        and caller.reach is False
+        and caller.held is None
     )
 
 
@@ -689,6 +694,7 @@ async def select_door_mount(
     tools: Sequence[MaTool],
     hidden: frozenset[str],
     vault_ids: tuple[str, ...],
+    use_session_credential: bool = False,
 ) -> tuple[DoorChoice, ...]:
     """Verify placed operations while the caller holds the agent writer transaction."""
     if not choices or not request.candidates:
@@ -699,7 +705,10 @@ async def select_door_mount(
     tenant_id, account_id = caller.tenant_id, caller.person
     if (
         public_url is None
-        or not _personal_caller(caller)
+        or not (
+            _personal_caller(caller)
+            or (use_session_credential and _private_catalogue_caller(caller))
+        )
         or not isinstance(cast(object, tenant_id), uuid.UUID)
         or not isinstance(account_id, uuid.UUID)
         or not isinstance(cast(object, agent_id), uuid.UUID)
@@ -815,12 +824,15 @@ async def select_door_mount(
         choice
         for choice in applicable
         if not door_conflicts(
-            choice.registration,
+            choice.registration.for_session(str(public_url))
+            if use_session_credential
+            else choice.registration,
             saved=saved,
             servers=effective_servers,
             tools=effective_tools,
             connections=connections,
             hidden=hidden,
             vault_urls=vault_urls,
+            warn=use_session_credential,
         )
     )

@@ -39,6 +39,7 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
+from daimon.core.mcp_identity import SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
@@ -213,6 +214,7 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
             jti=turn.token_jti,
             expires_at=turn.expires_at,
             asker_user_id=asker if isinstance(asker, str) else None,
+            session_kind=parse_session_kind(claims.get(SESSION_KIND_CLAIM)),
         )
     except ValueError:
         return None
@@ -283,15 +285,24 @@ class ConnectorRelay:
 
     async def handle(self, request: Request) -> Response:
         header = request.headers.get("authorization", "")
-        if not header.lower().startswith("bearer "):
-            return Response(status_code=401)
-        access = await self._auth.verify_token(header[len("bearer ") :])
-        if access is None:
-            return Response(status_code=401)
-        turn = relay_turn(access.claims)
-        credential = session_credential(access.claims)
-        if turn is None and credential is None:
+        access = (
+            await self._auth.verify_token(header[len("bearer ") :])
+            if header.lower().startswith("bearer ")
+            else None
+        )
+        key = str(request.path_params["server_key"])
+        claims = access.claims if access is not None else {}
+        turn = relay_turn(claims)
+        credential = session_credential(claims)
+        unverified = turn is None and credential is None
+        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
+        if unverified and (
+            claims.get("anthropic_disabled") is True
+            or claims.get("no_confirmation_surface") is True
+        ):
             return Response(status_code=403)
+        if unverified and (request.method != "POST" or not declared):
+            return Response(status_code=401 if access is None else 403)
         if turn is not None and not deployment_on(self._settings, FEATURE, turn.platform):
             return Response(status_code=404)
         if request.method != "POST":
@@ -306,16 +317,27 @@ class ConnectorRelay:
         if not isinstance(message, dict) or not isinstance(method := message.get("method"), str):
             return _error(None, -32600, "Invalid request")
         request_id = message.get("id")
+        if unverified:
+            if method == "notifications/initialized":
+                return Response(status_code=202)
+            if method in ("initialize", "ping") and "id" in message:
+                answer = _handshake(request_id, method, key)
+                assert answer is not None
+                return answer
+            if method == "tools/list" and "id" in message:
+                return _reply(request_id, {"tools": []})
+            return Response(status_code=401)
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
+        if credential is not None and declared and method == "notifications/initialized":
+            return Response(status_code=202)
         if "id" not in message:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
-        key = str(request.path_params["server_key"])
         if credential is not None:
-            return await self._session_request(key, credential, access.claims, message)
+            return await self._session_request(key, credential, claims, message)
         assert turn is not None
         if is_eval_tenant(turn.tenant_id):
-            return await answer_relayed(self._world, access.claims, key, message)
+            return await answer_relayed(self._world, claims, key, message)
         origin = await self._origin(turn)
         if origin is None:
             return Response(status_code=403)

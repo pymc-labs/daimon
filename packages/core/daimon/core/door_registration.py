@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 import httpx
 from daimon.core.config import DoorServer, Settings, SignedIdentityServer, SignedServerName
+from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint, valid_door_url
 from daimon.core.signed_contents import is_canonical_id
@@ -35,6 +36,9 @@ class DoorRegistration:
     digest: str
     local_url: str
     upstream_url: str
+
+    def for_session(self, public_url: str) -> DoorRegistration:
+        return replace(self, local_url=connector_url(public_url, self.name))
 
     @classmethod
     def from_declaration(

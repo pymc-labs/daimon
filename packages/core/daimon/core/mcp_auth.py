@@ -51,7 +51,9 @@ from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
 from daimon.core.mcp_identity import (
     DOOR_CLAIM,
     RELAY_CLAIM,
+    SESSION_KIND_CLAIM,
     RelayBinding,
+    SessionKind,
     door_claim,
     parse_door_binding,
     read_request_body,
@@ -252,6 +254,7 @@ def mint_jwt(
     routine_id: uuid.UUID | None = None,
     execution_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     anthropic_disabled: bool = False,
@@ -317,6 +320,8 @@ def mint_jwt(
         claims["execution_id"] = str(execution_id)
     if chat_session_id is not None:
         claims["chat_session_id"] = chat_session_id
+        if session_kind is not None:
+            claims[SESSION_KIND_CLAIM] = session_kind
 
     if hold is not None:
         claims[HOLD_CLAIM] = hold_claim(hold)
@@ -411,6 +416,7 @@ class SessionCredential:
     jti: uuid.UUID
     expires_at: dt.datetime
     asker_user_id: str | None
+    session_kind: SessionKind | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,6 +763,7 @@ async def mint_chat_mcp_token(
     now: dt.datetime,
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
@@ -824,6 +831,7 @@ async def mint_chat_mcp_token(
         now=now,
         slack_turn_context_id=slack_turn_context_id,
         chat_session_id=chat_session_id,
+        session_kind=session_kind,
         hold=hold,
         relay=relay,
         jti=jti,

@@ -139,7 +139,7 @@ def _door_text(value: str) -> str:
 type _DoorText = Annotated[StrictStr, AfterValidator(_door_text)]
 
 
-class DoorSlot(BaseModel):
+class DeclaredReceiver(BaseModel):
     model_config = ConfigDict(
         frozen=True,
         extra="forbid",
@@ -151,6 +151,9 @@ class DoorSlot(BaseModel):
     digest: _DoorText
     local_url: _DoorText
     channel_scoped: StrictBool
+
+
+class DoorSlot(DeclaredReceiver):
     credential_id: _DoorText
     first_jti: _DoorText
 
@@ -205,6 +208,8 @@ class SessionSnapshot(BaseModel):
             "chat_session_id",
             "door_mount",
             "has_declared_receiver",
+            "declared_receivers",
+            "receiver_vault_id",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -275,6 +280,8 @@ class SessionSnapshot(BaseModel):
     door_mount: DoorMount | None = None
     # Recovery needs this evidence even after another session replaces this one.
     has_declared_receiver: bool = False
+    declared_receivers: tuple[DeclaredReceiver, ...] = ()
+    receiver_vault_id: _DoorText | None = None
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -325,9 +332,33 @@ class SessionSnapshot(BaseModel):
     agent_version: int
     agent_name: str
 
+    @property
+    def receiver_bindings(self) -> tuple[DeclaredReceiver, ...]:
+        if self.door_mount is not None:
+            return self.door_mount.slots
+        return self.declared_receivers
+
     @model_validator(mode="after")
     def _valid_door_mount(self) -> Self:
         mount = self.door_mount
+        if self.declared_receivers:
+            if (
+                mount is not None
+                or not self.has_declared_receiver
+                or self.receiver_vault_id is None
+                or self.vault_id is None
+                or any(receiver.channel_scoped for receiver in self.declared_receivers)
+                or len({receiver.name for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+                or len({receiver.local_url for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+            ):
+                raise ValueError("invalid declared receiver installation")
+            grant = self.chat_session_id
+            if grant is None or str(UUID(grant)) != grant:
+                raise ValueError("invalid receiver grant")
+        elif self.receiver_vault_id is not None:
+            raise ValueError("receiver vault without receivers")
         if mount is None:
             return self
         if self.vault_id is None or self.vault_id in (

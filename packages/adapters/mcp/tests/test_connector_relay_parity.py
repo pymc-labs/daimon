@@ -1169,9 +1169,8 @@ def _on_claude_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
         {"no_confirmation_surface": False, "anthropic_disabled": True, "confirmed_call": _ID},
         {"requester_account_id": _ID},
         {"chat_session_id": "grant-of-no-turn"},
-        {"workflow_run_id": "not-an-id"},
     ],
-    ids=["provider", "self-hosted", "self-hosted-card", "shared-thread", "no-turn", "malformed"],
+    ids=["provider", "self-hosted", "self-hosted-card", "shared-thread", "no-turn"],
 )
 async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
     rig: Rig, changes: dict[str, Any], connected: bool, features: dict[str, str]
@@ -1270,7 +1269,12 @@ async def test_a_credential_of_no_claude_session_is_refused(
 ) -> None:
     rig.receivers = (_receiver(),)
     claims = _on_claude_claims(rig) | changes
-    for method in ("initialize", "tools/list", "tools/call"):
-        answer = await rig.send(method, claims=claims)
-        assert (answer.status_code, answer.content) == (403, b"")
+    assert _result(await rig.send("initialize", claims=claims))["capabilities"] == {"tools": {}}
+    assert _result(await rig.send("tools/list", claims=claims)) == {"tools": []}
+    answer = await rig.send("notifications/initialized", claims=claims)
+    assert (answer.status_code, answer.content) == (202, b"")
+    answer = await rig.send("tools/call", claims=claims)
+    assert (answer.status_code, answer.content) == (401, b"")
+    answer = await rig.send("tools/list", claims=claims, key="undeclared")
+    assert (answer.status_code, answer.content) == (403, b"")
     assert not rig.signed

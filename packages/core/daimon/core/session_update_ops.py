@@ -103,6 +103,8 @@ _RUNNING_MARKER = "while session is running"
 class _ReceiverRefreshArgs(TypedDict, total=False):
     receiver_vault_id: str
     receiver_urls: tuple[str, ...]
+    receiver_session_vault_id: str
+    receiver_session_urls: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +316,13 @@ async def apply_update_ops(
                 "receiver_vault_id": recorded.door_mount.relay_vault_id,
                 "receiver_urls": recorded.door_mount.receiver_urls,
             }
+        elif recorded.receiver_vault_id is not None:
+            receiver = {
+                "receiver_session_vault_id": recorded.receiver_vault_id,
+                "receiver_session_urls": tuple(
+                    item.local_url for item in recorded.declared_receivers
+                ),
+            }
         await refresh_mounted_mcp_vaults(
             anthropic,
             vault_ids=mounted_vaults,
@@ -386,7 +395,7 @@ async def apply_update_ops(
                 # The update replaces both arrays, so an installed receiver is sent again.
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
-                if recorded.door_mount is not None and settings is not None:
+                if recorded.receiver_bindings and settings is not None:
                     from daimon.core.door_comparison import installed_door_pairs
 
                     pairs = installed_door_pairs(
@@ -426,6 +435,17 @@ async def apply_update_ops(
                         "mcp_servers_sha256": hash_mcp_servers(servers),
                     }
                 )
+                if recorded.declared_receivers:
+                    kept = {server.name for server, _ in pairs}
+                    declared = tuple(
+                        item for item in recorded.declared_receivers if item.name in kept
+                    )
+                    snapshot = snapshot.model_copy(
+                        update={
+                            "declared_receivers": declared,
+                            "receiver_vault_id": recorded.receiver_vault_id if declared else None,
+                        }
+                    )
                 applied.extend(("tools", "mcp_servers"))
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):

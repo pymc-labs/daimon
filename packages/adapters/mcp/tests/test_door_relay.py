@@ -934,13 +934,9 @@ def _session_credential(discovery, **changes):
     [
         "answered",
         "operator-denied",
-        "another-agent",
         "held",
-        "provider",
-        "slow-provider",
         "disconnected",
         "paginated",
-        "archived",
         "receiver",
         "receiver-error",
         "unreadable",
@@ -949,26 +945,14 @@ def _session_credential(discovery, **changes):
     ],
 )
 async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case):
-    """An error here would cost the session its connection, so the list is empty instead."""
-    endpoint, changes, options = discovery.entry, {}, {}
-    if case in {"provider", "archived", "another-agent"}:
-        status = {"status": 503} if case == "provider" else {}
-        archived = {"archived_at": "2026-01-01T00:00:00Z"} if case == "archived" else {}
-        name = {"name": "other"} if case == "another-agent" else {}
-        discovery.queue(cold=True, **status, **archived, **name)
-    else:
-        discovery.queue(cold=True)
-    if case == "slow-provider":
-        discovery.on_lookup = asyncio.Event().wait
-        # The request's own 70 seconds, nearly spent.
-        options["monotonic"] = lambda: asyncio.get_running_loop().time() - 69.95
-    elif case == "disconnected":
-        # The server goes away as the turn is looked up, after the agent was found.
+    """The wire provides schemas. Local discovery uses neither provider nor live turn."""
+    endpoint, changes = discovery.entry, {}
+    if case == "disconnected":
         engine = endpoint.sessions.kw["bind"].sync_engine
 
         @event.listens_for(engine, "before_cursor_execute")
         def drop(connection, cursor, statement, *_):
-            if "FROM turn_origins" in statement:
+            if "FROM thread_sessions" in statement:
                 connection.connection.driver_connection.terminate()
 
     elif case == "held":
@@ -985,9 +969,9 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
         b'{"name":"summary","inputSchema":{}},{"name":"unlisted","inputSchema":{}},'
         b'{"name":"read","inputSchema":{}}]}}'
     )
+    listed = {"answered", "operator-denied", "held"}
     replies = {
-        "answered": _json_reply(catalogue),
-        "operator-denied": _json_reply(catalogue),
+        **{name: _json_reply(catalogue) for name in listed},
         "receiver": web.Response(status=503),
         "receiver-error": _json_reply(PRIVATE_ERROR),
         "unreadable": _json_reply(b'{"jsonrpc":"2.0","id":9,"result":{}}'),
@@ -1000,21 +984,21 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
             LIST | ({"params": {"cursor": "2"}} if case == "paginated" else {}),
             path=RELAY,
             credential=_session_credential(discovery, **changes),
-            **options,
         )
     if case == "disconnected":
         event.remove(engine, "before_cursor_execute", drop)
-    tools = {
-        "answered": b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}',
-        "operator-denied": b'{"name":"summary","inputSchema":{}}',
-    }.get(case, b"")
+    tools = (
+        b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}'
+        if case in listed
+        else b""
+    )
     assert (response.status_code, response.content) == (
         200,
         b'{"jsonrpc":"2.0","id":9,"result":{"tools":[' + tools + b"]}}",
     )
     assert len(wire.posts) == (case in replies)
-    failed = case not in {"answered", "operator-denied", "another-agent", "held"}
-    assert len(_events(logs, "door.list_unavailable")) == failed
+    assert len(_events(logs, "door.list_unavailable")) == (case not in listed)
+    assert not discovery.script.requests
     assert "private-error" not in repr(logs)
 
 

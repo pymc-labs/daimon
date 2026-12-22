@@ -50,7 +50,7 @@ from daimon.core.mcp_auth import (
     read_door_token_row,
 )
 from daimon.core.mcp_hold import hold_from_metadata, hold_metadata_value, hold_vault_suffix
-from daimon.core.mcp_identity import RelayBinding
+from daimon.core.mcp_identity import RelayBinding, SessionKind, parse_session_kind
 from daimon.core.mcp_server_url import (
     GITHUB_COPILOT_MCP_URL as GITHUB_COPILOT_MCP_URL,  # re-exported: callers import it here
 )
@@ -251,6 +251,7 @@ async def chat_mcp_credential(
     now: dt.datetime,
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
@@ -271,6 +272,7 @@ async def chat_mcp_credential(
         now=now,
         slack_turn_context_id=slack_turn_context_id,
         chat_session_id=chat_session_id,
+        session_kind=session_kind,
         routine_execution=execution,
         hold=hold,
         relay=relay,
@@ -285,6 +287,8 @@ async def chat_mcp_credential(
         metadata.update(execution_metadata(execution))
     if chat_session_id is not None:
         metadata["daimon_chat_session"] = chat_session_id
+        if session_kind is not None:
+            metadata["daimon_session_kind"] = session_kind
 
     if slack_turn_context_id is not None:
         metadata["daimon_chat_context"] = str(slack_turn_context_id)
@@ -336,20 +340,35 @@ async def _refresh_chat_credential_locked(
     scope: Scope,
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     preserve_context: bool = False,
     registered_payload: dict[str, Any] | None = None,
     create_missing: bool = True,
+    receiver_urls: Sequence[str] = (),
 ) -> None:
     execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
     target = None
     metadata: dict[str, str] = {}
+    fresh = False
+    aliases: dict[str, BetaManagedAgentsCredential] = {}
     async for cred in list_credentials(client, vault_id, scope=scope):
         if _receiver_marked(cred) or isinstance(
             cred.auth, BetaManagedAgentsEnvironmentVariableAuthResponse
         ):
+            continue
+        alias = next(
+            (url for url in receiver_urls if same_server_url(cred.auth.mcp_server_url, url)),
+            None,
+        )
+        if alias is not None:
+            if cred.auth.type != "static_bearer" or alias in aliases:
+                raise ValueError("receiver credential slot collision")
+            aliases[alias] = cred
+            continue
+        if target is not None:
             continue
         if not same_server_url(cred.auth.mcp_server_url, public_url):
             if not (preserve_context and is_session_mcp_url(cred.auth.mcp_server_url, public_url)):
@@ -360,6 +379,7 @@ async def _refresh_chat_credential_locked(
         metadata = cred.metadata or {}
         if preserve_context:
             chat_session_id = metadata.get("daimon_chat_session")
+            session_kind = parse_session_kind(metadata.get("daimon_session_kind"))
         if chat_session_id and (saved_execution := execution_from_metadata(metadata)):
             if execution is not None and (
                 execution != saved_execution
@@ -402,6 +422,7 @@ async def _refresh_chat_credential_locked(
             and row.expires_at > now + CHAT_TOKEN_REFRESH_MARGIN
             and metadata.get("daimon_chat_identity") == str(agent_id)
             and metadata.get("daimon_chat_session") == chat_session_id
+            and metadata.get("daimon_session_kind") == session_kind
             and metadata.get("daimon_chat_context")
             == (None if slack_turn_context_id is None else str(slack_turn_context_id))
             and metadata.get(HOLD_METADATA_KEY)
@@ -410,10 +431,28 @@ async def _refresh_chat_credential_locked(
             and (row.platform, row.channel_id)
             == ((None, None) if hold is None else (hold.platform, hold.channel_id))
         ):
-            return
+            if not receiver_urls:
+                return
+            fresh = True
         target = cred
-        break
+        if not receiver_urls:
+            break
 
+    if receiver_urls:
+        if target is None or chat_session_id is None:
+            raise ValueError("receiver URLs require a session credential")
+        if any(
+            (alias.metadata or {}).get("daimon_chat_identity") != str(agent_id)
+            or (alias.metadata or {}).get("daimon_chat_session") != chat_session_id
+            for alias in aliases.values()
+        ):
+            raise ValueError("receiver credential slot is owned by another grant")
+        if (
+            fresh
+            and len(aliases) == len(receiver_urls)
+            and all(alias.metadata == metadata for alias in aliases.values())
+        ):
+            return
     if target is None and not create_missing:
         return
     if registered_payload is None:
@@ -426,6 +465,7 @@ async def _refresh_chat_credential_locked(
             now=now,
             slack_turn_context_id=slack_turn_context_id,
             chat_session_id=chat_session_id,
+            session_kind=session_kind,
             routine_execution=execution,
             hold=hold,
             seal_ids=seal_ids,
@@ -447,11 +487,13 @@ async def _refresh_chat_credential_locked(
             scope=scope,
             slack_turn_context_id=slack_turn_context_id,
             chat_session_id=chat_session_id,
+            session_kind=session_kind,
             routine_execution=execution,
             hold=hold,
             seal_ids=seal_ids,
             registered_payload=payload,
             create_missing=create_missing,
+            receiver_urls=receiver_urls,
         )
         return
 
@@ -468,6 +510,7 @@ async def _refresh_chat_credential_locked(
                 HOLD_METADATA_KEY,
                 SEAL_METADATA_KEY,
                 "daimon_chat_session",
+                "daimon_session_kind",
                 *EXECUTION_METADATA_KEYS,
             }
         },
@@ -476,6 +519,19 @@ async def _refresh_chat_credential_locked(
     # Update in place: no empty slot and no cross-thread delete/recreate race.
     registered_payload["auth"].pop("mcp_server_url")
     await update_credential(client, vault_id, target.id, registered_payload, scope=scope)
+    for url in receiver_urls:
+        if (alias := aliases.get(url)) is None:
+            await store_credential(
+                client,
+                vault_id,
+                {
+                    **registered_payload,
+                    "auth": {**registered_payload["auth"], "mcp_server_url": url},
+                },
+                scope=scope,
+            )
+        else:
+            await update_credential(client, vault_id, alias.id, registered_payload, scope=scope)
 
 
 async def refresh_agent_mcp_vault(
@@ -490,6 +546,7 @@ async def refresh_agent_mcp_vault(
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
     hold: TurnHold | None = None,
+    receiver_session_urls: Sequence[str] = (),
 ) -> None:
     """Refresh the vault already mounted by a reused ordinary chat session."""
     async with session_factory() as session:
@@ -507,6 +564,7 @@ async def refresh_agent_mcp_vault(
             hold=hold,
             preserve_context=True,
             create_missing=False,
+            receiver_urls=receiver_session_urls,
         )
 
         await session.commit()
@@ -529,6 +587,8 @@ async def refresh_mounted_mcp_vaults(
     receiver_vault_id: str | None = None,
     receiver_urls: Sequence[str] = (),
     ordinary_seed: OrdinaryRelaySeed | None = None,
+    receiver_session_vault_id: str | None = None,
+    receiver_session_urls: Sequence[str] = (),
 ) -> None:
     """Renew every actually mounted Daimon slot, without creating missing slots.
 
@@ -549,6 +609,9 @@ async def refresh_mounted_mcp_vaults(
             session_factory=session_factory,
             scope=scope,
             hold=hold,
+            receiver_session_urls=(
+                receiver_session_urls if vault_id == receiver_session_vault_id else ()
+            ),
         )
         if relay_urls:
             await refresh_relay_vault(
@@ -578,6 +641,7 @@ async def _ensure_agent_mcp_vault_locked(
     now: dt.datetime,
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope,
@@ -603,6 +667,7 @@ async def _ensure_agent_mcp_vault_locked(
             scope=scope,
             slack_turn_context_id=slack_turn_context_id,
             chat_session_id=chat_session_id,
+            session_kind=session_kind,
             hold=hold,
             seal_ids=seal_ids,
         )
@@ -617,6 +682,7 @@ async def _ensure_agent_mcp_vault_locked(
         now=now,
         slack_turn_context_id=slack_turn_context_id,
         chat_session_id=chat_session_id,
+        session_kind=session_kind,
         hold=hold,
         seal_ids=seal_ids,
     )
@@ -1261,6 +1327,7 @@ async def ensure_agent_mcp_vault(
     session_factory: async_sessionmaker[AsyncSession],
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope | None = None,
@@ -1338,6 +1405,7 @@ async def ensure_agent_mcp_vault(
             now=now,
             slack_turn_context_id=slack_turn_context_id,
             chat_session_id=chat_session_id,
+            session_kind=session_kind,
             hold=hold,
             seal_ids=seal_ids,
             scope=scope,
