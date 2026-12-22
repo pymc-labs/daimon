@@ -128,7 +128,7 @@ Both roots keep their deployment prefixes. Conflicts exclude the receiver.
 Personal access is pending endpoint activation and requires current workspace
 membership and access through a Space that attaches the receiver.
 
-Doors are hidden from ordinary listings and the public settings dump. Keep the original
+Doors are hidden from listings and the public settings dump. Keep the original
 configuration for backups. With a signing key, a door's address accepts only POSTs from
 sessions Daimon gave that door, for one hour each. Without one, it returns an empty 503.
 
