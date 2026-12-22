@@ -353,14 +353,13 @@ async def test_parser_refuses_before_decision():
         (
             "link",
             403,
-            "Daimon can’t match this key to your workspace account. "
-            "Sign in with your workspace account.",
+            "Daimon can’t match this key to your work account. Sign in with your work account.",
         ),
-        ("membership", 403, "You don’t have access to company data in this workspace."),
-        ("missing_tenant", 403, "You don’t have access to company data in this workspace."),
+        ("membership", 403, "You don’t have access to company data in this server."),
+        ("missing_tenant", 403, "You don’t have access to company data in this server."),
         ("suspended", 403, "This account is suspended."),
         ("connection", 403, "This company-data connection isn’t available to you."),
-        ("spaces_off", 403, "Company-data search isn’t enabled in this workspace."),
+        ("spaces_off", 403, "Company-data search isn’t enabled in this server."),
         ("unavailable", 503, "Daimon can’t check your access right now. Try again later."),
         ("setup", 503, "The company-data connection isn’t ready. Try again later."),
     ],
