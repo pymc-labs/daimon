@@ -20,6 +20,7 @@ from daimon.core.discord_rest import (
     GuildSnapshot,
     RateLimited,
     ReadFailed,
+    ThreadMismatch,
     ValidatedScan,
     ValidationError,
     raw_facts_of,
@@ -27,7 +28,7 @@ from daimon.core.discord_rest import (
     validate_rest_payloads,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.signed_contents import ROOM_TYPES, ScanFacts, is_canonical_id
+from daimon.core.signed_contents import ROOM_TYPES, THREAD_PARENT_TYPES, ScanFacts, is_canonical_id
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.discord_admission_kv import (
     DbNow,
@@ -52,6 +53,15 @@ class LiveGuild:
     scan: ScanFacts
     bot_user_id: str
     ready_by: float
+    snapshot_at: datetime | None = None
+    _store: DiscordAdmissionStore | None = None
+
+    async def confirm_in(self, session: AsyncSession, tenant_id: UUID, *, deadline: float) -> bool:
+        if self._store is None:
+            return True
+        return self.snapshot_at is not None and await self._store.observation_is_current_in(
+            session, tenant_id, snapshot_at=self.snapshot_at, max_age=_WINDOW, deadline=deadline
+        )
 
     def rooms(self, policy: TenantAccessPolicy, checked_at: datetime) -> dict[str, StoredRoom]:
         timeouts = self.snapshot.timeouts
@@ -74,6 +84,10 @@ class LiveGuild:
 class _ScopeDenied(ReadFailed):
     """Discord explicitly refused access to the requested scope."""
 
+    def __init__(self, status: int, code: int) -> None:
+        super().__init__(f"http_{status}")
+        self.code = code
+
 
 class _Reader(DiscordRestReader):
     def _payload(self, response: httpx.Response) -> object:
@@ -88,7 +102,7 @@ class _Reader(DiscordRestReader):
                 (status == 403 and code in (50001, 50013))
                 or (status == 404 and code in (10003, 10004, 10007))
             ):
-                raise _ScopeDenied(f"http_{status}")
+                raise _ScopeDenied(status, code)
             raise ReadFailed(f"http_{status}")
         return body
 
@@ -213,10 +227,42 @@ class DiscordAdmission:
         return await self._read(tenant_id, guild_id, ready_by, ())
 
     async def read_for_room(
-        self, *, tenant_id: UUID, guild_id: str, parent_id: str, thread_id: str, ready_by: float
+        self,
+        *,
+        tenant_id: UUID,
+        guild_id: str,
+        parent_id: str,
+        thread_id: str | None,
+        ready_by: float,
     ) -> LiveGuild | DiscordFailure:
-        """Refresh a cached scan that predates the requested room or thread."""
-        return await self._read(tenant_id, guild_id, ready_by, (parent_id, thread_id))
+        """Read shared room permissions and look up a missing thread for this read."""
+        live = await self._read(tenant_id, guild_id, ready_by, (parent_id,))
+        if not isinstance(live, LiveGuild) or thread_id is None or self._reader is None:
+            return live
+        channels = {channel.id: channel for channel in live.snapshot.channels}
+        parent = channels.get(parent_id)
+        if parent is None or thread_id in channels:
+            return live
+
+        try:
+            thread = await self._reader.fetch_thread(guild_id, thread_id, deadline=ready_by)
+        except ThreadMismatch:
+            return live
+        except _ScopeDenied as error:
+            if error.code in (10003, 50001):
+                return live
+            return _failed(guild_id, "unavailable", error.reason)
+        except ReadFailed as error:
+            return _failed(guild_id, "unavailable", error.reason)
+        if (
+            thread.type not in (10, 11)
+            or thread.parent_id != parent_id
+            or parent.type not in THREAD_PARENT_TYPES[thread.type]
+        ):
+            return live
+
+        snapshot = replace(live.snapshot, channels=(*live.snapshot.channels, thread))
+        return replace(live, snapshot=snapshot, raw=raw_facts_of(snapshot))
 
     async def _read(
         self, tenant_id: UUID, guild_id: str, ready_by: float, room_ids: tuple[str, ...]
@@ -252,20 +298,31 @@ def _trim_sends(row: StoredAdmissionRow, now: datetime) -> None:
     row.send_timestamps = [sent for sent in row.send_timestamps if now - sent < window]
 
 
+@dataclass(frozen=True)
+class _ServedObservation:
+    observation: SerializedGuildObservation
+    snapshot_at: datetime
+    fallback: bool
+
+
 def _snapshot(
-    row: StoredAdmissionRow, now: datetime, age: timedelta
-) -> SerializedGuildObservation | None:
+    row: StoredAdmissionRow, now: datetime, *, fallback: bool = False
+) -> _ServedObservation | None:
     at = row.snapshot_at
     if (
         at is None
-        or now - at > age
+        or row.observation is None
+        or now - at > (_WINDOW if fallback else _FRESH)
         or (row.invalidated_at is not None and at <= row.invalidated_at)
     ):
         return None
-    return row.observation
+    return _ServedObservation(row.observation, at, fallback)
 
 
-def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGuild:
+def _restore(
+    served: _ServedObservation, ready_by: float, store: DiscordAdmissionStore
+) -> LiveGuild:
+    observation = served.observation
     snapshot = observation.snapshot
     return LiveGuild(
         snapshot,
@@ -273,6 +330,8 @@ def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGu
         ScanFacts(observation.categories, observation.preview_features),
         observation.bot_user_id,
         ready_by,
+        snapshot_at=served.snapshot_at,
+        _store=store,
     )
 
 
@@ -280,29 +339,18 @@ def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGu
 class _Waiter:
     ready_by: float
     room_ids: tuple[str, ...]
-    budget_blocked: bool = False
 
 
 def _requested_rooms(waiters: dict[object, _Waiter]) -> set[str]:
     return {room for waiter in waiters.values() for room in waiter.room_ids}
 
 
-def _budget_fallback(
-    row: StoredAdmissionRow, now: datetime, waiters: dict[object, _Waiter]
-) -> SerializedGuildObservation | None:
-    observation = _snapshot(row, now, _WINDOW)
-    if observation is not None and _requested_rooms(waiters):
-        known = {channel.id for channel in observation.snapshot.channels}
-        if _snapshot(row, now, _FRESH) is not None:
-            known.update(row.missing_room_ids)
-        for waiter in waiters.values():
-            waiter.budget_blocked = not known.issuperset(waiter.room_ids)
-    return observation
+type _SharedResult = tuple[LiveGuild, bool] | DiscordFailure | None
 
 
 @dataclass(slots=True)
 class _Coordinator:
-    task: asyncio.Task[LiveGuild | DiscordFailure | None]
+    task: asyncio.Task[_SharedResult]
     waiters: dict[object, _Waiter]
 
 
@@ -335,13 +383,11 @@ class _SharedAdmission:
         if shared is None:
             waiters = {waiter: request}
 
-            async def observe() -> LiveGuild | DiscordFailure | None:
+            async def observe() -> _SharedResult:
                 cached = await self._run(tenant_id, guild_id, waiters)
-                return (
-                    _restore(cached, ready_by)
-                    if isinstance(cached, SerializedGuildObservation)
-                    else cached
-                )
+                if isinstance(cached, _ServedObservation):
+                    return _restore(cached, ready_by, self._store), cached.fallback
+                return cached
 
             task = asyncio.create_task(observe())
             shared = self._coordinators[tenant_id] = _Coordinator(task, waiters)
@@ -354,10 +400,17 @@ class _SharedAdmission:
             return "unavailable"
         finally:
             del shared.waiters[waiter]
-        if request.budget_blocked:
-            return "unavailable"
-        if isinstance(result, LiveGuild):
-            return replace(result, ready_by=ready_by)
+        if isinstance(result, tuple):
+            live, fallback = result
+            if (
+                fallback
+                and request.room_ids
+                and not {channel.id for channel in live.snapshot.channels}.issuperset(
+                    request.room_ids
+                )
+            ):
+                return "unavailable"
+            return replace(live, ready_by=ready_by)
         return "unavailable" if result is None else result
 
     def _forget(self, tenant_id: UUID) -> None:
@@ -367,7 +420,7 @@ class _SharedAdmission:
 
     async def _run(
         self, tenant_id: UUID, guild_id: str, waiters: dict[object, _Waiter]
-    ) -> SerializedGuildObservation | DiscordFailure | None:
+    ) -> _ServedObservation | DiscordFailure | None:
         loop = asyncio.get_running_loop()
         observed_claim = None
         missed_snapshot = None
@@ -380,7 +433,7 @@ class _SharedAdmission:
                         refused_until = row.bot_refused_claims.get(observed_claim)
                         if refused_until is not None and now < refused_until:
                             return "bot_refused"
-                    fresh = _snapshot(row, now, _FRESH)
+                    fresh = _snapshot(row, now)
                     send_limit = _MAX_SENDS
                     if fresh is not None:
                         # If a replacement published while we waited, it already checked
@@ -395,7 +448,7 @@ class _SharedAdmission:
                             replaced
                             or not rooms
                             or rooms.difference(row.missing_room_ids)
-                            <= {channel.id for channel in fresh.snapshot.channels}
+                            <= {channel.id for channel in fresh.observation.snapshot.channels}
                         ):
                             # A new caller can have different room requirements while this
                             # cache hit commits its transaction.
@@ -415,7 +468,7 @@ class _SharedAdmission:
                     )
                     if active:
                         if remaining <= _POLL_S:
-                            stale = _snapshot(row, now, _WINDOW)
+                            stale = _snapshot(row, now, fallback=True)
                             if stale is not None:
                                 return stale
                         observed_claim = row.claim_id
@@ -425,7 +478,7 @@ class _SharedAdmission:
                             and now < row.next_allowed_start_at
                         ) or len(row.send_timestamps) + 2 > send_limit:
                             self._forget(tenant_id)
-                            return _budget_fallback(row, now, waiters)
+                            return _snapshot(row, now, fallback=True)
                         scan_by = loop.time() + _SCAN_S
                         if send_limit == _ROOM_SEND_LIMIT:
                             scan_by = min(scan_by, latest)
@@ -467,7 +520,7 @@ class _SharedAdmission:
 
     async def _scan(
         self, tenant_id: UUID, guild_id: str, claim: _Claim, waiters: dict[object, _Waiter]
-    ) -> SerializedGuildObservation | DiscordFailure | None:
+    ) -> _ServedObservation | DiscordFailure | None:
         async def reserve() -> None:
             await self._reserve_send(tenant_id, claim)
 
@@ -505,7 +558,7 @@ class _SharedAdmission:
             _failed(guild_id, outcome, failure)
         async with self._store.lock(tenant_id) as (row, now):
             if row.claim_id != claim.id:
-                return _snapshot(row, now, _FRESH)
+                return _snapshot(row, now)
             row.claim_id = None
             row.claim_expires_at = None
             row.bot_refused_claims = {
@@ -520,7 +573,7 @@ class _SharedAdmission:
                 row.snapshot_at = claim.started_at
                 row.snapshot_claim_id = claim.id
                 row.next_allowed_start_at = None
-                return observation
+                return _ServedObservation(observation, claim.started_at, fallback=False)
             row.next_allowed_start_at = claim.started_at + _FRESH
             if failure in _FALLBACK:
                 if retry_after:
@@ -529,8 +582,7 @@ class _SharedAdmission:
                     )
                 if budget_reached:
                     self._forget(tenant_id)
-                    return _budget_fallback(row, now, waiters)
-                return _snapshot(row, now, _WINDOW)
+                return _snapshot(row, now, fallback=True)
             row.clear_snapshot()
             if outcome == "bot_refused":
                 row.bot_refused_claims = row.bot_refused_claims | {claim.id: now + _WINDOW}

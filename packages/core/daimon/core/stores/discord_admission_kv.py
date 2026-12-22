@@ -13,7 +13,7 @@ from uuid import UUID
 from daimon.core._models import HubOAuthKv
 from daimon.core.discord_rest import GuildSnapshot
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -76,6 +76,37 @@ class DiscordAdmissionStore:
     ) -> None:
         self._sessions = sessionmaker
         self._now = db_now if db_now is not None else database_now
+
+    async def observation_is_current_in(
+        self,
+        session: AsyncSession,
+        tenant_id: UUID,
+        *,
+        snapshot_at: datetime,
+        max_age: timedelta,
+        deadline: float,
+    ) -> bool:
+        """Check the invalidation time on the caller's lock-holding transaction."""
+        # READ COMMITTED sees invalidations committed before this statement without
+        # waiting for a scan or holding up subsequent gateway invalidations.
+        query = select(
+            HubOAuthKv.value["invalidated_at"].as_string().cast(DateTime(timezone=True))
+        ).where(
+            HubOAuthKv.collection == COLLECTION,
+            HubOAuthKv.key == str(tenant_id),
+        )
+        try:
+            async with asyncio.timeout_at(deadline):
+                row = (await session.execute(query)).one_or_none()
+                if row is None:
+                    return False
+                (invalidated_at,) = row
+                now = await self._now(session)
+        except TimeoutError:
+            return False
+        return (invalidated_at is None or invalidated_at < snapshot_at) and (
+            now - snapshot_at <= max_age
+        )
 
     @asynccontextmanager
     async def lock(

@@ -1425,7 +1425,8 @@ async def observe_personal_confirmation(
 ) -> ConfirmedPersonalScope | PersonalEvidenceRefusal:
     try:
         if isinstance(candidate.proof, LiveGuild):
-            current = await confirm_admission_sources(session, identity=candidate.scope.identity)
+            identity = candidate.scope.identity
+            current = await confirm_admission_sources(session, identity=identity)
             if current is None:
                 return "invalid"
             checked_at, after = current
@@ -1436,10 +1437,12 @@ async def observe_personal_confirmation(
                 or sampled_at < 0
             ):
                 return "invalid"
-            if failure := _compare_observations(
-                candidate.observation, after, candidate.scope.identity.tenant_id
-            ):
+            if failure := _compare_observations(candidate.observation, after, identity.tenant_id):
                 return failure
+            if not evidence_window_live(candidate.deadline) or not await candidate.proof.confirm_in(
+                session, identity.tenant_id, deadline=candidate.deadline
+            ):
+                return "unavailable"
             if not evidence_window_live(candidate.deadline):
                 return "unavailable"
             return ConfirmedPersonalScope(

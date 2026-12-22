@@ -797,6 +797,8 @@ async def _live_decision(room, request, discord, entrance, asked=None):
         ("relink", "membership"),
         ("coded", "unavailable"),
         ("uncoded", "unavailable"),
+        ("observation-invalidated", "unavailable"),
+        ("observation-expired", "unavailable"),
         ("history", "unavailable"),
         ("empty-internal", "membership"),
         ("marked-without-internal", "membership"),
@@ -849,6 +851,26 @@ async def test_live_discord_private_admission(
     if case in ("stored-admin", "manage-guild"):
         request = replace(request, deployment_default=DeploymentDefault())
         await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
+    if case in ("observation-invalidated", "observation-expired"):
+        from daimon.core.stores import discord_admission_kv
+
+        now = _at(3)
+
+        async def db_now(session):
+            return now
+
+        original = personal_access.observe_personal_confirmation
+
+        async def confirm(session, *, candidate, sampled_at):
+            nonlocal now
+            if case == "observation-invalidated":
+                await mark_material_change(room.sessions, room.tenant_id)
+            else:
+                now += timedelta(seconds=61)
+            return await original(session, candidate=candidate, sampled_at=sampled_at)
+
+        monkeypatch.setattr(discord_admission_kv, "database_now", db_now)
+        monkeypatch.setattr(personal_access, "observe_personal_confirmation", confirm)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     if case == "manage-guild":
         discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
