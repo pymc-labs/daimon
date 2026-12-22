@@ -549,6 +549,80 @@ async def _member(world: World) -> uuid.UUID:
         return (await make_account(db, tenant=world.tenant)).id
 
 
+@pytest.mark.parametrize("operation", ["publish", "transfer"])
+async def test_page_write_waits_for_current_role(
+    world: World, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    bind = world.factory.kw["bind"]
+    assert isinstance(bind, AsyncConnection)
+    sessions = async_sessionmaker(bind.engine, expire_on_commit=False)
+    monkeypatch.setattr(world.runtime, "session_factory", sessions)
+    other = await _member(world)
+    async with world.factory.begin() as db:
+        recipient = await make_web_person(
+            db, tenant=world.tenant, account=await make_account(db, tenant=world.tenant)
+        )
+        page = await store.publish(
+            db,
+            tenant_id=world.tenant.id,
+            agent_id="agent-bound",
+            account_id=other if operation == "publish" else world.account.id,
+            is_admin=False,
+            slug="votes",
+            title="Votes",
+            html=HTML,
+            change=PageChange(
+                editors=(world.account.id,)
+                if operation == "publish"
+                else (other, recipient.account_id)
+            ),
+            origin=None,
+            new_link=False,
+            now=datetime.now(UTC),
+            limits=LIMITS,
+        )
+
+    async def write() -> None:
+        by = PersonCall(agent_id="agent-bound", origin=None)
+        with pytest.raises(ToolError, match="Ask|No page"):
+            if operation == "publish":
+                await publish_impl(world.runtime, world.auth, by=by, slug="votes", title="Changed")
+            else:
+                await transfer_impl(
+                    world.runtime, world.auth, by=by, slug="votes", person=str(recipient.id)
+                )
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, sessions.begin() as holder:
+        if operation == "publish":
+            await store.update_settings(
+                holder,
+                page,
+                PageChange(editors=()),
+                account_id=other,
+                role="owner",
+                now=datetime.now(UTC),
+            )
+        else:
+            await store.transfer(
+                holder, page, to_account_id=other, role="owner", now=datetime.now(UTC)
+            )
+
+        request = tasks.create_task(write())
+        while not request.done() and not await holder.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not request.done(), "the write must wait for the page update to commit"
+
+    async with world.factory() as db:
+        saved = await store.get(db, page.id)
+        assert saved is not None
+        assert saved.title == "Votes" and saved.owner_account_id == other
+
+
 async def test_sources_go_only_to_a_locked_page_and_each_reader_must_read_each_one(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

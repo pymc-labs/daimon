@@ -3,19 +3,22 @@ an owner their own, and only the owner resumes one."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
+from daimon.core.artifact_pages.access import PageChange
 from daimon.core.continuity.continuation import ContinuationRequest
-from daimon.core.stores import watches
+from daimon.core.stores import artifact_pages, watches
 from daimon.core.stores.domain import ArtifactRow, WebPersonRow
 from daimon.core.stores.identity import create_platform_principal
 from daimon.testing.builders import new_thread_session
 from daimon.testing.watch_fixtures import install_poll_ports
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from .agent_support import OWN
@@ -92,6 +95,47 @@ async def test_managers_pause_and_delete_and_only_owners_resume(
         kept = await watches.get_watch(db, mine)
         assert kept is not None and kept.status == "active", "resumed with a fresh key"
         assert await watches.get_watch(db, theirs) is None
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_watch_management_rechecks_an_editor_removed_while_waiting(
+    db_committing_engine: AsyncEngine, db_clean: None, method: str
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    page = await publish(sessions, t.owner, events=True, editors=(t.member.account_id,))
+    watch_id = await _watch_of(sessions, t.owner, page)
+    url = f"/api/artifacts/{page.id}/watches/{watch_id}"
+    body = {"action": "pause"} if method == "POST" else None
+
+    async with (
+        page_client(sessions, t.member) as client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as editor,
+    ):
+        await artifact_pages.update_settings(
+            editor,
+            page,
+            PageChange(editors=()),
+            account_id=t.owner.account_id,
+            role="owner",
+            now=datetime.now(UTC),
+        )
+        request = tasks.create_task(client.request(method, url, json=body, headers=OWN))
+        while not request.done() and not await editor.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not request.done(), "the watch request must wait for the page update to commit"
+
+    assert request.result().status_code == 404
+    async with sessions() as db:
+        kept = await watches.get_watch(db, watch_id)
+        assert kept is not None and kept.status == "active"
 
 
 async def test_a_delivery_the_database_refuses_is_logged_and_the_event_kept(

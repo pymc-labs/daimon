@@ -516,7 +516,9 @@ async def publish_impl(
     now = datetime.now(UTC)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            existing = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
+            existing = await store.get_by_slug(
+                db, tenant_id=auth.tenant_id, slug=slug, for_update=True
+            )
             role: access.Role = "none"
             if existing is not None:
                 role = await _caller_role(runtime, db, auth, caller, existing)
@@ -866,7 +868,7 @@ async def transfer_impl(
     caller = await _admit(runtime, auth)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug)
+            artifact, role = await _usable(runtime, db, auth, slug, for_update=True)
             saved = await store.transfer(
                 db,
                 artifact,
@@ -897,10 +899,10 @@ async def create_page_watch(
     caller = await _admit(runtime, auth)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug, watch=True)
+            # Serialize admission and the watch caps with other page writes.
+            artifact, role = await _usable(runtime, db, auth, slug, watch=True, for_update=True)
             if not artifact.events:
                 raise ToolError(f"Page {slug!r} does not send events. Turn events on first.")
-            await store.lock(db, artifact)  # two makers cannot both pass the caps below
             live = [
                 w
                 for w in await watches.page_watches(

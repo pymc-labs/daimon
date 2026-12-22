@@ -2,21 +2,122 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import unquote
 
 import httpx
+import pytest
+from daimon.adapters.web import artifacts as web_artifacts
+from daimon.core.artifact_pages.access import PageChange
 from daimon.core.config import ArtifactPagesSettings
+from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_invites, web_people
 from daimon.core.stores.domain import ArtifactRow, WebPersonRow
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, make_admin
 from .artifact_support import COOKIE, member_of, page_client, page_settings, publish, team
 from .chat_support import visitor_of
 from .conftest import web_settings
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix"),
+    [
+        ("PATCH", ""),
+        ("POST", "/people"),
+        ("POST", "/link"),
+        ("DELETE", ""),
+        ("POST", "/transfer"),
+        ("POST", "/versions/1/restore"),
+        ("PUT", "/data/votes/a"),
+        ("DELETE", "/data/votes/a"),
+    ],
+)
+async def test_management_writes_authorize_under_the_page_lock(
+    db_committing_engine: AsyncEngine, db_clean: None, method: str, suffix: str
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    third = await member_of(sessions, t.tenant_id, "Cy")
+    owner_only = (method == "DELETE" and suffix == "") or suffix == "/transfer"
+    owner, editor = (t.member, t.owner) if owner_only else (t.owner, t.member)
+    change: dict[str, object] = {
+        "editors": (editor.account_id, third.account_id),
+        "people": (editor.account_id,),
+        "access": "people",
+    }
+    if suffix == "/link":
+        change.update(access="public", expires_at=datetime.now(UTC) + timedelta(days=1))
+    page = await publish(sessions, owner, **change)
+    if suffix.endswith("/restore"):
+        page = await publish(sessions, owner, **change)
+    body = {
+        ("PATCH", ""): {"title": "Changed"},
+        ("POST", "/people"): {"email": "new@example.com"},
+        ("POST", "/transfer"): {"person": str(third.account_id)},
+        ("PUT", "/data/votes/a"): {"data": {}},
+    }.get((method, suffix))
+    caller = owner if owner_only else editor
+    async with (
+        page_client(sessions, caller) as client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as holder,
+    ):
+        now = datetime.now(UTC)
+        if owner_only:
+            await artifact_store.transfer(
+                holder, page, to_account_id=editor.account_id, role="owner", now=now
+            )
+        else:
+            await artifact_store.update_settings(
+                holder,
+                page,
+                PageChange(editors=(third.account_id,)),
+                account_id=owner.account_id,
+                role="owner",
+                now=now,
+            )
+        request = tasks.create_task(
+            client.request(method, f"/api/artifacts/{page.id}{suffix}", headers=OWN, json=body)
+        )
+        while not request.done() and not await holder.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not request.done(), "the web write must wait for the page update to commit"
+
+    response = request.result()
+    assert response.status_code == (404 if suffix == "/link" else 403), response.text
+
+
+async def test_edit_commits_before_fetching_agent_details(
+    db_committing_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    page = await publish(sessions, t.owner)
+
+    async def listed_agents(*_: object) -> list[object]:
+        async with sessions() as db:
+            saved = await artifact_store.get(db, page.id)
+            assert saved is not None and saved.title == "Updated"
+        return []
+
+    monkeypatch.setattr(web_artifacts, "listed_agents", listed_agents)
+    async with page_client(sessions, t.owner) as client:
+        response = await client.patch(
+            f"/api/artifacts/{page.id}", json={"title": "Updated"}, headers=OWN
+        )
+    assert response.status_code == 200 and response.json()["title"] == "Updated"
 
 
 async def test_a_public_page_is_listed_only_to_those_who_manage_it(

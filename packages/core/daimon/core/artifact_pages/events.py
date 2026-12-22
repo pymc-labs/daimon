@@ -46,6 +46,11 @@ class PageEvent:
     body: bytes  # signed and delivered to each watch
 
 
+def check_event_name(name: str) -> None:
+    if EVENT_NAME.match(name) is None:
+        raise ArtifactError("invalid", f"Invalid event name {name!r}: 1-64 of A-Z a-z 0-9 _ . : -.")
+
+
 def build_event(
     *,
     slug: str,
@@ -61,8 +66,7 @@ def build_event(
 ) -> PageEvent:
     """`by` is the sender's name, None for an anonymous viewer, and `email` their sign-in's
     address on a page that is not public; the saved event is at most `max_bytes`."""
-    if EVENT_NAME.match(name) is None:
-        raise ArtifactError("invalid", f"Invalid event name {name!r}: 1-64 of A-Z a-z 0-9 _ . : -.")
+    check_event_name(name)
     document: dict[str, JsonValue] = {
         "event": name,
         "data": data,
