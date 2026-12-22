@@ -20,6 +20,9 @@ dependencies = [
     "fonttools>=4.60",
 ]
 
+[project.entry-points."daimon.admission"]
+discord = "daimon.adapters.discord.admission:read_guild"
+
 [project.urls]
 Repository = "https://github.com/pymc-labs/daimon"
 

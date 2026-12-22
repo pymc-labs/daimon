@@ -37,6 +37,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
+from daimon.core.discord_admission import read_discord
 from daimon.core.door_approval import Decision
 from daimon.core.door_execution import (
     ExecutionRefused,
@@ -314,6 +315,17 @@ async def _observe(
         if declaration is None:
             raise PersonalRefused("connection")
         server = declaration.model_copy(deep=True)
+        live = None
+        if previous is None:
+            observed = await read_discord(
+                settings,
+                tenant_id=identity.tenant_id,
+                guild_id=identity.workspace_id,
+                ready_by=limit,
+            )
+            if isinstance(observed, str):
+                raise PersonalRefused("membership" if observed == "denied" else "unavailable")
+            live = observed
         evidence_request = PersonalEvidenceRequest(
             identity,
             target,
@@ -322,6 +334,7 @@ async def _observe(
             deployment,
             tool,
             arguments,
+            live,
         )
         _require_live(limit)
         outcome: PersonalDecision | PersonalRelease | None = None

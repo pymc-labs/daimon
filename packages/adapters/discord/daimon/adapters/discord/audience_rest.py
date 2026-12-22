@@ -73,6 +73,10 @@ class ReadFailed(Exception):
         self.reason = reason
 
 
+class ScopeDenied(ReadFailed):
+    """Discord explicitly refused access to the requested scope."""
+
+
 @dataclass(frozen=True)
 class GuildSnapshot:
     """One full read of a server, as the room rule needs it."""
@@ -156,10 +160,19 @@ class DiscordRestReader:
         return self._monotonic() if self._monotonic else asyncio.get_running_loop().time()
 
     async def read(
-        self, guild_id: int, *, now: datetime, on_parsed: Callable[[ParsedScan], None] | None = None
+        self,
+        guild_id: int,
+        *,
+        now: datetime,
+        on_parsed: Callable[[ParsedScan], None] | None = None,
+        ready_by: float | None = None,
     ) -> GuildSnapshot:
         """The server in full, or `ReadFailed`. `now` decides who is timed out."""
         deadline = self._now() + self._scan_deadline_s
+        if ready_by is not None:
+            deadline = min(deadline, ready_by)
+            if self._now() >= deadline:
+                raise ReadFailed("deadline")
         headers = {
             "Authorization": f"Bot {self._token.get_secret_value()}",
             "User-Agent": "DiscordBot (https://github.com/pymc-labs/daimon, 1)",
@@ -191,6 +204,9 @@ class DiscordRestReader:
         except TimeoutError:
             raise ReadFailed("deadline") from None
         except ExceptionGroup as group_error:
+            for failure in group_error.exceptions:
+                if isinstance(failure, ScopeDenied):
+                    raise failure from None
             first = _first(group_error)
             if isinstance(first, ReadFailed):
                 raise first from None
@@ -266,13 +282,16 @@ class DiscordRestReader:
             if response.status_code >= 500:
                 await self._backoff(deadline)
                 continue
-            if response.status_code != 200:
-                raise ReadFailed(f"http_{response.status_code}")
-            try:
-                return response.json()
-            except ValueError:
-                raise ReadFailed("not_json") from None
+            return self._payload(response)
         raise ReadFailed("attempts_exhausted")
+
+    def _payload(self, response: httpx.Response) -> object:
+        if response.status_code != 200:
+            raise ReadFailed(f"http_{response.status_code}")
+        try:
+            return response.json()
+        except ValueError:
+            raise ReadFailed("not_json") from None
 
     async def _backoff(self, deadline: float) -> None:
         if self._now() + self._retry_backoff_s > deadline:

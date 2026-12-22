@@ -36,6 +36,7 @@ from daimon.core.config import (
     SignedServerName,
 )
 from daimon.core.db_transient import is_database_io_failure
+from daimon.core.discord_admission import LiveGuild
 from daimon.core.door_registration import (
     DoorRegistration,
     PersonalRegistration,
@@ -66,6 +67,7 @@ from daimon.core.signed_evidence import (
     evidence_publication_in,
     evidence_window_live,
     finish_evidence_confirmation,
+    finite_number,
     valid_evidence_timestamp,
 )
 from daimon.core.space_access import NoRoom, Standing, rule_sources, visible_spaces
@@ -78,7 +80,9 @@ from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon.core.stores.personal_evidence import (
     PersonalObservation,
     PersonalSourceRows,
+    confirm_admission_sources,
     confirm_personal_proof_in,
+    read_admission_sources,
     read_personal_sources,
 )
 from daimon.core.stores.scoped_config_read import resolve
@@ -118,6 +122,7 @@ class PersonalEvidenceRequest:
     deployment_default: DeploymentDefault
     tool: str | None
     arguments: dict[str, object] | None
+    live: LiveGuild | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +148,7 @@ class PersonalScope:
 @dataclass(frozen=True, slots=True, repr=False)
 class PersonalCandidate:
     scope: PersonalScope
-    proof: StoredProof
+    proof: StoredProof | LiveGuild
     checked_at: datetime
     valid_until: datetime
     deadline: float
@@ -178,6 +183,7 @@ class PreparedPersonalEvidence:
     deployment_default: DeploymentDefault
     tool: str | None
     arguments: dict[str, object] | None
+    live: LiveGuild | None = None
 
     @property
     def registration(self) -> PersonalRegistration:
@@ -498,7 +504,15 @@ def prepare_personal_evidence(
         return inputs
     authority, declaration, safety, default = inputs
     return PreparedPersonalEvidence(
-        identity, authority, declaration, safety, agents, default, request.tool, arguments
+        identity,
+        authority,
+        declaration,
+        safety,
+        agents,
+        default,
+        request.tool,
+        arguments,
+        request.live,
     )
 
 
@@ -591,7 +605,13 @@ def _refusal(refused: EvidenceRefused) -> PersonalEvidenceRefusal:
             return "invalid"
 
 
-def _proof_is_bound(proof: StoredProof, identity: PersonalIdentity) -> bool:
+def _proof_is_bound(proof: StoredProof | LiveGuild, identity: PersonalIdentity) -> bool:
+    if isinstance(proof, LiveGuild):
+        return (
+            proof.raw.guild_id == identity.workspace_id
+            and _discord_id(proof.bot_user_id)
+            and evidence_window_live(proof.ready_by)
+        )
     return (
         type(proof) is StoredProof
         and proof.tenant_id == identity.tenant_id
@@ -1141,7 +1161,7 @@ async def calculate_personal_evidence(
         return "link"
 
     try:
-        base = await evidence_base_in(session, tenant_id=identity.tenant_id)
+        base = await evidence_base_in(session, tenant_id=identity.tenant_id, live=prepared.live)
     except _DATA_ERRORS as error:
         if is_database_io_failure(error):
             raise
@@ -1164,6 +1184,8 @@ async def calculate_personal_evidence(
             raise
         return "invalid"
     if isinstance(publication, EvidenceRefused):
+        if prepared.live is not None and publication.reason == "audience_changed":
+            return "membership"
         return _refusal(publication)
     if publication.pending:
         return "synchronizing"
@@ -1182,8 +1204,11 @@ async def calculate_personal_evidence(
         return "invalid"
 
     try:
-        sources = await read_personal_sources(session, identity=identity)
-        _check_sources(sources, identity, publication)
+        if isinstance(proof, LiveGuild):
+            sources = await read_admission_sources(session, identity=identity)
+        else:
+            sources = await read_personal_sources(session, identity=identity)
+            _check_sources(sources, identity, publication)
         _validate_publication(publication)
         room_facts, public_threads = room_maps(publication.rows)
         calculation = await calculate_place_in(
@@ -1418,6 +1443,27 @@ async def observe_personal_confirmation(
     sampled_at: float,
 ) -> ConfirmedPersonalScope | PersonalEvidenceRefusal:
     try:
+        if isinstance(candidate.proof, LiveGuild):
+            current = await confirm_admission_sources(session, identity=candidate.scope.identity)
+            if current is None:
+                return "invalid"
+            checked_at, after = current
+            if (
+                not valid_evidence_timestamp(checked_at)
+                or checked_at < candidate.checked_at
+                or not finite_number(sampled_at)
+                or sampled_at < 0
+            ):
+                return "invalid"
+            if failure := _compare_observations(
+                candidate.observation, after, candidate.scope.identity.tenant_id
+            ):
+                return failure
+            if not evidence_window_live(candidate.deadline):
+                return "unavailable"
+            return ConfirmedPersonalScope(
+                candidate.scope, checked_at, candidate.valid_until, candidate.deadline
+            )
         observation = await confirm_personal_proof_in(
             session, proof=candidate.proof, identity=candidate.scope.identity
         )

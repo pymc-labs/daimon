@@ -26,6 +26,7 @@ from daimon.core.channel_visibility import (
     discord_channel_permissions,
 )
 from daimon.core.db_transient import is_database_io_failure
+from daimon.core.discord_admission import LiveGuild
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import is_guild_admin_by_permissions
 from daimon.core.permissions import ChannelPermissions, channel_permissions
@@ -74,6 +75,7 @@ from daimon.core.stores.discord_signed_evidence import (
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import list_synced
 from pydantic import ValidationError
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 type EvidenceReason = Literal[
@@ -121,14 +123,14 @@ class _RoomEvidence:
     policy: TenantAccessPolicy
     policy_rev: int
     policy_digest: str
-    generation: int
-    certification: int
+    generation: int | None
+    certification: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class EvidenceCandidate:
     facts: _RoomEvidence
-    proof: StoredProof
+    proof: StoredProof | LiveGuild
     checked_at: datetime
     valid_until: datetime
     deadline: float
@@ -149,6 +151,7 @@ class EvidenceBase:
     snapshot: ProofSnapshot
     policy: TenantAccessPolicy
     base: PolicyBase
+    live: LiveGuild | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +159,7 @@ class EvidencePublication:
     raw: StoredRawFacts
     rows: tuple[StoredChannelFact, ...]
     members: tuple[Member, ...]
-    proof: StoredProof | None
+    proof: StoredProof | LiveGuild | None
     scan: ScanFacts | None
     valid_until: datetime | None
     pending: bool
@@ -444,16 +447,28 @@ def certified_platform_admin(member: Member, *, raw: RawFacts) -> bool:
 
 
 async def evidence_base_in(
-    session: AsyncSession, *, tenant_id: UUID
+    session: AsyncSession, *, tenant_id: UUID, live: LiveGuild | None = None
 ) -> EvidenceBase | EvidenceRefused:
     if not clean_evidence_transaction(session):
         return EvidenceRefused("invalid")
     sampled_at = _monotonic()
     if not finite_number(sampled_at) or sampled_at < 0:
         return EvidenceRefused("unavailable")
-    snapshot = await read_proof_in(session, tenant_id=tenant_id)
-    if isinstance(snapshot, ProofReadRefusal):
-        return EvidenceRefused(_PROOF_REASONS[snapshot])
+    if live is None:
+        snapshot = await read_proof_in(session, tenant_id=tenant_id)
+        if isinstance(snapshot, ProofReadRefusal):
+            return EvidenceRefused(_PROOF_REASONS[snapshot])
+    else:
+        checked_at = await session.scalar(
+            text("""
+            SELECT clock_timestamp()
+            WHERE current_setting('transaction_isolation') = 'repeatable read'
+              AND current_setting('transaction_read_only') = 'on'
+        """)
+        )
+        if not valid_evidence_timestamp(checked_at):
+            return EvidenceRefused("invalid")
+        snapshot = ProofSnapshot(checked_at, None)
     if not valid_evidence_timestamp(snapshot.checked_at):
         return EvidenceRefused("invalid")
     try:
@@ -475,12 +490,60 @@ async def evidence_base_in(
         if is_database_io_failure(error):
             raise
         return EvidenceRefused("invalid")
-    return EvidenceBase(tenant_id, guild_id, sampled_at, snapshot, policy, base)
+    return EvidenceBase(tenant_id, guild_id, sampled_at, snapshot, policy, base, live)
 
 
 async def evidence_publication_in(
     session: AsyncSession, *, base: EvidenceBase
 ) -> EvidencePublication | EvidenceRefused:
+    live = base.live
+    if live is not None:
+        checked_at = base.snapshot.checked_at
+        if live.raw.guild_id != base.guild_id:
+            return EvidenceRefused("invalid")
+        if not evidence_window_live(live.ready_by):
+            return EvidenceRefused("unavailable")
+        if any(
+            member.timed_out_until is not None
+            and not valid_evidence_timestamp(member.timed_out_until)
+            for member in live.raw.members
+        ):
+            return EvidenceRefused("invalid")
+        members = _normalized_members(live.raw)
+        pending = False
+        if not await mirror_matches(session, base.tenant_id, members):
+            if base.tenant_id in await list_synced(session, tenant_ids=(base.tenant_id,)):
+                return EvidenceRefused("audience_changed")
+            pending = True
+        try:
+            rooms = await asyncio.to_thread(live.rooms, base.policy, checked_at)
+            rows = tuple(
+                StoredChannelFact(
+                    channel_id,
+                    room.parent_id,
+                    room.facts.contained,
+                    room.facts.narrow,
+                    room.facts.team_by_mark,
+                    room.public_thread,
+                )
+                for channel_id, room in sorted(rooms.items())
+                if room.facts.known
+            )
+            remaining = live.ready_by - base.sampled_at
+            if not finite_number(remaining) or remaining <= 0:
+                return EvidenceRefused("unavailable")
+            valid_until = checked_at + timedelta(seconds=remaining)
+        except (ValueError, TypeError, OverflowError):
+            return EvidenceRefused("invalid")
+        if (
+            not valid_evidence_timestamp(valid_until)
+            or valid_until <= checked_at
+            or not evidence_window_live(live.ready_by)
+        ):
+            return EvidenceRefused("unavailable")
+        # A request-local snapshot has no persisted publication generation.
+        current = StoredRawFacts(live.raw, 0, True, valid_until, 0)
+        return EvidencePublication(current, rows, members, live, live.scan, valid_until, pending)
     raw = await raw_facts_in(session, base.tenant_id)
     checked_at = base.snapshot.checked_at
     if raw is not None and raw.facts.guild_id != base.guild_id:
@@ -540,6 +603,7 @@ async def signed_evidence_in(
     caller: CallPlace,
     operation: Operation,
     expected_viewers: frozenset[str] | None = None,
+    live: LiveGuild | None = None,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate room evidence in the caller's fresh read-only snapshot."""
     if not clean_evidence_transaction(session):
@@ -576,7 +640,7 @@ async def signed_evidence_in(
     if expected_viewers is not None and not _viewer_ids(expected_viewers):
         return EvidenceRefused("invalid")
 
-    evidence = await evidence_base_in(session, tenant_id=caller.tenant_id)
+    evidence = await evidence_base_in(session, tenant_id=caller.tenant_id, live=live)
     if isinstance(evidence, EvidenceRefused):
         return evidence
     policy = evidence.policy
@@ -629,6 +693,8 @@ async def signed_evidence_in(
         if facts.preview_features:
             return EvidenceRefused("policy_denied")
     if thread is None:
+        if live is not None:
+            return EvidenceRefused("not_public")
         pending = True
 
     room_facts, public_threads = room_maps(rows)
@@ -732,8 +798,12 @@ async def signed_evidence_in(
 
     assert proof is not None and valid_until is not None
     assert thread_type is not None and category_id is not None and history is not None
-    deadline = evidence_deadline(
-        sampled_at=evidence.sampled_at, checked_at=checked_at, valid_until=valid_until
+    deadline = (
+        proof.ready_by
+        if isinstance(proof, LiveGuild)
+        else evidence_deadline(
+            sampled_at=evidence.sampled_at, checked_at=checked_at, valid_until=valid_until
+        )
     )
     if deadline is None:
         return EvidenceRefused("unavailable")
@@ -759,8 +829,8 @@ async def signed_evidence_in(
             effective,
             evidence.base.rev,
             evidence.base.digest,
-            proof.generation,
-            proof.certification,
+            proof.generation if isinstance(proof, StoredProof) else None,
+            proof.certification if isinstance(proof, StoredProof) else None,
         ),
         proof,
         checked_at,
@@ -861,6 +931,17 @@ async def confirm_signed_evidence(
     session: AsyncSession, *, candidate: EvidenceCandidate
 ) -> SignedEvidence | EvidenceRefused:
     """Confirm the exact proof on the caller's lock-holding transaction."""
+    if isinstance(candidate.proof, LiveGuild):
+        if not clean_evidence_transaction(session):
+            return EvidenceRefused("invalid")
+        if not evidence_window_live(candidate.deadline):
+            return EvidenceRefused("unavailable")
+        return SignedEvidence(
+            **{field.name: getattr(candidate.facts, field.name) for field in fields(_RoomEvidence)},
+            checked_at=candidate.checked_at,
+            valid_until=candidate.valid_until,
+            deadline=candidate.deadline,
+        )
     window = await confirm_evidence_window(
         session,
         proof=candidate.proof,
