@@ -1,0 +1,1 @@
+- **Long defaults applies and workflow exports.** `daimon defaults apply` keeps its database lock across slow provider calls when Daimon's database role timeouts are enabled. `daimon workflows export` uses the migration timeout policy. The watch executor saves queued failure events before shutting down.

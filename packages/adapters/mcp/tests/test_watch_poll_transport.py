@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from daimon.adapters.mcp import watch_executor
 from daimon.adapters.mcp.watch_executor import create_poll_app
+from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.stores.ops_events import list_issue_groups
+from daimon.testing.factories import make_tenant
+from daimon.testing.workflows import make_settings
 
 
 @pytest.fixture(autouse=True)
@@ -17,6 +22,38 @@ def executor_secret(monkeypatch):
 
 def private_app(runtime=None):
     return create_poll_app(runtime or SimpleNamespace(session_factory=MagicMock()))
+
+
+async def test_executor_lifespan_stores_queued_failure_before_disposing(
+    monkeypatch, committing_sessionmaker
+):
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+    watch_id = uuid.uuid4()
+    since = datetime.now(UTC)
+
+    async def verify_on_dispose():
+        async with committing_sessionmaker() as session:
+            groups = await list_issue_groups(session, tenant_id=tenant.id, since=since)
+        assert [(g.latest.code, g.latest.watch_id) for g in groups] == [
+            ("watch.poll_failed", watch_id)
+        ]
+
+    dispose = AsyncMock(side_effect=verify_on_dispose)
+    monkeypatch.setattr(watch_executor, "load_settings", make_settings)
+    monkeypatch.setattr(
+        watch_executor, "build_engine", lambda *_, **__: SimpleNamespace(dispose=dispose)
+    )
+    monkeypatch.setattr(
+        watch_executor, "build_session_factory", lambda *_, **__: committing_sessionmaker
+    )
+    app = watch_executor.create_watch_executor_app()
+    async with app.router.lifespan_context(app):
+        report_ops_event(
+            committing_sessionmaker,
+            OpsEvent("watch.poll_failed", tenant.id, watch_id=watch_id),
+        )
+    dispose.assert_awaited_once()
 
 
 @pytest.mark.parametrize("enabled", [True, False])

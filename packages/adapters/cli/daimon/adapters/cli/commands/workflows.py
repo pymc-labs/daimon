@@ -447,7 +447,8 @@ def export_command(
 ) -> None:
     """Write the draft (or a version) as a YAML or JSON file, or to the screen."""
     in_runtime(
-        lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out)
+        lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out),
+        role="migrate",
     )
 
 

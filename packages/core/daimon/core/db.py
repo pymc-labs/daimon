@@ -78,6 +78,20 @@ async def allow_provider_lock_wait(session: AsyncSession) -> None:
     )
 
 
+async def allow_provider_transaction_idle(session: AsyncSession) -> None:
+    """Keep a long provider operation's lock transaction alive while it waits on I/O."""
+    if not session.get_bind().get_execution_options().get(_APP_TIMEOUT_POLICY):
+        return
+    # Our role default has source=client. Preserve an explicit SET or SET LOCAL.
+    await session.execute(
+        text("""
+            SELECT set_config('idle_in_transaction_session_timeout', '0', true)
+            FROM pg_settings
+            WHERE name = 'idle_in_transaction_session_timeout' AND source = 'client'
+        """)
+    )
+
+
 def build_engine(
     url: str,
     *,

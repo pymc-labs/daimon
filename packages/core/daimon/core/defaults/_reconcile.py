@@ -17,7 +17,7 @@ import structlog
 from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
 from daimon.core.anthropic_guard import anthropic_configured
-from daimon.core.db import allow_provider_lock_wait
+from daimon.core.db import allow_provider_lock_wait, allow_provider_transaction_idle
 from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
 from daimon.core.defaults.loader import (
     load_agent_specs,
@@ -499,6 +499,7 @@ async def _reconcile_core(
     # Share this session with the skill pass to avoid nested pool checkout while
     # holding a lock connection (some test and operator pools have one connection).
     async def _lock(session: AsyncSession) -> None:
+        await allow_provider_transaction_idle(session)
         await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key}
