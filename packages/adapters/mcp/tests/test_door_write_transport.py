@@ -4753,7 +4753,7 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     assert uncertain.unconfirmed_at == at(5)
     assert uncertain.receipt is not None and uncertain.receipt.reason == "answer_lost"
     again = await world.case.commit(world.case.claim(), seconds=6)
-    assert again.outcome is proofs.Outcome.REFUSED
+    assert again.outcome is proofs.Outcome.UNCONFIRMED
     assert await committed(world) == uncertain
     assert failures == []
     await assert_released(world)

@@ -117,7 +117,7 @@ async def test_removed_agent_approval_can_be_claimed_once_for_exact_content(
             update={"status": "done", "finished_at": at(12), "receipt": ProofReceipt(text="saved")}
         ),
     )
-    assert await case.commit(case.claim(), seconds=13) == proofs.Result(proofs.Outcome.UNCHANGED)
+    assert await case.commit(case.claim(), seconds=13) == proofs.Result(proofs.Outcome.ALREADY_DONE)
     assert (await case.rows())[previous_claim.id] == previous_claim
 
 
