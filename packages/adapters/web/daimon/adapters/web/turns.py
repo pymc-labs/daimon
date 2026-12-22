@@ -601,7 +601,9 @@ class WebTurns:
                 platform="web",
                 thread_id=key,
                 external_user_id=principal.external_id,
-                user_message=f"{controls}\n\n{prefix}{said(message)}",
+                user_message=(
+                    f"{controls}\n\n{prefix}{said(message)}" if prepared.reused else await reseed()
+                ),
                 # Page text never briefs the agent's MCP servers or counts as the person's question.
                 request_text=None if message.blocks.from_page or watch else message.content,
                 # A watch's turn reads and reports, unattended (`watch_turn`).

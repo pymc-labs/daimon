@@ -976,7 +976,9 @@ async def _prepare_session_for_turn_locked(
             if (
                 recorded is None
                 and not fresh_start
-                and not private_chat_shared_memory_read_only(admission.private_dm_id)
+                and not private_chat_shared_memory_read_only(
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+                )
                 and not admission.memory_read_only
                 and admission.hold is None
                 and not admission.relay_scoped
@@ -1054,7 +1056,9 @@ async def _prepare_session_for_turn_locked(
                 and deps.mcp.jwt_secret is not None
             ),
             memory_read_only=admission.memory_read_only,
-            shared_memory_read_only=private_chat_shared_memory_read_only(admission.private_dm_id),
+            shared_memory_read_only=private_chat_shared_memory_read_only(
+                channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+            ),
             asks_before_publishing=admission.asks_before_publishing,
             confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
             daimon_rule_tools=admission.daimon_rule_tools,

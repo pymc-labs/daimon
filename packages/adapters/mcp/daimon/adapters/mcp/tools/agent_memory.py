@@ -27,6 +27,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import ANTHROPIC_MEMORY_UNAVAILABLE, keeps_daimon_memory
 from daimon.core.provider_routine import routine_of_scope
 from daimon.core.routines import mounts_personal_memory
+from daimon.core.session_snapshot import private_chat_shared_memory_read_only
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_origin import origin_place
@@ -117,7 +118,10 @@ async def open_host_memory(
                 )
                 or read_only
             )
-    read_only = read_only or (is_dm and not personal)
+    read_only = read_only or (
+        not personal
+        and private_chat_shared_memory_read_only(channel_id=origin.parent_channel_id, is_dm=is_dm)
+    )
     if personal and chat is not None and not chat.personal_memory:
         # Mounted only for a conversation opened with it (the hub's), as on Claude.
         raise ToolError("This conversation was started without personal memory.")

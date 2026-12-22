@@ -976,7 +976,7 @@ async def create_ma_session(
                 extra_resources=extra_resources,
                 memory_read_only=admission.memory_read_only,
                 shared_memory_read_only=private_chat_shared_memory_read_only(
-                    admission.private_dm_id
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
                 ),
                 # A chat session is keyed on the caller's account, so it belongs to one
                 # person and may carry that person's own memory, unless it is off here.

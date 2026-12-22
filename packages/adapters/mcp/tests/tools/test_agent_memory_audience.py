@@ -210,6 +210,33 @@ async def test_hosted_memory_writes_in_chats(
     assert store.create.await_count == (1 if private else 2)
 
 
+@pytest.mark.parametrize("selfhosted", [False, True], ids=["provider", "selfhosted"])
+async def test_web_memory_refuses_shared_writes_and_ignores_the_dm_only_switch(
+    monkeypatch: pytest.MonkeyPatch, selfhosted: bool
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", AsyncMock(return_value=store))
+
+    async def write(*, personal: bool) -> None:
+        await _open(
+            monkeypatch,
+            mode="on",
+            platform="web",
+            parent="web:person",
+            thread="web:thread",
+            switch=True,
+            selfhosted=selfhosted,
+            personal=personal,
+            write=True,
+        )
+
+    with pytest.raises(ToolError, match="Memory is read-only here"):
+        await write(personal=False)
+    store.create.assert_not_awaited()
+    await write(personal=True)
+    store.create.assert_awaited_once()
+
+
 @pytest.mark.parametrize("destination", ["owner-dm", "room", "own-transcript"])
 async def test_hosted_routine_memory_keeps_its_place_and_existing_restrictions(
     monkeypatch: pytest.MonkeyPatch, destination: str

@@ -727,12 +727,17 @@ def test_multi_repo_helper_mounts_and_map_enter_snapshot() -> None:
 
 
 @pytest.mark.parametrize(
-    ("private_dm_id", "shared_read_only"),
-    [(None, False), ("routine:r1", False), ("dm:owner", True)],
-    ids=["room", "routine-transcript", "private-chat"],
+    ("metadata", "shared_read_only"),
+    [
+        ({}, False),
+        ({"daimon_private_dm": "routine:r1"}, False),
+        ({"daimon_private_dm": "dm:owner"}, True),
+        ({"daimon_channel": "web:person"}, True),
+    ],
+    ids=["room", "routine-transcript", "private-chat", "web-chat"],
 )
 def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order(
-    private_dm_id: str | None, shared_read_only: bool
+    metadata: dict[str, str], shared_read_only: bool
 ) -> None:
     personal = BetaManagedAgentsMemoryStoreResource(
         memory_store_id="memstore_alice", type="memory_store", access="read_write"
@@ -743,8 +748,7 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order(
 
     for order in ((shared, personal), (personal, shared)):
         session = _session_with_memory(*order)
-        if private_dm_id is not None:
-            session.metadata["daimon_private_dm"] = private_dm_id
+        session.metadata.update(metadata)
         snapshot = _snapshot_from_created_session(
             session,
             repo_token_issued_at=None,

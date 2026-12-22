@@ -62,6 +62,7 @@ from daimon.core.mcp_server_url import (
     session_mcp_url,
 )
 from daimon.core.model_presets import model_choice_id
+from daimon.core.permissions import WEB_PLACE_PREFIX
 from daimon.core.repo_memory_tools import disable_mcp_tools, suppress_legacy_readers
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -472,12 +473,18 @@ def hash_env_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def private_chat_shared_memory_read_only(private_dm_id: str | None) -> bool:
+def private_chat_shared_memory_read_only(
+    *, channel_id: str | None, private_dm_id: str | None = None, is_dm: bool = False
+) -> bool:
     """A routine's private transcript stamp alone does not make it a private chat."""
     # The defaults package imports the stores that depend on SessionSnapshot.
     from daimon.core.defaults.metadata import is_private_routine_stamp
 
-    return private_dm_id is not None and not is_private_routine_stamp(private_dm_id)
+    return (
+        is_dm
+        or (channel_id or "").startswith(WEB_PLACE_PREFIX)
+        or (private_dm_id is not None and not is_private_routine_stamp(private_dm_id))
+    )
 
 
 def fingerprint_identity(snapshot: SessionSnapshot) -> str:
@@ -640,7 +647,7 @@ def _snapshot_from_session(
     github_mode: Literal["legacy", "app"] = "app",
     personal_memory_store_ids: Collection[str] = (),
 ) -> SessionSnapshot:
-    from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL, MA_METADATA_KEY_PRIVATE_DM
 
     env_resource_id: str | None = None
     resolved_env_file_id = env_file_id
@@ -715,7 +722,10 @@ def _snapshot_from_session(
         memory_store_id=memory_store_id,
         memory_read_only=memory_read_only,
         shared_memory_read_only=shared_memory_access == "read_only"
-        and private_chat_shared_memory_read_only(metadata.get(MA_METADATA_KEY_PRIVATE_DM)),
+        and private_chat_shared_memory_read_only(
+            channel_id=metadata.get(MA_METADATA_KEY_CHANNEL),
+            private_dm_id=metadata.get(MA_METADATA_KEY_PRIVATE_DM),
+        ),
         personal_memory_store_id=personal_memory_store_id,
         vault_id=vault_id if vault_id is not None else next(iter(session.vault_ids), None),
         chat_session_id=session.metadata.get(MA_METADATA_KEY_CHAT_SESSION),

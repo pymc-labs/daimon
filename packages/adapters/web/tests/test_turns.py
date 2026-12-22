@@ -36,16 +36,19 @@ from daimon.core.stores import accounts, spend_allowances, tenants, turn_outcome
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_memory_stores import insert_memory_store, insert_personal_memory_store
 from daimon.core.stores.domain import FeatureTarget, Role, WebMessageBlocks, WebThreadRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared
+from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.web_identity import place_of, principal_of, thread_key
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
-from mux.testing.drivers.anthropic.ma import MARouter, sse_response
+from mux.testing.drivers.anthropic.ma import MARouter, json_body, sse_response
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage, ma_session
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -128,6 +131,108 @@ async def test_a_turn_streams_its_answer_and_saves_it(
     assert (reply.role, reply.status, reply.content) == ("assistant", "done", AGENT_TEXT)
     assert str(reply.id) == done["message"]["id"], "the saved reply is the one streamed"
     assert turns.streams.running(thread.id) is None, "the stream closes with the turn"
+
+
+async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_text(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    ws = await funded_workspace(db_session_factory)
+    agent_uuid = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID)
+    async with db_session_factory.begin() as session:
+        await insert_memory_store(
+            session, tenant_id=ws.tenant_id, agent_id=agent_uuid, memory_store_id="mem_shared"
+        )
+        await insert_personal_memory_store(
+            session,
+            tenant_id=ws.tenant_id,
+            agent_id=agent_uuid,
+            account_id=ws.person.account_id,
+            memory_store_id="mem_personal",
+        )
+        await set_feature_value(
+            session,
+            tenant_id=ws.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="dm_memory_read_only",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+        principal = await principal_of(session, ws.person, "member")
+
+    sent: list[dict[str, Any]] = []
+    hits: list[str] = []
+    mounts: list[dict[str, str]] = []
+    router = build_turn_router(
+        str(ws.tenant_id), sent_event_bodies=sent, stream_hits=hits, fresh_event_ids=True
+    )
+
+    def create(request: httpx.Request, _: Any) -> httpx.Response:
+        body = json_body(request)
+        resources = body["resources"]
+        mounts.append({r["memory_store_id"]: r["access"] for r in resources})
+        if len(mounts) == 1:
+            # The first response represents a session made by the previous deployment.
+            for resource in resources:
+                resource["access"] = "read_write"
+        created = ma_session(
+            id=f"sess_web_{len(mounts)}",
+            agent_id=AGENT_ID,
+            environment_id=ENV_ID,
+            metadata=body["metadata"],
+            resources=resources,
+        )
+        router.add_session(created, with_archive=True)
+        return httpx.Response(200, json=created.model_dump(mode="json"))
+
+    router.add("POST", "/v1/sessions", create)
+    turns = build_turns(db_session_factory, router, tmp_path)
+    assert turns.deps.settings is not None
+    turns.deps.settings.anthropic.api_key = SecretStr("test")
+    thread, message = await new_thread(db_session_factory, ws, "remember the first question")
+
+    async def send() -> None:
+        stream = turns.start(person=ws.person, principal=principal, thread=thread, message=message)
+        events = [event async for _, event in stream.segment(0)]
+        await turns.drain(10)
+        assert events[-1]["message"]["content"] == AGENT_TEXT, events
+
+    await send()
+    for question in ("switch access", "continue once", "continue twice"):
+        async with db_session_factory.begin() as session:
+            message, _ = await chat_store.insert_user_message(
+                session,
+                tenant_id=ws.tenant_id,
+                thread_id=thread.id,
+                message_id=uuid.uuid4(),
+                content=question,
+                blocks=WebMessageBlocks(),
+            )
+        await send()
+
+    assert hits == ["sess_web_1", "sess_web_2", "sess_web_2", "sess_web_2"]
+    assert mounts[1] == {"mem_shared": "read_only", "mem_personal": "read_write"}
+    async with db_session_factory() as session:
+        live = await get_live_thread_session(
+            session,
+            tenant_id=ws.tenant_id,
+            platform="web",
+            thread_id=thread_key(thread.id),
+            account_id=ws.person.account_id,
+        )
+    assert live is not None and live.effective_config is not None
+    assert live.effective_config.shared_memory_read_only
+    assert not live.effective_config.memory_read_only
+
+    prompts = [
+        "".join(block.get("text", "") for block in event["content"])
+        for batch in sent
+        for event in batch["events"]
+        if event["type"] == "user.message"
+    ]
+    assert len(prompts) == 4
+    assert "remember the first question" in prompts[1] and AGENT_TEXT in prompts[1]
+    assert all("remember the first question" not in prompt for prompt in prompts[2:])
 
 
 async def test_a_reply_carries_the_pages_its_turn_published(
