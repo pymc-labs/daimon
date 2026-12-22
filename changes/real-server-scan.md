@@ -1,0 +1,1 @@
+- **Signed reads on servers with unusual channels.** When a question is asked, Daimon checks the Discord server live. A kind of channel it doesn't know, or an active thread in a channel the bot can't see, no longer makes that check refuse the whole server. Daimon leaves those places out, and still can't be asked for data there.

@@ -541,7 +541,7 @@ def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> No
             id="features-before-channel",
         ),
         (lambda p: p["threads"]["threads"][0].update(id="2"), "channel_duplicate"),
-        (lambda p: p["channels"][0].update(type=3), "channel_type"),
+        (lambda p: p["channels"][0].update(type="20"), "channel_type_missing"),
         (lambda p: p["channels"][0].update(flags=-1), "channel_flags"),
         (lambda p: p["channels"][0].update(flags=(1 << 17) | 1), "channel_masked"),
         (
@@ -578,7 +578,6 @@ def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> No
             "category_invalid",
             id="nested-category",
         ),
-        (lambda p: p["threads"]["threads"][0].update(parent_id="9"), "thread_parent_unresolved"),
         (_break("threads.threads.0.thread_metadata.archived"), "thread_metadata"),
         (
             lambda p: p["threads"]["threads"][0]["thread_metadata"].update(archived=True),
@@ -631,6 +630,30 @@ def test_signed_validation_binds_bot_categories_and_complete_pages(change, reaso
     payloads["member_pages"].pop()
     assert validate_rest_payloads(guild_id, **payloads) == ValidationError(
         "member_pages_incomplete"
+    )
+
+
+def test_signed_scan_leaves_out_places_it_cannot_use():
+    """Discord lists kinds of channel Daimon doesn't know, and threads of channels the bot can't
+    see. One of those must not stop the reads in every other room."""
+    payloads = _signed_payloads()
+    args = {"bot_user_id": str(fake.BOT), "now": NOW}
+    expected = validate_rest_payloads(str(fake.GUILD), **payloads, **args)
+    assert isinstance(expected, ValidatedScan)
+    room, thread = payloads["channels"][0], payloads["threads"]["threads"][0]
+    payloads["channels"].insert(0, {**room, "id": "70", "type": 20, "parent_id": None})
+    payloads["threads"]["threads"][:0] = [
+        {**thread, "id": "71", "parent_id": "99"},
+        {**thread, "id": "72", "parent_id": "70"},
+    ]
+    before = copy.deepcopy(payloads)
+    found = validate_rest_payloads(str(fake.GUILD), **payloads, **args)
+    assert found == expected
+    assert {place.id for place in found.snapshot.channels} == {"1", "2", "3"}
+    assert payloads == before
+    payloads["channels"][0]["id"] = room["id"]
+    assert validate_rest_payloads(str(fake.GUILD), **payloads, **args) == ValidationError(
+        "channel_duplicate"
     )
 
 

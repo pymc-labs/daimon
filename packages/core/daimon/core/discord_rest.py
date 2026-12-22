@@ -652,6 +652,20 @@ def validate_rest_payloads(
         channel_rows = [_dict(row, "channel") for row in _list(channels, "channels")]
         thread_body = _dict(threads, "threads")
         thread_rows = [_dict(row, "thread") for row in _list(thread_body.get("threads"), "threads")]
+        listed = [str(row.get("id")) for row in (*channel_rows, *thread_rows)]
+        if len(set(listed)) != len(listed):
+            raise ReadFailed("channel_duplicate")
+        # Leave out a kind of channel Daimon doesn't know, and a thread Discord lists from a
+        # channel the bot can't see. A place that isn't in the scan can't be read from.
+        channel_rows = [
+            row for row in channel_rows if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4}
+        ]
+        visible = {_snowflake(row.get("id"), "channel_id") for row in channel_rows}
+        thread_rows = [
+            row
+            for row in thread_rows
+            if _snowflake(row.get("parent_id"), "thread_parent") in visible
+        ]
         # Preflight the values whose ordinary conversion can raise outside ReadFailed.
         for role in roles:
             _canonical_id(_snowflake(role.get("id"), "role_id"))
@@ -688,8 +702,8 @@ def validate_rest_payloads(
         snapshot = snapshot_from_payloads(
             guild_id,
             guild=guild,
-            channels=channels,
-            threads=threads,
+            channels=channel_rows,
+            threads={"threads": thread_rows},
             member_pages=member_pages,
             now=now,
         )
@@ -711,8 +725,6 @@ def validate_rest_payloads(
             raise ReadFailed("guild_features_invalid") from exc
 
         channel_types = {room.id: room.type for room in snapshot.channels}
-        if len(channel_types) != len(snapshot.channels):
-            raise ReadFailed("channel_duplicate")
         categories: dict[str, str] = {}
         for row in (*channel_rows, *thread_rows):
             _canonical_id(row["id"])
@@ -727,8 +739,6 @@ def validate_rest_payloads(
             if "permissions" in row:
                 raise ReadFailed("permission_shape")
         for row, room in zip(channel_rows, snapshot.channels, strict=False):
-            if room.type not in ROOM_TYPES and room.type != 4:
-                raise ReadFailed("channel_type")
             targets: set[tuple[int, str]] = set()
             for overwrite, raw in zip(room.overwrites, row["permission_overwrites"], strict=True):
                 target = (overwrite.type, _canonical_id(overwrite.id))
