@@ -147,6 +147,7 @@ from daimon.core.session_snapshot import (
     has_daimon_toolset,
     needs_chat_session,
     session_mcp_servers,
+    session_mcp_servers_with_healing,
     session_skills,
     session_tools,
     snapshot_from_created_session,
@@ -1672,7 +1673,7 @@ async def create_session(
                 agent, uses_receiver_session_credentials=True, toolset=toolset, hidden=hidden
             ):
                 chat_session_id = str(uuid.uuid4())
-            servers = session_mcp_servers(
+            servers, reserved_healed = session_mcp_servers_with_healing(
                 agent,
                 hidden,
                 tool_safety=tool_safety,
@@ -1689,11 +1690,12 @@ async def create_session(
                     raise ValueError("the session credential requires Daimon's toolset")
                 execution_vault_id = await make_execution_vault(chat_session_id)
             gated = list(tools) != list(visible_tools(agent, hidden))
-            healed = list(servers) != list(visible_mcp_servers(agent, hidden))
+            servers_changed = list(servers) != list(visible_mcp_servers(agent, hidden))
             if (
                 hidden
                 or gated
-                or healed
+                or servers_changed
+                or reserved_healed
                 or channel_skills
                 or (agent.skills and identity.own_skills(agent.skills) is not None)
                 or model_override is not None
@@ -1747,7 +1749,7 @@ async def create_session(
                     ]
                     _log.info("session.channel_skills_applied", agent_id=agent.id)
                 agent_argument = overrides
-                if healed:
+                if reserved_healed:
                     # The reserved name on a server daimon does not run: the tool-safety
                     # exemption is for the real endpoint only, so this session gets it.
                     _log.warning("session.reserved_mcp_server_healed", agent_id=agent.id)
