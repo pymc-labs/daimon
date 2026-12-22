@@ -1234,6 +1234,9 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         "packages/core/daimon/core/turn/selfhosted_deployment.py",
         "packages/core/daimon/core/continuity/watch_turn.py",
         "packages/core/daimon/core/tool_safety.py",
+        # The switch-day swap reports each operator entry against the new server names;
+        # it never decides a call.
+        "packages/adapters/cli/daimon/adapters/cli/commands/cutover/swap.py",
     }
     found: set[str] = set()
     for path in sorted(root.glob("packages/**/daimon/**/*.py")):

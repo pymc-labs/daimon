@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
 
-from daimon.core._models import AgentMcpCredential
+from daimon.core._models import AgentMcpCredential, ConnectorToken, McpOAuthFlow
 from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from sqlalchemy import select
@@ -141,3 +141,40 @@ async def delete_credential_by_id(session: AsyncSession, *, id: uuid.UUID) -> No
     if orm is not None:
         await session.delete(orm)
         await session.flush()
+
+
+async def list_connection_metadata(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> list[tuple[uuid.UUID, str, str | None, str]]:
+    """Read connection owners, kinds, names and endpoints across the workspace."""
+    credentials = await session.execute(
+        select(AgentMcpCredential.agent_id, AgentMcpCredential.mcp_server_url).where(
+            AgentMcpCredential.tenant_id == tenant_id
+        )
+    )
+    found: list[tuple[uuid.UUID, str, str | None, str]] = [
+        (agent, "credential", None, url) for agent, url in credentials.tuples()
+    ]
+    connectors = await session.execute(
+        select(ConnectorToken.agent_id, ConnectorToken.server_url).where(
+            ConnectorToken.tenant_id == tenant_id
+        )
+    )
+    found.extend((agent, "connector", None, url) for agent, url in connectors.tuples())
+    flows = await session.execute(
+        select(
+            McpOAuthFlow.account_id,
+            McpOAuthFlow.agent_id,
+            McpOAuthFlow.server_name,
+            McpOAuthFlow.mcp_server_url,
+        )
+        .where(McpOAuthFlow.tenant_id == tenant_id, McpOAuthFlow.completed_at.is_not(None))
+        .order_by(McpOAuthFlow.completed_at.desc())
+    )
+    seen: set[tuple[uuid.UUID, uuid.UUID, str]] = set()
+    for account, agent, name, url in flows.tuples():
+        identity = account, agent, url.rstrip("/")
+        if identity not in seen:
+            seen.add(identity)
+            found.append((agent, "sign-in", name, url))
+    return found

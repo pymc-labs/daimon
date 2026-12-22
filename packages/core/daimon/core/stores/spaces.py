@@ -27,13 +27,14 @@ from daimon.core._models import (
     ChannelConfig,
     ConnectorToken,
     Space,
+    SpaceAgent,
     SpaceRoom,
     SpaceStatus,
     SpaceSwitchDecision,
     TenantGitHubRepo,
 )
 from daimon.core.errors import StoreError
-from sqlalchemy import and_, delete, or_, select, text
+from sqlalchemy import Nullable, and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,6 +97,40 @@ async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
     return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
 
 
+@dataclass(frozen=True)
+class SpaceBinding:
+    id: uuid.UUID
+    kind: str
+    label: str
+    pinned_agent: str | None
+    agent_id: str | None
+    agent_name: str | None
+
+
+async def space_bindings(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[SpaceBinding]:
+    """Every stored Space and its current agent claim, including retained room sets."""
+    query = (
+        select(Space, Nullable(SpaceAgent))
+        .outerjoin(
+            SpaceAgent,
+            and_(SpaceAgent.space_id == Space.id, SpaceAgent.tenant_id == tenant_id),
+        )
+        .where(Space.tenant_id == tenant_id)
+        .order_by(Space.kind, Space.label, Space.id)
+    )
+    return [
+        SpaceBinding(
+            space.id,
+            space.kind,
+            space.label,
+            space.pinned_agent_name,
+            claim.ma_agent_id if claim is not None else None,
+            claim.agent_name if claim is not None else None,
+        )
+        for space, claim in (await session.execute(query)).tuples()
+    ]
+
+
 def named_space_id(tenant_id: uuid.UUID, name: str) -> uuid.UUID:
     """The id of the Space the access policy names `name` in a workspace."""
     return _md5_uuid(f"space:{tenant_id}:name:{name}")
@@ -107,6 +142,18 @@ class Pin:
 
     kind: Literal["space", "room_set"]
     label: str
+
+
+def pin_default(status: SpaceStatus | None, deployment: str | None) -> str | None:
+    """A prepared workspace records the default used to place its rooms."""
+    if status is not None and status.prepared_at is not None:
+        return status.default_agent_name
+    return deployment
+
+
+def competing_pin(agent: str | None, default: str | None, kind: str | None) -> bool:
+    """A named Space competes with a nondefault agent outside an agent's room set."""
+    return agent is not None and agent != default and kind != "room_set"
 
 
 async def room_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:

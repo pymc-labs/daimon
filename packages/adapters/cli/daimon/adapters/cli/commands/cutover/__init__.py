@@ -1,5 +1,5 @@
 """`daimon cutover`: the one-time steps that move a workspace off a source system's tools:
-reword saved text that names them and copy its account links.
+reword saved text, copy account links and preview saved server changes.
 
 Hidden: an operator runs these steps once for a workspace, before the source system's tools
 go. Each step's work is in its own module; the commands here only build the
@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Protocol
+from typing import Annotated, Any, Protocol
 
 import typer
-from daimon.adapters.cli.commands.cutover import links, reword
+from daimon.adapters.cli.commands.cutover import links, reword, swap
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
 from daimon.adapters.cli.errors import run_cli
-from daimon.adapters.cli.runtime import build_runtime
+from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
 from daimon.core.errors import UserFacingError
 from daimon.core.stores import prompt_backups
@@ -28,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _BACKUP_WARNING = "No command can restore these backups."
 
 cutover_app = typer.Typer(
-    help="Reword saved text and copy account links.",
+    help="Reword saved text, copy account links and preview server changes.",
     hidden=True,
     no_args_is_help=True,
 )
@@ -266,3 +268,56 @@ def links_import_command(
             sessions, out, tenant_id=tenant, export=found, dry_run=dry_run
         )
     )
+
+
+@dataclass(frozen=True)
+class SwapHost:
+    """An embedding application's runtime and event-loop boundary."""
+
+    open_runtime: Callable[[], AbstractAsyncContextManager[CliRuntime]]
+    dispatch: Callable[[Coroutine[Any, Any, None]], None]
+
+
+@cutover_app.command("swap-server")
+def swap_server_command(
+    ctx: typer.Context,
+    sources: Annotated[list[str], typer.Option("--from", help="Old server. Repeat for each.")],
+    targets: Annotated[list[str], typer.Option("--to", help="One signed receiver.")],
+    names: NamesOption,
+    dry_run: DryRunOption = False,
+) -> None:
+    """Preview saved connections and rule clashes. Only a dry run is available."""
+    if not dry_run:
+        raise typer.BadParameter("Only a dry run is available. Give --dry-run.")
+    if len(targets) != 1 or targets[0] in sources:
+        raise typer.BadParameter("Give one destination distinct from the old servers.")
+    if not sources or len(sources) != len(set(sources)):
+        raise typer.BadParameter("Name each old server once.")
+    table = _table(names)
+    if not set(sources) <= table.servers.keys():
+        raise typer.BadParameter("List each old server in the names file.")
+
+    console = Console(highlight=False)
+    host = ctx.obj if isinstance(ctx.obj, SwapHost) else None
+
+    def say(line: str) -> None:
+        console.print(line, markup=False, emoji=False, soft_wrap=True)
+
+    async def run() -> None:
+        lines: list[str] = []
+        try:
+            runtime = build_runtime(load_settings()) if host is None else host.open_runtime()
+            async with runtime as rt:
+                code = await swap.run_swap(rt, lines.append, sources, targets[0], table)
+        except Exception:
+            say("Could not complete the swap report. Nothing was written.")
+            raise typer.Exit(1) from None
+        for line in lines:
+            say(line)
+        if code:
+            raise typer.Exit(code)
+
+    if host is None:
+        run_cli(run(), console=Console(stderr=True, highlight=False))
+    else:
+        host.dispatch(run())

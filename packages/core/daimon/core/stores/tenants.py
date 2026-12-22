@@ -64,6 +64,15 @@ async def get_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> TenantRow |
     return TenantRow.model_validate(row)
 
 
+async def tenant_by_workspace(
+    session: AsyncSession, *, platform: str, external_id: str
+) -> TenantRow | None:
+    """Look up the registered workspace, retaining its lifecycle state."""
+    query = select(Tenant).where(Tenant.platform == platform, Tenant.external_id == external_id)
+    row = (await session.execute(query)).scalar_one_or_none()
+    return TenantRow.model_validate(row) if row is not None else None
+
+
 async def list_platforms(
     session: AsyncSession, tenant_ids: Collection[uuid.UUID]
 ) -> dict[uuid.UUID, Platform]:
