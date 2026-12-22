@@ -558,8 +558,9 @@ class ResumeBatch:
     #: The last pending record listed: the next page starts after it.
     last_id: UUID | None = None
     #: Records this batch left failed for now: a provider that did not answer (a write a
-    #: rule refused mid-delivery included), or mail still to archive. A record refused before
-    #: delivery, or busy with another worker, is not a failure: it waits.
+    #: rule refused mid-delivery included), access that could not be checked, or mail still
+    #: to archive. A record refused before delivery, or busy with another worker, is not a
+    #: failure: it waits.
     failed: int = 0
 
 
@@ -710,8 +711,10 @@ class IntakeService:
                 if str(exc) != "intake_not_found":
                     raise
                 advanced = None  # erased or expired since it was listed
-            except FailedForNow:
-                raise
+            except FailedForNow as exc:
+                log.info("lead_intake.resume_unchecked", code=failure_code(exc))
+                failed += 1
+                advanced = None
             except skip as exc:
                 log.info("lead_intake.resume_refused", code=failure_code(exc))
                 advanced = None

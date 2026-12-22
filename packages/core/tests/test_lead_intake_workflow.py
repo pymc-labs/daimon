@@ -1960,8 +1960,11 @@ async def test_decide_stores_a_decision_and_resume_delivers_it(
     assert "starter" in ports.writes and delivered.progress.discord_thread_id
 
 
+@pytest.mark.parametrize("unchecked", [False, True], ids=["refused", "access-unchecked"])
 async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
-    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    lead_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    unchecked: bool,
 ) -> None:
     _, service, _ = await setup(lead_sessions, "active")
 
@@ -1979,14 +1982,15 @@ async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
 
     async def refusing(intake_id: UUID) -> IntakeRecord:
         if intake_id == first.id:
-            raise Refused
+            raise FailedForNow("membership_unavailable") if unchecked else Refused
         return await resume(intake_id)
 
     with monkeypatch.context() as patched:
         patched.setattr(service, "_resume", refusing)
         batch = await service.resume_batch(reads, skip=(Refused,))
     assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
-    assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"
+    assert batch.last_id == second.id, "the next page starts after it"
+    assert batch.failed == int(unchecked), "only a failed check asks for another try"
     assert not batch.has_more_pending and not batch.has_more_archives
     assert (await service.resume_batch(reads, skip=(), limit=0)).has_more_pending
 

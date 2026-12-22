@@ -1005,8 +1005,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 except FailedForNow:
                     raise
                 except ToolError as refused:
-                    # Refused, or a check that failed for now: either way no mail was read,
-                    # so the step ends; only a rule's refusal asks for an admin.
+                    # No mail was read, so the step ends; only a rule's refusal asks for an
+                    # admin. A check that failed for now leaves the step open, above.
                     passing = passing_failure(refused) or str(refused) in _READ_PASSING
                     why = COULD_NOT_READ if passing else REFUSED_NOW
                     await _end_step(runtime, auth, intake.step, failed=why)
