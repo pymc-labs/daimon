@@ -2638,6 +2638,27 @@ async def test_live_discord_last_request_leaving_stops_the_scan(read_setup):
     assert isinstance(await discord.observe(), LiveGuild)
 
 
+async def test_live_discord_request_after_an_abandoned_scan_starts_its_own(read_setup):
+    discord = read_setup.discord
+    entered, release, _ = _held_member_read(discord)
+
+    async def again():
+        assert await discord.observe(ready_by=0) == "unavailable"
+        return await discord.observe()  # asked before the abandoned scan has ended
+
+    async with asyncio.timeout(3):
+        with capture_logs() as logs:
+            first = asyncio.create_task(again())
+            await entered.wait()
+        second = asyncio.create_task(discord.observe())
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second)
+    assert all(isinstance(result, LiveGuild) for result in results)
+    assert discord.server.reads["members"] == 1, "the second request joined the new scan"
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
+
+
 @pytest.mark.parametrize(
     ("case", "outcome", "reason"),
     [
