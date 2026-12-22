@@ -129,8 +129,8 @@ Personal access is pending endpoint activation and requires current workspace
 membership and access through a Space that attaches the receiver.
 
 Doors are hidden from ordinary listings and the public settings dump. Keep the original
-configuration for backups. With a signing key, a door's address accepts only POST requests
-from sessions Daimon gave that door, for one hour each. Without one, it returns an empty 503.
+configuration for backups. With a signing key, a door's address accepts only POSTs from
+sessions Daimon gave that door, for one hour each. Without one, it returns an empty 503.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
@@ -201,8 +201,7 @@ at the default `true` still limits the agent. Existing conversations keep their
 limits until someone starts a new one with `/new`. Remove the key before rolling
 back to a release without it, which refuses to start on the unknown key.
 
-Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
-GPT and Gemini agents cannot.
+Only agents on Anthropic Managed Agents can use the relay.
 
 ### Prepare and check a signed receiver
 
