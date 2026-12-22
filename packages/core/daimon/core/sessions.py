@@ -1139,6 +1139,7 @@ async def create_session(
         )
 
     def receiver_eligible(request: DoorRequest) -> bool:
+        from daimon.core.door_selection import is_room_routine
         from daimon.core.lead_intake_execution import current_intake_execution
         from daimon.core.mcp_auth import current_eval_item
 
@@ -1164,20 +1165,51 @@ async def create_session(
             and relay_dm_routine.owner == caller.asker_user_id
             and caller.attended is False
         )
-        return (
+        if not (
             bool(request.candidates)
             and before_create is not None
             and before_door_create is not None
             and on_mount is not None
-            and app_mode
             and candidate_caller_vault is True
-            and personal_memory
             and isinstance(account_id, uuid.UUID)
             and isinstance(tenant_id, uuid.UUID)
             and isinstance(agent_uuid, uuid.UUID)
             and isinstance(relay_session_key, uuid.UUID)
             and session_factory is not None
             and caller.tenant_id == tenant_id
+            and mcp_settings is not None
+            and mcp_settings.public_url is not None
+            and expected.public_url is not None
+            and bool(str(mcp_settings.public_url))
+            and str(mcp_settings.public_url) == str(expected.public_url)
+            and mcp_settings.jwt_secret is not None
+            and expected.jwt_secret is not None
+            and bool(mcp_settings.jwt_secret.get_secret_value())
+            and mcp_settings.jwt_secret.get_secret_value() == expected.jwt_secret.get_secret_value()
+            and not scope.is_platform
+            and not scope.is_legacy_host_authorized
+            and scope.tenant_id == str(tenant_id)
+            and scope.account_id == str(account_id)
+            and not candidate_relay_urls
+            and current_eval_item.get() is None
+        ):
+            return False
+        if session_kind == "room" and requester_is_headless:
+            return (
+                is_room_routine(caller)
+                and request.run_account == account_id
+                and memory_read_only
+                and not personal_memory
+                and hold is None
+                and memory_hold is None
+                and relay_execution is not None
+                and (caller.routine_id, relay_execution) == current_intake_execution.get()
+                and workflow_run_id is None
+                and workflow_step_id is None
+            )
+        return (
+            app_mode
+            and personal_memory
             and caller.person == account_id
             and caller.entry == "turn"
             and caller.platform == "discord"
@@ -1214,19 +1246,6 @@ async def create_session(
                     and not hold.relay
                 )
             )
-            and mcp_settings is not None
-            and mcp_settings.public_url is not None
-            and expected.public_url is not None
-            and bool(str(mcp_settings.public_url))
-            and str(mcp_settings.public_url) == str(expected.public_url)
-            and mcp_settings.jwt_secret is not None
-            and expected.jwt_secret is not None
-            and bool(mcp_settings.jwt_secret.get_secret_value())
-            and mcp_settings.jwt_secret.get_secret_value() == expected.jwt_secret.get_secret_value()
-            and not scope.is_platform
-            and not scope.is_legacy_host_authorized
-            and scope.tenant_id == str(tenant_id)
-            and scope.account_id == str(account_id)
             and not requester_is_headless
             and not app_session_unmapped
             and not agent_chat
@@ -1240,8 +1259,6 @@ async def create_session(
             and relay_dm_channel is None
             and workflow_run_id is None
             and workflow_step_id is None
-            and not candidate_relay_urls
-            and current_eval_item.get() is None
         )
 
     if door_request is not None:
