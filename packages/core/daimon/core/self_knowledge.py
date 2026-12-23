@@ -35,6 +35,26 @@ def controls_hint(*, on: bool, held: bool, daimon_tools: bool) -> str | None:
     return SELF_KNOWLEDGE_HINT if on and daimon_tools and not held else None
 
 
+CONNECTIONS_HINT: Final = (
+    "People here can have connections: outside tools you can use for them. If a request needs "
+    "one, run what_can_i_use with call_tool. Offer it once, do not push it."
+)
+GIVEN_CONNECTIONS_HINT: Final = (
+    "This agent may have been given connections: outside tools you can use. If the work needs "
+    "one, run what_can_i_use with call_tool."
+)
+"""Where nobody asks (a routine, a helper): only what the agent was given can be used."""
+
+
+def connections_hint(*, on: bool, held: bool, daimon_tools: bool, asked: bool) -> str | None:
+    """The one line about connections in a turn's controls, called where `controls_hint` is.
+    `on` is `tool_gate.connections_open`, so a blocked agent reads nothing about them, not even
+    that it is blocked. The line never depends on what anyone has."""
+    if not on or held or not daimon_tools:
+        return None
+    return CONNECTIONS_HINT if asked else GIVEN_CONNECTIONS_HINT
+
+
 OVERVIEW_PAGE: Final = "how-daimon-works.md"
 PAGE_INDEX: Final = "llms.txt"
 SOURCE_DIR: Final = "packages"

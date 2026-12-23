@@ -13,8 +13,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.features.tool_gate import connections_open
 from daimon.core.platform_words import Place, turn_words, works_in_sentence
-from daimon.core.self_knowledge import controls_hint
+from daimon.core.self_knowledge import connections_hint, controls_hint
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     ChatPlatform,
@@ -430,7 +431,8 @@ def render_turn_origin(
 
     `features` sets `web_awareness`, and `self_knowledge` adds its hint (`controls_hint`) where
     it is On, the turn is not held and the agent has Daimon's tools (`daimon_tools`, from
-    `SessionToolset`); None renders everything but that hint.
+    `SessionToolset`); None renders everything but that hint. `connections` adds its own
+    (`connections_hint`) in the same turns, unless this agent is blocked from them.
 
     `page` is the artifact page the message was sent from, for a viewer's ask thread.
     `workflow` is the workflow the person has open in the web app (Ask Daimon), with the
@@ -498,6 +500,13 @@ def render_turn_origin(
         on=knows is not None and knows.on, held=held, daimon_tools=daimon_tools
     ):
         controls["self_knowledge"] = hint
+    if hint := connections_hint(
+        on=features is not None and connections_open(features.features),
+        held=held,
+        daimon_tools=daimon_tools,
+        asked=origin.attended and origin.helper_of is None,
+    ):
+        controls["connections"] = hint
     if handoff is not None:
         controls["handoff"] = {
             "from_name": handoff.from_name,

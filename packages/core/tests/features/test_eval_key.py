@@ -57,6 +57,10 @@ def test_the_controls_hash_follows_the_rendered_wording(monkeypatch: pytest.Monk
     monkeypatch.undo()
     monkeypatch.setattr(self_knowledge, "SELF_KNOWLEDGE_HINT", "Other hint wording.")
     assert sample_controls() != levels, "a changed Knows Daimon hint changes what is hashed"
+    for hint in ("CONNECTIONS_HINT", "GIVEN_CONNECTIONS_HINT"):
+        monkeypatch.undo()
+        monkeypatch.setattr(self_knowledge, hint, "Other hint wording.")
+        assert sample_controls() != levels, f"a changed {hint} changes what is hashed"
 
 
 async def test_key_is_written_to_the_session_row_and_the_turn_outcome(

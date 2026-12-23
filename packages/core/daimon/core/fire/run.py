@@ -71,6 +71,7 @@ from daimon.core.routine_delivery import (
     agent_delivered_itself,
     render_routine_controls,
     reported_problem,
+    routine_connects,
     routine_knows,
     routine_links,
     split_run_text,
@@ -463,6 +464,7 @@ async def _fire_dm(
             direct_post=direct_post,
             web=await routine_links(sm, settings, subject, "discord"),
             knows=await routine_knows(sm, settings, subject, "discord"),
+            connects=await routine_connects(sm, settings, subject, "discord"),
             daimon_tools=await _has_daimon_tools(deps, subject, subject.agent_id),
         )
         + "\n"
@@ -732,6 +734,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
                 direct_post=verdict.direct_post,
                 web=await routine_links(sm, settings, subject, platform),
                 knows=await routine_knows(sm, settings, subject, platform),
+                connects=await routine_connects(sm, settings, subject, platform),
                 held=fire_hold is not None,
                 daimon_tools=await _has_daimon_tools(deps, subject, resolved_agent_id),
             )
@@ -953,6 +956,7 @@ async def _fire_native(
             direct_post=admitted.direct_post,
             web=await routine_links(sm, settings, subject, platform),
             knows=await routine_knows(sm, settings, subject, platform),
+            connects=await routine_connects(sm, settings, subject, platform),
             held=hold is not None,
             daimon_tools=await _has_daimon_tools(deps, subject, ran.id),
         )

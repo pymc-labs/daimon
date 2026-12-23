@@ -746,6 +746,51 @@ def _features(**values: str) -> FeatureSnapshot:
     return FeatureSnapshot(place, 1, found)
 
 
+@pytest.mark.parametrize("setting", ["on", "ask"])
+def test_connections_on_says_who_may_have_some(setting: str) -> None:
+    from daimon.core.self_knowledge import CONNECTIONS_HINT, GIVEN_CONNECTIONS_HINT
+
+    features = _features(connections="on", agent_connections=setting)
+
+    def line(**origin: object) -> object:
+        row = _origin(**({"attended": True} | origin))
+        text = render_turn_origin(row, effective_is_admin=False, features=features)
+        return _controls(text)["connections"]
+
+    assert line() == CONNECTIONS_HINT, "a person's turn: people here can have some"
+    for alone in ({"attended": False}, {"helper_of": uuid.uuid4()}):
+        assert line(**alone) == GIVEN_CONNECTIONS_HINT, f"nobody asks, so only given: {alone}"
+
+
+@pytest.mark.parametrize(
+    ("values", "origin", "daimon_tools"),
+    [
+        ({"connections": "off"}, {}, True),
+        ({"agent_connections": "off"}, {}, True),
+        ({}, {"sender_foreign": True}, True),
+        ({}, {"shared_channel": True}, True),
+        ({}, {}, False),
+    ],
+    ids=["connections_off", "agent_blocked", "foreign_sender", "shared_channel", "no_tools"],
+)
+def test_a_turn_that_cannot_use_connections_reads_nothing_about_them(
+    values: dict[str, str], origin: dict[str, object], daimon_tools: bool
+) -> None:
+    """Claim 10: a blocked agent is not told of connections, nor that it is blocked."""
+    features = _features(**({"connections": "on", "agent_connections": "on"} | values))
+    row = _origin(**({"attended": True} | origin))
+    text = render_turn_origin(
+        row, effective_is_admin=False, features=features, daimon_tools=daimon_tools
+    )
+    assert "onnection" not in text, "no word of connections in the controls"
+
+
+def test_connections_are_unmentioned_by_default() -> None:
+    row = _origin(attended=True)
+    text = render_turn_origin(row, effective_is_admin=False, features=_features())
+    assert "onnection" not in text, "the workspace never turned connections on"
+
+
 def test_self_knowledge_on_points_the_agent_at_its_docs_tools() -> None:
     """The docs and source tools sit behind search, so the controls say they are there."""
     from daimon.core.self_knowledge import SELF_KNOWLEDGE_HINT
