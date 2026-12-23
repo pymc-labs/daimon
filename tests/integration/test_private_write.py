@@ -314,10 +314,10 @@ async def _rows(world):
             text("select tenant_id, run_id, id from write_proofs order by created_at, id")
         )
         found = [
-            await proofs.read_card_proof(db, tenant=tenant, run=run, proof=proof)
+            await proofs.observe_card_proof(db, tenant=tenant, run=run, proof=proof)
             for tenant, run, proof in keys.all()
         ]
-    return [row for row, _ in found]
+    return [card.row for card in found if card is not None]
 
 
 async def _send(world, tool, arguments=ARGUMENTS):
