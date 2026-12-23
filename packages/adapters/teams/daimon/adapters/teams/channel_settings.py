@@ -59,6 +59,7 @@ from daimon.core.channel_rules import (
     as_readers,
     as_writers,
     channel_rule_status,
+    rule_failure_message,
     set_channel_rule,
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel
@@ -416,10 +417,10 @@ class ChannelSettingsDialog:
             )
         except ChannelRuleRefused as exc:
             await self._audit(actor, "channel_rule", outcome="denied", reason=f"rule:{exc.reason}")
-            return f"{exc} Nothing changed."
+            return rule_failure_message(exc, unchanged="Nothing changed.")
         except DaimonError as exc:  # a copy that can't be made
             await self._audit(actor, "channel_rule", outcome="error", reason="failed")
-            return f"{exc} Nothing changed."
+            return rule_failure_message(exc, unchanged="Nothing changed.")
         await self._audit(actor, "channel_rule", outcome="allowed", reason="completed")
         return "\n\n".join(change.notes)
 

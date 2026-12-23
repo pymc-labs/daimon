@@ -143,9 +143,11 @@ async def _despite_cancellation[T](work: Awaitable[T]) -> T:
 class AgentCreation:
     name: str | None
     agent_id: str | None = None
+    created_scope: Scope | None = None
 
-    def remember(self, agent_id: str) -> None:
+    def remember(self, agent_id: str, scope: Scope | None = None) -> None:
         self.agent_id = agent_id
+        self.created_scope = scope
 
 
 @contextlib.asynccontextmanager
@@ -172,7 +174,7 @@ async def clean_up_failed_creation(
                     sessionmaker,
                     creation.agent_id,
                     tenant_id=tenant_id,
-                    scope=scope,
+                    scope=creation.created_scope or scope,
                     name=creation.name,
                     may_remove=may_remove,
                     discard=discard,

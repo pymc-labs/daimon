@@ -8,12 +8,13 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import structlog.testing
 from anthropic import AsyncAnthropic
-from daimon.core import agent_lifecycle, channel_copies, channel_rules
+from daimon.core import agent_fork, agent_lifecycle, channel_copies, channel_rules
 from daimon.core.access_policy import AgentRule, ChannelReaders, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_fork import AgentCopy, fork_agent
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
@@ -1222,6 +1223,51 @@ async def test_a_chat_copy_that_cant_start_on_its_sources_provider_is_archived(
     assert len(archived) == 1, "the copy that couldn't start there is archived"
     scope = await get_scope(db_session, scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="c1"))
     assert scope is not None and scope.agent_name == "shared", "the channel keeps its agent"
+
+
+@pytest.mark.parametrize("failed_step", ["rules", "startup"])
+@pytest.mark.parametrize("archive_fails", [False, True])
+async def test_failure_before_channel_write_removes_copy_without_readback(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    failed_step: str,
+    archive_fails: bool,
+) -> None:
+    tenant_id, state = await _shared_in_two_channels(db_session)
+    archived: list[str] = []
+    client = _archive_recorder(state, archived, status=400 if archive_fails else 200)
+    create = AsyncMock(wraps=agent_fork.create_agent)
+    archive = AsyncMock(wraps=agent_lifecycle.archive_agent)
+    failure = UserFacingError(f"{failed_step} failed")
+    readback = AsyncMock(side_effect=OSError("channel read failed"))
+    write = AsyncMock(side_effect=AssertionError("channel write must not start"))
+    monkeypatch.setattr(agent_fork, "create_agent", create)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    monkeypatch.setattr(channel_copies, "get_scope", readback)
+    monkeypatch.setattr(channel_rules, "write_channel_default", write)
+    if failed_step == "rules":
+        monkeypatch.setattr(agent_fork, "_copy_rules", AsyncMock(side_effect=failure))
+
+    async def start_copy(*args: object) -> None:
+        raise failure
+
+    with pytest.raises(UserFacingError) as raised:
+        await _set_rule(
+            client, db_session_factory, tenant_id, "c1", copy=True, start_copy=start_copy
+        )
+
+    if archive_fails:
+        assert isinstance(raised.value, agent_lifecycle.AgentDiscardFailedError)
+        assert "Ask an admin to archive channel-c1" in str(raised.value)
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure
+    readback.assert_not_awaited()
+    write.assert_not_awaited()
+    assert len(archived) == 1
+    assert (archived[0] in state.agents) is archive_fails
+    assert archive.await_args.kwargs["scope"] == create.await_args.kwargs["scope"]
 
 
 @pytest.mark.parametrize("failure", ("archive_fails", "archive_raises", "cancelled"))

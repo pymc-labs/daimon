@@ -1398,11 +1398,13 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
         )
 
 
+@pytest.mark.parametrize("archive_fails", [False, True], ids=["removed", "copy-remains"])
 @pytest.mark.parametrize("failure_at", ["owner", "startup"])
 async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     failure_at: str,
+    archive_fails: bool,
 ) -> None:
     _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
     error = RuntimeError(f"{failure_at} failed")
@@ -1425,7 +1427,11 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
 
     monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_name_lock)
 
-    with pytest.raises(RuntimeError, match=f"{failure_at} failed") as failed:
+    archive = AsyncMock(side_effect=OSError("archive refused"))
+    if archive_fails:
+        monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    expected_error = ToolError if archive_fails else RuntimeError
+    with pytest.raises(expected_error) as failed:
         await _fork_agent_impl(
             runtime,
             auth,
@@ -1435,9 +1441,16 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
             new_copy_if_taken=True,
         )
 
-    assert failed.value is error
     assert created[0]["name"] == "src-2"
-    assert created[1:] == [{"archived": "ag_new1"}]
+    if archive_fails:
+        assert "Ask an admin to archive src-2." in str(failed.value)
+        assert "Nothing was created" not in str(failed.value)
+        archive.assert_awaited_once()
+        assert archive.await_args.args[1] == "ag_new1"
+        assert not created[1:]
+    else:
+        assert failed.value is error
+        assert created[1:] == [{"archived": "ag_new1"}]
     assert locked_names == ["src", "src-2"]
 
 

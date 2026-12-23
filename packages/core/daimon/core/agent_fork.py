@@ -79,6 +79,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Scope
 from mux.contracts.resources import Agent
 from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -274,7 +275,7 @@ async def copy_agent(
     hold: TurnHold | None = None,
     hide_setup: bool = False,
     queue_face: bool = True,
-    on_provider_create: Callable[[str], None] | None = None,
+    on_provider_create: Callable[[str, Scope], None] | None = None,
 ) -> AgentCopy:
     """Create a copy of the source record or name, subject to the source's copy policy.
 
@@ -288,8 +289,8 @@ async def copy_agent(
     inherited setup its non-admin owner may not read (`MA_METADATA_KEY_SETUP_HIDDEN`).
     The copy gets every tool rule its source has, so it runs no looser.
     Callers using a transaction-bound session factory queue the face after commit.
-    When supplied, `on_provider_create` receives the ID before any follow-up writes
-    and the caller owns cleanup through commit. Otherwise this function handles cleanup.
+    When supplied, `on_provider_create` receives the ID and the scope used to create it
+    before any follow-up writes. The caller owns cleanup through commit.
     """
     async with (
         agent_lifecycle.agent_creation(
@@ -395,7 +396,7 @@ async def _copy_managed_agent(
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
-    on_provider_create: Callable[[str], None],
+    on_provider_create: Callable[[str, Scope], None],
 ) -> AgentCopy:
     source_ma = await retrieve_agent(
         anthropic, source.id, scope=resource_scope(tenant_id=str(tenant_id))
@@ -448,10 +449,9 @@ async def _copy_managed_agent(
     )
     if "skills" in fork_params:
         fork_params["skills"] = split.kept
-    created = await create_agent(
-        anthropic, fork_params, scope=resource_scope(tenant_id=str(tenant_id))
-    )
-    on_provider_create(created.id)
+    scope = resource_scope(tenant_id=str(tenant_id))
+    created = await create_agent(anthropic, fork_params, scope=scope)
+    on_provider_create(created.id, scope)
     await _copy_rules(
         sessionmaker,
         tenant_id=tenant_id,
@@ -532,7 +532,7 @@ async def _copy_owned_agent(
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
-    on_provider_create: Callable[[str], None],
+    on_provider_create: Callable[[str, Scope], None],
 ) -> AgentCopy:
     """Copy a Daimon-owned agent as another Daimon record on the same model.
 
@@ -580,13 +580,14 @@ async def _copy_owned_agent(
             or None,
         }
     )
+    write_scope = owned_scope(tenant_id, None)
     created = await create_owned_record(
         sessionmaker,
         type(spec).model_validate(copy.model_dump(mode="json")),
-        scope=owned_scope(tenant_id, None),
+        scope=write_scope,
         tenant_id=tenant_id,
     )
-    on_provider_create(created.id)
+    on_provider_create(created.id, write_scope)
     await _copy_rules(
         sessionmaker,
         tenant_id=tenant_id,
@@ -667,7 +668,7 @@ async def fork_agent(
     default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None = None,
     owner: uuid.UUID | Literal["source"] | None = None,
-    on_provider_create: Callable[[str], None] | None = None,
+    on_provider_create: Callable[[str, Scope], None] | None = None,
 ) -> AgentCopy:
     """Resolve and copy an agent by name on the creation transaction."""
     return await copy_agent(

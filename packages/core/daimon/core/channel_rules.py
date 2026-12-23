@@ -154,6 +154,13 @@ def _join_agents(agents: tuple[str, ...]) -> str:
     return f"{', '.join(agents[:-1])} and {agents[-1]}"
 
 
+def rule_failure_message(exc: DaimonError, *, unchanged: str = "Nothing was changed.") -> str:
+    """A surviving copy is a change, even when the channel rule could not be saved."""
+    if isinstance(exc, AgentDiscardFailedError):
+        return str(exc)
+    return f"{exc} {unchanged}"
+
+
 def render_rule_refusal(
     reason: RuleRefusal, *, agent_name: str | None, channel_id: str | None = None
 ) -> str:
@@ -808,9 +815,10 @@ async def set_channel_rule(
     new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
     source_agent: _PolicyAgent | None = None
     native_created: Agent | None = None
+    channel_write_started = False
 
     async def finish_copy(copy_id: str) -> None:
-        nonlocal change
+        nonlocal change, channel_write_started
         if start_copy is not None and resource_host is None:
             if source_agent is None:
                 raise DaimonError(
@@ -826,6 +834,7 @@ async def set_channel_rule(
             )
             if current.readers == "own":
                 raise StaleChannelValue("access", rule_json(current))
+            channel_write_started = True
             await write_channel_default(
                 session,
                 tenant_id=tenant_id,
@@ -851,6 +860,8 @@ async def set_channel_rule(
                 raise ChannelRuleRefused(checked.refusal, agent_name=new_name)
 
     async def may_remove(records: async_sessionmaker[AsyncSession] | None, agent_id: str) -> bool:
+        if not channel_write_started:
+            return True
         assert records is not None
         return await may_remove_unused_copy(
             records, tenant_id=tenant_id, channel_id=channel_id, name=new_name, agent_id=agent_id
@@ -858,8 +869,9 @@ async def set_channel_rule(
 
     def remember_native(agent: Agent) -> None:
         nonlocal native_created
+        assert resource_host is not None
         native_created = agent
-        creation.remember(agent.ref.id)
+        creation.remember(agent.ref.id, resource_host.scope)
 
     async def discard_native(
         records: async_sessionmaker[AsyncSession] | None, agent_id: str
@@ -1249,6 +1261,7 @@ __all__ = [
     "keep_to_own",
     "release_agents_of",
     "render_rule_refusal",
+    "rule_failure_message",
     "resolve_rule",
     "set_agent_rule",
     "set_agent_invoker_roles",
