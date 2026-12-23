@@ -6,15 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
-from daimon.core.stores import discord_signed_evidence as certification
-from daimon.core.stores.discord_signed_evidence import (
-    ProofConfirmation,
-    ProofReadRefusal,
-    StoredProof,
-)
 from daimon.core.stores.identity import PersonalIdentity
 from daimon_door import JsonValue, strict_json
-from sqlalchemy import Text, bindparam, text
+from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,12 +41,6 @@ class PersonalObservation:
     responder: bytes
     responder_row: str
     local_agents: bytes
-    raw_guild: bytes
-    raw_roles: bytes
-    raw_members: bytes
-    raw_channels: bytes
-    raw_overwrites: bytes
-    ordinary: bytes
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -64,7 +52,6 @@ class PersonalSourceRows:
     space_agents: JsonValue
     rules: JsonValue
     responder: JsonValue
-    raw_overwrites: JsonValue
 
 
 # Include the complete key in each ordering, including when a tenant is fixed by the predicate.
@@ -90,12 +77,13 @@ _LOCAL_SETS: Final = {
         SELECT jsonb_agg(jsonb_build_array(id, tenant_id, account_id, kind, status) ORDER BY id)
         FROM web_people WHERE tenant_id = :tenant AND account_id = :account
     """,
+    # Admission takes everybody else's membership from Discord itself.
     "mirror": """
         SELECT jsonb_agg(jsonb_build_array(tenant_id, platform_user_id,
             CASE WHEN role_ids IS NULL THEN NULL ELSE
                 ARRAY(SELECT DISTINCT role FROM unnest(role_ids) AS role ORDER BY role)
             END) ORDER BY tenant_id, platform_user_id)
-        FROM workspace_members WHERE tenant_id = :tenant
+        FROM workspace_members WHERE tenant_id = :tenant AND platform_user_id = :user_id
     """,
     "email": """
         SELECT jsonb_agg(jsonb_build_array(account_id, kind, tenant_id, value, status, how,
@@ -146,62 +134,11 @@ _LOCAL_SETS: Final = {
         FROM selfhosted_agents WHERE tenant_id = :tenant AND archived_at IS NULL
     """,
 }
-_DISCORD_SETS: Final = {
-    "raw_guild": """
-        SELECT jsonb_agg(jsonb_build_array(tenant_id, generation, guild_id, owner_id)
-                         ORDER BY tenant_id)
-        FROM discord_guild_facts WHERE tenant_id = :tenant
-    """,
-    "raw_roles": """
-        SELECT jsonb_agg(jsonb_build_array(tenant_id, role_id, permissions)
-                         ORDER BY tenant_id, role_id)
-        FROM discord_role_facts WHERE tenant_id = :tenant
-    """,
-    "raw_members": """
-        SELECT jsonb_agg(jsonb_build_array(tenant_id, user_id, is_bot, role_ids,
-                         timed_out_until AT TIME ZONE 'UTC') ORDER BY tenant_id, user_id)
-        FROM discord_member_facts WHERE tenant_id = :tenant
-    """,
-    "raw_channels": """
-        SELECT jsonb_agg(jsonb_build_array(tenant_id, channel_id, type, name, parent_id)
-                         ORDER BY tenant_id, channel_id)
-        FROM discord_channel_facts WHERE tenant_id = :tenant
-    """,
-    "raw_overwrites": """
-        SELECT jsonb_agg(jsonb_build_array(tenant_id, channel_id, target_type, target_id,
-                         allow, deny)
-                         ORDER BY tenant_id, channel_id, target_type, target_id)
-        FROM discord_overwrite_facts WHERE tenant_id = :tenant
-    """,
-    "ordinary": """
-        SELECT jsonb_agg(jsonb_build_array(a.tenant_id, a.channel_id, a.generation, a.parent_id,
-                         a.contained, a.narrow, a.team_by_mark, a.public_thread)
-                         ORDER BY a.tenant_id, a.channel_id)
-        FROM discord_channel_audience a
-        JOIN discord_audience_state s USING (tenant_id, generation)
-        WHERE a.tenant_id = :tenant
-    """,
-}
 
-_SETS: Final = {**_LOCAL_SETS, **_DISCORD_SETS}
-
-
-def _projections(queries: dict[str, str]) -> str:
-    columns = ", ".join(
-        f"coalesce(({query}), '[]'::jsonb) AS {family}" for family, query in queries.items()
-    )
-    return f"authority AS (SELECT {columns})"
-
-
-_PROJECTIONS = _projections(_SETS)
-# Admission takes everybody else's membership from Discord itself.
-_ADMISSION_PROJECTIONS = _projections(
-    {
-        **_LOCAL_SETS,
-        **dict.fromkeys(_DISCORD_SETS, "SELECT '[]'::jsonb"),
-        "mirror": _LOCAL_SETS["mirror"] + " AND platform_user_id = :user_id",
-    }
+_ADMISSION_COLUMNS = ", ".join(
+    f"coalesce(({query}), '[]'::jsonb) AS {family}" for family, query in _LOCAL_SETS.items()
 )
+_ADMISSION_PROJECTIONS = f"authority AS (SELECT {_ADMISSION_COLUMNS})"
 
 _SCALARS = """
     EXISTS (
@@ -246,7 +183,8 @@ _SCALARS = """
     CAST(authority.responder AS text) AS responder_row
 """
 _DIGESTS = ", ".join(
-    f"sha256(convert_to(CAST(authority.{family} AS text), 'UTF8')) AS {family}" for family in _SETS
+    f"sha256(convert_to(CAST(authority.{family} AS text), 'UTF8')) AS {family}"
+    for family in _LOCAL_SETS
 )
 _SOURCE_COLUMNS = f"""
     SELECT {_DIGESTS}, {_SCALARS},
@@ -254,11 +192,9 @@ _SOURCE_COLUMNS = f"""
         CAST(authority.spaces AS text) AS source_spaces,
         CAST(authority.pins AS text) AS source_pins,
         CAST(authority.space_agents AS text) AS source_space_agents,
-        CAST(authority.rules AS text) AS source_rules,
-        CAST(authority.raw_overwrites AS text) AS source_raw_overwrites
+        CAST(authority.rules AS text) AS source_rules
     FROM authority
 """
-_READ_SOURCES = text(f"WITH {_PROJECTIONS} {_SOURCE_COLUMNS}")
 _READ_ADMISSION = text(f"WITH {_ADMISSION_PROJECTIONS} {_SOURCE_COLUMNS}")
 _CONFIRM_ADMISSION = text(f"""
     WITH {_ADMISSION_PROJECTIONS}
@@ -267,15 +203,6 @@ _CONFIRM_ADMISSION = text(f"""
     WHERE current_setting('transaction_isolation') = 'read committed'
       AND current_setting('transaction_read_only') = 'off'
 """)
-_CONFIRM_PERSONAL = text(f"""
-    {certification.PROOF_CONFIRMATION_CLOCK_SQL},
-    {_PROJECTIONS}
-    SELECT {certification.PROOF_CONFIRMATION_COLUMNS_SQL},
-        {certification.CONFIRMATION_OWNER_COLUMNS_SQL},
-        {_DIGESTS}, {_SCALARS}
-    {certification.PROOF_CONFIRMATION_FROM_SQL}
-    CROSS JOIN authority
-""").bindparams(bindparam("scan_facts_json", type_=Text()))
 
 
 def _identity_parameters(identity: PersonalIdentity) -> dict[str, object]:
@@ -337,20 +264,7 @@ def _comparison(row: RowMapping) -> PersonalObservation:
         responder=digest("responder"),
         responder_row=responder,
         local_agents=digest("local_agents"),
-        raw_guild=digest("raw_guild"),
-        raw_roles=digest("raw_roles"),
-        raw_members=digest("raw_members"),
-        raw_channels=digest("raw_channels"),
-        raw_overwrites=digest("raw_overwrites"),
-        ordinary=digest("ordinary"),
     )
-
-
-async def read_personal_sources(
-    session: AsyncSession, *, identity: PersonalIdentity
-) -> PersonalSourceRows:
-    row = (await session.execute(_READ_SOURCES, _identity_parameters(identity))).mappings().one()
-    return _source_rows(row)
 
 
 async def read_admission_sources(
@@ -385,34 +299,4 @@ def _source_rows(row: RowMapping) -> PersonalSourceRows:
         strict_json(row["source_space_agents"]),
         strict_json(row["source_rules"]),
         strict_json(row["responder_row"]),
-        strict_json(row["source_raw_overwrites"]),
     )
-
-
-async def confirm_personal_proof_in(
-    session: AsyncSession, *, proof: StoredProof, identity: PersonalIdentity
-) -> tuple[ProofConfirmation, PersonalObservation] | ProofReadRefusal:
-    owner = await certification.observe_confirmation_owner(session, proof.holder_owner_key)
-    if refusal := owner.refusal():
-        return refusal
-    private = _identity_parameters(identity)
-    private.update(certification.owner_lock_parameters(proof.holder_owner_key))
-    params, sampled_at = certification.start_proof_confirmation(proof)
-    row = (await session.execute(_CONFIRM_PERSONAL, params | private)).mappings().one_or_none()
-    if row is None:
-        return ProofReadRefusal.INVALID
-    if refusal := certification.ConfirmationOwner.from_row(row).refusal():
-        return refusal
-    confirmation = certification.proof_confirmation_result(
-        proof=proof,
-        sampled_at=sampled_at,
-        checked_at=row["checked_at"],
-        fresh_until=row["fresh_until"],
-        same_proof=row["same_proof"],
-        same_acquisition=row["same_acquisition"],
-        current_generation=row["current_generation"],
-        current_time_ok=row["current_time_ok"],
-    )
-    if isinstance(confirmation, ProofReadRefusal):
-        return confirmation
-    return confirmation, _comparison(row)

@@ -36,10 +36,9 @@ from structlog.testing import capture_logs
 from packages.adapters.discord.tests.audience_fakes import RestServer
 from packages.core.tests import test_personal_access as private
 from packages.core.tests.discord_admission import DiscordAPI, scan_failures
-from packages.core.tests.stores.test_discord_signed_evidence import _at
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 from packages.core.tests.test_personal_access import pinned_identity as pinned_identity
-from packages.core.tests.test_signed_evidence import ASKER, GUILD, _install, _publication
+from packages.core.tests.test_signed_evidence import ASKER, GUILD, _at, _install, _publication
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 

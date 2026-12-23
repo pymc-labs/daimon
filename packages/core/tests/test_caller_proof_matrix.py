@@ -488,8 +488,6 @@ async def test_room_mention_preserves_the_existing_audience_fields(monkeypatch):
             policy=TenantAccessPolicy(),
             policy_rev=1,
             policy_digest="0123456789abcdef" * 4,
-            generation=2,
-            certification=3,
             checked_at=NOW,
             valid_until=NOW + timedelta(seconds=10),
             deadline=10.0,

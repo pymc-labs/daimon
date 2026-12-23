@@ -8,7 +8,7 @@ import ssl
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, fields, replace
-from hashlib import sha256
+from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -26,6 +26,8 @@ from daimon.core.channel_visibility import (
     DiscordOverwrite,
 )
 from daimon.core.db import read_only_snapshot
+from daimon.core.discord_admission import LiveGuild
+from daimon.core.discord_rest import GuildSnapshot
 from daimon.core.member_reloads import MemberState
 from daimon.core.permissions import ChannelPermissions
 from daimon.core.place_decision import (
@@ -38,9 +40,7 @@ from daimon.core.place_decision import (
 )
 from daimon.core.signed_contents import (
     ScanFacts,
-    decode_scan_facts,
     preview_features,
-    signed_contents,
 )
 from daimon.core.signed_evidence import (
     EvidenceCandidate,
@@ -52,12 +52,10 @@ from daimon.core.signed_evidence import (
     signed_evidence_in,
 )
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import discord_signed_evidence
 from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
 from daimon.core.stores.audience_facts import (
     StoredChannelFact,
     StoredRoom,
-    close_rooms,
     publish_facts,
     stored_rooms,
 )
@@ -70,10 +68,6 @@ from daimon.core.stores.discord_raw_facts import (
     RawFacts,
     replace_raw_facts,
 )
-from daimon.core.stores.discord_signed_evidence import (
-    ProofConfirmation,
-    ProofReadRefusal,
-)
 from daimon.core.stores.external_ids import ExternalId, link
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
@@ -83,19 +77,42 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon_door import Document, Person
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .stores.test_discord_raw_facts import CATEGORY, FACTS, GENERAL, GUILD, SMALL, TEAM, THREAD, VR
-from .stores.test_discord_signed_evidence import (
-    _at,
-    _clock,
-    renew_certificate,
-    store_certificate,
-    stored_scan_facts,
-    withdraw_certificate,
-)
-from .stores.test_discord_signed_evidence import sessions as sessions
 from .test_place_decision import _rule, _switch
+
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+EVIDENCE_CLOCK = text("""
+    SELECT set_config('search_path', current_schema() || ', pg_catalog, public', true),
+           set_config('test.evidence_clock', :now, true)
+""")
+
+
+def _at(seconds: int) -> datetime:
+    return _NOW + timedelta(seconds=seconds)
+
+
+async def _clock(session: AsyncSession, seconds: int) -> None:
+    await session.execute(EVIDENCE_CLOCK, {"now": _at(seconds).isoformat()})
+
+
+@pytest.fixture
+async def sessions(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> async_sessionmaker[AsyncSession]:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        await session.execute(
+            text("""
+            CREATE OR REPLACE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql
+            AS $$ SELECT current_setting('test.evidence_clock')::timestamptz $$
+        """)
+        )
+    return sessions
+
 
 ASKER = "730000000000000001"
 OTHER = "730000000000000002"
@@ -158,6 +175,53 @@ def _ordinary(raw: RawFacts) -> dict[str, StoredRoom]:
     return stored_rooms(rooms, channels)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _FixtureGuild(LiveGuild):
+    room_rows: Mapping[str, StoredRoom] | None = None
+
+    def rooms(self, policy: TenantAccessPolicy, checked_at: datetime) -> dict[str, StoredRoom]:
+        if self.room_rows is not None:
+            return dict(self.room_rows)
+        return LiveGuild.rooms(self, policy, checked_at)
+
+
+def _live_guild(
+    raw: RawFacts,
+    *,
+    rows: Mapping[str, StoredRoom] | None = None,
+    scan: ScanFacts = SCAN_FACTS,
+    bot: str = BOT,
+    ready_by: float | None = None,
+) -> LiveGuild:
+    snapshot = GuildSnapshot(
+        raw.guild_id,
+        raw.owner_id,
+        raw.roles,
+        tuple(
+            AudienceChannel(
+                channel.id,
+                channel.type,
+                channel.name,
+                channel.parent_id,
+                tuple(
+                    DiscordOverwrite(o.target_id, o.target_type, o.allow, o.deny)
+                    for o in channel.overwrites
+                ),
+            )
+            for channel in raw.channels
+        ),
+        tuple(
+            AudienceMember(m.id, frozenset(m.role_ids), m.is_bot, m.id == raw.owner_id)
+            for m in raw.members
+        ),
+        1,
+        {m.id: m.timed_out_until for m in raw.members if m.timed_out_until is not None},
+    )
+    if ready_by is None:
+        ready_by = signed_evidence._monotonic() + 20
+    return _FixtureGuild(snapshot, raw, scan, bot, ready_by, room_rows=rows)
+
+
 @dataclass(frozen=True)
 class CertifiedRoom:
     sessions: Sessions
@@ -168,6 +232,8 @@ class CertifiedRoom:
     generation: int
     revision: int
     gateway: AsyncSession | None = None
+    scan: ScanFacts = SCAN_FACTS
+    bot: str = BOT
 
     @property
     def tenant_id(self) -> UUID:
@@ -189,31 +255,6 @@ class CertifiedRoom:
             )
         return generation
 
-    async def certify(
-        self,
-        raw: RawFacts,
-        rows: Mapping[str, StoredRoom],
-        generation: int,
-        *,
-        scan_facts: ScanFacts = SCAN_FACTS,
-        bot: str = BOT,
-        started: int = 0,
-        confirmed: int = 2,
-    ) -> None:
-        digest = sha256(signed_contents(raw, rows, bot_user_id=bot, scan_facts=scan_facts)).digest()
-        async with self.sessions.begin() as writer:
-            await store_certificate(
-                writer,
-                tenant_id=self.tenant_id,
-                generation=generation,
-                owner_key=self.owner_key,
-                bot_user_id=bot,
-                contents_sha256=digest,
-                scan_facts=scan_facts,
-                started=started,
-                confirmed=confirmed,
-            )
-
     async def republish(
         self,
         raw: RawFacts,
@@ -221,12 +262,15 @@ class CertifiedRoom:
         *,
         scan_facts: ScanFacts = SCAN_FACTS,
         bot: str = BOT,
-        fresh: float = 181,
-        confirmed: int = 2,
-    ) -> None:
-        generation = await self.publish(raw, rows, fresh=fresh)
-        await self.certify(
-            raw, rows, generation, scan_facts=scan_facts, bot=bot, confirmed=confirmed
+    ) -> CertifiedRoom:
+        generation = await self.publish(raw, rows)
+        return replace(
+            self, raw=raw, rows=dict(rows), scan=scan_facts, bot=bot, generation=generation
+        )
+
+    def live(self, *, ready_by: float | None = None) -> LiveGuild:
+        return _live_guild(
+            self.raw, rows=self.rows, scan=self.scan, bot=self.bot, ready_by=ready_by
         )
 
     async def candidate(self) -> EvidenceCandidate:
@@ -263,6 +307,7 @@ class CertifiedRoom:
                 reader,
                 caller=caller or self.caller,
                 operation=operation,
+                live=self.live(),
             )
 
 
@@ -379,7 +424,6 @@ async def certified_room(sessions: Sessions) -> AsyncIterator[CertifiedRoom]:
             text("SELECT pg_advisory_xact_lock(:gateway), pg_advisory_xact_lock(:owner)"),
             {"gateway": DISCORD_GATEWAY_LOCK_KEY, "owner": owner_key},
         )
-        await room.certify(room.raw, room.rows, room.generation)
         yield replace(room, gateway=gateway)
 
 
@@ -444,35 +488,25 @@ async def test_evidence_preserves_certificate_failure(certified_room, monkeypatc
     assert_injected()
 
 
-def _advancing_evidence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = 100.0
-
-    def store_sample() -> float:
-        nonlocal now
-        now = 101.0
-        return now
-
-    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
-    monkeypatch.setattr(discord_signed_evidence, "_monotonic", store_sample)
-
-
 async def test_committed_room_is_independently_consumable(
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     room = certified_room
-    _advancing_evidence_clock(monkeypatch)
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
     await _set_tool(room, "tools/write", "deny")
     async with room.sessions() as reader:
         policy, base = await load_access_policy_and_revision(reader, tenant_id=room.tenant_id)
-        certification = await reader.scalar(
-            text("SELECT certification FROM discord_signed_evidence WHERE tenant_id=:tenant"),
-            {"tenant": room.tenant_id},
+    async with room.snapshot() as reader:
+        evidence_base = await signed_evidence.evidence_base_in(
+            reader, tenant_id=room.tenant_id, live=room.live()
         )
+        assert isinstance(evidence_base, signed_evidence.EvidenceBase)
+        assert evidence_base.checked_at == _at(3)
     async with room.outer(5) as outer:
         candidate = await room.candidate()
         result = await confirm_signed_evidence(outer, candidate=candidate)
         assert outer.in_transaction(), "confirmation leaves the outer transaction open"
-    assert isinstance(result, SignedEvidence), "the owner confirmed the same proof"
+    assert isinstance(result, SignedEvidence), "the observation is still valid"
     assert {field.name: getattr(result, field.name) for field in fields(result)} == {
         "tenant_id": room.tenant_id,
         "guild_id": GUILD,
@@ -499,17 +533,11 @@ async def test_committed_room_is_independently_consumable(
         "policy": policy,
         "policy_rev": room.revision,
         "policy_digest": base.digest,
-        "generation": room.generation,
-        "certification": certification,
-        "checked_at": _at(5),
-        "valid_until": _at(22),
-        "deadline": 118.0,
+        "checked_at": _at(3),
+        "valid_until": _at(23),
+        "deadline": 120.0,
     }
-    assert candidate.checked_at == _at(3) and candidate.valid_until == _at(22)
-    assert candidate.deadline == 119.0
-    assert (
-        decode_scan_facts(json.loads(candidate.proof.scan_facts_json), raw=room.raw) == SCAN_FACTS
-    ), "the snapshot carries the complete certified object"
+    assert candidate.proof.scan == SCAN_FACTS
     assert (result.policy.automatic_channel_rules, result.policy.automatic_public_threads) == (
         {GENERAL: ChannelRule(), SMALL: ChannelRule()},
         {THREAD: GENERAL},
@@ -522,7 +550,6 @@ async def test_room_read_rejects_a_restricted_tool(
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, rule: str
 ) -> None:
     room = certified_room
-    _advancing_evidence_clock(monkeypatch)
     op_a = replace(OPERATION, tool="read_a")
     op_b = replace(OPERATION, tool="read_b")
 
@@ -578,7 +605,7 @@ async def test_certified_asker_platform_admin_uses_guild_permissions(
             *raw.channels[2:],
         ),
     )
-    await room.republish(raw, _ordinary(raw))
+    room = await room.republish(raw, _ordinary(raw))
     candidate = await room.read(caller=replace(room.caller, asker_user_id=asker))
     assert isinstance(candidate, EvidenceCandidate), candidate
     async with room.outer(5) as outer:
@@ -614,7 +641,7 @@ async def test_signed_destination_requires_certified_preview(certified_room, cas
             **changes,
             "preview_features": preview_features(list(changes["preview_features"])),
         }
-    await room.republish(raw, _ordinary(raw), scan_facts=replace(SCAN_FACTS, **changes))
+    room = await room.republish(raw, _ordinary(raw), scan_facts=replace(SCAN_FACTS, **changes))
     found = await room.read()
     if case in {"default-view", "default-denied"}:
         assert isinstance(found, EvidenceCandidate), found
@@ -627,72 +654,6 @@ async def test_signed_destination_requires_certified_preview(certified_room, cas
         assert found == EvidenceRefused("policy_denied"), (
             "the certified condition closes the destination"
         )
-
-
-@pytest.mark.parametrize("version", [1, 2])
-async def test_legacy_or_fabricated_scan_facts_never_qualify(certified_room, version):
-    room = certified_room
-    candidate = await room.candidate()
-    current = stored_scan_facts(SCAN_FACTS)
-    if version == 1:
-        old = dict(SCAN_FACTS.categories)
-        old_digest = bytes.fromhex(
-            "7c41483b1102911e69265695ad40d73b208724b018537aa68185f059f1e969ba"
-        )
-    else:
-        old = {
-            "v": 2,
-            "categories": {GENERAL: CATEGORY, SMALL: CATEGORY},
-            "category_nsfw": {CATEGORY: False},
-            "room_nsfw": {GENERAL: False, SMALL: False},
-            "unknown_threads": [],
-            "nsfw_level": 0,
-            "preview_features": [],
-        }
-        old_digest = bytes.fromhex(
-            "861ebb3f3af5f223b16765d9fb560861efdba584f96ba091adf9d0b13b9bdd3c"
-        )
-
-    async def install(facts, digest):
-        await room.write(
-            "UPDATE discord_signed_evidence SET scan_facts=CAST(:facts AS jsonb), "
-            "contents_sha256=:digest WHERE tenant_id=:tenant",
-            facts=json.dumps(facts),
-            digest=digest,
-        )
-
-    if version == 2:
-        relabeled = {**old, "v": 3}
-        projected = ScanFacts(relabeled["categories"], tuple(relabeled["preview_features"]))
-        canonical = signed_contents(room.raw, room.rows, bot_user_id=BOT, scan_facts=projected)
-        v3_digest = sha256(canonical).digest()
-        assert v3_digest == candidate.proof.contents_sha256
-        await install(relabeled, v3_digest)
-        async with room.outer(4) as outer:
-            result = await confirm_signed_evidence(outer, candidate=candidate)
-        assert result == EvidenceRefused("synchronizing")
-        assert await room.read() == EvidenceRefused("invalid")
-
-    await install(old, old_digest)
-    assert await room.read() == EvidenceRefused("invalid")
-    async with room.sessions.begin() as writer:
-        await _clock(writer, 4)
-        await renew_certificate(writer, room.tenant_id, 4)
-    assert await room.read(seconds=5) == EvidenceRefused("invalid")
-    if version == 2:
-        await install({**old, "v": 3}, old_digest)
-        assert await room.read(seconds=5) == EvidenceRefused("invalid")
-    await install(current, old_digest)
-    assert await room.read(seconds=5) == EvidenceRefused("invalid")
-    await room.republish(room.raw, room.rows, confirmed=5)
-    async with room.snapshot(6) as reader:
-        refreshed = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
-    assert isinstance(refreshed, EvidenceCandidate), refreshed
-    assert refreshed.proof.certification > candidate.proof.certification
-    assert json.loads(refreshed.proof.scan_facts_json) == current
-    assert refreshed.proof.contents_sha256.hex() == (
-        "5e0979acbcdb75ceb39b1068d1e19e9e29b6278af36e77015b68d2f75fc0ff7b"
-    )
 
 
 def test_confirmed_history_only_closes_threads_it_was_given():
@@ -739,76 +700,6 @@ def test_confirmed_history_only_closes_threads_it_was_given():
         assert result == expected
         assert unseen not in result.closed_threads
         assert confirmed_history(result, raw=raw, rows=rows) == result
-
-
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        ("missing", "synchronizing"),
-        ("withdrawn", "synchronizing"),
-        ("expired prior", "synchronizing"),
-        ("raw missing", "unavailable"),
-        ("state missing", "unavailable"),
-        ("raw ahead", "unavailable"),
-        ("stale raw", "unavailable"),
-        ("proof ahead", "invalid"),
-        ("positive zero", "invalid"),
-        ("withdrawn zero", "invalid"),
-        ("no proof with writer ban", "policy_denied"),
-        ("no proof with malformed roles", "invalid"),
-    ],
-)
-async def test_publication_gap_never_borrows_a_proof(
-    certified_room: CertifiedRoom, case: str, reason: str
-) -> None:
-    room = certified_room
-    checked = 3
-    if case in ("missing", "no proof with writer ban", "no proof with malformed roles"):
-        await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
-        if case == "no proof with writer ban":
-            await _stored_change(room, channel_rules={THREAD: {"writers": "none"}})
-        elif case == "no proof with malformed roles":
-            await room.write(
-                "UPDATE discord_member_facts SET role_ids=array_append(role_ids, NULL) "
-                "WHERE tenant_id=:tenant AND user_id=:asker",
-                asker=ASKER,
-            )
-    elif case in ("withdrawn", "withdrawn zero"):
-        await room.candidate()
-        async with room.sessions.begin() as writer:
-            await withdraw_certificate(writer, room.tenant_id)
-        if case == "withdrawn zero":
-            await room.write(
-                "UPDATE discord_signed_evidence SET certification=0 WHERE tenant_id=:tenant"
-            )
-    elif case == "expired prior":
-        await room.publish(room.raw, room.rows)
-        checked = 24
-    else:
-        changes = {
-            "raw missing": "DELETE FROM discord_guild_facts",
-            "state missing": "DELETE FROM discord_audience_state",
-            "raw ahead": "UPDATE discord_guild_facts SET generation=2",
-            "stale raw": "UPDATE discord_guild_facts SET generation=0",
-            "proof ahead": "UPDATE discord_signed_evidence SET generation=2",
-            "positive zero": "UPDATE discord_signed_evidence SET certification=0",
-        }
-        await room.write(changes[case] + " WHERE tenant_id=:tenant")
-    assert await room.read(seconds=checked) == EvidenceRefused(reason)
-
-
-async def test_publication_and_grant_are_separate(certified_room: CertifiedRoom) -> None:
-    room = certified_room
-    before = await room.candidate()
-    async with room.snapshot() as reader:
-        # Establish B's snapshot before the writer publishes and commits a replacement.
-        assert await reader.scalar(text("SELECT count(*) FROM discord_signed_evidence")) == 1
-        generation = await room.publish(room.raw, room.rows)
-        candidate = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
-    assert isinstance(candidate, EvidenceCandidate) and candidate.proof == before.proof
-    assert await room.read() == EvidenceRefused("synchronizing")
-    await room.certify(room.raw, room.rows, generation)
-    assert (await room.candidate()).facts.generation == generation
 
 
 @pytest.mark.parametrize(
@@ -860,7 +751,7 @@ async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, c
     elif change == "derived tenant":
         await room.write("UPDATE tenants SET external_id='10' WHERE id=:tenant")
     elif change == "raw guild":
-        await room.write("UPDATE discord_guild_facts SET guild_id='10' WHERE tenant_id=:tenant")
+        room = replace(room, raw=replace(room.raw, guild_id="10"))
     elif change in ("handshake", "listing"):
         operation = replace(operation, tool=None, listing=change == "listing")
     elif change.removeprefix("blank ") in ("agent", "server", "server_url", "tool"):
@@ -900,184 +791,12 @@ async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -
         members=(replace(room.raw.members[0], role_ids=(guild, TEAM)), *room.raw.members[1:]),
     )
     other = await _install(room.sessions, room.owner_key, raw)
-    await other.certify(raw, other.rows, other.generation)
     first, second = await room.candidate(), await other.candidate()
     assert first.facts.guild_id == GUILD and second.facts.guild_id == guild
-    await room.write(
-        "UPDATE discord_role_facts SET permissions=0 WHERE tenant_id=:tenant AND role_id=:role",
-        role=TEAM,
-    )
-    assert await room.read() == EvidenceRefused("invalid")
-    assert (await other.candidate()).proof == second.proof
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "bot bit",
-        "role",
-        "manage server",
-        "remove manage server",
-        "overwrite",
-        "category",
-        "categories",
-        "preview_features",
-        "thread parent",
-        "extra raw channel",
-        "extra raw member",
-        "ordinary flag",
-    ],
-)
-async def test_complete_digest_detects_independent_changes(
-    certified_room: CertifiedRoom, change: str
-) -> None:
-    room = certified_room
-    if change == "remove manage server":
-        raw = replace(room.raw, roles={**room.raw.roles, TEAM: VR | 32})
-        await room.republish(raw, room.rows)
-    await room.candidate()
-    supplementary = {
-        "category": {},
-        "categories": {SMALL: CATEGORY},
-        "preview_features": ["PREVIEW_ENABLED"],
-    }
-    if change in supplementary:
-        await room.write(
-            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
-            "scan_facts, ARRAY[CAST(:key AS text)], CAST(:value AS jsonb)) WHERE tenant_id=:tenant",
-            key="categories" if change == "category" else change,
-            value=json.dumps(supplementary[change]),
-        )
-    elif change == "extra raw channel":
-        await room.write(
-            "INSERT INTO discord_channel_facts (tenant_id, channel_id, type) VALUES (:tenant, '91', 0)"
-        )
-    elif change == "extra raw member":
-        await room.write(
-            "INSERT INTO discord_member_facts (tenant_id, user_id, role_ids) VALUES (:tenant, '92', '{}')"
-        )
-    else:
-        updates = {
-            "bot bit": ("discord_member_facts SET is_bot=true", "user_id", NONVIEWER),
-            "role": ("discord_role_facts SET permissions=0", "role_id", TEAM),
-            "manage server": (
-                "discord_role_facts SET permissions=permissions | 32",
-                "role_id",
-                TEAM,
-            ),
-            "remove manage server": (
-                "discord_role_facts SET permissions=:view_history",
-                "role_id",
-                TEAM,
-            ),
-            "overwrite": ("discord_overwrite_facts SET deny=0", "channel_id", SMALL),
-            "thread parent": ("discord_channel_facts SET parent_id=:small", "channel_id", THREAD),
-            "ordinary flag": ("discord_channel_audience SET narrow=true", "channel_id", GENERAL),
-        }
-        assignment, key, value = updates[change]
-        await room.write(
-            f"UPDATE {assignment} WHERE tenant_id=:tenant AND {key}=:value",
-            value=value,
-            small=SMALL,
-            view_history=VR,
-        )
-    assert await room.read() == EvidenceRefused("invalid")
-
-
-@pytest.mark.parametrize(
-    "change", ["rewrite", "timeout", "rename", "unused bit", "ordering", "guild role"]
-)
-async def test_identical_permission_rewrites_remain_usable(
-    certified_room: CertifiedRoom, change: str
-) -> None:
-    room = certified_room
-    raw = room.raw
-    if change == "timeout":
-        raw = replace(
-            raw, members=(replace(raw.members[0], timed_out_until=_at(100)), *raw.members[1:])
-        )
-    elif change == "rename":
-        raw = replace(
-            raw,
-            channels=(
-                raw.channels[0],
-                replace(raw.channels[1], name="example-room"),
-                *raw.channels[2:],
-            ),
-        )
-    elif change == "unused bit":
-        raw = replace(raw, roles={**raw.roles, TEAM: VR | 1})
-    elif change == "ordering":
-        raw = replace(raw, channels=raw.channels[::-1], members=raw.members[::-1])
-    elif change == "guild role":
-        raw = replace(raw, members=(replace(raw.members[0], role_ids=(TEAM,)), *raw.members[1:]))
-    before = await room.candidate()
-    async with room.sessions.begin() as writer:
-        await replace_raw_facts(
-            writer, tenant_id=room.tenant_id, facts=raw, generation=room.generation, now=_at(1)
-        )
-    assert (await room.candidate()).proof.contents_sha256 == before.proof.contents_sha256
-
-
-@pytest.mark.parametrize("ordinary_first", [True, False])
-async def test_other_room_closure_and_raw_update_in_either_order(
-    certified_room: CertifiedRoom, ordinary_first: bool
-) -> None:
-    room = certified_room
-
-    async def close() -> None:
-        async with room.sessions.begin() as writer:
-            assert await close_rooms(
-                writer,
-                tenant_id=room.tenant_id,
-                generation=room.generation,
-                now=_at(4),
-                rows={SMALL: (True, True, False)},
-                removed=(),
-            ), "a closure commits without advancing generation"
-
-    async def edit_raw() -> None:
-        await room.write(
-            "UPDATE discord_channel_facts SET name='client-example' WHERE tenant_id=:tenant AND channel_id=:room",
-            room=SMALL,
-        )
-
-    for change in (close, edit_raw) if ordinary_first else (edit_raw, close):
-        await change()
-        assert await room.read() == EvidenceRefused("invalid")
-
-
-async def test_delayed_extra_raw_insert_is_detected(certified_room: CertifiedRoom) -> None:
-    room = certified_room
-    deleted, resume = asyncio.Event(), asyncio.Event()
-
-    class PausingWriter(AsyncSession):
-        async def execute(self, statement, params=None, **kwargs):
-            result = await super().execute(statement, params, **kwargs)
-            if str(statement).startswith("DELETE FROM discord_role_facts"):
-                deleted.set()
-                await resume.wait()
-            return result
-
-    async def replace_projection() -> None:
-        async with PausingWriter(bind=room.sessions.kw["bind"]) as writer, writer.begin():
-            await replace_raw_facts(
-                writer,
-                tenant_id=room.tenant_id,
-                facts=room.raw,
-                generation=room.generation,
-                now=_at(4),
-            )
-
-    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-        tasks.create_task(replace_projection())
-        await deleted.wait()
-        await room.write(
-            "INSERT INTO discord_channel_facts (tenant_id, channel_id, type) VALUES (:tenant,'91',0)"
-        )
-        resume.set()
-    await room.certify(room.raw, room.rows, room.generation)
-    assert await room.read() == EvidenceRefused("invalid")
+    async with room.snapshot() as reader:
+        assert await signed_evidence_in(
+            reader, caller=room.caller, operation=OPERATION, live=other.live()
+        ) == EvidenceRefused("invalid")
 
 
 async def _stored_change(room: CertifiedRoom, **changes: object) -> None:
@@ -1101,89 +820,8 @@ async def _set_tool(installation: CertifiedRoom, key: str, value: str | None, **
         writer.add(row)
 
 
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        ("marker", "synchronizing"),
-        ("marker with incomplete mirror", "synchronizing"),
-        ("marker with deny", "policy_denied"),
-        ("missing nonviewer", "audience_changed"),
-        ("extra nonviewer", "audience_changed"),
-        ("null", "audience_changed"),
-        ("role loss", "audience_changed"),
-        ("duplicates", None),
-        ("reordered", None),
-        ("guild role", "audience_changed"),
-        ("bot", "audience_changed"),
-    ],
-)
-async def test_mirror_compares_every_human(
-    certified_room: CertifiedRoom, case: str, reason: str | None
-) -> None:
-    room = certified_room
-    if case.startswith("marker"):
-        await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
-        if case == "marker with deny":
-            await _set_tool(room, "tools/read", "deny")
-        elif case == "marker with incomplete mirror":
-            await room.write(
-                "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
-                user=NONVIEWER,
-            )
-    elif case == "missing nonviewer":
-        await room.write(
-            "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
-            user=NONVIEWER,
-        )
-    elif case in ("extra nonviewer", "bot"):
-        await room.write(
-            "INSERT INTO workspace_members (tenant_id, platform_user_id, is_admin, role_ids) "
-            "VALUES (:tenant, :user, false, '{}')",
-            user=BOT if case == "bot" else "91",
-        )
-    else:
-        user, roles = {
-            "null": (NONVIEWER, None),
-            "role loss": (OTHER, []),
-            "duplicates": (ASKER, [TEAM, TEAM]),
-            "reordered": (ASKER, ["91", TEAM]),
-            "guild role": (ASKER, [TEAM, GUILD]),
-        }[case]
-        if case == "reordered":
-            raw = replace(
-                room.raw,
-                roles={**room.raw.roles, "91": 0},
-                members=(
-                    replace(room.raw.members[0], role_ids=(TEAM, "91")),
-                    *room.raw.members[1:],
-                ),
-            )
-            await room.republish(raw, room.rows)
-        await room.write(
-            "UPDATE workspace_members SET role_ids=:roles WHERE tenant_id=:tenant AND platform_user_id=:user",
-            user=user,
-            roles=roles,
-        )
-    result = await room.read()
-    if reason is None:
-        assert isinstance(result, EvidenceCandidate), result
-    else:
-        assert result == EvidenceRefused(reason)
-
-
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        ("both", "synchronizing"),
-        ("digest", "invalid"),
-        ("parent", "policy_denied"),
-        ("raw only", "not_public"),
-        ("ordinary only", "not_public"),
-    ],
-)
-async def test_missing_thread_never_uses_parent_authority(
-    certified_room: CertifiedRoom, case: str, reason: str
-) -> None:
+@pytest.mark.parametrize("case", ["both", "raw only", "ordinary only"])
+async def test_missing_thread_never_uses_parent_authority(certified_room: CertifiedRoom, case: str):
     room = certified_room
     raw = room.raw if case == "raw only" else replace(room.raw, channels=room.raw.channels[:-1])
     rows = (
@@ -1191,18 +829,8 @@ async def test_missing_thread_never_uses_parent_authority(
         if case == "ordinary only"
         else {k: v for k, v in room.rows.items() if k != THREAD}
     )
-    await room.republish(raw, rows)
-    if case == "digest":
-        await room.write(
-            "UPDATE discord_signed_evidence SET contents_sha256=:digest WHERE tenant_id=:tenant",
-            digest=bytes(32),
-        )
-    if case == "parent":
-        await _stored_change(room, channel_rules={GENERAL: {"writers": "none"}})
-    assert await room.read() == EvidenceRefused(reason)
-    if case == "both":
-        await room.republish(room.raw, room.rows)
-        assert (await room.candidate()).facts.thread_id == THREAD
+    missing = replace(room, raw=raw, rows=rows)
+    assert await missing.read() == EvidenceRefused("not_public")
 
 
 def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
@@ -1220,7 +848,7 @@ def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
         ("forum", None),
         ("media", None),
         ("private", "not_public"),
-        ("incompatible", "invalid"),
+        ("incompatible", "not_public"),
         ("different raw parent", "not_public"),
         ("different ordinary parent", "not_public"),
         ("public false", "not_public"),
@@ -1250,16 +878,7 @@ async def test_exact_public_destination(
     elif case == "private":
         raw = _channel(raw, THREAD, type=12)
     elif case == "incompatible":
-        await room.write(
-            "UPDATE discord_channel_facts SET type=10 WHERE tenant_id=:tenant AND channel_id=:thread",
-            thread=THREAD,
-        )
-        assert await room.read() == EvidenceRefused(reason), (
-            "incompatible raw facts cannot be certified"
-        )
-        await room.publish(_channel(raw, THREAD, type=10), rows)
-        assert await room.read() == EvidenceRefused("not_public")
-        return
+        raw = _channel(raw, THREAD, type=10)
     elif case == "different raw parent":
         raw = _channel(raw, THREAD, parent_id=SMALL)
     elif case == "different ordinary parent":
@@ -1286,7 +905,7 @@ async def test_exact_public_destination(
         facts = replace(facts, categories={SMALL: CATEGORY})
         if case in ("ordinary parent absent", "both parents absent"):
             del rows[GENERAL]
-    await room.republish(raw, rows, scan_facts=facts)
+    room = await room.republish(raw, rows, scan_facts=facts)
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
@@ -1299,10 +918,6 @@ async def test_exact_public_destination(
     ("case", "reason"),
     [
         ("no category", "uncategorized"),
-        ("channel deleted", "invalid"),
-        ("wrong type", "invalid"),
-        ("map move", "invalid"),
-        ("malformed", "invalid"),
         ("raw parent absent", None),
         ("raw parent unrelated", None),
         ("writer ban", "policy_denied"),
@@ -1314,30 +929,15 @@ async def test_category_is_certified(
     room = certified_room
     await room.candidate()
     if case == "no category":
-        await room.republish(
+        room = await room.republish(
             room.raw, room.rows, scan_facts=replace(SCAN_FACTS, categories={SMALL: CATEGORY})
         )
-    elif case == "channel deleted":
-        await room.write(
-            "DELETE FROM discord_channel_facts WHERE tenant_id=:tenant AND channel_id=:category",
-            category=CATEGORY,
-        )
-    elif case == "wrong type":
-        await room.write(
-            "UPDATE discord_channel_facts SET type=0 WHERE tenant_id=:tenant AND channel_id=:category",
-            category=CATEGORY,
-        )
-    elif case in ("map move", "malformed"):
-        await room.write(
-            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
-            "scan_facts, '{categories}', CAST(:map AS jsonb)) WHERE tenant_id=:tenant",
-            map=json.dumps({GENERAL: SMALL if case == "map move" else 3}),
-        )
     elif case.startswith("raw parent"):
-        await room.write(
-            "UPDATE discord_channel_facts SET parent_id=:category WHERE tenant_id=:tenant AND channel_id=:room",
-            room=GENERAL,
-            category=None if case == "raw parent absent" else SMALL,
+        room = replace(
+            room,
+            raw=_channel(
+                room.raw, GENERAL, parent_id=None if case == "raw parent absent" else SMALL
+            ),
         )
     else:
         await _stored_change(room, category_rules={CATEGORY: {"writers": "none"}})
@@ -1374,7 +974,7 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
         rows = _ordinary(raw)
         for channel in (GENERAL, SMALL, THREAD):
             rows[channel] = replace(rows[channel], facts=replace(rows[channel].facts, narrow=True))
-        await room.republish(raw, rows)
+        room = await room.republish(raw, rows)
         result = await room.candidate()
         policy = result.facts.policy
         assert policy.automatic_channel_rules[GENERAL] == ChannelRule(readers="inside")
@@ -1384,13 +984,6 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
         assert result.facts.room.readers == "inside"
         assert result.facts.history == History(
             (f"discord:{GUILD}:{GENERAL}",), (), (f"discord:{GUILD}:{THREAD}",)
-        )
-        await room.write(
-            "UPDATE discord_channel_audience SET narrow=false WHERE tenant_id=:tenant AND channel_id=:room",
-            room=GENERAL,
-        )
-        assert await room.read() == EvidenceRefused("invalid"), (
-            "each hold mode verifies the ordinary rows"
         )
         return
     if case in ("inside", "own"):
@@ -1408,7 +1001,7 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
     if case == "excluded parent":
         async with room.sessions.begin() as writer:
             await _policy(writer, room.tenant_id, (SMALL,), excluded_room_ids=[GENERAL])
-        await room.republish(room.raw, room.rows)
+        room = await room.republish(room.raw, room.rows)
     elif case == "excluded thread":
         await _stored_change(room, excluded_room_ids=[THREAD])
     else:
@@ -1500,7 +1093,7 @@ async def test_spaces_switch_and_attachment(
                 roles=[TEAM, "91"],
                 asker=ASKER,
             )
-        await room.republish(raw, room.rows)
+        room = await room.republish(raw, room.rows)
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
@@ -1511,26 +1104,9 @@ async def test_spaces_switch_and_attachment(
         assert result == EvidenceRefused(reason)
 
 
-@pytest.mark.parametrize(
-    "case", ["permissions", "absent asker", "bot asker", "missing owner", "unknown role"]
-)
+@pytest.mark.parametrize("case", ["permissions", "absent asker", "bot asker"])
 async def test_every_viewer_is_counted(certified_room: CertifiedRoom, case: str) -> None:
     room = certified_room
-    if case == "missing owner":
-        await room.write(
-            "DELETE FROM discord_member_facts WHERE tenant_id=:tenant AND user_id=:owner",
-            owner=OWNER,
-        )
-        assert await room.read() == EvidenceRefused("invalid")
-        return
-    if case == "unknown role":
-        await room.write(
-            "UPDATE discord_member_facts SET role_ids=ARRAY['99'] "
-            "WHERE tenant_id=:tenant AND user_id=:asker",
-            asker=ASKER,
-        )
-        assert await room.read() == EvidenceRefused("invalid")
-        return
     if case != "permissions":
         caller = replace(room.caller, asker_user_id=BOT if case == "bot asker" else NONVIEWER)
         assert await room.read(caller=caller) == EvidenceRefused("not_internal")
@@ -1555,7 +1131,7 @@ async def test_every_viewer_is_counted(certified_room: CertifiedRoom, case: str)
         user=NONVIEWER,
         roles=[TEAM, administrator],
     )
-    await room.republish(raw, _ordinary(raw))
+    room = await room.republish(raw, _ordinary(raw))
     result = await room.candidate()
     assert result.facts.viewers == (
         SignedViewer(ASKER, (TEAM,)),
@@ -1616,7 +1192,7 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
             await _policy(writer, room.tenant_id, (GENERAL,), excluded_room_ids=[SMALL])
     if case == "denied history":
         await _stored_change(room, channel_rules={SMALL: {"readers": "inside"}})
-    await room.republish(raw, rows, scan_facts=facts)
+    room = await room.republish(raw, rows, scan_facts=facts)
     if case in {"voice", "stage", "uncategorized-source"}:
         ordinary = await decide_operation(
             room.sessions, room.caller, OPERATION, clock=lambda: _at(3)
@@ -1670,8 +1246,6 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
     ("case", "reason"),
     [
         ("swap bots", "policy_denied"),
-        ("missing bot", "invalid"),
-        ("human bit", "invalid"),
         ("administrator", None),
         ("parent overwrite", "policy_denied"),
         ("parent history only", "policy_denied"),
@@ -1682,17 +1256,8 @@ async def test_only_the_certified_bot_counts(
     certified_room: CertifiedRoom, case: str, reason: str | None
 ) -> None:
     room = certified_room
-    if case == "missing bot":
-        await room.write(
-            "DELETE FROM discord_member_facts WHERE tenant_id=:tenant AND user_id=:bot", bot=BOT
-        )
-    elif case == "human bit":
-        await room.write(
-            "UPDATE discord_member_facts SET is_bot=false WHERE tenant_id=:tenant AND user_id=:bot",
-            bot=BOT,
-        )
-    elif case == "swap bots":
-        await room.republish(room.raw, room.rows, bot=SECOND_BOT)
+    if case == "swap bots":
+        room = await room.republish(room.raw, room.rows, bot=SECOND_BOT)
     else:
         target = SMALL if case == "other history" else GENERAL
         denied = DISCORD_READ_HISTORY if case == "parent history only" else VR
@@ -1705,7 +1270,7 @@ async def test_only_the_certified_bot_counts(
                     replace(m, role_ids=("91",)) if m.id == BOT else m for m in raw.members
                 ),
             )
-        await room.republish(raw, _ordinary(raw))
+        room = await room.republish(raw, _ordinary(raw))
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
@@ -1820,6 +1385,7 @@ async def _write_evidence(room: CertifiedRoom, installed, **changes):
         registration=registration,
         agent_name="reader",
         policy=ToolSafetyPolicy(),
+        live=room.live(),
     )
     async with room.snapshot() as reader:
         return await signed_evidence.signed_write_evidence_in(reader, **(request | changes))
@@ -1930,7 +1496,9 @@ async def test_settings_and_address_are_the_decisions_own(certified_room: Certif
     async with room.snapshot() as reader:
         await reader.execute(text("SELECT id FROM tenants"))
         await change("after")
-        decided = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
+        decided = await signed_evidence_in(
+            reader, caller=room.caller, operation=OPERATION, live=room.live()
+        )
     assert isinstance(decided, EvidenceCandidate), decided
     decided.facts.policy.spaces["north"]["mcp_servers"]["tools"]["folders"].append("added")
     async with room.outer() as outer:
@@ -1949,22 +1517,6 @@ async def test_settings_and_address_are_the_decisions_own(certified_room: Certif
     assert isinstance(evidence, SignedEvidence), evidence
     after = ("north", "member", {"folders": ["after"]}, "after@example.test", "imported")
     assert shown(read_document_for(evidence)) == after
-
-
-async def _lock(session: AsyncSession, key: int, *, shared: bool = False) -> None:
-    statement = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
-    await session.execute(text(f"SELECT {statement}(:key)"), {"key": key})
-
-
-async def _release_gateway(room: CertifiedRoom) -> None:
-    assert room.gateway is not None, "the fixture holds the gateway locks"
-    await room.gateway.rollback()
-
-
-async def _advance_lease(room: CertifiedRoom, seconds: int) -> None:
-    await room.write(
-        "UPDATE discord_gateway_lease SET acquired_at=:acquired WHERE id=1", acquired=_at(seconds)
-    )
 
 
 async def test_consumer_uses_only_the_supplied_transactions(certified_room: CertifiedRoom) -> None:
@@ -2000,7 +1552,7 @@ async def test_consumer_uses_only_the_supplied_transactions(certified_room: Cert
                 event.listen(target, name, listener)
             try:
                 candidate = await signed_evidence_in(
-                    reader, caller=room.caller, operation=OPERATION
+                    reader, caller=room.caller, operation=OPERATION, live=room.live()
                 )
                 assert isinstance(candidate, EvidenceCandidate), candidate
                 assert reader.in_transaction()
@@ -2023,21 +1575,12 @@ async def test_consumer_uses_only_the_supplied_transactions(certified_room: Cert
 
 @pytest.mark.parametrize(
     "case",
-    ["inactive", "writable", "read committed", "new", "dirty", "deleted", "outer repeatable read"],
+    ["inactive", "writable", "read committed", "new", "dirty", "deleted"],
 )
 async def test_snapshot_requires_the_right_transaction(
     certified_room: CertifiedRoom, case: str
 ) -> None:
     room = certified_room
-    if case == "outer repeatable read":
-        candidate = await room.candidate()
-        async with room.snapshot() as outer:
-            with statements(room.sessions.kw["bind"]) as sql:
-                assert await confirm_signed_evidence(outer, candidate=candidate) == EvidenceRefused(
-                    "unavailable"
-                )
-            assert len(sql) == 1 and "pg_locks" in sql[0]
-        return
     async with AsyncExitStack() as stack:
         if case in ("inactive", "writable", "read committed"):
             reader = await stack.enter_async_context(room.sessions(autoflush=False))
@@ -2061,334 +1604,14 @@ async def test_snapshot_requires_the_right_transaction(
                 else:
                     await reader.delete(stored)
         with statements(room.sessions.kw["bind"]) as sql:
-            refusal = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
+            refusal = await signed_evidence_in(
+                reader, caller=room.caller, operation=OPERATION, live=room.live()
+            )
         assert refusal == EvidenceRefused("invalid")
         if case in ("inactive", "new", "dirty", "deleted"):
             assert sql == []
             if case == "inactive":
                 assert not reader.in_transaction()
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["no gateway", "no owner", "split", "shared", "released", "different owner", "equal", "later"],
-)
-async def test_final_confirmation_requires_live_owner(
-    certified_room: CertifiedRoom, case: str
-) -> None:
-    room = certified_room
-    candidate = await room.candidate()
-    async with AsyncExitStack() as stack:
-        if case in ("no gateway", "no owner", "split", "shared"):
-            await _release_gateway(room)
-            first = await stack.enter_async_context(room.sessions.begin())
-            if case != "no gateway":
-                await _lock(first, DISCORD_GATEWAY_LOCK_KEY, shared=case == "shared")
-            if case != "no owner":
-                second = (
-                    await stack.enter_async_context(room.sessions.begin())
-                    if case == "split"
-                    else first
-                )
-                await _lock(second, room.owner_key)
-        elif case == "released":
-            await room.write(
-                "UPDATE discord_gateway_lease SET released_at=:at WHERE id=1", at=_at(1)
-            )
-        elif case == "different owner":
-            await room.write(
-                "UPDATE discord_gateway_lease SET holder_owner_key=:owner WHERE id=1",
-                owner=room.owner_key + 1,
-            )
-        else:
-            await _advance_lease(room, 0 if case == "equal" else 1)
-        async with room.outer() as outer:
-            assert await confirm_signed_evidence(outer, candidate=candidate) == EvidenceRefused(
-                "unavailable"
-            )
-
-
-class _PausingConfirmation(AsyncSession):
-    """Expose the completed lock observation while a separate transaction commits."""
-
-    def __init__(self, *, observed: asyncio.Event, resume: asyncio.Event, **kwargs):
-        super().__init__(**kwargs)
-        self.observed = observed
-        self.resume = resume
-
-    async def _after_statement(self, statement):
-        if "pg_locks" in str(statement):
-            self.observed.set()
-            await self.resume.wait()
-
-    async def scalar(self, statement, params=None, **kwargs):
-        result = await super().scalar(statement, params, **kwargs)
-        await self._after_statement(statement)
-        return result
-
-    async def execute(self, statement, params=None, **kwargs):
-        result = await super().execute(statement, params, **kwargs)
-        await self._after_statement(statement)
-        return result
-
-
-@pytest.mark.parametrize("when", ["after B", "between statements", "before retaking locks"])
-async def test_reconnect_around_each_confirmation_boundary(
-    certified_room: CertifiedRoom, when: str
-) -> None:
-    room = certified_room
-    candidate = await room.candidate()
-    if when == "between statements":
-        observed, resume = asyncio.Event(), asyncio.Event()
-
-        async def confirm():
-            async with (
-                _PausingConfirmation(
-                    bind=room.sessions.kw["bind"],
-                    autoflush=False,
-                    observed=observed,
-                    resume=resume,
-                ) as outer,
-                outer.begin(),
-            ):
-                await _clock(outer, 4)
-                return await confirm_signed_evidence(outer, candidate=candidate)
-
-        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-            checking = tasks.create_task(confirm())
-            await observed.wait()
-            await _advance_lease(room, 3)
-            resume.set()
-        result = checking.result()
-    else:
-        if when == "before retaking locks":
-            await _release_gateway(room)
-        await _advance_lease(room, 3)
-        async with AsyncExitStack() as stack:
-            if when == "before retaking locks":
-                gateway = await stack.enter_async_context(room.sessions.begin())
-                await _lock(gateway, DISCORD_GATEWAY_LOCK_KEY)
-                await _lock(gateway, room.owner_key)
-            outer = await stack.enter_async_context(room.outer(4))
-            result = await confirm_signed_evidence(outer, candidate=candidate)
-    assert result == EvidenceRefused("unavailable")
-
-
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        ("withdraw", "synchronizing"),
-        ("renew", "synchronizing"),
-        ("certification", "synchronizing"),
-        ("digest", "synchronizing"),
-        ("scan-facts", "synchronizing"),
-        ("preview-features", "synchronizing"),
-        ("version", "synchronizing"),
-        ("version-decimal", "synchronizing"),
-        ("bot", "synchronizing"),
-        ("generation", "synchronizing"),
-        ("publication generation", "unavailable"),
-        ("retire state", "unavailable"),
-    ],
-)
-async def test_exact_proof_survives_no_replacement(
-    certified_room: CertifiedRoom, case: str, reason: str
-) -> None:
-    room = certified_room
-    candidate = await room.candidate()
-    if case == "withdraw":
-        async with room.sessions.begin() as writer:
-            await withdraw_certificate(writer, room.tenant_id)
-    elif case == "renew":
-        async with room.sessions.begin() as writer:
-            await _clock(writer, 4)
-            await renew_certificate(writer, room.tenant_id, 4)
-    elif case == "publication generation":
-        await room.publish(room.raw, room.rows)
-    elif case == "retire state":
-        await room.write("UPDATE discord_audience_state SET complete=false WHERE tenant_id=:tenant")
-    elif case in {
-        "scan-facts",
-        "preview-features",
-        "version",
-        "version-decimal",
-    }:
-        key, value = {
-            "scan-facts": ("categories", {SMALL: CATEGORY}),
-            "preview-features": ("preview_features", ["DISCOVERABLE"]),
-            "version": ("v", 1),
-            "version-decimal": ("v", 3.0),
-        }[case]
-        await room.write(
-            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
-            "scan_facts, ARRAY[CAST(:key AS text)], CAST(:value AS jsonb)) WHERE tenant_id=:tenant",
-            key=key,
-            value=json.dumps(value),
-        )
-    else:
-        assignment = {
-            "certification": "certification=certification+1",
-            "digest": "contents_sha256=:digest",
-            "bot": "bot_user_id=:bot",
-            "generation": "generation=generation+1",
-        }[case]
-        await room.write(
-            f"UPDATE discord_signed_evidence SET {assignment} WHERE tenant_id=:tenant",
-            digest=bytes(32),
-            bot=SECOND_BOT,
-        )
-    async with room.outer(4) as outer:
-        assert await confirm_signed_evidence(outer, candidate=candidate) == EvidenceRefused(reason)
-
-
-@pytest.mark.parametrize(
-    ("case", "seconds", "expected"),
-    [
-        ("proof", 21.999999, None),
-        ("proof", 22, "unavailable"),
-        ("scan", 359.999999, None),
-        ("scan", 360, "unavailable"),
-        ("scan", 370, "unavailable"),
-        ("ordinary", 9.999999, None),
-        ("ordinary", 10, "unavailable"),
-        ("future confirmation", 1, "invalid"),
-        ("calculation CPU", 3, "unavailable"),
-    ],
-)
-async def test_snapshot_expiry_uses_strict_bounds(
-    certified_room: CertifiedRoom,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    seconds: float,
-    expected: str | None,
-) -> None:
-    room = certified_room
-    if case == "scan":
-        await room.republish(room.raw, room.rows, fresh=500, confirmed=350)
-    if case == "ordinary":
-        await room.republish(room.raw, room.rows, fresh=10)
-    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 0.0)
-    if case == "calculation CPU":
-        now = 0.0
-        real_digest = signed_evidence._contents_digest
-
-        def spend_budget(*args):
-            nonlocal now
-            digest = real_digest(*args)
-            now = 19.0
-            return digest
-
-        monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
-        monkeypatch.setattr(signed_evidence, "_contents_digest", spend_budget)
-    outcome = await room.read(seconds=seconds)
-    if expected is None:
-        assert isinstance(outcome, EvidenceCandidate), outcome
-        assert outcome.valid_until == _at({"proof": 22, "scan": 360, "ordinary": 10}[case])
-    else:
-        assert outcome == EvidenceRefused(expected)
-
-
-@pytest.mark.parametrize(
-    ("case", "at", "store_outcome", "reason", "observations"),
-    [
-        ("budget and locks", 3, None, "unavailable", ()),
-        ("lock and withdrawal", 3, ProofReadRefusal.OWNER, "unavailable", ("owner",)),
-        ("advance and withdrawal", 3, ProofReadRefusal.OWNER, "unavailable", ("owner", "proof")),
-        (
-            "withdrawal and incomplete",
-            3,
-            ProofReadRefusal.REPLACED,
-            "synchronizing",
-            ("owner", "proof"),
-        ),
-        ("incomplete and clock", 1, ProofReadRefusal.EXPIRED, "unavailable", ("owner", "proof")),
-        ("unchanged", 1, ProofReadRefusal.INVALID, "invalid", ("owner", "proof")),
-        ("unchanged", 2, ProofConfirmation, "invalid", ("owner", "proof")),
-        ("unchanged", 3, ProofConfirmation, None, ("owner", "proof")),
-        ("unchanged", 21.999999, ProofConfirmation, None, ("owner", "proof")),
-        ("unchanged", 22, ProofReadRefusal.EXPIRED, "unavailable", ("owner", "proof")),
-        ("final SQL budget", 3, ProofConfirmation, "unavailable", ("owner", "proof")),
-        ("shorter freshness", 3, ProofConfirmation, None, ("owner", "proof")),
-        ("longer freshness", 3, ProofConfirmation, None, ("owner", "proof")),
-    ],
-)
-async def test_strict_expiry_and_clock_pair(
-    certified_room: CertifiedRoom,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    at: float,
-    store_outcome,
-    reason: str | None,
-    observations: tuple[str, ...],
-) -> None:
-    room = certified_room
-    now = 100.0
-    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
-    monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: now)
-    if case == "longer freshness":
-        await room.republish(room.raw, room.rows, fresh=7)
-    candidate = await room.candidate()
-    if case in ("budget and locks", "lock and withdrawal"):
-        await _release_gateway(room)
-    if "withdrawal" in case:
-        async with room.sessions.begin() as writer:
-            await withdraw_certificate(writer, room.tenant_id)
-    if case == "advance and withdrawal":
-        await _advance_lease(room, 3)
-    if "incomplete" in case:
-        await room.write("UPDATE discord_audience_state SET complete=false WHERE tenant_id=:tenant")
-    if case in ("shorter freshness", "longer freshness"):
-        await room.write(
-            "UPDATE discord_audience_state SET fresh_until=:at WHERE tenant_id=:tenant",
-            at=_at(7 if case == "shorter freshness" else 181),
-        )
-    if case == "budget and locks":
-        now = 119.0
-
-    store_results = []
-    real_confirm = signed_evidence.confirm_proof_in
-
-    async def observe_store(*args, **kwargs):
-        result = await real_confirm(*args, **kwargs)
-        store_results.append(result)
-        return result
-
-    monkeypatch.setattr(signed_evidence, "confirm_proof_in", observe_store)
-    async with room.outer(at) as outer:
-
-        def charge_sql(_conn, _cursor, statement, *_args):
-            nonlocal now
-            if "same_acquisition" in statement:
-                now = 119.0
-
-        engine = room.sessions.kw["bind"]
-        if case == "final SQL budget":
-            event.listen(engine.sync_engine, "after_cursor_execute", charge_sql)
-        try:
-            with statements(engine) as sql:
-                outcome = await confirm_signed_evidence(outer, candidate=candidate)
-        finally:
-            if case == "final SQL budget":
-                event.remove(engine.sync_engine, "after_cursor_execute", charge_sql)
-    assert (
-        tuple("owner" if "pg_locks" in statement else "proof" for statement in sql) == observations
-    )
-    if store_outcome is ProofConfirmation:
-        assert len(store_results) == 1 and isinstance(store_results[0], ProofConfirmation)
-        assert store_results[0].checked_at == _at(at)
-        if case == "final SQL budget":
-            assert store_results[0].sampled_at == 100
-    else:
-        assert store_results == ([] if store_outcome is None else [store_outcome])
-    if reason is None:
-        assert isinstance(outcome, SignedEvidence), outcome
-        if case.endswith("freshness"):
-            assert outcome.valid_until == _at(7) and outcome.deadline == 104
-        else:
-            assert outcome.valid_until == _at(22)
-            assert outcome.deadline == pytest.approx({3: 119, 21.999999: 100.000001}[at])
-    else:
-        assert outcome == EvidenceRefused(reason)
 
 
 async def test_stale_preliminary_objects_cannot_authorize(
@@ -2410,18 +1633,18 @@ async def test_stale_preliminary_objects_cannot_authorize(
                 await _stored_change(
                     room, channel_rules={GENERAL: {"readers": "own", "writers": "own"}}
                 )
-                await room.republish(room.raw, room.rows)
+                room = await room.republish(room.raw, room.rows)
                 async with room.snapshot() as reader:
                     assert reader is not previous
                     result = await signed_evidence_in(
-                        reader, caller=room.caller, operation=OPERATION
+                        reader, caller=room.caller, operation=OPERATION, live=room.live()
                     )
                 assert isinstance(result, EvidenceCandidate), result
                 assert (
                     stale_policy.policy.get("channel_rules", {}) == {}
                     and stale_state.generation == before
                 )
-                assert result.facts.generation == before + 1 and result.facts.room.writers == "own"
+                assert result.facts.room.writers == "own"
                 assert result.facts.policy.automatic_public_threads == {THREAD: GENERAL}
         finally:
             env_features.cache_clear()
@@ -2431,141 +1654,100 @@ async def test_stale_preliminary_objects_cannot_authorize(
 @pytest.mark.parametrize(
     "boundary",
     [
-        "read_proof_in",
         "get_tenant",
         "spaces_on",
         "load_access_policy_and_revision",
-        "raw_facts_in",
-        "list_channel_facts",
-        "mirror_matches",
-        "list_synced",
         "calculate_place_in",
         "restrictions_in",
-        "digest",
-        "observe owner",
-        "final SQL",
-        "database error",
-        "corrupt policy",
     ],
 )
-async def test_refusal_and_cancellation_have_no_side_effects(
-    certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, boundary: str
-) -> None:
-    import threading
-
-    from structlog.testing import capture_logs
-
+async def test_cancelled_evidence_releases_the_snapshot(certified_room, monkeypatch, boundary):
     room = certified_room
-    candidate = await room.candidate()
-    if boundary == "corrupt policy":
-        await room.write(
-            "UPDATE tenant_access_policies SET policy=CAST(:policy AS jsonb) WHERE tenant_id=:tenant",
-            policy=json.dumps({"spaces": "not a map"}),
-        )
-        with capture_logs() as logs:
-            assert await room.read() == EvidenceRefused("invalid")
-        assert logs == []
-        return
-    if boundary == "database error":
+    reached = asyncio.Event()
+    used = []
 
-        async def broken_sql(session, **_kwargs):
-            await session.execute(text("SELECT * FROM example_missing_relation"))
+    async def pause(*args, **kwargs):
+        reached.set()
+        await asyncio.Future()
 
-        with monkeypatch.context() as patch, capture_logs() as logs:
-            patch.setattr(signed_evidence, "read_proof_in", broken_sql)
-            with pytest.raises(DBAPIError):
-                await room.read()
-        assert logs == []
-    else:
-        reached = asyncio.Event()
-        release = threading.Event()
-        loop = asyncio.get_running_loop()
+    async def attempt():
+        async with room.snapshot() as reader:
+            used.append(reader)
+            await signed_evidence_in(
+                reader, caller=room.caller, operation=OPERATION, live=room.live()
+            )
 
-        async def pause(*_args, **_kwargs):
-            reached.set()
-            await asyncio.Future()
+    target = place_decision.PlaceCalculation if boundary == "restrictions_in" else signed_evidence
+    with monkeypatch.context() as patch:
+        patch.setattr(target, boundary, pause)
+        task = asyncio.create_task(attempt())
+        try:
+            async with asyncio.timeout(3):
+                await reached.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    assert len(used) == 1 and not used[0].in_transaction()
+    await room.candidate()
 
-        def pause_digest(*_args):
-            loop.call_soon_threadsafe(reached.set)
-            assert release.wait(3), "test must release the digest thread"
 
-        class PausingFinalSQL(AsyncSession):
-            async def execute(self, statement, params=None, **kwargs):
-                if "same_acquisition" in str(statement):
-                    await pause()
-                return await super().execute(statement, params, **kwargs)
+async def test_live_evidence_rejects_corrupt_policy_without_logging(certified_room):
+    room = certified_room
+    await room.write(
+        "UPDATE tenant_access_policies SET policy=CAST(:policy AS jsonb) WHERE tenant_id=:tenant",
+        policy=json.dumps({"spaces": "not a map"}),
+    )
 
-        used: list[AsyncSession] = []
+    with capture_logs() as logs:
+        assert await room.read() == EvidenceRefused("invalid")
+    assert logs == []
 
-        async def attempt():
-            if boundary in ("observe owner", "final SQL"):
-                async with (
-                    PausingFinalSQL(bind=room.sessions.kw["bind"], autoflush=False) as outer,
-                    outer.begin(),
-                ):
-                    used.append(outer)
-                    await _clock(outer, 3)
-                    await confirm_signed_evidence(outer, candidate=candidate)
-            else:
-                async with room.snapshot() as reader:
-                    used.append(reader)
-                    await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
 
-        if boundary == "list_synced":
-            await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
-        with monkeypatch.context() as patch, capture_logs() as logs:
-            if boundary == "digest":
-                patch.setattr(signed_evidence, "_contents_digest", pause_digest)
-            elif boundary == "observe owner":
-                patch.setattr(discord_signed_evidence, "_observe_owner", pause)
-            elif boundary == "restrictions_in":
-                patch.setattr(place_decision.PlaceCalculation, boundary, pause)
-            elif boundary != "final SQL":
-                patch.setattr(signed_evidence, boundary, pause)
-            task = asyncio.create_task(attempt())
-            try:
-                async with asyncio.timeout(3):
-                    await reached.wait()
-                    task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
-            finally:
-                release.set()
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-        assert logs == []
-        assert len(used) == 1 and not used[0].in_transaction()
-    if boundary == "list_synced":
-        assert await room.read() == EvidenceRefused("synchronizing")
-    else:
-        assert (await room.candidate()).proof == candidate.proof
+async def test_live_evidence_propagates_database_errors(certified_room, monkeypatch):
+    room = certified_room
+
+    async def broken_sql(session, **_):
+        await session.execute(text("SELECT * FROM example_missing_relation"))
+
+    monkeypatch.setattr(signed_evidence, "load_access_policy_and_revision", broken_sql)
+    with capture_logs() as logs, pytest.raises(DBAPIError, match="example_missing_relation"):
+        await room.read()
+    assert logs == []
+
+
+async def test_live_evidence_expires_while_calculating_rooms(certified_room, monkeypatch):
+    room = certified_room
+    live = _live_guild(room.raw, ready_by=120.0)
+    now = 100.0
+    original_rooms = type(live).rooms
+
+    def rooms(observation, policy, checked_at):
+        nonlocal now
+        result = original_rooms(observation, policy, checked_at)
+        now = live.ready_by
+        return result
+
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
+    monkeypatch.setattr(type(live), "rooms", rooms)
+    async with room.snapshot() as reader:
+        assert await signed_evidence_in(
+            reader, caller=room.caller, operation=OPERATION, live=live
+        ) == EvidenceRefused("unavailable")
+    assert now == live.ready_by
 
 
 async def test_no_duplicate_reads_or_secondary_placement(
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     room = certified_room
-    expected = (
-        "raw_facts_in",
-        "list_channel_facts",
-        "mirror_matches",
-        "calculate_place_in",
-        "load_access_policy_and_revision",
-        "_contents_digest",
-        "decode_scan_facts",
-    )
+    expected = ("calculate_place_in", "load_access_policy_and_revision")
     calls = []
 
     def watch(name, function):
-        if name in {"_contents_digest", "decode_scan_facts"}:
-
-            def digest(*args, **kwargs):
-                calls.append(name)
-                return function(*args, **kwargs)
-
-            return digest
-
         async def read(*args, **kwargs):
             calls.append(name)
             return await function(*args, **kwargs)
@@ -2581,97 +1763,4 @@ async def test_no_duplicate_reads_or_secondary_placement(
     with statements(room.sessions.kw["bind"]) as sql:
         await room.candidate()
     assert sorted(calls) == sorted(expected)
-    assert sum("FROM discord_member_facts " in statement for statement in sql) == 1
-    assert sum("FROM workspace_member_syncs " in statement for statement in sql) == 1
-
-
-async def test_freeze_and_least_privilege(certified_room: CertifiedRoom) -> None:
-    room = certified_room
-    engine = room.sessions.kw["bind"]
-    await _release_gateway(room)
-    reader_role, gateway_role = (f"test_evidence_{uuid4().hex}" for _ in range(2))
-    tables = (
-        "tenants",
-        "feature_values",
-        "tenant_access_policies",
-        "access_policy_revisions",
-        "selfhosted_setups",
-        "discord_signed_evidence",
-        "discord_gateway_lease",
-        "discord_audience_state",
-        "discord_guild_facts",
-        "discord_role_facts",
-        "discord_member_facts",
-        "discord_channel_facts",
-        "discord_overwrite_facts",
-        "discord_channel_audience",
-        "workspace_member_syncs",
-        "workspace_members",
-        "spaces",
-        "space_rooms",
-        "agent_tool_rules",
-        "account_external_ids",
-    )
-    created = False
-    try:
-        try:
-            async with engine.begin() as connection:
-                schema = await connection.scalar(text("SELECT current_schema()"))
-                assert schema.startswith("test_")
-                for role in (reader_role, gateway_role):
-                    await connection.execute(
-                        text(f'CREATE ROLE "{role}" NOLOGIN NOSUPERUSER NOBYPASSRLS')
-                    )
-        except DBAPIError as error:
-            if getattr(error.orig, "sqlstate", None) == "42501":
-                pytest.skip("local test database does not permit disposable role creation")
-            raise
-        created = True
-        async with engine.begin() as connection:
-            await connection.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{reader_role}"'))
-            for table in tables:
-                await connection.execute(
-                    text(f'GRANT SELECT ON "{schema}".{table} TO "{reader_role}"')
-                )
-            lease_oid = await connection.scalar(
-                text("SELECT 'discord_gateway_lease'::regclass::oid")
-            )
-        async with engine.connect() as connection:
-            outside_transaction = await connection.execution_options(isolation_level="AUTOCOMMIT")
-            for table in (
-                "discord_signed_evidence",
-                "discord_gateway_lease",
-                "discord_audience_state",
-            ):
-                await outside_transaction.execute(text(f'VACUUM FREEZE "{schema}".{table}'))
-        async with room.sessions.begin() as gateway:
-            await gateway.execute(text(f'SET LOCAL ROLE "{gateway_role}"'))
-            can_read = await gateway.scalar(
-                text("SELECT has_table_privilege(current_user, CAST(:table AS oid), 'SELECT')"),
-                {"table": lease_oid},
-            )
-            assert can_read is False
-            await _lock(gateway, DISCORD_GATEWAY_LOCK_KEY)
-            owner_lock = await gateway.begin_nested()
-            await _lock(gateway, room.owner_key)
-            async with room.outer() as outer:
-                await outer.execute(text(f'SET LOCAL ROLE "{reader_role}"'))
-                async with room.snapshot() as reader:
-                    await reader.execute(text(f'SET LOCAL ROLE "{reader_role}"'))
-                    candidate = await signed_evidence_in(
-                        reader, caller=room.caller, operation=OPERATION
-                    )
-                assert isinstance(candidate, EvidenceCandidate), candidate
-                assert isinstance(
-                    await confirm_signed_evidence(outer, candidate=candidate), SignedEvidence
-                )
-                await owner_lock.rollback()
-                assert await confirm_signed_evidence(outer, candidate=candidate) == EvidenceRefused(
-                    "unavailable"
-                )
-    finally:
-        if created:
-            async with engine.begin() as connection:
-                for role in (reader_role, gateway_role):
-                    await connection.execute(text(f'DROP OWNED BY "{role}"'))
-                    await connection.execute(text(f'DROP ROLE "{role}"'))
+    assert not any("discord_signed_evidence" in statement for statement in sql)

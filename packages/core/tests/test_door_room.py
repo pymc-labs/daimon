@@ -41,7 +41,6 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
 from daimon_door import LiveCaller, Person, Space, UnattendedCaller, document_text, read_document
 
-from .stores.test_discord_signed_evidence import _at
 from .test_door_routine import _guild
 from .test_signed_evidence import (
     ASKER,
@@ -55,6 +54,7 @@ from .test_signed_evidence import (
     THREAD,
     VR,
     CertifiedRoom,
+    _at,
     _channel,
     _policy,
     _set_spaces,
@@ -82,9 +82,7 @@ def _place(room: CertifiedRoom, *, thread: bool = False) -> CallPlace:
     )
 
 
-async def _read(
-    room: CertifiedRoom, *, live: LiveGuild | None
-) -> RoutineRoomEvidence | EvidenceRefused:
+async def _read(room: CertifiedRoom, *, live: LiveGuild) -> RoutineRoomEvidence | EvidenceRefused:
     async with room.snapshot() as db:
         return await routine_room_evidence_in(
             db, caller=_place(room), operation=OPERATION, live=live
@@ -357,11 +355,10 @@ async def test_room_evidence_paths_cannot_substitute_for_each_other(
         ) == EvidenceRefused("invalid")
 
 
-@pytest.mark.parametrize("deadline", [None, 100])
 async def test_routine_room_evidence_requires_a_live_observation(
-    certified_room: CertifiedRoom, deadline: float | None
+    certified_room: CertifiedRoom,
 ) -> None:
-    live = None if deadline is None else _guild(certified_room, deadline, "valid")
+    live = _guild(certified_room, 100, "valid")
     assert await _read(certified_room, live=live) == EvidenceRefused("unavailable")
 
 
