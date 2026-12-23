@@ -2351,6 +2351,7 @@ async def run_prepared_turn_impl(
                     door_declaration,
                     private_draft_place_permits,
                 )
+                from daimon.core.place_decision import Unreadable
 
                 settings = deps.settings
                 if (
@@ -2371,7 +2372,7 @@ async def run_prepared_turn_impl(
                 )
                 if registration is None:
                     return denied
-                draft_allowed = False
+                draft_caller = None
                 if call.tool_name == PRIVATE_DRAFT:
                     owner = READ_BINDING_OWNER.get()
                     if (
@@ -2381,7 +2382,7 @@ async def run_prepared_turn_impl(
                         or current_execution_origin_id.get() != origin_id
                     ):
                         return denied
-                    caller = CallPlace(
+                    draft_caller = CallPlace(
                         tenant_id,
                         "turn",
                         "discord",
@@ -2392,12 +2393,18 @@ async def run_prepared_turn_impl(
                         thread_id,
                         attended=True,
                     )
-                    draft_allowed = await private_draft_place_permits(
-                        deps.sessionmaker, caller, registration, agent_id=admission.agent.id
-                    )
-                if snapshot.declared_receivers and settings.mcp.public_url is not None:
-                    registration = registration.for_session(str(settings.mcp.public_url))
+                draft_allowed = False
                 try:
+                    if draft_caller is not None:
+                        draft = await private_draft_place_permits(
+                            deps.sessionmaker,
+                            draft_caller,
+                            registration,
+                            agent_id=admission.agent.id,
+                        )
+                        if isinstance(draft, Unreadable) and draft.retryable:
+                            return DOOR_CHECK_UNAVAILABLE
+                        draft_allowed = draft is True
                     live = await effective_session()
                 except (ScopeViolation, UnsupportedCapability):
                     return denied
@@ -2406,6 +2413,8 @@ async def run_prepared_turn_impl(
                     return DOOR_CHECK_UNAVAILABLE
                 if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
                     return denied
+                if snapshot.declared_receivers and settings.mcp.public_url is not None:
+                    registration = registration.for_session(str(settings.mcp.public_url))
                 return installed_read_pause(
                     call,
                     slot,

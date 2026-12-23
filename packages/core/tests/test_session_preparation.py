@@ -6603,6 +6603,58 @@ async def test_ordinary_turns_preserve_offer_history_across_processes(
         await deps.anthropic.close()
 
 
+async def test_an_exhausted_receiver_cannot_block_a_newly_eligible_one(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core.turn.prepare import bind_session
+
+    attempted: list[tuple[str, ...]] = []
+
+    def reject_reports(request):
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            agent = json.loads(request.content)["agent"]
+            if isinstance(agent, dict):
+                servers = tuple(server["name"] for server in agent.get("mcp_servers", []))
+                if servers:
+                    attempted.append(servers)
+                if "reports" in servers:
+                    return httpx.Response(
+                        400, json={"error": {"type": "invalid_request_error", "message": "refused"}}
+                    )
+        raise NotHandled
+
+    deps, create, _, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, request_observer=reject_reports
+    )
+    settings = deps.settings
+    assert settings is not None
+    blocked = replace(
+        deps,
+        settings=settings.model_copy(
+            update={"tool_safety": ToolSafetyPolicy(denied=("totals/summary",))}
+        ),
+    )
+    owner = create.args[1]
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    try:
+        for _ in range(3):
+            failed = await bind_session(blocked, owner, **kwargs)
+            assert failed.snapshot is not None and not failed.snapshot.receiver_bindings
+        assert attempted == [("reports",)] * 3
+
+        replaced = await bind_session(deps, owner, **kwargs)
+        assert replaced.ma_session_id != failed.ma_session_id
+        assert replaced.snapshot is not None
+        assert [slot.name for slot in replaced.snapshot.receiver_bindings] == ["totals"]
+        assert attempted == [("reports",)] * 3 + [("totals",)]
+    finally:
+        await deps.anthropic.close()
+
+
 @pytest.mark.parametrize("outcome", ["second-succeeds", "room-stops-fitting", "two-workers"])
 async def test_failed_room_receiver_installation(committing_sessionmaker, monkeypatch, outcome):
     from daimon.core import session_preparation

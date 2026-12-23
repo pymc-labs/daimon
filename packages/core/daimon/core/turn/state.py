@@ -213,7 +213,8 @@ def join_messages(texts: list[str]) -> str:
     return display_reply_links("".join(texts))
 
 
-def _last_tool_index(content: list[ContentBlock]) -> int:
+def last_tool_index(content: list[ContentBlock]) -> int:
+    """Index of the last tool call, or -1 before any tool call."""
     return max(
         (i for i, block in enumerate(content) if isinstance(block, ToolUseBlock)), default=-1
     )
@@ -223,7 +224,7 @@ def final_answer_texts(content: list[ContentBlock]) -> list[str]:
     """The messages after the last tool use, one text each, in order."""
     return [
         block.text
-        for block in content[_last_tool_index(content) + 1 :]
+        for block in content[last_tool_index(content) + 1 :]
         if isinstance(block, TextBlock)
     ]
 
@@ -254,7 +255,7 @@ def extract_sealed_responses(
     never included — that's ``extract_final_response``'s job.
     Pass ``display=False`` to compare the original text, including link targets.
     """
-    last_tool_idx = _last_tool_index(content)
+    last_tool_idx = last_tool_index(content)
     sealed: list[tuple[int, str]] = []
     for index, block in enumerate(content):
         if not isinstance(block, TextBlock):

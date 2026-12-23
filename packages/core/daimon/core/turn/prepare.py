@@ -1389,6 +1389,14 @@ async def create_fresh_session(
             marker for marker in recorded.receiver_offered if marker[:2] not in installed
         )
         recorded = recorded.model_copy(update={"receiver_offered": prior_offers})
+        if door_candidates and prior_offers:
+            keys = ReceiverOfferKeys(hash_mcp_servers(admission.agent.mcp_servers))
+            history = set(prior_offers)
+            door_candidates = tuple(
+                item
+                for item in door_candidates
+                if keys.next_retry(item.name, item.digest, history) is not None
+            )
     offered = (
         (await receiver_offer(admission, recorded, None)).pending
         if receiver_offer is not None

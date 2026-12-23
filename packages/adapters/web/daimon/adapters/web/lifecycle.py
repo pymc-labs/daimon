@@ -24,7 +24,7 @@ from daimon.core.stores.domain import (
     WebOutputFile,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response
+from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response, last_tool_index
 
 log = structlog.get_logger(__name__)
 
@@ -59,6 +59,7 @@ class WebTurnLifecycle(TurnLifecycle):
         self._view = ReplyView()
         self._hidden: frozenset[str] = frozenset()
         self._shown_text = ""
+        self._segment_tool_index = -1
         self._seen: dict[str, float] = {}
         self._took_ms: dict[str, int] = {}
         self._saved_at = clock()
@@ -90,7 +91,11 @@ class WebTurnLifecycle(TurnLifecycle):
             self._state.content,
             durations_ms=self._took_ms,
             hidden=self._hidden,
-            shown_text=self._shown_text,
+            shown_text=(
+                self._shown_text
+                if last_tool_index(self._state.content) == self._segment_tool_index
+                else ""
+            ),
         )
 
     async def _publish_changes(self) -> None:
@@ -133,6 +138,7 @@ class WebTurnLifecycle(TurnLifecycle):
         finished = (b.id for b in self._state.content if isinstance(b, ToolUseBlock))
         self._hidden = frozenset(i for i in finished if i in self._took_ms)
         self._shown_text = extract_final_response(self._state.content)
+        self._segment_tool_index = last_tool_index(self._state.content)
         self._view = ReplyView()  # the new reply starts empty in the browser
         self.reply_id = self.stream.reply_id = uuid.uuid4()
         self.stream.waiting = False
