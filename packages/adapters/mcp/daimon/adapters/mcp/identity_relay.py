@@ -22,9 +22,8 @@ import json
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import partial
 from typing import cast
 
 import httpx
@@ -236,6 +235,18 @@ async def read_capped_body(request: Request, *, limit: int = MAX_BODY_BYTES) -> 
 async def _await_turn(
     lookup: Callable[[], Awaitable[SessionTurn]], wait: TurnWait
 ) -> tuple[SessionTurn, float | None]:
+    return await _await_lookup(
+        lookup, wait, pending=lambda turn: turn.pending, unavailable=SessionTurn(pending=True)
+    )
+
+
+async def _await_lookup[T](
+    lookup: Callable[[], Awaitable[T]],
+    wait: TurnWait,
+    *,
+    pending: Callable[[T], bool],
+    unavailable: T,
+) -> tuple[T, float | None]:
     """The turn `lookup` finds, looking again with a growing pause while it is pending, and
     the seconds it waited (None when found at once). One deadline bounds every look and pause;
     past it the answer is pending. Holds no connection while it sleeps."""
@@ -245,14 +256,14 @@ async def _await_turn(
     try:
         async with asyncio.timeout(wait.timeout_s):
             found = await lookup()
-            if not found.pending:
+            if not pending(found):
                 return found, None
-            while found.pending:
+            while pending(found):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, wait.poll_max_s)
                 found = await lookup()
     except TimeoutError:
-        found = SessionTurn(pending=True)
+        found = unavailable
     return found, loop.time() - start
 
 
@@ -270,6 +281,14 @@ def _lists_tools(parsed: object) -> bool:
     them, each `_is_listing`. An unreadable body (None) is not."""
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     return all(_is_listing(message) for message in messages)
+
+
+def _requests_tool_list(parsed: object) -> bool:
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    return any(
+        isinstance(item, dict) and cast("dict[str, object]", item).get("method") == "tools/list"
+        for item in messages
+    )
 
 
 #: A logged method name is clipped to this, and a batch names at most `_LOGGED_METHODS`.
@@ -385,16 +404,12 @@ async def _held_in_audience_mode_on(
 
 
 async def _credential_room(
-    session: AsyncSession, source: AuthenticatedSource, who: Attributed | Pending, *, now: datetime
-) -> str | None:
-    """The parent room, None for a private or unplaced credential, or an empty ID if unknown."""
+    session: AsyncSession, source: AuthenticatedSource, who: Attributed, *, now: datetime
+) -> str | None | Pending:
+    """Return the parent room, None if unplaced, or an empty ID if it cannot be resolved."""
     binding = source.binding
-    attributed = None if isinstance(who, Pending) else who
-    if binding.agent_chat is not None or binding.chat_grant is not None:
-        return None
-    if binding.watch_id is not None:
-        assert attributed is not None and isinstance(attributed.origin, WatchPoll)
-        watch = attributed.origin.watch
+    if isinstance(who.origin, WatchPoll):
+        watch = who.origin.watch
         return None if watch.delivery == "dm" else watch.parent_channel_id or ""
     if binding.routine_id is not None:
         destination = binding.destination
@@ -410,8 +425,8 @@ async def _credential_room(
         return None if routine is not None and routine.destination_kind in (None, "dm") else ""
     if binding.workflow_run_id is not None:
         step = (
-            attributed.origin.step
-            if attributed is not None and isinstance(attributed.origin, WorkflowStep)
+            who.origin.step
+            if isinstance(who.origin, WorkflowStep)
             else await bound_step(
                 session,
                 tenant_id=source.tenant_id,
@@ -432,6 +447,9 @@ async def _credential_room(
         )
     if binding.session_key is None:
         return source.held_channel()
+    origin = turn_of(who)
+    if origin is not None:
+        return origin.parent_channel_id if origin_place(origin) == "channel" else None
     row = await get_thread_session_by_id(session, id=binding.session_key)
     if row is not None:
         if (row.tenant_id, row.account_id, row.platform) != (
@@ -443,8 +461,7 @@ async def _credential_room(
         if row.thread_id.startswith(DM_SCOPE_PREFIX):
             return None
         return row.origin_channel_id or row.channel_id or row.thread_id
-    origin = turn_of(attributed) if attributed is not None else None
-    if origin is None and binding.grant is not None:
+    if binding.grant is not None:
         origin = await get_session_origin(
             session,
             tenant_id=source.tenant_id,
@@ -453,13 +470,34 @@ async def _credential_room(
             chat_session_id=binding.grant,
             now=now,
         )
+    if origin is None:
+        return Pending("turn")
     if (
-        origin is None
-        or derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
         != source.agent_id
     ):
         return ""
     return origin.parent_channel_id if origin_place(origin) == "channel" else None
+
+
+def _might_have_room(source: AuthenticatedSource, who: Attributed) -> bool:
+    binding = source.binding
+    if (
+        binding.agent_chat is not None
+        or binding.chat_grant is not None
+        or binding.dm_channel is not None
+        or binding.destination == DM_ROUTINE_DESTINATION
+    ):
+        return False
+    if isinstance(who.origin, WatchPoll):
+        return who.origin.watch.delivery != "dm"
+    if isinstance(who.origin, WorkflowStep):
+        return who.origin.step.subject.destination_kind not in (None, "dm")
+    if binding.routine_id is not None or binding.workflow_run_id is not None:
+        return True
+    if (origin := turn_of(who)) is not None:
+        return origin_place(origin) == "channel"
+    return binding.session_key is not None or source.held_channel() is not None
 
 
 _HANDSHAKE_METHODS = ("initialize", "notifications/initialized", "ping")
@@ -477,7 +515,7 @@ def _closed_reply(method: str, parsed: object, server: str) -> Response | None:
         return Response(status_code=405)
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     fields = [cast("dict[str, JsonValue]", item) for item in messages if isinstance(item, dict)]
-    if fields and all(_is_handshake(item) for item in fields):
+    if messages and all(_is_handshake(item) for item in messages):
         return None
     replies: list[dict[str, JsonValue]] = []
     for item in fields:
@@ -552,6 +590,12 @@ def _claimed_tenant(claims: Mapping[str, object]) -> uuid.UUID | None:
         return uuid.UUID(str(claims["tenant_id"]))
     except (KeyError, ValueError):
         return None
+
+
+def _turn_not_bound(server: SignedIdentityServer, tenant_id: uuid.UUID) -> Response:
+    return _refused(
+        503, "turn_not_bound", server=server, tenant_id=tenant_id, headers={"retry-after": "5"}
+    )
 
 
 async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | None:
@@ -769,28 +813,19 @@ def build_identity_relay_route(
                 parse_hold_claim(claims[HOLD_CLAIM]).channel_id if HOLD_CLAIM in claims else None
             ),
         )
+        tool_list = request.method == "POST" and _requests_tool_list(parsed)
         reads = _relay_reads(source, sessionmaker, clock, turn_wait, server, public_url, parsed)
-        turn_read_cancelled = False
-
-        async def read_turn(now: datetime) -> SessionTurn:
-            nonlocal turn_read_cancelled
-            try:
-                return await reads.turn(now)
-            except asyncio.CancelledError:
-                # If a database read stalled, keep the bounded retry instead of
-                # starting another database read after the wait has expired.
-                turn_read_cancelled = True
-                raise
-
         who = await verify(
             source,
-            replace(reads, turn=read_turn),
+            reads,
             server,
             public_url=public_url,
             post=request.method == "POST",
             listing=listing,
             unreadable=unreadable,
         )
+        if isinstance(who, Pending):
+            return _turn_not_bound(server, tenant_id)
         if isinstance(who, Refused):
             return _refused(
                 400 if who.reason == "bad_body" else 403,
@@ -801,24 +836,41 @@ def build_identity_relay_route(
             )
         if isinstance(who, (MissingStart, Revoked, ReadFailed)):
             raise AssertionError("execution checks unavailable")
-        if platform == "discord" and not turn_read_cancelled and not _is_handshake(parsed):
+        if platform == "discord" and not _is_handshake(parsed) and _might_have_room(source, who):
             async with sessionmaker() as session:
+                room_pending = False
+
+                async def lookup_room() -> str | None | Pending:
+                    room = await _credential_room(session, source, who, now=clock())
+                    if isinstance(room, Pending):
+                        # The wait never sleeps while holding a database connection.
+                        await session.commit()
+                    return room
+
+                async def room_for_rule() -> str | None:
+                    nonlocal room_pending
+                    if server.auth == "bearer" and tool_list and binding.session_key is not None:
+                        room, _ = await _await_lookup(
+                            lookup_room,
+                            turn_wait,
+                            pending=lambda value: isinstance(value, Pending),
+                            unavailable=Pending("turn"),
+                        )
+                    else:
+                        room = await lookup_room()
+                    room_pending = tool_list and isinstance(room, Pending)
+                    return "" if isinstance(room, Pending) else room
+
                 closed = await identity_servers_closed(
                     session,
                     tenant_id=tenant_id,
                     platform=platform,
-                    room=partial(_credential_room, session, source, who, now=clock()),
+                    room=room_for_rule,
                 )
+            if room_pending:
+                return _turn_not_bound(server, tenant_id)
             if closed and (reply := _closed_reply(request.method, parsed, server.name)) is not None:
                 return reply
-        if isinstance(who, Pending):
-            return _refused(
-                503,
-                "turn_not_bound",
-                server=server,
-                tenant_id=tenant_id,
-                headers={"retry-after": "5"},
-            )
         origin, now, held = turn_of(who), who.now, who.held
         headers = {
             name: value

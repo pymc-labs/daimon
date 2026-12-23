@@ -1138,21 +1138,18 @@ async def test_a_turn_not_written_yet_is_looked_up_again_only_after_a_pause(
     loop = asyncio.get_running_loop()
     looked: list[float] = []
 
-    def observe(_connection: object, _cursor: object, statement: str, *_: object) -> None:
-        if statement.startswith("SELECT thread_sessions.id"):
-            looked.append(loop.time())
+    def sessions() -> AsyncSession:
+        looked.append(loop.time())
+        return factory()
 
     wait = TurnWait(timeout_s=0.2, poll_initial_s=0.02, poll_max_s=0.02)
     upstream = _Upstream()
-    bind = factory.kw["bind"]
-    engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-    event.listen(engine.sync_engine, "before_cursor_execute", observe)
-    try:
-        with structlog.testing.capture_logs() as logs:
-            async with _relay(factory, upstream, generate_signing_key(), turn_wait=wait) as client:
-                response = await _post(client, token, _LIST)
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", observe)
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(
+            factory, upstream, generate_signing_key(), turn_wait=wait,
+            sessions=sessions,  # type: ignore[arg-type]
+        ) as client:  # fmt: skip
+            response = await _post(client, token, _LIST)
     assert (response.status_code, response.headers.get("retry-after")) == (503, "5")
     assert upstream.requests == [], "the pending list never reaches the receiver"
     assert [line["reason"] for line in logs if line["event"] == "mcp_identity.relay_refused"] == [

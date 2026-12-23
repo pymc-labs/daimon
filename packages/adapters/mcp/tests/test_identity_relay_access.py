@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Literal
 
 import httpx
 import pytest
+from daimon.adapters.mcp.identity_relay import TurnWait
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.lead_intake_execution import lane_grant
@@ -15,7 +17,9 @@ from daimon.core.mcp_identity import RelayBinding, generate_signing_key
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.session_settle_state import SessionProvenance
+from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.turn_hold import TurnHold
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_identity_relay import (
@@ -32,6 +36,7 @@ from .test_identity_relay import (
     _post,
     _relay,
     _routine,
+    _start_turn,
     _token,
     _tool_call,
     _Upstream,
@@ -51,6 +56,17 @@ class _UpstreamWithoutTools(_Upstream):
             "notifications/initialized",
         }
         return super().handle(request)
+
+
+_CATALOGUE = {"tools": [{"name": "send", "inputSchema": {"type": "object"}}]}
+
+
+class _UpstreamWithTools(_Upstream):
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        response = super().handle(request)
+        if json.loads(request.content)["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": _CATALOGUE})
+        return response
 
 
 async def _switch(factory: Sessions, person: _Person, key: str, value: str) -> None:
@@ -238,15 +254,107 @@ async def test_room_credentials_at_the_identity_relay(
     async with _relay(
         factory, upstream, generate_signing_key(), server, bearers=_BEARERS
     ) as client:
-        if case == "gone" and auth == "signed":
-            # A vanished session cannot initialize, but a tool call or list still gets
-            # the room refusal after the signed relay has checked for its session.
-            assert (await _post(client, token, _rpc("tools/list"))).json()["result"] == {
-                "tools": []
-            }
+        if case == "gone":
+            listing = await _post(client, token, _rpc("tools/list"))
+            assert (listing.status_code, listing.headers.get("retry-after")) == (503, "5")
             assert (await _post(client, token, _tool_call())).json()["result"]["isError"]
         else:
             await _expect(client, token, closed=closed)
+
+
+@pytest.mark.parametrize(
+    ("auth", "place"),
+    [(auth, place) for auth in ("signed", "bearer") for place in ("team", "private", "marked")]
+    + [("bearer", "bound-turn")],
+)
+async def test_a_new_session_lists_tools_after_its_room_is_written(
+    committing_sessionmaker: Sessions, auth: str, place: str
+) -> None:
+    factory = committing_sessionmaker
+    person = await _person(factory)
+    await _switch(factory, person, "spaces", "on")
+    await _switch(factory, person, "audience_hold", "on")
+    await _facts(factory, person, {"chan-1": TEAM if place in {"team", "bound-turn"} else BY_MARK})
+    mapping = uuid.uuid4()
+    grant = "g-opening" if place == "bound-turn" else None
+    token = await _token(factory, person, RelayBinding("Agent A", session_key=mapping, grant=grant))
+    server = SERVER if auth == "signed" else BEARER_SERVER
+    upstream = _UpstreamWithoutTools() if place == "marked" else _UpstreamWithTools()
+    room_read = asyncio.Event()
+    lookups = 0
+
+    def observe(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        nonlocal lookups
+        if statement.startswith("SELECT thread_sessions.id"):
+            lookups += 1
+            if lookups == (1 if auth == "signed" else 2):
+                room_read.set()
+
+    engine = factory.kw["bind"].sync_engine
+    event.listen(engine, "after_cursor_execute", observe)
+    try:
+        async with (
+            _relay(
+                factory, upstream, generate_signing_key(), server, bearers=_BEARERS,
+                turn_wait=TurnWait(timeout_s=0.5, poll_initial_s=0.02, poll_max_s=0.02),
+            ) as client,
+            asyncio.TaskGroup() as tasks,
+        ):  # fmt: skip
+            listing = tasks.create_task(_post(client, token, _rpc("tools/list")))
+            await asyncio.wait_for(room_read.wait(), timeout=1)
+            async with factory.begin() as session:
+                if place == "bound-turn":
+                    await _start_turn(session, person, "chan-1", grant=grant)
+                else:
+                    await create_thread_session(
+                        session, id=mapping, tenant_id=person.tenant_id, platform="discord",
+                        thread_id="dm:private" if place == "private" else "chan-1",
+                        account_id=person.account_id, ma_session_id="session-new",
+                        ma_agent_id="agent_a", channel_id="chan-1",
+                    )  # fmt: skip
+    finally:
+        event.remove(engine, "after_cursor_execute", observe)
+    response = listing.result()
+    assert response.status_code == 200
+    assert response.json()["result"] == ({"tools": []} if place == "marked" else _CATALOGUE)
+    assert len(upstream.requests) == (0 if place == "marked" else 1)
+    assert lookups >= (2 if auth == "signed" else 3)
+
+
+@pytest.mark.parametrize("disabled", ["spaces", "audience_hold"])
+async def test_an_unwritten_bearer_session_lists_tools_with_either_switch_off(
+    db_session_factory: Sessions, disabled: str
+) -> None:
+    factory = db_session_factory
+    person = await _person(factory)
+    for key in ("spaces", "audience_hold"):
+        await _switch(factory, person, key, "off" if key == disabled else "on")
+    token = await _token(factory, person, RelayBinding("Agent A", session_key=uuid.uuid4()))
+    upstream = _UpstreamWithTools()
+    async with _relay(factory, upstream, None, BEARER_SERVER, bearers=_BEARERS) as client:
+        response = await _post(client, token, _rpc("tools/list"))
+    assert response.status_code == 200
+    assert response.json()["result"] == _CATALOGUE
+    assert len(upstream.requests) == 1
+
+
+async def test_a_closed_room_does_not_forward_a_batch_with_a_non_object(
+    db_session_factory: Sessions,
+) -> None:
+    factory = db_session_factory
+    person = await _person(factory)
+    await _switch(factory, person, "spaces", "on")
+    await _switch(factory, person, "audience_hold", "on")
+    await _facts(factory, person, {"chan-1": BY_MARK})
+    token, _ = await _chat_session(factory, person, "chan-1", channel="chan-1")
+    upstream = _Upstream()
+    ping = json.loads(_rpc("ping"))
+    async with _relay(factory, upstream, generate_signing_key()) as client:
+        assert (await _post(client, token, json.dumps([ping]))).status_code == 200
+        response = await _post(client, token, json.dumps([ping, 42]))
+    assert response.status_code == 200
+    assert response.json() == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+    assert len(upstream.requests) == 1
 
 
 @pytest.mark.parametrize("held", ["outsider", "staff", "no"])
