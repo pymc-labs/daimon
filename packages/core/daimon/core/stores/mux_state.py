@@ -489,6 +489,7 @@ async def current_lease(
     *,
     lock: bool,
     expected: leases.Acquisition | None = None,
+    clock: Clock | None = None,
 ) -> tuple[Lease, datetime] | Literal["missing", "expired", "invalid", "changed"]:
     check_persisted_read(session, select(ThreadLease.id), reject_new=True)
     try:
@@ -510,7 +511,7 @@ async def current_lease(
     if expected_key is not None and active_key != expected_key:
         return "changed"
     with session.no_autoflush:
-        now = await database_clock(session)
+        now = await (clock or database_clock)(session)
     return "expired" if expires_at <= now else (active, now)
 
 

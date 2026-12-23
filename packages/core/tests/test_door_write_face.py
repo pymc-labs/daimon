@@ -7,6 +7,7 @@ from typing import get_args
 from uuid import uuid4
 
 import pytest
+from daimon.core import door_write_face
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_registration import registration_digest
@@ -442,6 +443,13 @@ def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:
             assert len(shown) == 1 and _TOO_LONG not in faces, "every state shows every value"
         else:
             assert faces == [_TOO_LONG] * len(statuses), "no state was ever offered"
+
+
+def test_waiting_notice_counts_toward_card_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = {"name": "x" * 5906, "change": {"before": "y" * 5906}}
+    assert isinstance(_render(data), Card)
+    monkeypatch.setattr(door_write_face, "WAITING_APPROVAL_NOTICE", Notice("Approved.", "x" * 200))
+    assert _render(data) == _TOO_LONG
 
 
 def test_first_post_uses_the_stored_request_and_current_registration() -> None:

@@ -35,9 +35,12 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
-from daimon.core.stores.mux_state import Clock, database_clock
+from daimon.core.stores.mux_state import Clock, current_lease, database_clock, held_lease_channel
+from daimon.core.stores.turn_origins import get_active_origin
 from daimon_door import strict_json
+from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.errors import ScopeViolation
+from mux.state.lease import Slot
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
 from sqlalchemy.exc import NoResultFound
@@ -164,6 +167,17 @@ class Press(_ForProof, _LiveEvent):
     message: str
     enabled_control: bool
     answer: Answer
+    hold_until: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CheckApproved(_ForProof, _LiveEvent):
+    """Recheck a held approval against the running turn before sending its allow."""
+
+
+@dataclass(frozen=True)
+class _RecoverApproved(_ForProof, _LiveEvent):
+    """End a posted approval whose execution can no longer claim it."""
 
 
 @dataclass(frozen=True)
@@ -205,7 +219,9 @@ class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
 
-type AuthorityEvent = Issue | Claim | BeforePost | Post | EnableAck | Press
+type AuthorityEvent = (
+    Issue | Claim | BeforePost | Post | EnableAck | Press | CheckApproved | _RecoverApproved
+)
 type Event = (
     AuthorityEvent | PostFailed | EnableFailed | ConfirmFailed | Stop | Expire | Settlement | _Sweep
 )
@@ -527,6 +543,19 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             return await _retire_pending(session, facts, row)
         case Press():
             return await _answer(session, event, facts, row)
+        case CheckApproved():
+            authority = facts.target_authority(row)
+            row, ended = await _refresh_unused(session, facts, row, authority)
+            if ended is not None:
+                return Result(ended, row)
+            if row.status == "approved" and isinstance(authority, Live):
+                return Result(Outcome.UNCHANGED, row)
+            return Result(Outcome.REFUSED)
+        case _RecoverApproved():
+            if row.status == "approved":
+                row, ended = await _refresh_unused(session, facts, row, facts.target_authority(row))
+                return Result(ended or Outcome.UNCHANGED, row)
+            return Result(Outcome.UNCHANGED, row)
         case ConfirmFailed():
             return await _confirm_failed(session, facts, row)
         case Expire():
@@ -838,7 +867,19 @@ async def _answer(session: AsyncSession, event: Press, facts: _Facts, row: Write
     # Live requester approves or denies a complete pending card.
     match event.answer:
         case Answer.APPROVE:
-            answered = await _change(session, row, status="approved", answered_at=when)
+            expires = row.expires_at
+            if event.hold_until is not None:
+                expires = max(
+                    expires,
+                    min(
+                        event.hold_until,
+                        row.evidence.execution.recovery_deadline - timedelta(seconds=5),
+                        authority.origin_expires_at,
+                    ),
+                )
+            answered = await _change(
+                session, row, status="approved", answered_at=when, expires_at=expires
+            )
         case Answer.DENY:
             answered = await _finish(session, row, "denied", facts.now, answered_at=when)
         case _:
@@ -1040,6 +1081,75 @@ async def read_card_proof(
     row, now = observed
     return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
         session
+    )
+
+
+async def _approval_execution_ended(
+    session: AsyncSession,
+    tenant: UUID,
+    subject: Subject,
+    *,
+    lock: bool,
+    clock: Clock,
+) -> bool:
+    origin = await get_active_origin(
+        session,
+        origin_id=UUID(subject.evidence.execution.origin_id),
+        tenant_id=tenant,
+        account_id=subject.account_id,
+        platform="discord",
+        now=await clock(session),
+    )
+    if origin is None:
+        return True
+    channel = await held_lease_channel(session, origin=origin)
+    if channel is None:
+        return True
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=channel),
+            thread_id=origin.thread_id,
+        ),
+        account_id=str(origin.account_id),
+    )
+    lease = await current_lease(session, slot, lock=lock, clock=clock)
+    if lease == "invalid":
+        return False
+    if isinstance(lease, str):
+        return True
+    active, now = lease
+    return origin.expires_at <= now or (active.holder, active.fence) != (
+        origin.lease_holder,
+        origin.lease_fence,
+    )
+
+
+async def startup_approval_needs_recovery(
+    session: AsyncSession, row: WriteProofRow, *, now: datetime, clock: Clock
+) -> bool:
+    """Check whether to re-read the approval and its execution under the store's locks."""
+    return row.status == "approved" and (
+        now >= row.expires_at
+        or await _approval_execution_ended(
+            session, row.tenant_id, _subject(row), lock=False, clock=clock
+        )
+    )
+
+
+async def recover_approved(session: AsyncSession, row: WriteProofRow, *, clock: Clock) -> Result:
+    async def compare(
+        db: AsyncSession, tenant: UUID, subject: Subject, _records: Mapping[UUID, Subject]
+    ) -> LockedAuthority:
+        ended = await _approval_execution_ended(db, tenant, subject, lock=True, clock=clock)
+        authority = Unavailable.INVALIDATED if ended else Unavailable.UNKNOWN
+        return LockedAuthority(authority, {})
+
+    return await apply(
+        session,
+        tenant=row.tenant_id,
+        run=row.run_id,
+        event=_RecoverApproved(row.id, compare=compare),
+        clock=clock,
     )
 
 
