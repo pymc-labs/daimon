@@ -325,6 +325,8 @@ def door_conflicts(
     connections: DoorConnections,
     hidden: frozenset[str] = frozenset(),
     vault_urls: Collection[str] = (),
+    normalize_name: Callable[[str], str] = str,
+    other_receiver_urls: Collection[str] = (),
     on_name_conflict: Callable[[str], None] | None = None,
 ) -> bool:
     try:
@@ -341,14 +343,14 @@ def door_conflicts(
         for tool in (*saved_tools, *effective_tools)
         if isinstance(tool, BetaManagedAgentsMCPToolset)
     )
-    if registration.name in names:
+    if normalize_name(registration.name) in {normalize_name(name) for name in names}:
         if on_name_conflict is not None:
             on_name_conflict(registration.name)
         return True
     urls = connections.urls.union(vault_urls, (server.url for server in ordinary_servers))
     return any(
         same_receiver_endpoint(address, url) is not False
-        for address in (registration.local_url, registration.upstream_url)
+        for address in (registration.local_url, registration.upstream_url, *other_receiver_urls)
         for url in urls
     )
 

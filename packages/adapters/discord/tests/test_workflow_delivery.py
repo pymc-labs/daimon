@@ -93,8 +93,11 @@ async def _all_delivered(
     async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
         return Membership(is_member=guild_membership)
 
-    async def no_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
-        raise AssertionError("these posts go to the home thread")
+    async def closed_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
+        response = SimpleNamespace(status=403, reason="Forbidden")
+        raise discord.Forbidden(
+            cast("Any", response), {"code": 50007, "message": "Cannot send messages to this user"}
+        )
 
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
@@ -108,7 +111,7 @@ async def _all_delivered(
         settings=world.settings,
         links=no_links,
         fetch_channel=fetch,
-        open_dm=no_dm,
+        open_dm=closed_dm,
         membership_resolver=CachedMembershipResolver(membership),
         output_client=cast("Any", SimpleNamespace()),
         client=cast("Any", SimpleNamespace()),
@@ -367,10 +370,13 @@ async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
     monkeypatch.setattr(discord.Thread, "send", forbidden)
     nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
     assert await _all_delivered(db_session, nodes, monkeypatch) == ()
-    notes = await db_session.scalars(
-        text("SELECT note FROM workflow_deliveries WHERE kind = 'finish'")
+    outcomes = await db_session.execute(
+        text("SELECT kind, note FROM workflow_deliveries ORDER BY kind")
     )
-    assert list(notes) == ["bot_missing_permissions"]
+    assert list(outcomes) == [
+        ("finish", "bot_missing_permissions"),
+        ("notice", "destination_unavailable"),
+    ]
 
 
 @pytest.mark.parametrize(

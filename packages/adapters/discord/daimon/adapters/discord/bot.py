@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -309,7 +309,7 @@ from daimon.core.workflows import chat_cards
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
-from mux.profiles import get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, get_profile
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -2477,9 +2477,7 @@ class DaimonBot(commands.Bot):
             self._unedited.clear()
             self._gateway_live = False
         elif event == "raw_message_edit" and args:
-            self._unedited.pop(args[0].message_id, None)
-        elif event == "message_edit" and args:
-            self._unedited.pop(args[0].id, None)
+            self._forget_if_edited(args[0])
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
         if event == "message" and args and isinstance(args[0], discord.Message):
@@ -3336,6 +3334,26 @@ class DaimonBot(commands.Bot):
         )
         await self._room_write_cards.handle_press(interaction)
 
+    def _forget_if_edited(self, payload: discord.RawMessageUpdateEvent) -> None:
+        """Stop treating a message as original, unless this update proves nobody edited it.
+
+        Discord also sends a full update when a thread opens on the message or a link
+        preview arrives. It repeats the text and the files and has a null edit time.
+        """
+        message = self._unedited.get(payload.message_id)
+        data = payload.data
+        files = cast("list[dict[str, object]] | None", data.get("attachments"))
+        if (
+            message is not None
+            and data.get("edited_timestamp", "") is None
+            and data.get("content") == message.content
+            and files is not None
+            and [str(file.get("id")) for file in files]
+            == [str(file.id) for file in message.attachments]
+        ):
+            return
+        self._unedited.pop(payload.message_id, None)
+
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         """An edit that adds a mention of the bot answers like a fresh mention.
 
@@ -3344,7 +3362,7 @@ class DaimonBot(commands.Bot):
         alone, since the ledger can no longer tell whether it was answered. One
         that already has a thread is answered in that thread.
         """
-        self._unedited.pop(payload.message_id, None)
+        self._forget_if_edited(payload)
         if self.user is None or payload.guild_id is None:
             return
         data = payload.data
@@ -6674,23 +6692,33 @@ class DaimonBot(commands.Bot):
                 and typed_mention(bot_user)
             )
 
-        receiver_settings = self.runtime.turn_deps.settings
-        if (
-            is_opening_mention(thread, self.user)
-            and receiver_settings is not None
-            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
-            and still_original()
-        ):
-            completed = complete_opened_thread_admission(admission, thread_id=str(thread.id))
+        async def open_receiver_place(current: Admission) -> Admission:
+            if not is_opening_mention(thread, self.user) or not still_original():
+                return current
+            completed = complete_opened_thread_admission(current, thread_id=str(thread.id))
             if (
                 completed is not None
                 and await self._opened_thread_facts(
-                    thread, admission, tenant_id=tenant_id, cancel=cancel
+                    thread, current, tenant_id=tenant_id, cancel=cancel
                 )
                 and still_original()
                 and not cancel.is_set()
             ):
-                admission = completed
+                return completed
+            return current
+
+        receiver_settings = self.runtime.turn_deps.settings
+        revision = admission.backend_revision
+        hosted_receiver_backend = (
+            revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
+        )
+        if (
+            not hosted_receiver_backend
+            and is_opening_mention(thread, self.user)
+            and receiver_settings is not None
+            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+        ):
+            admission = await open_receiver_place(admission)
 
         # --- Stage two: bind_session (find-or-create, mapping write,
         # recorder binding) -- bind_session(). ---
@@ -7085,9 +7113,13 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
+        if prepared.hosted_receiver_mounted:
+            prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
+
         direct_mention_message_id = (
             str(request.message_id)
-            if typed_mention(self.user)
+            if (not hosted_receiver_backend or prepared.hosted_receiver_mounted)
+            and typed_mention(self.user)
             and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
             else None
         )

@@ -81,6 +81,7 @@ async def _as_record(native, sessions, tenant_id):
 async def switched_request(owned, request):
     params = getattr(request, "param", {})
     backend = params.get("backend", "openai")
+    platform = params.get("platform", "slack")
     _, identity, actor, sessions = owned
     now = datetime(2026, 10, 14, tzinfo=UTC)
     native = ma_agent(
@@ -131,7 +132,7 @@ async def switched_request(owned, request):
         if "backend_model" in params:  # a picked model, e.g. Argon
             selection = selection.model_copy(update={"model": params["backend_model"]})
         revision = ConfigRevision.create(
-            ChannelRef(tenant_id=str(identity.tenant_id), platform="slack", channel_id="channel"),
+            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id="channel"),
             1,
             selection,
         )
@@ -165,7 +166,7 @@ async def switched_request(owned, request):
                 authorization_id="admitted",
             ),
             tenant_id=identity.tenant_id,
-            platform="slack",
+            platform=platform,
             external_user_id="caller",
             thread_id="thread",
             session_account_id=actor.account_id,

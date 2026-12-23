@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -58,7 +59,6 @@ from daimon.core.signed_evidence import (
     EvidenceBase,
     EvidencePublication,
     EvidenceRefused,
-    begin_evidence_confirmation,
     certified_bot_can_read,
     certified_platform_admin,
     clean_evidence_transaction,
@@ -67,7 +67,6 @@ from daimon.core.signed_evidence import (
     evidence_deadline,
     evidence_publication_in,
     evidence_window_live,
-    finish_evidence_confirmation,
     finite_number,
     valid_evidence_timestamp,
 )
@@ -75,16 +74,13 @@ from daimon.core.space_access import NoRoom, Standing, rule_sources, visible_spa
 from daimon.core.spaces import SpaceSpec, spaces_of
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.discord_raw_facts import Member
-from daimon.core.stores.discord_signed_evidence import StoredProof
 from daimon.core.stores.external_ids import PersonalEmailUnreadable
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon.core.stores.personal_evidence import (
     PersonalObservation,
     PersonalSourceRows,
     confirm_admission_sources,
-    confirm_personal_proof_in,
     read_admission_sources,
-    read_personal_sources,
 )
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
@@ -123,7 +119,7 @@ class PersonalEvidenceRequest:
     deployment_default: DeploymentDefault
     tool: str | None
     arguments: dict[str, object] | None
-    live: LiveGuild | None = None
+    live: LiveGuild
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +145,7 @@ class PersonalScope:
 @dataclass(frozen=True, slots=True, repr=False)
 class PersonalCandidate:
     scope: PersonalScope
-    proof: StoredProof | LiveGuild
+    proof: LiveGuild
     checked_at: datetime
     valid_until: datetime
     deadline: float
@@ -184,7 +180,7 @@ class PreparedPersonalEvidence:
     deployment_default: DeploymentDefault
     tool: str | None
     arguments: dict[str, object] | None
-    live: LiveGuild | None = None
+    live: LiveGuild
 
     @property
     def registration(self) -> PersonalRegistration:
@@ -599,27 +595,12 @@ def _refusal(refused: EvidenceRefused) -> PersonalEvidenceRefusal:
             return "invalid"
 
 
-def _proof_is_bound(proof: StoredProof | LiveGuild, identity: PersonalIdentity) -> bool:
-    if isinstance(proof, LiveGuild):
-        return (
-            proof.raw.guild_id == identity.workspace_id
-            and _discord_id(proof.bot_user_id)
-            and evidence_window_live(proof.ready_by)
-        )
+def _proof_is_bound(proof: object, identity: PersonalIdentity) -> bool:
     return (
-        type(proof) is StoredProof
-        and proof.tenant_id == identity.tenant_id
-        and type(cast(object, proof.certification)) is int
-        and proof.certification > 0
-        and type(cast(object, proof.generation)) is int
-        and proof.generation > 0
-        and type(cast(object, proof.holder_owner_key)) is int
-        and 0 <= proof.holder_owner_key < 1 << 63
+        isinstance(proof, LiveGuild)
+        and proof.raw.guild_id == identity.workspace_id
         and _discord_id(proof.bot_user_id)
-        and type(cast(object, proof.contents_sha256)) is bytes
-        and len(proof.contents_sha256) == 32
-        and type(cast(object, proof.scan_facts_json)) is str
-        and bool(proof.scan_facts_json)
+        and evidence_window_live(proof.ready_by)
     )
 
 
@@ -1071,35 +1052,6 @@ def private_history(
     return History(history.rooms, history.closed_threads, history.open_threads, "closed"), parents
 
 
-def _check_sources(
-    sources: PersonalSourceRows,
-    identity: PersonalIdentity,
-    publication: EvidencePublication,
-) -> None:
-    seen: set[tuple[str, int, str]] = set()
-    stored: set[tuple[JsonValue, ...]] = set()
-    for tenant, channel, kind, target, allow, deny in _rows(sources.raw_overwrites, 6):
-        if (
-            tenant != str(identity.tenant_id)
-            or not _discord_id(channel)
-            or type(kind) is not int
-            or kind not in (0, 1)
-            or not _discord_id(target)
-            or not _permissions(allow)
-            or not _permissions(deny)
-            or (channel, kind, target) in seen
-        ):
-            raise ValueError("invalid overwrite source")
-        seen.add((channel, kind, target))
-        stored.add((channel, kind, target, allow, deny))
-    if stored != {
-        (channel.id, overwrite.target_type, overwrite.target_id, overwrite.allow, overwrite.deny)
-        for channel in publication.raw.facts.channels
-        for overwrite in channel.overwrites
-    }:
-        raise ValueError("inconsistent overwrite evidence")
-
-
 def _switch_is_on(observation: PersonalObservation) -> bool:
     spec = FEATURES["spaces"]
     value, locked = observation.switch_value, observation.switch_locked
@@ -1171,13 +1123,11 @@ async def calculate_personal_evidence(
             raise
         return "invalid"
     if isinstance(publication, EvidenceRefused):
-        if prepared.live is not None and publication.reason == "not_internal":
+        if publication.reason == "not_internal":
             return "membership"
         return _refusal(publication)
-    if publication.pending:
-        return "synchronizing"
     proof, scan, valid_until = publication.proof, publication.scan, publication.valid_until
-    if proof is None or scan is None or valid_until is None or not _proof_is_bound(proof, identity):
+    if not _proof_is_bound(proof, identity):
         return "invalid"
     if scan.preview_features:
         return "unavailable"
@@ -1191,17 +1141,13 @@ async def calculate_personal_evidence(
         return "invalid"
 
     try:
-        if isinstance(proof, LiveGuild):
-            sources = await read_admission_sources(session, identity=identity)
-        else:
-            sources = await read_personal_sources(session, identity=identity)
-            _check_sources(sources, identity, publication)
+        sources = await read_admission_sources(session, identity=identity)
         _validate_publication(publication)
         room_facts, public_threads = room_maps(publication.rows)
         calculation = await calculate_place_in(
             session,
             of_personal(identity.tenant_id, person=identity.account_id),
-            now=base.snapshot.checked_at,
+            now=base.checked_at,
             raw=publication.raw,
             policy=base.policy,
             mode="on",
@@ -1280,7 +1226,7 @@ async def calculate_personal_evidence(
         ):
             return "invalid"
         member_spaces = _freeze_spaces(attachments, selected.registration.name, calculation, domain)
-        history_result = private_history(calculation, publication, bot, base.snapshot.checked_at)
+        history_result = private_history(calculation, publication, bot, base.checked_at)
         if isinstance(history_result, str):
             return history_result
         history, parents = history_result
@@ -1328,13 +1274,11 @@ async def calculate_personal_evidence(
     ):
         return "invalid"
     deadline = evidence_deadline(
-        sampled_at=base.sampled_at, checked_at=base.snapshot.checked_at, valid_until=valid_until
+        sampled_at=base.sampled_at, checked_at=base.checked_at, valid_until=valid_until
     )
     if deadline is None:
         return "unavailable"
-    return PersonalCandidate(
-        scope, proof, base.snapshot.checked_at, valid_until, deadline, observation
-    )
+    return PersonalCandidate(scope, proof, base.checked_at, valid_until, deadline, observation)
 
 
 def begin_personal_confirmation(
@@ -1350,17 +1294,25 @@ def begin_personal_confirmation(
             or session.in_nested_transaction()
         ):
             return "invalid"
-        sampled_at = begin_evidence_confirmation(
-            session,
-            checked_at=candidate.checked_at,
-            valid_until=candidate.valid_until,
-            deadline=candidate.deadline,
-        )
+        if (
+            not clean_evidence_transaction(session)
+            or not valid_evidence_timestamp(candidate.checked_at)
+            or not valid_evidence_timestamp(candidate.valid_until)
+        ):
+            return "invalid"
+        sampled_at = asyncio.get_running_loop().time()
+        if (
+            candidate.checked_at >= candidate.valid_until
+            or not finite_number(candidate.deadline)
+            or not finite_number(sampled_at)
+            or not 0 <= sampled_at < candidate.deadline
+        ):
+            return "unavailable"
     except _DATA_ERRORS as error:
         if is_database_io_failure(error):
             raise
         return "invalid"
-    return _refusal(sampled_at) if isinstance(sampled_at, EvidenceRefused) else sampled_at
+    return sampled_at
 
 
 def _compare_observations(
@@ -1405,15 +1357,6 @@ def _compare_observations(
         return "unavailable"
     if before.local_agents != after.local_agents:
         return "unavailable"
-    if (
-        before.raw_guild != after.raw_guild
-        or before.raw_roles != after.raw_roles
-        or before.raw_members != after.raw_members
-        or before.raw_channels != after.raw_channels
-        or before.raw_overwrites != after.raw_overwrites
-        or before.ordinary != after.ordinary
-    ):
-        return "invalid"
     return None
 
 
@@ -1424,54 +1367,28 @@ async def observe_personal_confirmation(
     sampled_at: float,
 ) -> ConfirmedPersonalScope | PersonalEvidenceRefusal:
     try:
-        if isinstance(candidate.proof, LiveGuild):
-            identity = candidate.scope.identity
-            current = await confirm_admission_sources(session, identity=identity)
-            if current is None:
-                return "invalid"
-            checked_at, after = current
-            if (
-                not valid_evidence_timestamp(checked_at)
-                or checked_at < candidate.checked_at
-                or not finite_number(sampled_at)
-                or sampled_at < 0
-            ):
-                return "invalid"
-            if failure := _compare_observations(candidate.observation, after, identity.tenant_id):
-                return failure
-            if not evidence_window_live(candidate.deadline) or not await candidate.proof.confirm_in(
-                session, identity.tenant_id, deadline=candidate.deadline
-            ):
-                return "unavailable"
-            if not evidence_window_live(candidate.deadline):
-                return "unavailable"
-            return ConfirmedPersonalScope(
-                candidate.scope, checked_at, candidate.valid_until, candidate.deadline
-            )
-        observation = await confirm_personal_proof_in(
-            session, proof=candidate.proof, identity=candidate.scope.identity
-        )
-        confirmation = observation[0] if isinstance(observation, tuple) else observation
-        window = finish_evidence_confirmation(
-            sampled_at=sampled_at,
-            proof=candidate.proof,
-            checked_at=candidate.checked_at,
-            valid_until=candidate.valid_until,
-            deadline=candidate.deadline,
-            confirmation=confirmation,
-        )
-        if isinstance(window, EvidenceRefused):
-            return _refusal(window)
-        if not isinstance(observation, tuple):
+        identity = candidate.scope.identity
+        current = await confirm_admission_sources(session, identity=identity)
+        if current is None:
             return "invalid"
-        if failure := _compare_observations(
-            candidate.observation, observation[1], candidate.scope.identity.tenant_id
+        checked_at, after = current
+        if (
+            not valid_evidence_timestamp(checked_at)
+            or checked_at < candidate.checked_at
+            or not finite_number(sampled_at)
+            or sampled_at < 0
         ):
+            return "invalid"
+        if failure := _compare_observations(candidate.observation, after, identity.tenant_id):
             return failure
-        if not evidence_window_live(window.deadline):
+        if not evidence_window_live(candidate.deadline) or not await candidate.proof.confirm_in(
+            session, identity.tenant_id, deadline=candidate.deadline
+        ):
+            return "unavailable"
+        if not evidence_window_live(candidate.deadline):
             return "unavailable"
         return ConfirmedPersonalScope(
-            candidate.scope, window.checked_at, window.valid_until, window.deadline
+            candidate.scope, checked_at, candidate.valid_until, candidate.deadline
         )
     except _DATA_ERRORS as error:
         if is_database_io_failure(error):
@@ -1488,39 +1405,3 @@ async def confirm_personal_evidence(
     if isinstance(sampled_at, str):
         return sampled_at
     return await observe_personal_confirmation(session, candidate=candidate, sampled_at=sampled_at)
-
-
-def personal_scope_covers(original: PersonalScope, current: PersonalScope) -> bool:
-    """Require the original private scope to remain authorized."""
-    if (
-        original.identity != current.identity
-        or original.registration != current.registration
-        or original.policy_rev != current.policy_rev
-        or original.policy_digest != current.policy_digest
-        or original.spaces != current.spaces
-        or original.person != current.person
-        or original.tools.agents != current.tools.agents
-    ):
-        return False
-
-    before, after = original.history, current.history
-    if (
-        before.unlisted_threads != "closed"
-        or after.unlisted_threads != "closed"
-        or not set(before.rooms).issubset(after.rooms)
-        or not set(before.open_threads).isdisjoint(after.closed_threads)
-    ):
-        return False
-
-    old_parents = dict(original.thread_parents)
-    new_parents = dict(current.thread_parents)
-    return (
-        len(old_parents) == len(original.thread_parents)
-        and len(new_parents) == len(current.thread_parents)
-        and old_parents.keys() == set(before.open_threads)
-        and new_parents.keys() == set(after.open_threads)
-        and all(
-            parent in before.rooms and new_parents.get(thread) == parent
-            for thread, parent in old_parents.items()
-        )
-    )

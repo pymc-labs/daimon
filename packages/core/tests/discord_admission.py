@@ -15,8 +15,7 @@ from sqlalchemy import event
 
 from packages.adapters.discord.tests.audience_fakes import RestDiscord, RestServer, rest_member
 
-from .stores.test_discord_signed_evidence import EVIDENCE_CLOCK, _at
-from .test_signed_evidence import BOT, GUILD
+from .test_signed_evidence import BOT, EVIDENCE_CLOCK, GUILD, _at
 
 
 class DiscordAPI:

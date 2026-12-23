@@ -10,7 +10,7 @@ from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
-from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
+from daimon.core.authz import Action, Surface, authorize, build_agent_ref
 from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
@@ -48,13 +48,22 @@ from daimon.core.door_execution import (
     read_private_stamp,
 )
 from daimon.core.door_private import (
-    live_private_turn_evidence,
+    confirm_private_scope,
+    has_verified_company_email,
+    live_private_conversation,
+    live_turn_evidence,
     private_document_person,
     private_read_document,
     private_read_scope,
+    require_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_room import room_read_document, room_read_scope, routine_thread_parent
+from daimon.core.door_room import (
+    current_read_policy,
+    room_read_document,
+    room_read_scope,
+    routine_thread_parent,
+)
 from daimon.core.door_selection import (
     PERSONAL_GOOGLE_TOOLS,
     PRIVATE_DRAFT,
@@ -79,24 +88,16 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
 from daimon.core.routine_approval import revision_now
 from daimon.core.rule_views import routine_destination_channel
-from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
-from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    load_access_policy_and_revision,
-    lock_policy_writes_shared_once,
-    spaces_on,
-)
-from daimon.core.stores.direct_messages import DirectMessageRow, get_conversation_by_scope
-from daimon.core.stores.domain import Role, RoutineRow, TurnOriginRow
+from daimon.core.stores.direct_messages import DirectMessageRow
+from daimon.core.stores.domain import RoutineRow, TurnOriginRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.lead_intake import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
-from daimon.core.turn.admission import AdmissionGrant, require_run_agent
 from daimon_door import Document, GateOff, JsonValue, Read, document_text
 from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -135,6 +136,10 @@ async def gather_routine_evidence(
         else None
     )
     active = execution is not None and execution.expires_at > now
+    unedited: bool | None = False
+    if routine.enabled and active and execution is not None:
+        revision = execution.revision
+        unedited = None if revision is None else revision == await revision_now(session, routine)
     return RoutineEvidence(
         routine=routine,
         execution=routine_execution,
@@ -143,11 +148,7 @@ async def gather_routine_evidence(
         run_account=account_id,
         origin=origin,
         execution_active=active,
-        unedited=routine.enabled
-        and active
-        and execution is not None
-        and execution.revision is not None
-        and execution.revision == await revision_now(session, routine),
+        unedited=unedited,
         thread_parent=thread_parent,
         held=credential.hold.channel_id if credential.hold else None,
     )
@@ -200,23 +201,12 @@ async def _live_proof(
     tool_name: str,
     now: datetime,
 ) -> tuple[CallerProof, DirectMessageRow]:
-    conversation = await get_conversation_by_scope(
-        db,
-        tenant_id=credential.tenant_id,
-        account_id=credential.account_id,
-        scope_id=origin.thread_id,
+    conversation = await live_private_conversation(
+        db, origin=origin, guild_id=guild_id, asker=credential.asker_user_id
     )
-    if (
-        conversation is None
-        or conversation.platform != "discord"
-        or conversation.external_user_id != credential.asker_user_id
-        or conversation.workspace_id != guild_id
-        or conversation.channel_id != origin.parent_channel_id
-        or conversation.claimed_at is None
-        or origin.platform_message_id not in conversation.recent_message_ids
-    ):
+    if conversation is None:
         raise ReadRefused("access", REFUSE_UNVERIFIED_PRIVATE_CHAT)
-    evidence = await live_private_turn_evidence(
+    evidence = await live_turn_evidence(
         db, credential=credential, turn=SessionTurn(origin, granted=True)
     )
     proof = classify_caller(evidence, tool_name=tool_name, now=now)
@@ -409,7 +399,7 @@ async def decide_private_read(
     if isinstance(scope, CallerRefused):
         raise ReadRefused("access", scope.message)
 
-    if personal_google and (scope.person.email is None or scope.person.email_how != "imported"):
+    if personal_google and not has_verified_company_email(scope.person):
         raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
 
     try:
@@ -432,17 +422,8 @@ async def decide_private_read(
         if token_deadline is None:
             raise ReadRefused("access")
         deadline = min(by, scope.live.ready_by, token_deadline)
-        try:
-            await lock_policy_writes_shared_once(db, tenant_id=tenant_id)
-            policy, base = await load_access_policy_and_revision(db, tenant_id=tenant_id)
-        except (FenceUnavailable, AccessPolicyUnreadable):
-            raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE) from None
-        if (
-            not await spaces_on(db, tenant_id)
-            or base.rev != scope.policy_rev
-            or not await scope.live.confirm_in(db, tenant_id, deadline=deadline)
-            or asyncio.get_running_loop().time() >= deadline
-        ):
+        policy = await confirm_private_scope(db, scope=scope, deadline=deadline)
+        if policy is None:
             raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
         # Read changing execution facts after taking locks and confirming the observation.
         loop = asyncio.get_running_loop()
@@ -499,39 +480,12 @@ async def decide_private_read(
         deadline = min(deadline, sampled_at + (expires_at - now).total_seconds())
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
-        subject = live_member_subject(
-            scope.live.snapshot.members, current_proof.call_place.asker_user_id
-        )
-        if subject is None:
-            raise ReadRefused("access", unverified)
-        # The live helper reads no admin fact. Only the owner's own live chat keeps admin rights.
-        subject = replace(
-            subject,
-            is_admin=(
-                claim is None
-                and current.role is Role.ADMIN
-                and scope.asker_platform_admin
-                and not current.sender_foreign
-                and not current.shared_channel
-            ),
-        )
-        require_run_agent(
+        require_private_reader(
             policy,
-            AdmissionGrant(
-                tenant_id=tenant_id,
-                subject=subject,
-                surface=Surface.DM,
-                turn_place=Place(),
-                agent=build_agent_ref(saved.name, saved.metadata, agent_name),
-                run_place=Place(),
-                channel_id=current.parent_channel_id,
-                thread_id=current.thread_id,
-                is_dm=True,
-                cold_dm=cold_dm,
-                act_for_creator=claim is not None,
-                human_invocation=claim is None,
-                platform="discord",
-            ),
+            scope=scope,
+            origin=current,
+            agent=build_agent_ref(saved.name, saved.metadata, agent_name),
+            cold_dm=cold_dm,
         )
         if not private_memory_access_permitted(provider_session, pin, mapping, current):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
@@ -698,14 +652,9 @@ async def _decide_room_routine_read(
             token, authority=credential, jti=credential.jti, expires_at=credential.expires_at
         ):
             raise ReadRefused("access")
-        try:
-            await lock_policy_writes_shared_once(db, tenant_id=tenant_id)
-            policy, base = await load_access_policy_and_revision(db, tenant_id=tenant_id)
-        except (FenceUnavailable, AccessPolicyUnreadable):
-            raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE) from None
+        policy = await current_read_policy(db, tenant_id=tenant_id, revision=scope.policy_rev)
         if (
-            base.rev != scope.policy_rev
-            or not await spaces_on(db, tenant_id)
+            policy is None
             or not await live.confirm_in(db, tenant_id, deadline=deadline)
             or loop.time() >= deadline
         ):

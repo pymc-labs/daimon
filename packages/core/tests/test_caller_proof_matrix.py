@@ -11,6 +11,7 @@ from daimon.core import caller
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import of_personal
 from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_PERSONAL_GOOGLE_IN_ROOM,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
@@ -47,6 +48,7 @@ SCOPE = "dm:scope"
 COMPANY = "company_read"
 GOOGLE = "google_mail_find"
 REFUSAL_CODES = {
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE: "routine_revision_unavailable",
     REFUSE_NO_ELIGIBLE_SPACE: "no_eligible_space",
     REFUSE_PERSONAL_GOOGLE_IN_ROOM: "personal_google_in_room",
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE: "unsupported_run_personal_google",
@@ -296,6 +298,16 @@ def test_routine_requires_its_current_owner_and_execution(evidence, change):
 
 
 @pytest.mark.parametrize("evidence", [ROUTINE_DM, ROUTINE_THREAD])
+def test_missing_routine_revision_asks_to_retry_only_for_a_verified_destination(evidence):
+    unavailable = replace(evidence, unedited=None)
+    _refused(unavailable, REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+    _refused(
+        replace(unavailable, routine=replace(evidence.routine, destination_id="")),
+        REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+    )
+
+
+@pytest.mark.parametrize("evidence", [ROUTINE_DM, ROUTINE_THREAD])
 @pytest.mark.parametrize(
     "change",
     [
@@ -476,8 +488,6 @@ async def test_room_mention_preserves_the_existing_audience_fields(monkeypatch):
             policy=TenantAccessPolicy(),
             policy_rev=1,
             policy_digest="0123456789abcdef" * 4,
-            generation=2,
-            certification=3,
             checked_at=NOW,
             valid_until=NOW + timedelta(seconds=10),
             deadline=10.0,

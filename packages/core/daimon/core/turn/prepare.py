@@ -276,6 +276,7 @@ class PreparedTurn:
     session_ref: ResourceRef | None = None
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
+    hosted_receiver_mounted: bool = field(default=False, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -1975,7 +1976,16 @@ async def bind_session_impl(
                 from daimon.core.turn.unattended import without_builtins
 
                 native_spec = without_builtins(native_spec)
-            result = replace(result, _native_spec=native_spec)
+            from daimon.core.turn.runtime_manifest import has_hosted_receiver
+
+            result = replace(
+                result,
+                _native_spec=native_spec,
+                hosted_receiver_mounted=(
+                    result.native_chat_session_id is None
+                    and has_hosted_receiver(deps.settings, selected)
+                ),
+            )
             ref = result.session_ref
             backend = result.backend
             # A shared thread's session may belong to the thread's owner or carry

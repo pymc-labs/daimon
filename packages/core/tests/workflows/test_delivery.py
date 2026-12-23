@@ -89,20 +89,35 @@ async def test_a_finish_queues_its_post_and_the_shared_poller_settles_it(
         {"kind": "channel", "channel_id": "C0HOME", "thread_id": None, "home": True},
         "Count: 3",
     ), "the Finish queues its rendered message for the home channel"
+    await world.run(inputs={"n": 4})
+    _, second = await _rows(world)
     posted: list[DeliveryRow] = []
+    now = NOW
+
+    def clock():
+        return now
 
     async def routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
     async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        nonlocal now
+        assert row.lease_owner is not None
+        async with world.sm() as session:
+            if not await workflow_deliveries.still_claimed(
+                session, row.id, owner=row.lease_owner, now=clock()
+            ):
+                return DeliveryOutcome(status="skipped", note="interrupted")
         posted.append(row)
+        if len(posted) == 1:
+            now += timedelta(minutes=3)
         return DeliveryOutcome(status="delivered")
 
     poster = JobPoster(routine, workflow)
-    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == 1
-    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == 0, "at most once"
-    [settled] = await _rows(world)
-    assert ([p.id for p in posted], settled.status) == ([row.id], "sent")
+    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW, clock=clock) == 2
+    assert [p.id for p in posted] == [row.id, second.id]
+    assert await poll_once(world.sm, platform="slack", post=poster, now=clock(), clock=clock) == 0
+    assert [settled.status for settled in await _rows(world)] == ["sent", "sent"]
     types = await world.verified(run.id)
     assert "delivery.queued" in types and types[-1] == "delivery.sent", types
     assert await poll_once(world.sm, platform="slack", post=JobPoster(routine), now=NOW) == 0, (

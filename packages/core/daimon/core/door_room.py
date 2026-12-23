@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import UUID
 
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
@@ -13,11 +15,19 @@ from daimon.core.caller_proof import (
 from daimon.core.discord_admission import LiveGuild
 from daimon.core.door_document import member_space
 from daimon.core.place_decision import Operation
+from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.signed_evidence import (
+    EvidenceCandidate,
     EvidenceRefused,
     evidence_window_live,
     routine_room_evidence_in,
     signed_evidence_in,
+)
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    load_access_policy_and_revision,
+    lock_policy_writes_shared_once,
+    spaces_on,
 )
 from daimon.core.stores.domain import RoutineRow
 from daimon_door import Document, History, LiveCaller, Placed, Read, Space, UnattendedCaller
@@ -38,6 +48,7 @@ class RoomReadScope:
     caller: LiveCaller | UnattendedCaller
     deadline: float
     live: LiveGuild
+    candidate: EvidenceCandidate | None = None
 
 
 def routine_thread_parent(routine: RoutineRow, live: LiveGuild) -> str | None:
@@ -73,6 +84,7 @@ async def room_read_scope(
         return _NO_SPACE
 
     caller: LiveCaller | UnattendedCaller
+    candidate = None
     if proof.caller_kind == "routine":
         facts = await routine_room_evidence_in(
             session, caller=proof.call_place, operation=operation, live=live
@@ -104,7 +116,20 @@ async def room_read_scope(
         caller,
         deadline,
         live,
+        candidate,
     )
+
+
+async def current_read_policy(
+    session: AsyncSession, *, tenant_id: UUID, revision: int
+) -> TenantAccessPolicy | None:
+    """Hold the policy that was used to calculate the read's Spaces."""
+    try:
+        await lock_policy_writes_shared_once(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+    except (FenceUnavailable, AccessPolicyUnreadable):
+        return None
+    return policy if base.rev == revision and await spaces_on(session, tenant_id) else None
 
 
 def room_read_document(scope: RoomReadScope) -> Document:

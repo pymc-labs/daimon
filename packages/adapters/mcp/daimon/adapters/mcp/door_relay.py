@@ -31,6 +31,7 @@ from daimon.adapters.mcp.door_transport import (
     public_door_answer,
 )
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
+from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure, sqlstate
@@ -43,6 +44,7 @@ from daimon.core.door_decision import (
     decide_read,
 )
 from daimon.core.door_execution import Sessions
+from daimon.core.door_hosted import HostedCredential, decide_hosted_read, listed_hosted_reads
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
@@ -378,11 +380,13 @@ class SessionRequest:
     The mount's handler takes an HTTP request, whose bearer is the receiver's own token.
     """
 
-    credential: SessionCredential
+    credential: SessionCredential | HostedCredential
     registration: DoorRegistration
     declaration: DoorServer
     body: dict[str, JsonValue]
     raw_body: bytes | None = field(default=None, repr=False)
+    saved_agent: BetaManagedAgentsAgent | None = field(default=None, repr=False, kw_only=True)
+    ready_by: float | None = field(default=None, kw_only=True)
 
     def admitted(self) -> DoorRequest:
         return DoorRequest(normalize_door_body(self.body), PROTOCOL_VERSION)
@@ -412,13 +416,24 @@ def build_door_handler(
         tools: list[JsonValue] = []
         try:
             async with asyncio.timeout_at(deadline):
-                reads = await listed_session_tools(
-                    sessions,
-                    declaration=declaration,
-                    credential=credential,
-                    registration=request.registration,
-                    policy=settings.tool_safety,
-                )
+                if isinstance(credential, HostedCredential):
+                    assert request.saved_agent is not None
+                    reads = await listed_hosted_reads(
+                        sessions,
+                        settings=settings,
+                        declaration=declaration,
+                        registration=request.registration,
+                        credential=credential,
+                        saved=request.saved_agent,
+                    )
+                else:
+                    reads = await listed_session_tools(
+                        sessions,
+                        declaration=declaration,
+                        credential=credential,
+                        registration=request.registration,
+                        policy=settings.tool_safety,
+                    )
                 if reads:
                     assert declaration.workspaces is not None
                     (workspace,) = declaration.workspaces
@@ -454,7 +469,9 @@ def build_door_handler(
         request_deadline = monotonic() + 70.0
         by_session = isinstance(request, SessionRequest)
         if by_session and request.body["method"] == "tools/list":
-            return await list_for_session(request, request_deadline)
+            return await list_for_session(
+                request, min(request_deadline, request.ready_by or request_deadline)
+            )
         timeout = asyncio.timeout_at(request_deadline)
         server = None
         draft_exchange_started = False
@@ -492,7 +509,11 @@ def build_door_handler(
                     registration, declaration = served
                 server = declaration.name
 
-                if by_session and request.body["method"] == "tools/call":
+                if (
+                    by_session
+                    and isinstance(request.credential, SessionCredential)
+                    and request.body["method"] == "tools/call"
+                ):
                     params = request.body.get("params")
                     tool = params.get("name") if isinstance(params, dict) else None
                     # A Gmail draft needs no card: the read path decides it for a private chat.
@@ -558,16 +579,31 @@ def build_door_handler(
                     if expiry := _expiry_reason(monotonic(), request_deadline):
                         return refuse(503, expiry)
                     try:
-                        dispatch = await decide_read(
-                            sessions,
-                            settings=settings,
-                            discord=discord,
-                            client=client,
-                            token=token,
-                            registration=registration,
-                            tool_name=tool_name,
-                            arguments=arguments,
-                        )
+                        if isinstance(token, HostedCredential):
+                            assert by_session and request.saved_agent is not None
+                            dispatch = await decide_hosted_read(
+                                sessions,
+                                settings=settings,
+                                discord=discord,
+                                credential=token,
+                                registration=registration,
+                                declaration=declaration,
+                                saved=request.saved_agent,
+                                ready_by=request.ready_by,
+                                tool_name=tool_name,
+                                arguments=arguments,
+                            )
+                        else:
+                            dispatch = await decide_read(
+                                sessions,
+                                settings=settings,
+                                discord=discord,
+                                client=client,
+                                token=token,
+                                registration=registration,
+                                tool_name=tool_name,
+                                arguments=arguments,
+                            )
                     except ReadRefused as refusal:
                         return _read_refusal(
                             refusal.reason,
@@ -575,7 +611,13 @@ def build_door_handler(
                             server,
                             by_session=by_session,
                             detail=(
-                                _DRAFT_STOPPED
+                                REFUSE_DISCORD_ACCESS_UNAVAILABLE
+                                if isinstance(token, HostedCredential)
+                                and refusal.reason == "unavailable"
+                                else _CALL_FAILED
+                                if isinstance(token, HostedCredential)
+                                and refusal.reason == "cancelled"
+                                else _DRAFT_STOPPED
                                 if tool_name == PRIVATE_DRAFT and refusal.reason == "cancelled"
                                 else refusal.message
                             ),
@@ -699,7 +741,11 @@ def build_door_handler(
                             server,
                             by_session=by_session,
                             detail=(
-                                "This run was stopped before I could return the answer."
+                                (
+                                    _CALL_FAILED
+                                    if isinstance(token, HostedCredential)
+                                    else "This run was stopped before I could return the answer."
+                                )
                                 if refusal.reason == "cancelled"
                                 else refusal.message
                             ),
