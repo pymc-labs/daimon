@@ -1026,7 +1026,7 @@ async def test_an_old_receiver_mount_is_replaced_once_and_the_next_read_works(wo
 
 
 @pytest.mark.parametrize("interrupt", [False, True], ids=["sign-in", "interrupted"])
-async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interrupt):
+async def test_an_existing_thread_retries_a_refused_receiver_twice(world, interrupt):
     await world.start(management=True)
     admission = world.admission
     tenant_id = world.room.tenant_id
@@ -1094,16 +1094,22 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
                 agent_id=agent_id,
                 requester=ASKER,
             )
+    previous_id = row.id
+    for _ in range(2):
+        retried = await world.bind(admission)
+        assert not retried.reused and retried.mapping_id != previous_id
+        assert not retried.snapshot.receiver_bindings
+        previous_id = retried.mapping_id
     for _ in range(3):
         again = await world.bind(admission)
-        assert again.reused and again.mapping_id == row.id
-    assert len(world.creates) == 2
+        assert again.reused and again.mapping_id == previous_id
+    assert len(world.creates) == 4
     assert row.effective_config.receiver_offered == (
         ("tools", registration.digest, f"{hash_mcp_servers(agent.mcp_servers)}:read"),
     )
     if not interrupt:
         assert again.snapshot.mcp_servers_sha256 != row.effective_config.mcp_servers_sha256
-        # An edit of the agent's own list, unlike signing in, allows one more attempt.
+        # An edit of the agent's own list starts a new offer history.
         extra = agent.mcp_servers[-1].model_copy(
             update={"name": "extra", "url": "https://extra.example/mcp"}
         )
@@ -1112,8 +1118,7 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
         changed = replace(admission, agent=edited)
         successor = await world.bind(changed)
         assert not successor.reused and not successor.snapshot.receiver_bindings
-        assert (await world.bind(changed)).mapping_id == successor.mapping_id
-        assert len(world.creates) == 3
+        assert len(world.creates) == 5
 
 
 @pytest.mark.parametrize("place", ["guest", "outside-space", "unattended"])
@@ -1162,7 +1167,7 @@ async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world)
     assert len(world.creates) == 2
 
 
-async def test_an_already_offered_declaration_keeps_reading_in_the_existing_thread(world):
+async def _older_receiver_with_new_offer(world):
     await world.start(management=True)
     old = await world.bind()
     changed = skewed_declaration(world.settings, "add-agent")
@@ -1189,11 +1194,39 @@ async def test_an_already_offered_declaration_keeps_reading_in_the_existing_thre
     world.app = create_mcp_app(
         settings=changed, sessionmaker=world.sessions, anthropic=world.deps.anthropic
     )
+    return old, registration
+
+
+async def test_an_already_offered_declaration_keeps_reading_in_the_existing_thread(world):
+    old, _ = await _older_receiver_with_new_offer(world)
     prepared = await world.bind()
     assert prepared.reused and prepared.mapping_id == old.mapping_id
-    assert prepared.snapshot.declared_receivers == (slot,)
+    assert prepared.snapshot.declared_receivers == old.snapshot.declared_receivers
     await world.ask(prepared)
     assert len(world.creates) == 1
+
+
+async def test_ordinary_replacement_records_failed_offer_for_newer_declaration(world):
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+
+    old, registration = await _older_receiver_with_new_offer(world)
+    agent = world.admission.agent
+    edited = agent.model_copy(
+        update={"model": agent.model.model_copy(update={"id": "claude-opus-5"})}
+    )
+    _register(world.transport.state, edited)
+    world.refuse_receivers = True
+    with capture_logs() as logs:
+        replacement = await world.bind(replace(world.admission, agent=edited))
+    assert replacement.mapping_id != old.mapping_id
+    assert replacement.continuity.applied == ("model",)
+    assert not replacement.snapshot.receiver_bindings
+    assert len(world.creates) == 3
+    keys = ReceiverOfferKeys(hash_mcp_servers(edited.mcp_servers))
+    retry = (registration.name, registration.digest, f"{keys.retry_prefix}2")
+    assert retry in (await world.stored(replacement)).effective_config.receiver_offered
+    (refused,) = relay._events(logs, "session_preparation.receiver_install_refused")
+    assert refused["session_id"] == replacement.ma_session_id
 
 
 async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(world):
@@ -2202,7 +2235,7 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
 
     if prior == "refused-draft":
         # The provider refuses the replacement's mount but accepts its ordinary fallback.
-        # The next message must reuse that fallback under the same declaration.
+        # The next message retries the mount under the same declaration.
         assert old is not None
         world.refuse_receivers = True
         first = await reply_in(chat, 1, previous=old.id)
@@ -2211,7 +2244,11 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         assert len(world.creates) == 3
         world.refuse_receivers = False
         second = await reply_in(chat, 2, previous=first.id)
-        assert second.id == first.id and len(world.creates) == 3
+        assert second.predecessor_id == first.id
+        assert second.effective_config.declared_receivers[0].writes == ("google_mail_draft",)
+        assert len(world.creates) == 4
+        third = await reply_in(chat, 3, previous=second.id)
+        assert third.id == second.id and len(world.creates) == 4
         return
 
     if admin_case:

@@ -383,6 +383,7 @@ class FreshSession:
     admission: Admission | None = None
     # Told with this session's first send (`CreatedSession.skill_notice`).
     skill_notice: str | None = None
+    receiver_offers: tuple[ReceiverOfferMarker, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1285,6 +1286,7 @@ async def insert_mapping(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     receiver_offers: tuple[ReceiverOfferMarker, ...] = (),
+    prior_receiver_offers: tuple[ReceiverOfferMarker, ...] = (),
 ) -> FreshSession:
     """Write the `thread_sessions` row for `created` in the caller's transaction.
 
@@ -1296,7 +1298,7 @@ async def insert_mapping(
     the new session's work came from.
     """
     snapshot = record_receiver_offers(
-        created.snapshot, agent=admission.agent, markers=receiver_offers
+        created.snapshot, agent=admission.agent, markers=(*prior_receiver_offers, *receiver_offers)
     )
     row = await create_thread_session(
         db,
@@ -1339,6 +1341,7 @@ async def insert_mapping(
         snapshot=snapshot,
         admission=created.admission,
         skill_notice=created.skill_notice,
+        receiver_offers=receiver_offers,
     )
 
 
@@ -1354,6 +1357,7 @@ async def create_fresh_session(
     predecessor_id: uuid.UUID | None = None,
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
+    fresh_start: bool = False,
     door_candidates: tuple[DoorRegistration, ...] = (),
     receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
@@ -1366,8 +1370,29 @@ async def create_fresh_session(
     For a replacement, the resource, predecessor and transfer arguments
     carry over the old session's work and record where it came from.
     """
+    predecessor = None
+    if predecessor_id is not None:
+        async with deps.sessionmaker() as session:
+            predecessor = await get_thread_session_by_id(session, id=predecessor_id)
+    recorded = (
+        predecessor.effective_config
+        if predecessor is not None
+        and predecessor.ma_agent_id == admission.agent.id
+        and not fresh_start
+        else None
+    )
+    prior_offers: tuple[ReceiverOfferMarker, ...] = ()
+    if recorded is not None:
+        # A mounted receiver gets a fresh offer on an ordinary session replacement.
+        installed = {(slot.name, slot.digest) for slot in recorded.receiver_bindings}
+        prior_offers = tuple(
+            marker for marker in recorded.receiver_offered if marker[:2] not in installed
+        )
+        recorded = recorded.model_copy(update={"receiver_offered": prior_offers})
     offered = (
-        (await receiver_offer(admission, None, None)).pending if receiver_offer is not None else ()
+        (await receiver_offer(admission, recorded, None)).pending
+        if receiver_offer is not None
+        else ()
     )
     grant = admission.grant
     forwarded = (
@@ -1389,8 +1414,6 @@ async def create_fresh_session(
             deps = replace(deps, sessionmaker=guarded)
         predecessor_session_id: str | None = None
         if predecessor_id is not None:
-            async with deps.sessionmaker() as session:
-                predecessor = await get_thread_session_by_id(session, id=predecessor_id)
             # A lineage row that can't be found still means old work is carried:
             # inherited_seal_ids seals an unreadable predecessor to this thread.
             predecessor_session_id = (
@@ -1427,6 +1450,7 @@ async def create_fresh_session(
                     transfer_file_id=transfer_file_id,
                     transfer_kind=transfer_kind,
                     receiver_offers=offered,
+                    prior_receiver_offers=prior_offers,
                 )
                 await session.commit()
             return fresh
@@ -1448,6 +1472,7 @@ async def create_fresh_session(
                     transfer_file_id=transfer_file_id,
                     transfer_kind=transfer_kind,
                     receiver_offers=offered,
+                    prior_receiver_offers=prior_offers,
                 )
                 commit_started = True
                 await session.commit()
@@ -2110,8 +2135,9 @@ async def bind_session_impl(
         async def receiver_offer(
             admission: Admission, recorded: SessionSnapshot | None, session_id: str | None
         ) -> ReceiverOffers:
-            """Record each eligible tool once per configuration after an offer or proof."""
+            """Record eligible tools and up to two retries of an unmounted receiver."""
             from daimon.core.door_comparison import (
+                installed_door_registration,
                 installed_session_door_choice,
                 recorded_door_registration,
                 session_tools_match_snapshot,
@@ -2147,15 +2173,31 @@ async def bind_session_impl(
             }
             private = private_receiver_listing(admission, thread_id)
 
-            def untried_tools(choice: DoorChoice) -> dict[str, ReceiverOfferMarker]:
+            def untried_tools(
+                choice: DoorChoice, declared_reads: tuple[str, ...]
+            ) -> dict[str, ReceiverOfferMarker]:
                 item = choice.registration
                 key = (item.name, item.digest)
                 # Older sessions record whole read, room write, or private draft offers.
                 reads_offered = any(
                     (*key, marker) in history for marker in (keys.servers_hash, draft_hash)
                 )
-                if reads_offered and installed.get(item.name) is None:
-                    return {}
+                retryable = (*declared_reads, PRIVATE_DRAFT) if private else declared_reads
+                if installed.get(item.name) is None and (
+                    reads_offered or any((*key, keys.tool(tool)) in history for tool in retryable)
+                ):
+                    if admission.dm_routine_relay is not None or (
+                        session_id is not None
+                        and recorded is not None
+                        and installed_door_registration(receiver_settings, recorded, item)
+                        is not None
+                    ):
+                        return {}
+                    eligible = choice.reads or tuple(
+                        tool for tool in choice.writes if tool == PRIVATE_DRAFT
+                    )
+                    retry = keys.next_retry(*key, history)
+                    return {eligible[0]: retry} if retry is not None and eligible else {}
                 reads = () if reads_offered else choice.reads
                 writes = (
                     tool
@@ -2182,7 +2224,7 @@ async def bind_session_impl(
                         if admission.hold is None
                         else ()
                     )
-                return bool(untried_tools(DoorChoice(item, declared.reads, writes)))
+                return bool(untried_tools(DoorChoice(item, declared.reads, writes), declared.reads))
 
             request = _door_request(
                 deps,
@@ -2207,16 +2249,17 @@ async def bind_session_impl(
             native = None
             for choice in choices:
                 item = choice.registration
-                wanted = untried_tools(choice)
+                declaration = door_declaration(receiver_settings, item)
+                assert declaration is not None
+                declared = declared_door_choice(item, declaration)
+                wanted = untried_tools(choice, declared.reads)
                 if not wanted:
                     continue
                 bound = installed.get(item.name)
-                if bound is None:
+                if bound is None or session_id is None:
                     pending.extend(wanted.values())
                 else:
-                    assert session_id is not None and recorded is not None
-                    declaration = door_declaration(receiver_settings, item)
-                    assert declaration is not None
+                    assert recorded is not None
                     if native is None:
                         try:
                             native = await retrieve_session_record(
