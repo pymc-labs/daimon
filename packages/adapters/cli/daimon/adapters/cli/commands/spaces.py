@@ -42,6 +42,7 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
@@ -71,10 +72,10 @@ from daimon.core.spaces import (
     Call,
     SpacesDocument,
     SpaceSpec,
+    SpacesSnapshot,
     _same,  # pyright: ignore[reportPrivateUsage]
     canonical_policy_sha256,
     carried_added_or_changed,
-    decide,
     load_yaml_spaces_doc,
     spaces_of,
     with_stored_carried,
@@ -869,25 +870,30 @@ async def _audience_facts(
     return _AudienceFacts(hold, room_facts, public_threads, usable)
 
 
-def _facts(
-    raw: StoredRawFacts, now: datetime, policy: TenantAccessPolicy, audience: _AudienceFacts
-) -> dict[str, Any]:
-    return {
-        **raw.snapshot(now),
-        "policy": policy.model_dump(mode="json"),
-        "audience_hold": audience.hold,
-        "room_facts": audience.room_facts,
-        "public_threads": audience.public_threads,
-    }
-
-
 def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _AudienceFacts) -> _Reaches:
     """What each person reaches today and once Spaces are On, in each room they view and in
     their own place, compared item by item."""
-    today = _facts(raw, now, plan.today(), audience)
-    then = _facts(raw, now, plan.policy, audience)
+    next_progress = monotonic() + 10
 
-    specs = spaces_of(then["policy"])
+    def progress(message: str) -> None:
+        nonlocal next_progress
+        now = monotonic()
+        if now >= next_progress:
+            typer.echo(message, err=True)
+            next_progress = now + 10
+
+    snapshot = SpacesSnapshot(
+        {
+            **raw.snapshot(now),
+            "audience_hold": audience.hold,
+            "room_facts": audience.room_facts,
+            "public_threads": audience.public_threads,
+        }
+    )
+    proposed = plan.policy.model_dump(mode="json")
+    today = snapshot.with_policy(plan.today().model_dump(mode="json"))
+    then = snapshot.with_policy(proposed)
+    specs = spaces_of(proposed)
     facts = raw.facts
     room_facts = compute_room_facts(
         guild_id=facts.guild_id,
@@ -922,7 +928,7 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
 
     def change(call: Call, found: Audience) -> _Change:
         return _Change(
-            _have(decide(today, call), audience.usable),
+            _have(today(call), audience.usable),
             _have(found, audience.usable),
             audience.usable,
         )
@@ -930,18 +936,19 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
     askers = _askers(raw, now)
     kinds: dict[str, list[_Kind]] = {person: [] for person in askers}
     rooms: list[_Room] = []
-    for c in raw.facts.channels:
-        if c.type in _NOT_ROOMS:
-            continue
-        readers = decide(today, Call(HELD_PATH, None, channel=c.id)).readers
+    channels = [c for c in raw.facts.channels if c.type not in _NOT_ROOMS]
+    for i, c in enumerate(channels, 1):
+        message = f"Checking room {i} of {len(channels)}."
+        readers = today(Call(HELD_PATH, None, channel=c.id)).readers
         by: dict[str | None, list[str]] = {}
         for reader in readers:
             by.setdefault(askers.get(reader, reader), []).append(reader)
         counts: dict[_Change, int] = {}
         placements: list[Audience] = []
         for asker, group in (by or {None: []}).items():
+            progress(message)
             call = Call(HELD_PATH, asker, channel=c.id)
-            placement = decide(then, call)
+            placement = then(call)
             placements.append(placement)
             found = change(call, placement)
             counts[found] = counts.get(found, 0) + len(group)
@@ -957,10 +964,11 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
         rooms.append(_Room(c.id, len(readers), fit, [(n, ch) for ch, n in counts.items()]))
     asked: dict[str, _Change] = {}
     private: dict[str, _Change] = {}
-    for person, asker in askers.items():
+    for i, (person, asker) in enumerate(askers.items(), 1):
+        progress(f"Checking personal access for person {i} of {len(askers)}.")
         if asker not in asked:
             call = Call(_DM_PATH, asker)
-            asked[asker] = change(call, decide(then, call))
+            asked[asker] = change(call, then(call))
         private[person] = asked[asker]
         kinds[person].append(private[person].kind)
     people: dict[str, _Kind] = {

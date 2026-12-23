@@ -37,6 +37,7 @@ from daimon.adapters.cli.commands.spaces import (
 )
 from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
+from daimon.core import spaces
 from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
@@ -968,10 +969,12 @@ async def test_a_place_that_cannot_be_decided_is_never_counted_the_same(
 ) -> None:
     w = await _world(schema_sessionmaker)
 
-    def undecided(facts: object, call: Call) -> Audience:
-        return Audience("unknown", (), (), (), "not decided")
+    def undecided(
+        snapshot: spaces.SpacesSnapshot, policy: Mapping[str, Any]
+    ) -> Callable[[Call], Audience]:
+        return lambda call: Audience("unknown", (), (), (), "not decided")
 
-    monkeypatch.setattr(spaces_cmd, "decide", undecided)
+    monkeypatch.setattr(spaces.SpacesSnapshot, "with_policy", undecided)
     report = await _check(w, _file(tmp_path))
     assert "Rooms where someone cannot be decided: 3" in report
     assert (
@@ -1238,6 +1241,7 @@ async def test_chat_is_compared_with_the_audience_holds_room_facts(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """With the audience hold On, a room with no room facts reads as kept to itself, so the
     check reads the stored ones, as a turn does: the open room's chat shows elsewhere."""
@@ -1261,7 +1265,32 @@ async def test_chat_is_compared_with_the_audience_holds_room_facts(
     path = _file(
         tmp_path, f'why: x\napproved_by: y\nexcluded_rooms: ["{OPEN_ROOM}"]\nspaces: {{}}\n'
     )
+    parse = spaces._parse
+    build_policy = spaces._policy
+    parses = policies = 0
+
+    def counted_parse(facts: Mapping[str, Any]) -> spaces._Facts | None:
+        nonlocal parses
+        parses += 1
+        return parse(facts)
+
+    def counted_policy(facts: Mapping[str, Any]) -> spaces._Policy | None:
+        nonlocal policies
+        policies += 1
+        return build_policy(facts)
+
+    monkeypatch.setattr(spaces, "_parse", counted_parse)
+    monkeypatch.setattr(spaces, "_policy", counted_policy)
+    ticks = iter((0, 9, 10, 19, 20))
+    monkeypatch.setattr(spaces_cmd, "monotonic", lambda: next(ticks, 20))
     report = await _check(w, path)
+    assert parses == 1
+    assert policies == 2  # Today's and the proposed policy each prepare one decision.
+    assert "Checking room" not in report
+    progress = [
+        line for line in capsys.readouterr().err.splitlines() if line.startswith("Checking ")
+    ]
+    assert len(progress) == 2
     assert (
         f"- #north-room ({NORTH_ROOM}), for 2 of its 2 viewers: loses chat from #open-room "
         f"({OPEN_ROOM}).\n" in report
