@@ -825,7 +825,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
     now = datetime.now(UTC)
     private = case in ("private", "withdrawn-private")
     ma_agent_id = AGENT
-    owned = case in ("room", "private")
+    owned = case in ("room", "private", "sealed")
     record_scope = resource_scope(
         tenant_id=str(origin.tenant_id), account_id=str(origin.account_id)
     )
@@ -862,12 +862,16 @@ async def test_hosted_company_reads_through_the_connector_relay(
             tenant_id=origin.tenant_id,
             deps=SimpleNamespace(settings=settings, sessionmaker=setup.sessions),
             admission=Admission(
-                account_id=origin.account_id, agent=record, environment=None, config=None
+                account_id=origin.account_id,
+                agent=record,
+                environment=None,
+                config=None,
+                origin_seal_ids=frozenset({GENERAL}) if case == "sealed" else frozenset(),
             ),
         )
         assert await _hosted_receiver_names(
             preparation, source, provider=profile.provider, on_name_conflict=None
-        ) == ("tools",)
+        ) == (() if case == "sealed" else ("tools",))
         if not private:
             await setup.change_origin(responder_ma_agent_id=ma_agent_id)
 
