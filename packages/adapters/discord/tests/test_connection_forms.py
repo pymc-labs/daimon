@@ -25,6 +25,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connection_agent_people
 from daimon.core.stores import connections as store
 from daimon.core.stores.credential_requests import (
     create_credential_request,
@@ -114,7 +115,8 @@ async def _seed(
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-bound"),
             account_id=principal.account_id,
             target=conn.name,
-            mcp_server_url=conn.url,
+            mcp_server_url=None,
+            connection_id=conn.id,
             requester_platform_user_id=str(_REQUESTER),
             channel_id="333",
             platform="discord",
@@ -227,8 +229,14 @@ async def test_a_requester_who_no_longer_manages_the_connection_is_refused(
 async def test_the_sign_in_press_answers_only_the_presser_with_a_link(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    """And their press is their yes to the agent the card was for, where it was given one."""
     fernet = build_multifernet((Fernet.generate_key().decode(),))
-    row, _ = await _seed(db_session_factory, kind="connection_sign_in")
+    row, conn_id = await _seed(db_session_factory, kind="connection_sign_in")
+    async with db_session_factory.begin() as session:
+        await store.give_agent(
+            session, tenant_id=row.tenant_id, connection_id=conn_id, agent_id="agent-bound",
+            name="docs", given_by=None,
+        )  # fmt: skip
     interaction = _interaction()
     interaction.type = discord.InteractionType.component
     interaction.message = MagicMock()
@@ -244,4 +252,6 @@ async def test_the_sign_in_press_answers_only_the_presser_with_a_link(
     assert link not in _public_card(interaction), "the card everyone sees never holds the link"
     async with db_session_factory() as session:
         spent = await peek_credential_request(session, token=row.token)
+        yes = await connection_agent_people.list_people(session, tenant_id=row.tenant_id)
+    assert yes == {row.account_id}
     assert spent is not None and spent.used_at is not None

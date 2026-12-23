@@ -111,14 +111,15 @@ def decide_via(
 ) -> Decision:
     """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A known
     read (`Offered.reads`) needs no approval, nor does a change on a connection given to the agent
-    that allows changes; `rule` can only tighten that. `attended` is False where nobody is
-    there to approve. Every change with a person's own access is approved."""
+    that allows changes, once its tools were reviewed; `rule` can only tighten that. `attended` is
+    False where nobody is there to approve. Every change with a person's own access is approved."""
     if rule == "deny":
         return _refuse("rule_denied", f"A rule stops this tool here. {_HELP}")
     if via == "direct":
         return RUN
     reads = tool.reads and rule == "allow"
-    free = reads or (rule == "allow" and reach.given and reach.connection.changes == "allowed")
+    allowed = reach.given and not reach.tester and reach.connection.changes == "allowed"
+    free = reads or (rule == "allow" and allowed)
     if via == "use_tool" and free:
         return RUN
     if reads or (free and not attended):

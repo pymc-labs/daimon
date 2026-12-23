@@ -62,6 +62,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
+from daimon.core.turn_hold import TurnHold
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -919,13 +920,36 @@ async def test_nobody_s_connections_are_used_where_nobody_asks(scene: Scene) -> 
     await scene.turns.turn(attended=False)
     async with scene.sessions.begin() as session:
         await store.give_agent(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=AGENT, given_by=None
-        )
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=AGENT,
+            name="tracker", given_by=None,
+        )  # fmt: skip
     assert "Tracker" in await scene.call("what_can_i_use"), "given to the agent, it is"
     assert await scene.call("use_tool", READ) == "ran list_issues", "it looks things up"
     with pytest.raises(ToolError):
         await scene.change()
     assert scene.server.called == ["list_issues"], "and changes nothing"
+
+
+async def test_people_from_outside_read_only_what_an_admin_allowed_there(scene: Scene) -> None:
+    """The agent's own name for the server is what it is told, and what it calls."""
+    conn = await scene.connection()
+    await scene.share()
+    ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id, "agent_id": AGENT}
+    async with scene.sessions.begin() as session:
+        await store.give_agent(session, **ids, name="tickets", given_by=scene.turns.ana.id)
+    await scene.turns.turn(dm=False, shared_channel=True)
+    held = scene.identity(hold=TurnHold(platform="discord", channel_id="C1", client=False))
+    read = READ | {"connection": "tickets"}
+    assert "tickets" not in await scene.call("what_can_i_use", identity=held)
+    with pytest.raises(ToolError):
+        await scene.call("use_tool", read, identity=held)
+    async with scene.sessions.begin() as session:
+        assert await store.set_agent_outside(session, **ids, outside=True)
+    assert "tickets" in await scene.call("what_can_i_use", identity=held)
+    assert await scene.call("use_tool", read, identity=held) == "ran list_issues"
+    with pytest.raises(ToolError):
+        await scene.call("make_change", CHANGE | {"connection": "tickets"}, identity=held)
+    assert scene.server.called == ["list_issues"], "nobody there can approve a change"
 
 
 async def _refusal(scene: Scene, name: str, sent: dict[str, Any]) -> str:
@@ -1193,3 +1217,12 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
     await _ended(scene, origin)
     origin = await scene.turns.turn()
     assert await sign_in("Tracker") == NO_OWN_SIGN_IN, "hers, in private, is looked at"
+    await _ended(scene, origin)
+    conn = await scene.connection()
+    async with scene.sessions.begin() as session:
+        await store.give_agent(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=AGENT,
+            name="tickets", given_by=None,
+        )  # fmt: skip
+    origin = await scene.turns.turn(dm=False)
+    assert await sign_in("tickets") == NO_OWN_SIGN_IN, "the agent's own is, in a room too"

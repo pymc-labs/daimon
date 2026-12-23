@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Literal, Protocol
 
@@ -34,6 +34,7 @@ from daimon.core.place_decision import (
     one_internal_space,
 )
 from daimon.core.stores import agent_owners, connection_consents
+from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
@@ -50,10 +51,20 @@ log = structlog.get_logger(__name__)
 RoomKind = Literal["private", "space", "open", "outsiders", "unreadable"]
 """Who reads the answer: the person alone, one Space's members, the workspace, also people
 from outside, or nobody can say."""
-Why = Literal["mine", "named", "this_space", "other_space", "everyone", "own_sign_in", "given"]
+Why = Literal[
+    "mine",
+    "named",
+    "this_space",
+    "other_space",
+    "everyone",
+    "own_sign_in",
+    "given",
+    "given_outside",
+]
 """Why a connection is in reach: added and not shared, shared with the person, with the
 Space of this room, with another Space or with everyone; or used as the person's own
-account, whatever its share; or given to the agent."""
+account, whatever its share; or given to the agent, whoever's sign-in it uses, and perhaps
+also for rooms people from outside read."""
 Answer = Literal["run", "private", "refuse", "try_again"]
 
 _COLUMNS: Final[tuple[RoomKind, ...]] = ("private", "space", "open", "outsiders", "unreadable")
@@ -71,6 +82,7 @@ ROOM_RULE: Final[Mapping[Why, Mapping[RoomKind, Answer]]] = {
     "everyone": _row("run", "run", "run", "refuse", "try_again"),
     "own_sign_in": _row("run", "private", "private", "refuse", "try_again"),
     "given": _row("run", "run", "run", "refuse", "run"),
+    "given_outside": _row("run", "run", "run", "run", "run"),
 }
 
 ASK_FIRST: Final = "Ask first: call use_my_connections."
@@ -84,12 +96,18 @@ ROOM_LIST: Final = (
 OUTSIDERS: Final = (
     "People from outside read this room, so no connection works here. Ask me in a private chat."
 )
+OUTSIDE_ONLY: Final = (
+    "People from outside read this room, so only what an admin allowed here works. "
+    "Ask me in a private chat for the rest."
+)
 NOBODY: Final = "Nobody is here to use their own connections. Ask an admin to give me one."
 OFF: Final = "Connections are off for this agent. Ask an admin."
 UNCHECKED: Final = "I couldn't check your connections. Nothing was done. Try again in a moment."
 UNKNOWN: Final = "You have no connection by that name. Check the list of connections."
 
 _OWN_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"person", "signed"})
+#: Ends the handle of a person's own connection whose key the agent uses for another.
+_YOURS: Final = "-yours"
 #: Asks only who reads the room: no server's settings or rules are involved.
 _ROOM: Final = Operation(agent="", server="connections", server_url="", listing=True)
 
@@ -99,18 +117,26 @@ class AgentTurn:
     """The running turn, from what Daimon recorded for it and never from a tool's input.
     `agent_id` is the Managed Agents id and `conversation` the turn's session thread.
     `person` is who asks now; None in a routine or any run nobody attends. `own` is `own_turn`:
-    only then does On count, so text another agent wrote never uses it."""
+    only then does On count, so text another agent wrote never uses it. `signer` is the one
+    person whose own sign-in a given connection may use, if they let this agent: who asks, also
+    where people from outside read, or a routine's owner."""
 
     place: CallPlace
     agent_id: str
     person: Person | None = None
     conversation: str = ""
     own: bool = False
+    signer: Person | None = None
 
     def __post_init__(self) -> None:
+        place, signer = self.place, self.signer
+        if signer is not None and (
+            place.entry not in ("turn", "routine")
+            or (place.tenant_id, place.person) != (signer.tenant_id, signer.account_id)
+        ):
+            raise ValueError("only whom the turn runs for signs in")
         if self.person is None:
             return
-        place = self.place
         asks = place.entry == "turn" and place.attended and bool(self.conversation)
         if not asks or (place.tenant_id, place.person) != (
             self.person.tenant_id,
@@ -141,45 +167,70 @@ async def own_turn(session: AsyncSession, origin: TurnOriginRow, *, now: datetim
     return card is not None and card.reference.get(OWN_TURN) is True
 
 
+async def _member(session: AsyncSession, place: CallPlace) -> Person | None:
+    """The person the place is for, None unless they are the workspace's own."""
+    found = (
+        None
+        if place.person is None
+        else await get_account_with_tenant(session, account_id=place.person)
+    )
+    if (
+        found is None
+        or found.tenant_id != place.tenant_id
+        or found.platform_user_id is None
+        or found.foreign_home_id is not None
+    ):
+        return None
+    return Person(
+        found.tenant_id,
+        found.account_id,
+        found.platform,
+        found.platform_user_id,
+        found.external_id,
+    )
+
+
+async def routine_turn(session: AsyncSession, place: CallPlace, agent_id: str) -> AgentTurn:
+    """A routine's run: nobody asks, and it may use its owner's own sign-in."""
+    signer = await _member(session, place) if place.entry == "routine" else None
+    return AgentTurn(place, agent_id, signer=signer)
+
+
 async def turn_of(
-    session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
+    session: AsyncSession,
+    origin: TurnOriginRow,
+    place: CallPlace,
+    *,
+    now: datetime,
+    shared: bool = False,
 ) -> AgentTurn:
     """The turn a record is of, with the person who asks now: `place.person`, never the
     session's or the credential's owner. Nobody asks in a turn that no person's message or
     press on this conversation's card started (a page's question is none), in a helper's turn
-    (its person asked another agent), in one held for outsiders or when the sender is one."""
-    person = None
-    asks = place.entry == "turn" and place.attended and place.held is None
+    (its person asked another agent), in one held for outsiders or when the sender is one.
+    In a held one a member's own sign-in may still be used; in a task another agent handed over,
+    or a hosted thread people share (`shared`), nobody's."""
+    member = None
     if (
-        asks
+        place.entry == "turn"
+        and place.attended
         and origin.helper_of is None
         and not origin.sender_foreign
-        and place.person
         and (
             origin.human_invocation is True
             or await card_behind(session, origin, now=now) is not None
         )
     ):
-        found = await get_account_with_tenant(session, account_id=place.person)
-        if (
-            found is not None
-            and found.tenant_id == origin.tenant_id
-            and found.platform_user_id is not None
-            and found.foreign_home_id is None
-        ):
-            person = Person(
-                found.tenant_id,
-                found.account_id,
-                found.platform,
-                found.platform_user_id,
-                found.external_id,
-            )
+        member = await _member(session, place)
+    person = member if place.held is None else None
+    own = member is not None and await own_turn(session, origin, now=now)
     return AgentTurn(
         place,
         origin.responder_ma_agent_id,
         person,
         origin.session_thread_id,
-        own=person is not None and await own_turn(session, origin, now=now),
+        own=own and person is not None,
+        signer=member if own and not shared else None,
     )
 
 
@@ -213,11 +264,15 @@ def room_of(
 
 
 def reasons(reach: Reach, room: Room) -> frozenset[Why]:
-    """Every way the connection is in reach, as `ROOM_RULE` names them."""
-    if reach.connection.sign_in in _OWN_SIGN_IN:
-        return frozenset({"own_sign_in"})
+    """Every way the connection is in reach, as `ROOM_RULE` names them. A given one runs in front
+    of people from outside only where an admin allowed it, and as a person only for a member
+    who let the agent."""
+    own = reach.connection.sign_in in _OWN_SIGN_IN
     if reach.given:
-        return frozenset({"given"})
+        outside = reach.outside and (reach.signer is not None or not own)
+        return frozenset({"given_outside" if outside else "given"})
+    if own:
+        return frozenset({"own_sign_in"})
     whys: set[Why] = set()
     for share in reach.shares:
         if share.audience == "everyone":
@@ -259,7 +314,7 @@ class AgentUse:
     def closed(self) -> str | None:
         """Why no connection of the person's own can be used now, whatever they have."""
         if self.room.kind == "outsiders":
-            return OUTSIDERS
+            return OUTSIDE_ONLY if self.usable else OUTSIDERS
         if self.room.kind == "unreadable":
             return TRY_AGAIN
         if self.person is None:
@@ -272,11 +327,18 @@ class AgentUse:
         return self.closed or (None if self.room.kind == "private" else ROOM_NOTE)
 
     def find(self, key: str) -> Reach | Refused:
-        """The connection to read or call by its key, or why not."""
+        """The connection to read or call by its handle, or why not."""
         for reach in self.usable:
-            if reach.connection.key == key:
+            if reach.handle == key:
                 return reach
         return Refused(self.missing)
+
+    def of(self, connection_id: uuid.UUID) -> Reach | Refused:
+        """The same, by the connection itself."""
+        return next(
+            (reach for reach in self.usable if reach.connection.id == connection_id),
+            Refused(self.missing),
+        )
 
     @property
     def missing(self) -> str:
@@ -350,9 +412,42 @@ async def _read(
                 allowed = await connection_consents.is_allowed(session, consent, now=now)
     async with sessions() as session:
         held = await store.agent_connections(session, tenant_id=tenant_id, agent_id=turn.agent_id)
-    given = {conn.id: Reach(conn, tester=False, given=True) for conn in held}
+        signs_in = (
+            frozenset[uuid.UUID]()
+            if turn.signer is None
+            else await agent_people.allowed(
+                session,
+                tenant_id=tenant_id,
+                agent_id=turn.agent_id,
+                account_id=turn.signer.account_id,
+            )
+        )
+    given = {
+        conn.id: Reach(
+            conn,
+            tester=turn.own
+            and person is not None
+            and held_as.given_by == person.account_id
+            and not conn.reviewed,
+            given=True,
+            called=held_as.name,
+            outside=held_as.outside,
+            signer=turn.signer if conn.sign_in in _OWN_SIGN_IN and conn.id in signs_in else None,
+        )
+        for conn, held_as in held
+    }
+    taken = {reach.handle for reach in given.values()}
     own = () if person is None else await reachable(sessions, person, now=now)
-    reaches = (*given.values(), *(r for r in own if r.connection.id not in given))
+    # The agent's own name for a server comes first: a person's connection with that key has
+    # another handle here.
+    reaches = (
+        *given.values(),
+        *(
+            replace(r, called=f"{r.handle}{_YOURS}") if r.handle in taken else r
+            for r in own
+            if r.connection.id not in given
+        ),
+    )
     return AgentUse(await _room(sessions, turn.place, now), person, allowed, reaches)
 
 
@@ -454,6 +549,7 @@ __all__ = [
     "reasons",
     "room_answer",
     "room_of",
+    "routine_turn",
     "shown_in",
     "turn_of",
 ]

@@ -8,12 +8,20 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, keys, requests
-from daimon.core.connections.model import NOT_YOURS, Actor, Done, Refused
+from daimon.core.connections.model import (
+    ADMIN_ONLY,
+    KEYS_OFF,
+    NOT_YOURS,
+    Actor,
+    Done,
+    Refused,
+)
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_mcp_credentials as credentials
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ToolNote
+from daimon.core.stores.security_audit import list_events
 from daimon.testing.ma_models import ma_agent
 
 from .conftest import AGENT_ID, NOW, World
@@ -76,7 +84,7 @@ async def test_only_the_adder_or_an_admin_gives_a_connection_to_an_agent(world: 
     assert isinstance(await agents.give(world.deps, world.admin, conn.id, _agent(world)), Done)
 
 
-async def test_a_connection_that_signs_in_per_person_or_signed_is_not_given(world: World) -> None:
+async def test_a_connection_that_signs_in_per_person_or_signed_is_given_too(world: World) -> None:
     admin = Actor(dataclasses.replace(world.admin.person, workspace_id="g-1"), admin=True)
     entry = SignedIdentityServer(
         name="ledger", url="https://ledger.example.com/mcp", issuer="daimon",
@@ -90,10 +98,63 @@ async def test_a_connection_that_signs_in_per_person_or_signed_is_not_given(worl
     assert isinstance(added, Done) and added.connection is not None
 
     for conn in (person, added.connection):
-        refused = await agents.give(deps, admin, conn.id, _agent(world))
-        assert isinstance(refused, Refused) and "cannot be given to an agent" in refused.text
-        assert "Ask" in refused.text.split(". ")[-1], "it ends with who can help"
-        assert await _held(world, conn) == []
+        assert isinstance(await agents.give(deps, admin, conn.id, _agent(world)), Done)
+        assert await _held(world, conn) == [AGENT_ID]
+
+
+async def _names(world: World) -> list[str]:
+    async with world.deps.sessions() as session:
+        held = await store.agent_connections(session, tenant_id=world.tenant_id, agent_id=AGENT_ID)
+    return [row.name for _, row in held]
+
+
+async def test_an_agent_calls_each_connection_by_its_own_name(world: World) -> None:
+    """Two connections of one address are two servers; a taken name is refused, not changed."""
+    one, two = [await _added(world, name=name) for name in ("Docs", "Notes")]
+    agent = _agent(world)
+    assert isinstance(await agents.give(world.deps, world.admin, one.id, agent, name="wiki"), Done)
+    taken = await agents.give(world.deps, world.admin, two.id, agent, name="wiki")
+    assert isinstance(taken, Refused) and "already uses this name" in taken.text
+    kept = await agents.give(world.deps, world.admin, two.id, agent, name="daimon-mcp")
+    assert isinstance(kept, Refused) and "cannot use this name" in kept.text
+    assert isinstance(await agents.give(world.deps, world.admin, two.id, agent), Done)
+    assert await _names(world) == ["notes", "wiki"]
+
+
+async def test_only_an_admin_opens_a_given_connection_to_outsiders(world: World) -> None:
+    conn = await _added(world)
+    turn = {"connection_id": conn.id, "agent_id": AGENT_ID, "outside": True}
+    not_given = await agents.set_outside(world.deps, world.admin, **turn)
+    assert not_given == Refused(agents.NOT_GIVEN)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, _agent(world)), Done)
+    refused = await agents.set_outside(world.deps, world.member, **turn)
+    assert refused == Refused(ADMIN_ONLY), "who added and gave it may not"
+    assert isinstance(await agents.set_outside(world.deps, world.admin, **turn), Done)
+    async with world.deps.sessions() as session:
+        ((_, held),) = await store.agent_connections(
+            session, tenant_id=conn.tenant_id, agent_id=AGENT_ID
+        )
+        events = await list_events(session, tenant_id=conn.tenant_id)
+    assert held.outside
+    assert sorted((e.outcome, e.reason) for e in events) == [
+        ("allowed", "on"), ("denied", "not_admin"), ("denied", "not_given"),
+    ], "each try is in the audit"  # fmt: skip
+
+
+async def test_without_keys_only_a_connection_that_keeps_none_works(world: World) -> None:
+    off = dataclasses.replace(world.deps, fernet=None)
+    conn = await _added(world)
+    assert isinstance(await agents.give(off, world.member, conn.id, _agent(world)), Done)
+    keyed = await _added(world, sign_in="key", name="Wiki", host="wiki")
+    mail = await _added(world, sign_in="person", name="Mail", host="mail")
+    refused = Refused(KEYS_OFF)
+    assert await keys.set_key(off, world.member, keyed.id, "s3cret") == refused
+    for each in (keyed, mail):
+        assert await agents.give(off, world.admin, each.id, _agent(world)) == refused
+        added = await requests.add(
+            off, world.member, name="New", url=each.url, sign_in=each.sign_in
+        )
+        assert added == refused
 
 
 async def test_an_agent_without_daimons_tools_is_not_given_a_connection(world: World) -> None:

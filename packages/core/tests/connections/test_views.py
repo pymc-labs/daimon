@@ -113,7 +113,7 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
     async with scene.sessions.begin() as session:
         await store.give_agent(
             session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
-            agent_id="agent_1", given_by=scene.adder.account_id,
+            agent_id="agent_1", name="docs", given_by=scene.adder.account_id,
         )  # fmt: skip
 
     owner = await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)

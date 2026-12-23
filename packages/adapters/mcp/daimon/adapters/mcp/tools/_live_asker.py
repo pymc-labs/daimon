@@ -3,8 +3,9 @@
 Read afresh for every call from the credential Daimon signed and the turn record it wrote,
 in one database session. The person is the turn's own asker: never the credential's account
 alone (in a shared hosted thread that is the thread's), and never anyone a tool's input
-names. Nobody asks in a routine, a watch, a timer, a page's question, a helper's turn, an
-agent chat or an eval, and with two live turns in one session nobody can tell who does.
+names; nor is a shared hosted thread's asker one whose own sign-in is used. Nobody asks in a
+routine, a watch, a timer, a page's question, a helper's turn, an agent chat or an eval, and
+with two live turns in one session nobody can tell who does.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import find_executing_agent
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import placed_turn
-from daimon.core.connections.agent_use import AgentTurn, turn_of
+from daimon.core.connections.agent_use import AgentTurn, routine_turn, turn_of
 from daimon.core.stores.domain import TurnOriginRow
 
 
@@ -38,11 +39,16 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
         place, origin = await placed_turn(runtime, auth, session=session)
         alone = auth.fire_bound or auth.eval_item_id is not None
         if origin is not None and not alone:
-            return Asking(await turn_of(session, origin, place, now=datetime.now(UTC)), origin)
+            shared = auth.requester_account_id is not None
+            now = datetime.now(UTC)
+            return Asking(await turn_of(session, origin, place, now=now, shared=shared), origin)
     if origin is not None:
         return Asking(AgentTurn(place, origin.responder_ma_agent_id), None)
     agent = await find_executing_agent(runtime, auth, auth.chat_agent_id)
-    return None if agent is None else Asking(AgentTurn(place, agent.id), None)
+    if agent is None:
+        return None
+    async with runtime.session_factory() as session:
+        return Asking(await routine_turn(session, place, agent.id), None)
 
 
 __all__ = ["Asking", "live_asker"]

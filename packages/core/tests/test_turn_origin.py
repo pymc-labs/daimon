@@ -758,20 +758,23 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         return _controls(text)["connections"]
 
     assert line() == CONNECTIONS_HINT, "a person's turn: people here can have some"
-    for alone in ({"attended": False}, {"helper_of": uuid.uuid4()}):
-        assert line(**alone) == GIVEN_CONNECTIONS_HINT, f"nobody asks, so only given: {alone}"
+    for given in (
+        {"attended": False},
+        {"helper_of": uuid.uuid4()},
+        {"sender_foreign": True},
+        {"shared_channel": True},
+    ):
+        assert line(**given) == GIVEN_CONNECTIONS_HINT, f"only what was given: {given}"
 
 
 @pytest.mark.parametrize(
     ("values", "origin", "daimon_tools"),
     [
         ({"connections": "off"}, {}, True),
-        ({"agent_connections": "off"}, {}, True),
-        ({}, {"sender_foreign": True}, True),
-        ({}, {"shared_channel": True}, True),
+        ({"agent_connections": "off"}, {"shared_channel": True}, True),
         ({}, {}, False),
     ],
-    ids=["connections_off", "agent_blocked", "foreign_sender", "shared_channel", "no_tools"],
+    ids=["connections_off", "agent_blocked", "no_tools"],
 )
 def test_a_turn_that_cannot_use_connections_reads_nothing_about_them(
     values: dict[str, str], origin: dict[str, object], daimon_tools: bool

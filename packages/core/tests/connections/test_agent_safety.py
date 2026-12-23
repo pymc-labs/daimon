@@ -24,9 +24,10 @@ from daimon.core.connections.agent_safety import (
     connection_card_lookup,
     inner_verdict,
 )
-from daimon.core.connections.model import Offered, Refused
+from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connections as store
+from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
@@ -325,6 +326,11 @@ GUESS = Offered("get_issue", "", {}, "read", known=False)
 ON = ToolSafetyPolicy(enabled=True)
 
 
+def _tracker(conn: ConnectionRow) -> Reach:
+    """A connection the agent was given and calls `tracker`, whatever its own key is."""
+    return Reach(conn, tester=False, given=True, called="tracker")
+
+
 @pytest.mark.parametrize(
     ("policy", "tool", "attended", "verdict"),
     [
@@ -345,17 +351,16 @@ async def test_the_tool_behind_the_call_meets_tool_safety(
     asking: World, policy: ToolSafetyPolicy, tool: Offered, attended: bool, verdict: str
 ) -> None:
     """Claim 5: judged as the same tool on a server attached to the agent would be."""
-    conn = connection().model_copy(update={"key": "tracker"})
     decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
-    assert await decide(conn, tool, {}) == verdict
+    assert await decide(_tracker(connection()), tool, {}) == verdict
 
 
 async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
     asking: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Claim 5: a rule made for the connection's key and address decides, and one that cannot
-    be read never loosens."""
-    conn = connection().model_copy(update={"key": "tracker"})
+    """Claim 5: a rule made for the agent's name for the server and its address decides, also
+    after the connection is renamed, and one that cannot be read never loosens."""
+    conn = connection()
     decide = inner_verdict(
         asking.sessions, ToolSafetyPolicy(enabled=True, agent_rules=True), asking.turn()
     )
@@ -366,11 +371,12 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
                 tool_key=f"tracker/{name}", server_url=conn.url, rule=rule,  # type: ignore[arg-type]
                 set_by="admin", actor=Subject(is_admin=True),
             )  # fmt: skip
-    assert await decide(conn, READ, {}) == "deny", "the agent's rule refuses a read"
-    assert await decide(conn, WRITE, {}) == "allow", "and lets a change run after its own card"
+    renamed = _tracker(conn.model_copy(update={"key": "issues", "name": "Issues"}))
+    assert await decide(renamed, READ, {}) == "deny", "the agent's rule refuses a read"
+    assert await decide(renamed, WRITE, {}) == "allow", "and lets a change run after its own card"
     moved = conn.model_copy(update={"url": "https://other.example.com/mcp"})
-    assert await decide(moved, WRITE, {}) == "ask", "a rule is for one address"
+    assert await decide(_tracker(moved), WRITE, {}) == "ask", "a rule is for one address"
     monkeypatch.setattr(
         agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
     )
-    assert await decide(conn, READ, {}) != "allow", "a rule nobody can read does not allow"
+    assert await decide(renamed, READ, {}) != "allow", "a rule nobody can read does not allow"

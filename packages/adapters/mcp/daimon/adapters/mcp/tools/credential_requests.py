@@ -403,7 +403,7 @@ async def _supersede_live_siblings(
     origin_thread_id: str,
     now: datetime,
     kind: CredentialRequestKind,
-    mcp_server_url: str | None = None,
+    connection_id: uuid.UUID | None = None,
 ) -> list[CredentialRequestRow]:
     """Retire every form this person already has open here, and return them.
 
@@ -431,7 +431,7 @@ async def _supersede_live_siblings(
         # retires another kind. A connection's form is retired only by one for the same
         # connection and kind.
         if row.kind in CONNECTION_KINDS or kind in CONNECTION_KINDS:
-            if (row.kind, row.mcp_server_url) != (kind, mcp_server_url):
+            if (row.kind, row.connection_id) != (kind, connection_id):
                 continue
         elif (row.kind == "watch_credential") != (kind == "watch_credential"):
             continue
@@ -459,6 +459,7 @@ async def _mint_and_post(
     replaces_updated_at: datetime | None = None,
     branch: str | None = None,
     changes_agent: bool = True,
+    connection_id: uuid.UUID | None = None,
 ) -> RequestCredentialResult:
     if kind in ("mcp", "mcp_oauth"):
         if mcp_server_url is None:
@@ -537,7 +538,7 @@ async def _mint_and_post(
             origin_thread_id=origin.thread_id,
             now=now,
             kind=kind,
-            mcp_server_url=mcp_server_url,
+            connection_id=connection_id,
         )
         row = await create_credential_request(
             session,
@@ -560,6 +561,7 @@ async def _mint_and_post(
             platform=origin.platform,
             parent_channel_id=origin.parent_channel_id,
             origin_thread_id=origin.thread_id,
+            connection_id=connection_id,
         )
     try:
         if on_web:

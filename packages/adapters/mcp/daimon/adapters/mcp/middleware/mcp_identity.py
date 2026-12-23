@@ -40,6 +40,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_KIND_CLAIM,
     TOKEN_LABEL_CLAIM,
 )
+from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS
 from daimon.adapters.mcp.middleware.held_tools import (
     held_tool_refusal,
     narrow_to_held_tools,
@@ -783,6 +784,9 @@ class IdentityMiddleware(Middleware):
         await narrow_to_held_tools(fastmcp_ctx)
         if not identity.daimon_builtins:
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
+        if identity.platform != "discord":
+            # Opened by name above, they are still only for the chat app that has connections.
+            await disable_components(fastmcp_ctx, names=set(CONNECTION_TOOLS))
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)

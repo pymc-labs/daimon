@@ -16,7 +16,8 @@ it again, except that a connection of another workspace is never dialled.
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
 connection and address together, and nothing falls back to another holder's. An agent has no
-sign-in of its own, so what it was given is used with the connection's key or with none.
+sign-in of its own: what it was given is used with the connection's key, with none, or as the
+one person who let it (`agent_use`).
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from typing import assert_never
 import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections.model import GivenTo, Person
+from daimon.core.connections.model import KEYS_OFF, GivenTo, Person
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
@@ -66,7 +67,7 @@ class UpstreamDeps:
     """What dialling needs. `resolve` and `wire` are the network seams, for tests."""
 
     sessions: async_sessionmaker[AsyncSession]
-    fernet: MultiFernet
+    fernet: MultiFernet | None
     identity: McpIdentitySettings
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     resolve: Resolver = resolve_public_address
@@ -120,24 +121,31 @@ async def plan_upstream(
     that decides which address and which credential a call uses."""
     if conn.tenant_id != user.tenant_id:
         return Refused(f"{conn.name} is not available here.")
+    fernet = deps.fernet
     try:
         match conn.sign_in:
             case "none":
                 return _Public(None)
+            case "signed":
+                if isinstance(user, GivenTo):
+                    return NeedsSignIn(conn)
+                return _Signed(_operator_server(deps.identity, conn), user)
             case "key":
+                if fernet is None:
+                    return Refused(KEYS_OFF)
                 if conn.key_ciphertext is None:
                     return Refused(
                         f"{conn.name} has no key yet. Save its key first."
                         if isinstance(user, Person) and conn.added_by == user.account_id
                         else f"{conn.name} has no key yet. Ask whoever added it."
                     )
-                return _Public(decrypt_token(deps.fernet, conn.key_ciphertext))
-            case "person" | "signed":
+                return _Public(decrypt_token(fernet, conn.key_ciphertext))
+            case "person":
                 if isinstance(user, GivenTo):
-                    return Refused(f"{conn.name} needs a person's own sign-in. Ask an admin.")
-                if conn.sign_in == "signed":
-                    return _Signed(_operator_server(deps.identity, conn), user)
-                token = await _person_token(deps, user, conn)
+                    return NeedsSignIn(conn)
+                if fernet is None:
+                    return Refused(KEYS_OFF)
+                token = await _person_token(deps, fernet, user, conn)
                 return _Public(token) if isinstance(token, str) else token
             case _ as unreachable:
                 assert_never(unreachable)
@@ -271,7 +279,7 @@ def _operator_server(identity: McpIdentitySettings, conn: ConnectionRow) -> Sign
 
 
 async def _person_token(
-    deps: UpstreamDeps, person: Person, conn: ConnectionRow
+    deps: UpstreamDeps, fernet: MultiFernet, person: Person, conn: ConnectionRow
 ) -> str | NeedsSignIn | Refused:
     """This person's own access token for this connection, renewed when near its end."""
     async with deps.sessions() as session:
@@ -291,7 +299,7 @@ async def _person_token(
                 deps.sessions,
                 tenant_id=person.tenant_id,
                 token_id=row.id,
-                fernet=deps.fernet,
+                fernet=fernet,
                 clock=deps.clock,
             )
         except ConnectorReconnectRequiredError:
@@ -302,4 +310,4 @@ async def _person_token(
                     f"Your sign-in to {conn.name} ended and could not be renewed. "
                     "Try again in a moment."
                 )
-    return decrypt_token(deps.fernet, row.access_token_encrypted)
+    return decrypt_token(fernet, row.access_token_encrypted)

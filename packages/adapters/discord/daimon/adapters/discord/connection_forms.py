@@ -62,20 +62,19 @@ async def _presser(
 async def _spend(
     runtime: DiscordRuntime, row: CredentialRequestRow
 ) -> tuple[CredentialRequestRow, ConnectionRow | None] | None:
-    """Spend the card, and find its connection by the exact address it holds. None when the
-    card is no longer usable."""
+    """Spend the card, and find the connection it is for. None when the card is no longer
+    usable."""
     async with runtime.sessionmaker.begin() as session:
         consumed = await credential_requests.consume_credential_request(
             session, token=row.token, now=datetime.now(UTC)
         )
         if consumed is None:
             return None
-        found = [
-            conn
-            for conn in await store.list_connections(session, tenant_id=consumed.tenant_id)
-            if conn.url == consumed.mcp_server_url
-        ]
-    return consumed, (found[0] if found else None)
+        if consumed.connection_id is None:
+            return consumed, None
+        return consumed, await store.get_connection(
+            session, tenant_id=consumed.tenant_id, connection_id=consumed.connection_id
+        )
 
 
 async def _refused(
@@ -191,7 +190,7 @@ async def start_sign_in_from_click(
         if conn is None:
             await _refused(interaction, runtime, consumed, _GONE)
             return
-        link = await calls.start_sign_in(deps, actor, conn.id)
+        link = await calls.start_sign_in(deps, actor, conn.id, agent_id=consumed.target_ma_agent_id)
     except Exception as err:
         _log.warning("connection_forms.sign_in_failed", err_type=type(err).__name__)
         await _say(interaction, _FAILED)

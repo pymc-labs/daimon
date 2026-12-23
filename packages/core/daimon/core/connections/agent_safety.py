@@ -3,7 +3,8 @@ and what the approval card says.
 
 A connection reaches an agent through Daimon's own tools, so the session's rules see only
 `use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server attached
-to the agent under the connection's key would be judged. `connection_card` is what the carded
+to the agent under the connection's handle would be judged: the agent's own name for a server it
+was given, so its rules hold whatever the connection is called. `connection_card` is what the carded
 tools show: names and sign-ins come from the database, and where they cannot be read there is
 no card.
 """
@@ -33,9 +34,8 @@ from daimon.core.connections.agent_use import (
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
-from daimon.core.connections.model import Actor, Offered, Refused
+from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.words import USES
-from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
@@ -65,13 +65,11 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     operator's lists and the agent's and the channel's rules, read for each call. Whether the
     tool reads is what an admin approved, never what its server says now."""
 
-    async def verdict(
-        conn: ConnectionRow, tool: Offered, arguments: Mapping[str, JsonValue]
-    ) -> Rule:
+    async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         place = turn.place
         call = ToolCall(
             tool_use_id="connection",
-            server_name=conn.key,
+            server_name=reach.handle,
             tool_name=tool.name,
             input=dict(arguments),
         )
@@ -82,7 +80,7 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
                 sessions,
                 tenant_id=place.tenant_id,
                 agent_id=turn.agent_id,
-                server_urls={conn.key: conn.url},
+                server_urls={reach.handle: reach.connection.url},
                 channel_id=channel_for_tool_rules(
                     platform=place.platform, channel_id=place.room_id, private_dm_id=None
                 ),

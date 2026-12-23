@@ -8,9 +8,15 @@ from typing import Any
 import pytest
 from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.core.connections.model import Person
+from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import AccountRow
+from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.factories import make_routine
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_turns import AGENT, Turns, agent_turns
@@ -40,7 +46,15 @@ async def test_the_person_whose_turn_runs_is_the_asker(turns: Turns, where: str)
 
     assert asking is not None and asking.origin == origin, where
     assert asking.turn.person == _person(turns, turns.ana, "u-ana"), "their chat account, always"
+    assert asking.turn.signer == asking.turn.person, "whose own sign-in the agent may use"
     assert (asking.turn.agent_id, asking.turn.conversation) == (AGENT, origin.thread_id), where
+
+
+async def test_a_task_another_agent_hands_over_uses_nobody_s_own_sign_in(turns: Turns) -> None:
+    await turns.turn(platform_message_id=None)
+    asking = await live_asker(turns.runtime, turns.auth())
+    assert asking is not None and asking.turn.person is not None, "it acts for Ana"
+    assert asking.turn.signer is None
 
 
 async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Turns) -> None:
@@ -52,6 +66,7 @@ async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Tur
         auth = turns.auth(thread, requester_account_id=who.id, platform_user_id=None)
         asking = await live_asker(turns.runtime, auth)
         assert asking is not None, "the agent is still at work"
+        assert asking.turn.signer is None, "nobody's own sign-in is used in a shared thread"
         return asking.turn.person
 
     first = await turns.turn(turns.ana, dm=False)
@@ -94,6 +109,7 @@ async def test_a_turn_nobody_asks_in_has_no_asker(turns: Turns, fields: dict[str
     asking = await live_asker(turns.runtime, turns.auth())
 
     assert asking is not None and asking.turn.person is None, "nobody asks here"
+    assert asking.turn.signer is None, "nor is anybody's own sign-in used"
     assert asking.turn.agent_id == AGENT, "the agent is still known"
 
 
@@ -110,13 +126,38 @@ async def test_a_turn_nobody_asks_in_has_no_asker(turns: Turns, fields: dict[str
     ids=["routine", "watch_or_timer", "agent_chat", "workflow", "eval", "held"],
 )
 async def test_a_run_of_the_agent_alone_has_no_asker(turns: Turns, fields: dict[str, Any]) -> None:
-    """Claim 2, also where its owner's own turn runs in the same account at that moment."""
+    """Claim 2, also where its owner's own turn runs in the same account at that moment. A member
+    who asks before outsiders has a sign-in it may use; a routine that is gone has no owner."""
     await turns.turn()
 
     asking = await live_asker(turns.runtime, turns.auth(**fields))
 
     assert asking is not None and asking.turn.person is None, "nobody asks here"
+    signs = _person(turns, turns.ana, "u-ana") if "hold" in fields else None
+    assert asking.turn.signer == signs
     assert asking.turn.agent_id == AGENT, "the agent is still known"
+
+
+async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
+    sessions, tenant = turns.runtime.session_factory, turns.tenant
+    async with sessions.begin() as session:
+        made = await make_routine(session, tenant=tenant, created_by_user_id="u-ben")
+        await session.execute(
+            text("UPDATE routines SET destination_kind = 'channel', destination_id = 'C1'")
+        )
+    async with sessions() as session:
+        row = await get_routine(session, made.id, tenant_id=tenant.id)
+        assert row is not None
+        began = await revision_now(session, row)
+
+    async with routine_execution(sessions, tenant.id, made.id, lifetime_s=60, revision=began):
+        grant = current_intake_execution.get()
+        assert grant is not None
+        auth = turns.auth(routine_id=made.id, execution_id=grant[1])
+        asking = await live_asker(turns.runtime, auth)
+
+    assert asking is not None and asking.turn.person is None, "nobody asks"
+    assert asking.turn.signer == _person(turns, turns.ben, "u-ben"), "not the credential's account"
 
 
 @pytest.mark.parametrize(

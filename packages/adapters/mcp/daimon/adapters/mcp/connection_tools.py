@@ -132,15 +132,15 @@ class Connection:
         return sorted(listed, key=lambda t: t.name) if isinstance(listed, list) else []
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
-        key = self.reach.connection.key
+        key = self.reach.handle
         return _ran(await calls.call(self.deps, self.caller, key, tool, arguments, via=via))
 
     async def read_skill(self, skill: str, path: str | None) -> str:
-        key = self.reach.connection.key
+        key = self.reach.handle
         return _ran(await calls.read_skill(self.deps, self.caller, key, skill, path))
 
     async def read_knowledge(self, uri: str) -> str:
-        key = self.reach.connection.key
+        key = self.reach.handle
         return _ran(await calls.read_knowledge(self.deps, self.caller, key, uri))
 
     async def overview(self) -> str:

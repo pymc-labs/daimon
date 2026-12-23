@@ -14,6 +14,7 @@ from typing import Annotated, Final
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import Asking
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.connections import (
     SIGN_IN_HELP,
@@ -33,8 +34,9 @@ from daimon.adapters.mcp.tools.setup_target import (
     require_turn_origin,
 )
 from daimon.core.connections import calls, keys
-from daimon.core.connections.agent_use import YOUR_OWN
-from daimon.core.connections.model import SignIn
+from daimon.core.connections.agent_use import PRIVATE_ONLY, YOUR_OWN, agent_use, pick
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import Refused, SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -95,11 +97,12 @@ async def _post_form(
         runtime,
         auth,
         kind=kind,
-        # The name is what people read on the button; the exact address finds the connection
-        # again when the card is pressed, never anything typed.
+        # The name is what people read on the button; the id finds the connection again when the
+        # card is pressed, never anything typed.
         target=conn.name,
         watch_server=None,
-        mcp_server_url=conn.url,
+        mcp_server_url=None,
+        connection_id=conn.id,
         agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
         ma_agent=ma_agent,
         requester_platform_user_id=requester,
@@ -153,9 +156,20 @@ async def set_connection_key_impl(
 ) -> str:
     deps, actor, _ = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
-    if (refusal := keys.key_refusal(actor, conn)) is not None:
+    if (refusal := keys.key_refusal(deps.changes, actor, conn)) is not None:
         raise ToolError(refusal.text)
     return await _key_form(runtime, auth, conn, origin_context_id)
+
+
+async def _given(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | None:
+    """The connection the agent was given and may name where it is asked, by what it calls it."""
+    use = await agent_use(
+        deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
+    )
+    if isinstance(use, Refused):
+        return None
+    reach = pick([r for r in use.usable if r.given], name, missing="")
+    return None if isinstance(reach, Refused) else reach.connection
 
 
 async def sign_in_to_connection_impl(
@@ -166,9 +180,13 @@ async def sign_in_to_connection_impl(
     sign_out: bool,
     origin_context_id: str | None,
 ) -> str:
-    # In a room an agent never names a connection the others there may not have.
-    deps, actor, _ = await _asker(runtime, auth, private=True)
-    conn = (await _entry(deps, actor, connection)).connection
+    deps, actor, asking = await _asker(runtime, auth)
+    conn = None if asking is None else await _given(deps, asking, connection)
+    if conn is None:
+        # In a room an agent never names a connection the others there may not have.
+        if asking is not None and asking.turn.place.hide_personal:
+            raise ToolError(PRIVATE_ONLY)
+        conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
         gone = await calls.end_sign_in(deps, actor.person, conn.id)
         return (
@@ -176,7 +194,10 @@ async def sign_in_to_connection_impl(
             if gone
             else f"You were not signed in to {conn.name}."
         )
-    if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
+    agent_id = None if asking is None else asking.turn.agent_id
+    if (
+        refusal := await calls.sign_in_refusal(deps, actor, conn.id, agent_id=agent_id)
+    ) is not None:
         raise ToolError(refusal.text)
     return await _post_form(
         runtime,

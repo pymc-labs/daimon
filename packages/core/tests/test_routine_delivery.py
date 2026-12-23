@@ -159,9 +159,10 @@ def test_routine_controls_say_only_that_the_agent_may_have_been_given_connection
     from daimon.core.self_knowledge import GIVEN_CONNECTIONS_HINT
 
     row = _row()
-    text = render_routine_controls(row, platform="discord", connects=True)
-    assert GIVEN_CONNECTIONS_HINT in text, "the agent learns it may have been given some"
-    for absent in ({}, {"connects": True, "held": True}, {"connects": True, "daimon_tools": False}):
+    for held in (False, True):
+        text = render_routine_controls(row, platform="discord", connects=True, held=held)
+        assert GIVEN_CONNECTIONS_HINT in text, "the agent learns it may have been given some"
+    for absent in ({}, {"connects": True, "daimon_tools": False}):
         text = render_routine_controls(row, platform="discord", **absent)
         assert "onnection" not in text, f"no line where the tools cannot run: {absent}"
 

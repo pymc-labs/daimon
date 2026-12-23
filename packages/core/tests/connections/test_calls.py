@@ -24,6 +24,7 @@ from daimon.core.connections.calls import (
     ByAgent,
     CallDeps,
     CallReason,
+    allow_agent,
     call,
     end_sign_in,
     list_knowledge,
@@ -36,12 +37,13 @@ from daimon.core.connections.calls import (
     start_sign_in,
 )
 from daimon.core.connections.decide import Rule
-from daimon.core.connections.model import Actor, Deps, Offered, Person
+from daimon.core.connections.model import Actor, Deps, Offered, Person, Reach
 from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
+from daimon.core.stores import connector_tokens
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
@@ -232,7 +234,7 @@ class Scene:
         async with self.sessions.begin() as session:
             await store.set_key(session, **ids, ciphertext=key)
             await store.set_changes(session, **ids, changes=changes)
-            await store.give_agent(session, **ids, agent_id=AGENT, given_by=None)
+            await store.give_agent(session, **ids, agent_id=AGENT, name="docs", given_by=None)
 
     def agent(self, person: Person | None, rule: Rule = "allow") -> ByAgent:
         """The agent in a private chat with `person`, or in a routine with nobody there."""
@@ -248,7 +250,8 @@ class Scene:
             return rule
 
         thread = "" if person is None else "t"
-        return ByAgent(AgentTurn(place, AGENT, person, thread, own=person is not None), verdict)
+        turn = AgentTurn(place, AGENT, person, thread, own=person is not None, signer=person)
+        return ByAgent(turn, verdict)
 
     async def reach(self, person: Person):
         (found,) = await reachable(self.sessions, person, now=NOW)
@@ -459,6 +462,51 @@ async def test_a_routine_uses_what_the_agent_was_given_with_the_connection_s_own
     ]
 
 
+async def test_a_given_own_sign_in_is_used_once_its_person_lets_the_agent(scene: Scene) -> None:
+    """In their turn and in their routine, never in another person's."""
+    await scene.build(sign_in="person")
+    await scene.for_agent()
+    ids = {"tenant_id": scene.conn.tenant_id, "connection_id": scene.conn.id}
+    async with scene.sessions.begin() as session:
+        await store.give_agent(session, **ids, agent_id=AGENT, name="wiki", given_by=None)
+        for person in (scene.adder, scene.colleague):
+            await connector_tokens.upsert_connector_token(
+                session, tenant_id=person.tenant_id, account_id=person.account_id,
+                agent_id=scene.conn.id, server_url=scene.conn.url,
+                access_token_encrypted=encrypt_token(
+                    scene.deps.upstream.fernet, person.platform_user_id
+                ),
+                refresh_token_encrypted=None, token_endpoint="https://auth.example.com/token",
+                client_id="client", client_secret_encrypted=None,
+                token_endpoint_auth_method="none", scope=None, resource=None,
+                expires_at=None, refresh_owner="daimon", now=NOW,
+            )  # fmt: skip
+    ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
+
+    async def used(agent: ByAgent) -> object:
+        return await call(scene.deps, agent, "wiki", "search", {}, via="use_tool")
+
+    routine = scene.agent(None)
+    place = replace(routine.turn.place, person=scene.colleague.account_id)
+    routine = replace(routine, turn=replace(routine.turn, place=place, signer=scene.colleague))
+    assert await used(scene.agent(scene.colleague)) == Refused(ask), "signed in, but no yes yet"
+    assert await used(routine) == Refused(ask)
+
+    assert not await allow_agent(scene.deps, scene.colleague, scene.conn.id, "agent_other")
+    link = await start_sign_in(
+        scene.deps, Actor(scene.colleague, admin=False), scene.conn.id, agent_id=AGENT
+    )
+    assert isinstance(link, str), "who does not reach it may sign in where the agent has it"
+    await scene.approve("search", "read")
+    scene.server.keys.clear()
+    assert isinstance(await used(scene.agent(scene.colleague)), dict)
+    assert isinstance(await used(routine), dict)
+    assert set(scene.server.keys) == {"Bearer u-2"}, "their own, nobody else's"
+    assert await used(scene.agent(scene.adder)) == Refused(ask), "the yes was not theirs"
+    assert await end_sign_in(scene.deps, scene.colleague, scene.conn.id)
+    assert await used(scene.agent(scene.colleague)) == Refused(ask), "signed out"
+
+
 async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scene) -> None:
     await scene.build()
     await scene.for_agent()
@@ -478,8 +526,8 @@ async def test_a_rule_can_hold_or_stop_a_read_and_nothing_leaves(scene: Scene) -
     await scene.approve("search", "read")
     seen: list[tuple[str, str, object]] = []
 
-    async def asks(conn: store.ConnectionRow, tool: Offered, arguments: object) -> Rule:
-        seen.append((conn.key, tool.name, arguments))
+    async def asks(reach: Reach, tool: Offered, arguments: object) -> Rule:
+        seen.append((reach.handle, tool.name, arguments))
         return "ask"
 
     agent, stopped = scene.agent(scene.adder), scene.agent(scene.adder, "deny")
@@ -620,12 +668,19 @@ async def test_the_record_keeps_only_plain_names_and_only_this_connections_calls
     await record(scene.sessions, person, connection_key="docs", tool="ignore\nthis", reason="ran")
     await record(scene.sessions, person, connection_key="a/b", tool="x" * 65, reason="ran")
     await record(scene.sessions, person, connection_key="docs", tool="a-b_c.d", reason="ran")
+    ours = {"connection_id": scene.conn.id, "tool": "t", "reason": "ran"}
+    await record(scene.sessions, person, connection_key="wiki", **ours)
     found = await recent(scene.sessions, person.tenant_id)
     assert [(c.connection_key, c.tool) for c in found] == [
+        ("wiki", "t"),
         ("docs", "a-b_c.d"),
         ("unknown", "unknown"),
         ("docs", "unknown"),
     ]
+    by_connection = await recent(scene.sessions, person.tenant_id, connection=scene.conn)
+    assert [c.connection_key for c in by_connection] == ["wiki", "docs", "docs"], (
+        "a call under an agent's own name for it is this connection's too"
+    )
     earlier = scene.conn.model_copy(update={"created_at": found[0].at + timedelta(seconds=1)})
     assert await recent(scene.sessions, person.tenant_id, connection=earlier) == []
 
