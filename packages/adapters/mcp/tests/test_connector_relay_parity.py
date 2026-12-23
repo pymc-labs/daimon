@@ -750,7 +750,7 @@ async def test_an_agent_tool_rule_decides_a_relayed_call_as_on_claude(
 async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:
     """A held turn reaches no connector outside the allowlist, and no token is read."""
     rig.token[0] = None  # would answer Reconnect if the token were read
-    body = (await rig.send("tools/list", claims=rig.claims(**{HOLD_CLAIM: "h"}))).json()
+    body = (await rig.send("tools/list", claims=_harness(rig, **{HOLD_CLAIM: "h"}))).json()
     assert body["error"]["message"] == REFUSED_TEXT, f"a held turn is refused: {body}"
     assert rig.upstream.lists == 0, "the connector is never reached"
 
@@ -758,7 +758,7 @@ async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:
 async def test_a_missing_token_asks_the_person_to_reconnect(rig: Rig) -> None:
     """No usable sign-in counts as ungranted: the person gets the Reconnect sign-in."""
     rig.token[0] = None
-    body = (await rig.send("tools/list")).json()
+    body = (await rig.send("tools/list", claims=_harness(rig))).json()
     assert body["error"]["message"] == RECONNECT_TEXT, f"reconnect: {body}"
 
 
@@ -770,16 +770,16 @@ async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: R
     assert rig.connectors["github"].url == github_router_url(_PUBLIC)
     assert rig.connectors[_KEY].url == _UP, "other connectors keep their own server"
     rig.token[0] = None
-    body = (await rig.send("tools/list", key="github")).json()
+    body = (await rig.send("tools/list", claims=_harness(rig), key="github")).json()
     assert body["error"]["message"] == GITHUB_TEXT, f"names GitHub: {body}"
-    body = (await rig.send("tools/list")).json()
+    body = (await rig.send("tools/list", claims=_harness(rig))).json()
     assert body["error"]["message"] == RECONNECT_TEXT, f"others still reconnect: {body}"
 
 
 async def test_a_failing_connector_answers_a_plain_failure(rig: Rig) -> None:
     """A redirecting connector is never followed; the model gets the plain failure."""
     rig.upstream.handle = lambda _request: httpx.Response(302, headers={"location": _PUBLIC})  # type: ignore[method-assign]
-    body = (await rig.send("tools/list")).json()
+    body = (await rig.send("tools/list", claims=_harness(rig))).json()
     assert body["error"]["message"] == FAILED_TEXT, f"a plain failure: {body}"
 
 
@@ -794,7 +794,7 @@ async def test_refresh_failure_has_the_same_reply_as_a_connector_failure(
         raise error("refresh failed")
 
     monkeypatch.setattr(relay, "_token_for", fail_refresh)
-    response = await rig.send(method, relay=relay)
+    response = await rig.send(method, claims=_harness(rig), relay=relay)
     body = response.json()
     if method == "tools/list":
         assert body["error"]["message"] == FAILED_TEXT
@@ -817,7 +817,9 @@ async def test_http_failure_after_token_retrieval_reports_transport(
 
     monkeypatch.setattr(relay, "_list", fail_list)
     monkeypatch.setattr(relay, "_report", record)
-    assert (await rig.send("tools/list", relay=relay)).json()["error"]["message"] == FAILED_TEXT
+    assert (await rig.send("tools/list", claims=_harness(rig), relay=relay)).json()["error"][
+        "message"
+    ] == FAILED_TEXT
     assert kinds == ["transport"]
 
 
@@ -1464,6 +1466,171 @@ async def test_verified_provider_turn_keeps_its_mcp_session(
     assert not rig.signed and not rig.upstream.raw_requests and not rig.posted
 
 
+_HOSTED_UNAVAILABLE = "I couldn’t use this data server. Please try again."
+_UNKNOWN_RESULT = "I couldn't confirm whether this finished. Check before asking again."
+
+
+@pytest.mark.parametrize(
+    ("case", "method"),
+    [
+        (case, method)
+        for case in (
+            "origin-raises",
+            "origin-times-out",
+            "origin-missing",
+            "hosted-agent-raises",
+            "hosted-agent-times-out",
+            "hosted-agent-missing",
+            "removed-load-raises",
+            "removed-load-times-out",
+            "removed-load-empty",
+            "older-turn",
+            "relay-off",
+            "hold-rpc-error",
+            "reconnect-rpc-error",
+            "signed-rpc-error",
+            "signed-http-error",
+            "signed-raises",
+            "token-raises",
+        )
+        for method in ("tools/list", "tools/call")
+    ]
+    + [("upstream-rpc-error", "tools/list"), ("confirmed-exception", "tools/call")],
+)
+async def test_hosted_relay_failures_have_normal_mcp_answers(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, case: str, method: str
+) -> None:
+    claims = _signed_claims(rig)
+    args = {"text": "hi"}
+    key = "removed" if case.startswith(("removed-load-", "older-turn")) else _KEY
+    name = "read"
+    if case.startswith(("hosted-agent-", "signed-")):
+        rig.receivers = (_receiver(),)
+    if case == "relay-off":
+        rig.features = {"mcp_connector_relay": "off"}
+    if case == "hold-rpc-error":
+        claims[HOLD_CLAIM] = "h"
+    if case == "reconnect-rpc-error":
+        rig.token[0] = None
+    if case == "confirmed-exception":
+        claims, _ = await _approved_credential(rig, args)
+        name = "write"
+
+    relay = rig.relay()
+    origin = await relay._origin(cast(RelayTurn, relay_turn(claims)), include_hosted_receivers=True)
+    assert origin is not None
+    expected_text = _HOSTED_UNAVAILABLE
+    settlements: list[uuid.UUID] = []
+    events: list[object] = []
+    errors: list[dict[str, Any]] = []
+
+    async def fail_discovery(*_args: object, **_kwargs: object) -> None:
+        if case.endswith("-times-out"):
+            await asyncio.sleep(0)
+            pytest.fail("discovery should have hit its deadline at the first suspension")
+        elif case.endswith("-raises"):
+            raise RuntimeError("discovery failed")
+
+    async def found_origin(*_args: object, **_kwargs: object):
+        return origin
+
+    if case.startswith("origin-"):
+        monkeypatch.setattr(relay, "_origin", fail_discovery)
+    elif case.startswith(("hosted-agent-", "removed-load-")):
+        # With an immediate timer, the injected wait must be the first suspension.
+        monkeypatch.setattr(relay, "_origin", found_origin)
+        if case.startswith("hosted-agent-"):
+            monkeypatch.setattr(relay, "_load_hosted_agent", fail_discovery)
+        elif case.endswith("-empty"):
+            rig.connectors = {}
+        else:
+            monkeypatch.setattr(relay, "_load", fail_discovery)
+    if case.endswith("-times-out"):
+        monkeypatch.setattr(connector_relay, "FACTS_WAIT_S", 0)
+
+    if case.startswith("signed-"):
+        claims["chat_session_id"] = str(origin.id)
+        monkeypatch.setattr(connector_relay, "FACTS_WAIT_S", 0)
+
+        async def load_hosted_agent(*_args: object):
+            return {}, object()
+
+        async def signed_door(req: SessionRequest) -> Response:
+            # Discovery's immediate deadline must be gone when execution suspends.
+            await asyncio.sleep(0)
+            rig.signed.append(req)
+            if case == "signed-http-error":
+                return Response(status_code=503)
+            if case == "signed-raises":
+                raise RuntimeError("answer lost")
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": REFUSED_TEXT}}
+            )
+
+        monkeypatch.setattr(relay, "_origin", found_origin)
+        monkeypatch.setattr(relay, "_load_hosted_agent", load_hosted_agent)
+        monkeypatch.setattr(relay, "_signed_door", signed_door)
+        if case == "signed-rpc-error":
+            expected_text = REFUSED_TEXT
+        elif case == "signed-raises":
+            expected_text = _UNKNOWN_RESULT
+    if case == "hold-rpc-error":
+        expected_text = REFUSED_TEXT
+    if case == "reconnect-rpc-error":
+        expected_text = RECONNECT_TEXT
+    if case == "upstream-rpc-error":
+        rig.upstream.handle = lambda _request: httpx.Response(503)  # type: ignore[method-assign]
+    if case == "token-raises":
+        monkeypatch.setattr(relay, "_token_for", fail_discovery)
+    if case == "confirmed-exception":
+        upstream_handle = rig.upstream.handle
+        finish = connector_relay.cards.finish
+
+        def lost_reply(request: httpx.Request) -> httpx.Response:
+            response = upstream_handle(request)
+            if rig.upstream.calls:
+                raise httpx.CloseError("upstream closed after accepting the call")
+            return response
+
+        async def finish_once(session: AsyncSession, **kwargs: Any) -> None:
+            settlements.append(kwargs["card_id"])
+            await finish(session, **kwargs)
+
+        rig.upstream.handle = lost_reply  # type: ignore[method-assign]
+        monkeypatch.setattr(connector_relay.cards, "finish", finish_once)
+        expected_text = _UNKNOWN_RESULT
+
+    monkeypatch.setattr(
+        connector_relay, "report_ops_event", lambda _sm, event, **_kw: events.append(event)
+    )
+    monkeypatch.setattr(
+        connector_relay.log, "error", lambda _event, **fields: errors.append(fields)
+    )
+    response = await rig.send(
+        method, {"name": name, "arguments": args}, claims=claims, key=key, relay=relay
+    )
+    expected = (
+        {"tools": []}
+        if method == "tools/list"
+        else {"isError": True, "content": [{"type": "text", "text": expected_text}]}
+    )
+    assert _result(response) == expected
+    assert response.json() == {"jsonrpc": "2.0", "id": 1, "result": expected}
+    assert len(events) == 1
+    [error] = errors
+    assert error["method"] == method
+    if case.endswith("-times-out"):
+        assert error["error_type"] == "TimeoutError"
+    if case.endswith("-rpc-error") and case != "upstream-rpc-error":
+        assert error["status"] == 200 and isinstance(error["rpc_error_code"], int)
+    if case == "confirmed-exception":
+        [card] = await _cards(rig)
+        assert rig.upstream.calls == ["write"] and settlements == [card.id]
+        assert (card.status, card.outcome) == ("failed", host_calls.CRASHED_TEXT)
+    else:
+        assert not rig.upstream.calls and not settlements
+
+
 async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: Rig) -> None:
     from daimon.core.stores.turn_origins import bind_origin_session, get_session_origin
 
@@ -1510,7 +1677,15 @@ async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig
         ("tools/call", {"name": "read"}),
     ):
         answer = await rig.send(method, params, claims=claims, key=key)
-        assert answer.status_code == 403, method
+        result = _result(answer)
+        if method == "initialize":
+            assert result["serverInfo"]["name"] == key
+        elif method == "ping":
+            assert result == {}
+        elif method == "tools/list":
+            assert result == {"tools": []}
+        else:
+            assert result["isError"] and _text(result) == _HOSTED_UNAVAILABLE
     notified = await rig.send("notifications/initialized", claims=claims, key=key)
     assert (notified.status_code, notified.content) == (202, b"")
     assert not rig.loads and not rig.signed and not rig.upstream.raw_requests

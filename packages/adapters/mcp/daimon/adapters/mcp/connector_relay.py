@@ -95,7 +95,15 @@ RECONNECT_TEXT: Final = "This connector needs signing in again: the person can p
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
 REFUSED_TEXT: Final = "This connector tool can't run here."
 FAILED_TEXT: Final = "The connector didn't answer. Try again later."
+HOSTED_UNAVAILABLE_TEXT: Final = "I couldn’t use this data server. Please try again."
+UNKNOWN_RESULT_TEXT: Final = "I couldn't confirm whether this finished. Check before asking again."
 _OUTCOME_MAX: Final = 2000
+
+
+@dataclass(slots=True)
+class _RelayProgress:
+    failure_kind: str = "discovery"
+    dispatched: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,10 +286,15 @@ def _handshake(request_id: JsonValue, method: str, key: str) -> Response | None:
     return None
 
 
-def _hosted_unavailable(request_id: JsonValue, method: str) -> Response:
-    if method == "tools/list":
-        return _reply(request_id, {"tools": []})
-    return receiver_tool_error(request_id, "I couldn’t use this data server. Please try again.")
+def _rpc_error(response: Response) -> dict[str, JsonValue] | None:
+    try:
+        body = strict_json(bytes(response.body).decode("utf-8"))
+    except (McpCallError, UnicodeDecodeError):
+        return None
+    if not isinstance(body, dict) or "error" not in body:
+        return None
+    error = body["error"]
+    return error if isinstance(error, dict) else {}
 
 
 def _tool_text(text: str) -> dict[str, JsonValue]:
@@ -384,7 +397,6 @@ class ConnectorRelay:
         # Only the verifier can identify a registered provider turn, even when
         # its token is no longer bound to an origin.
         provider_turn = claims.get("no_confirmation_surface") is True
-        hosted_receiver = declared and provider_turn
         unbound = turn is None and credential is None
         if unbound and not provider_turn:
             if claims.get("anthropic_disabled") is True:
@@ -405,8 +417,95 @@ class ConnectorRelay:
         if isinstance(parsed, Response):
             return parsed
         message, raw_body = parsed
+        progress = _RelayProgress()
+        pending = self._handle_message(
+            key, claims, turn, credential, message, raw_body, declared, relay_off, progress
+        )
+        if not provider_turn or "id" not in message:
+            return await pending
+        return await self._hosted_answer(key, claims, turn, message, pending, progress)
+
+    async def _hosted_answer(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        turn: RelayTurn | None,
+        message: Mapping[str, JsonValue],
+        answer: Awaitable[Response],
+        progress: _RelayProgress,
+    ) -> Response:
+        """Keep verified hosted turns connected when an admitted request fails."""
+        request_id, method = message["id"], str(message["method"])
+        text = HOSTED_UNAVAILABLE_TEXT
+        code: OpsCode = "connector.call_failed"
+        try:
+            response = await answer
+            rpc_error = _rpc_error(response)
+        except Exception as error:
+            reason = type(error).__name__
+            if isinstance(error, (McpCallError, McpOAuthFlowError, httpx.HTTPError)):
+                reason = error.kind if isinstance(error, McpCallError) else progress.failure_kind
+                if progress.failure_kind in ("refresh", "transport"):
+                    text = FAILED_TEXT
+            if progress.dispatched:
+                text = UNKNOWN_RESULT_TEXT
+            log.error(
+                "connector_relay.hosted_failure",
+                server_key=key,
+                method=method,
+                error_type=type(error).__name__,
+                reason=reason,
+            )
+        else:
+            status = response.status_code
+            if 200 <= status < 300 and rpc_error is None:
+                return response
+            reason = f"http_{status}" if rpc_error is None else "rpc_error"
+            if progress.failure_kind == "no_token":
+                code, reason = "connector.reconnect_needed", "no_token"
+            detail = rpc_error.get("message") if rpc_error is not None else None
+            if isinstance(detail, str) and detail:
+                text = detail
+            rpc_code = rpc_error.get("code") if rpc_error is not None else None
+            log.error(
+                "connector_relay.hosted_failure",
+                server_key=key,
+                method=method,
+                status=status,
+                rpc_error_code=rpc_code if isinstance(rpc_code, int) else None,
+                reason=reason,
+            )
+        if turn is not None:
+            self._report(turn, code, key, reason)
+        else:
+            report_ops_event(
+                self._sessionmaker,
+                OpsEvent(code, _uuid(claims.get("tenant_id")), reason=reason, subject_key=key),
+                logged=False,
+            )
+        if (handshake := _handshake(request_id, method, key)) is not None:
+            return handshake
+        if method == "tools/list":
+            return _reply(request_id, {"tools": []})
+        return receiver_tool_error(request_id, text)
+
+    async def _handle_message(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        turn: RelayTurn | None,
+        credential: SessionCredential | None,
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+        declared: bool,
+        relay_off: bool,
+        progress: _RelayProgress,
+    ) -> Response:
         method = str(message["method"])
         request_id = message.get("id")
+        provider_turn = claims.get("no_confirmation_surface") is True
+        hosted_receiver = declared and provider_turn
+        unbound = turn is None and credential is None
         # Provider reconnects can negotiate MCP without accessing the turn or its tools.
         if provider_turn and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID:
             if method == "notifications/initialized":
@@ -415,10 +514,7 @@ class ConnectorRelay:
                 answer = _handshake(request_id, method, key)
                 assert answer is not None
                 return answer
-        provider_rpc = provider_turn and "id" in message and method in ("tools/list", "tools/call")
         if relay_off or (unbound and provider_turn and not hosted_receiver):
-            if provider_rpc:
-                return _hosted_unavailable(request_id, method)
             return Response(status_code=404 if relay_off else 403)
         if unbound and not hosted_receiver:
             if method == "notifications/initialized":
@@ -446,35 +542,26 @@ class ConnectorRelay:
             return answer
         saved = None
         ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-        try:
-            async with asyncio.timeout_at(ready_by if hosted_receiver else None):
-                origin = (
-                    await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
-                    if turn is not None
-                    else None
-                )
-                connector = None
-                if isinstance(origin, HostedReceiverOriginRow) and key in (
-                    origin.hosted_receivers or ()
-                ):
-                    return _handshake(request_id, method, key) or _hosted_unavailable(
-                        request_id, method
-                    )
-                if origin is not None and turn is not None:
-                    if hosted_receiver and self._load_hosted_agent is not None:
-                        loaded = await self._load_hosted_agent(turn, origin)
-                        if loaded is None:
-                            return _hosted_unavailable(request_id, method)
-                        connectors, saved = loaded
-                    else:
-                        connectors = await self._turn_connectors(turn, origin)
-                    connector = connectors.get(key)
-        except Exception as error:
-            if (provider_rpc and is_database_io_failure(error)) or (
-                hosted_receiver and isinstance(error, TimeoutError)
+        async with asyncio.timeout_at(ready_by if provider_turn else None):
+            origin = (
+                await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
+                if turn is not None
+                else None
+            )
+            connector = None
+            if isinstance(origin, HostedReceiverOriginRow) and key in (
+                origin.hosted_receivers or ()
             ):
-                return _hosted_unavailable(request_id, method)
-            raise
+                return Response(status_code=404)
+            if origin is not None and turn is not None:
+                if hosted_receiver and self._load_hosted_agent is not None:
+                    loaded = await self._load_hosted_agent(turn, origin)
+                    if loaded is None:
+                        return Response(status_code=503)
+                    connectors, saved = loaded
+                else:
+                    connectors = await self._turn_connectors(turn, origin)
+                connector = connectors.get(key)
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
@@ -509,6 +596,7 @@ class ConnectorRelay:
                     turn.expires_at,
                     asker,
                 )
+                progress.dispatched = method == "tools/call"
                 return await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )
@@ -521,18 +609,16 @@ class ConnectorRelay:
             )
             return receiver_tool_error(request_id, message_text)
         if origin is None or connector is None:
-            if provider_rpc:
-                return _hosted_unavailable(request_id, method)
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
-        failure_kind = "refresh"
+        progress.failure_kind = "refresh"
         try:
             token = await self._token_for(turn, connector)
-            failure_kind = "transport"
+            progress.failure_kind = "transport"
             if token is None:
                 log.info(
                     "connector_relay.reconnect_needed",
@@ -540,15 +626,22 @@ class ConnectorRelay:
                     tenant_id=str(turn.tenant_id),
                     account_id=str(turn.requester),
                 )
-                self._report(turn, "connector.reconnect_needed", key, "no_token")
+                if provider_turn:
+                    progress.failure_kind = "no_token"
+                else:
+                    self._report(turn, "connector.reconnect_needed", key, "no_token")
                 github = is_github_connector(connector.url, self._public_url)
                 return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
             if method == "tools/list":
                 listed = await self._list(turn, connector, token)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
-            return _reply(request_id, await self._call(turn, origin, connector, token, params))
+            return _reply(
+                request_id, await self._call(turn, origin, connector, token, params, progress)
+            )
         except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
-            kind = error.kind if isinstance(error, McpCallError) else failure_kind
+            if provider_turn:
+                raise
+            kind = error.kind if isinstance(error, McpCallError) else progress.failure_kind
             log.warning(
                 "connector_relay.call_failed",
                 server_key=key,
@@ -560,10 +653,6 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
-        except Exception as error:
-            if provider_rpc and is_database_io_failure(error):
-                return _hosted_unavailable(request_id, method)
-            raise
 
     def _calls_declared_write(
         self,
@@ -718,6 +807,7 @@ class ConnectorRelay:
         connector: Connector,
         token: str,
         params: Mapping[str, JsonValue],
+        progress: _RelayProgress,
     ) -> dict[str, JsonValue]:
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(args, dict):
@@ -729,7 +819,7 @@ class ConnectorRelay:
         if isinstance(schema, dict) and (problem := schema_problem(schema, args)) is not None:
             return _tool_text(problem)
         if turn.confirmed_call_id is not None:
-            return await self._run_confirmed(turn, connector, token, name, args)
+            return await self._run_confirmed(turn, connector, token, name, args, progress)
         call = ToolCall(
             tool_use_id=f"relay-{uuid.uuid4()}",
             server_name=connector.key,
@@ -770,6 +860,7 @@ class ConnectorRelay:
         # Uncarded, the harness asked the person in-process before calling (its tool policy).
         # Daimon cannot verify that: it trusts the operator who runs the harness.
         async with self._open(connector.url, token) as upstream:
+            progress.dispatched = True
             return await upstream.call_tool_result(name, args)
 
     async def _ask(
@@ -828,6 +919,7 @@ class ConnectorRelay:
         token: str,
         name: str,
         args: dict[str, JsonValue],
+        progress: _RelayProgress,
     ) -> dict[str, JsonValue]:
         now = self._clock()
         assert turn.confirmed_call_id is not None
@@ -860,6 +952,7 @@ class ConnectorRelay:
         outcome = host_calls.CRASHED_TEXT
         try:
             async with self._open(connector.url, token) as upstream:
+                progress.dispatched = True
                 result = await upstream.call_tool_result(name, args)
             status = "failed" if result.get("isError") is True else "applied"
             outcome = json.dumps(result.get("content", result), ensure_ascii=False)[:_OUTCOME_MAX]
