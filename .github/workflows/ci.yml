@@ -107,6 +107,9 @@ jobs:
       - name: lint test anti-patterns
         run: bash scripts/lint_anti_patterns.sh
 
+      - name: artifact style lint self-test
+        run: python3 defaults/skills/pymc-artifact-style/lint/test_publish_lint.py
+
       - name: tariff expiry warnings
         continue-on-error: true
         run: uv run python scripts/check_price_expiry.py
@@ -455,11 +458,19 @@ jobs:
         run: >-
           uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
           --durations=50 --junitxml=${{ matrix.suite }}.xml
+      # The viewer draws a PDF under its own CSP in headless Chromium. Playwright stays out of
+      # the locked dependencies, as in pytest-notebook-host.
+      - name: pytest (report-host, real browser)
+        if: matrix.suite == 'report-host'
+        run: |
+          uv run --with playwright==1.63.0 playwright install --with-deps chromium
+          uv run --with playwright==1.63.0 pytest apps/report-host/tests/test_viewer_browser.py -m slow \
+            --durations=50 --junitxml=report-host-browser.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: ${{ matrix.suite }}-junit
-          path: ${{ matrix.suite }}.xml
+          path: ${{ matrix.suite }}*.xml
           if-no-files-found: ignore
 
   # The mux tests against an environment that holds only daimon-mux, its extras (the
@@ -555,6 +566,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/setup-daimon
       - name: pytest (notebook-host)
+        env:
+          # Runs test_validation.py, which spawns a real `marimo export`.
+          DAIMON_NOTEBOOK_VALIDATION_IT: "1"
         run: >-
           uv run pytest apps/notebook-host -n 4 --dist worksteal --timeout=300
           --durations=50 --junitxml=notebook-host.xml
@@ -568,6 +582,15 @@ jobs:
           uv run --with playwright==1.63.0 pytest
           apps/notebook-host/tests/test_notebook_origin_browser.py -m slow
           --durations=50 --junitxml=notebook-host-browser.xml
+      # The per-notebook uid jail, as root: the runner's own user cannot drop to another uid.
+      - name: pytest (notebook-host, uid jail as root)
+        run: |
+          touch notebook-host-jail.xml  # the one file the container may write
+          docker run --rm -v "$PWD:/repo:ro" -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -v "$PWD/notebook-host-jail.xml:/junit.xml" -w /repo -e UV_PROJECT_ENVIRONMENT=/opt/venv \
+            -e PYTHONDONTWRITEBYTECODE=1 mirror.gcr.io/library/python:3.12-slim-bookworm sh -c '
+              uv sync --quiet --frozen --package notebook-host --group dev &&
+              /opt/venv/bin/python -m pytest apps/notebook-host/tests/test_jail_privilege.py -m slow -p no:cacheprovider --durations=50 --junitxml=/junit.xml'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:

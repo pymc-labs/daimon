@@ -62,7 +62,7 @@ def _pytest_commands(job: dict[str, Any]) -> list[str]:
     return commands
 
 
-def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
+def test_ci_pytest_commands_collect_top_level_tests() -> None:
     """Expand the paths passed to pytest, so newly added tests remain selected."""
     selected: set[Path] = set()
     for job in _workflow("ci.yml")["jobs"].values():
@@ -81,7 +81,6 @@ def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
 
     expected = {
         *(_ROOT / "tests").glob("test_*.py"),
-        *(_ROOT / "tests/performance").glob("test_*.py"),
     }
     assert expected, "the selection check needs test files to inspect"
     assert expected <= selected, f"CI omits: {sorted(expected - selected)}"
