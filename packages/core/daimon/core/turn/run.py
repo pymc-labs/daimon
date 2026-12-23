@@ -2425,7 +2425,7 @@ async def run_prepared_turn_impl(
                     tools=live.agent.tools,
                     policy=deps.tool_safety,
                     private_draft=draft_allowed,
-                    private=True,
+                    private=not unattended,
                 )
             owner = READ_BINDING_OWNER.get()
             active = (

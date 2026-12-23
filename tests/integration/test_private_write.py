@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
-from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm, start_dm
+from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
 from daimon.core.door_comparison import installed_door_pairs
 from daimon.core.door_selection import PRIVATE_DRAFT, DoorChoice
 from daimon.core.stores import write_proofs as proofs
@@ -22,7 +21,6 @@ from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_origin import turn_origin
-from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -119,35 +117,8 @@ def _space(role=TEAM):
     return {"member_roles": [role], "mcp_servers": {"tools": {"integrations": ["google"]}}}
 
 
-async def _open(world: World, *, sourced=False):
+async def _open(world: World):
     tenant_id = world.room.tenant_id
-    if sourced:
-        admission = await admit_chat(
-            world.deps,
-            tenant_id,
-            external_user_id=ASKER,
-            channel_id=GENERAL,
-            role=Role.USER,
-            role_ids=(TEAM,),
-            verified_membership=True,
-            is_dm=True,
-            dm_source_channel_id=GENERAL,
-            now=datetime.now(UTC),
-        )
-        return await start_dm(
-            world.deps,
-            admission,
-            tenant_id=tenant_id,
-            platform="discord",
-            workspace_id=GUILD,
-            route_key=ROUTE,
-            channel_id=ROUTE,
-            external_user_id=ASKER,
-            source_url="https://example.test/source",
-            source_channel_id=GENERAL,
-            source_thread_id=None,
-            context=[],
-        )
     admission = await admit_cold_dm(
         world.deps,
         tenant_id=tenant_id,

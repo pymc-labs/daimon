@@ -379,7 +379,8 @@ async def decide_private_read(
     ):
         raise ReadRefused("access")
     choice = replace(
-        declared_door_choice(registration, declaration, private=True), registration=installed
+        declared_door_choice(registration, declaration, private=claim is None),
+        registration=installed,
     )
     if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
         raise ReadRefused("access")

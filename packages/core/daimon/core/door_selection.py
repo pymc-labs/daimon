@@ -1061,14 +1061,21 @@ async def select_door_mount(
         ):
             continue
         declared = declared_door_choice(
-            registration, declaration, private=_private_catalogue_caller(caller)
+            registration, declaration, private=_private_catalogue_caller(caller) and caller.attended
         )
         for choice in choices:
             if (
                 choice.registration != registration
                 or not choice.reads
                 or choice != declared.subset(choice.names)
-                or (choice.writes and (room_routine or caller.held is not None))
+                or (
+                    choice.writes
+                    and (
+                        not caller.attended
+                        or caller.routine_id is not None
+                        or caller.held is not None
+                    )
+                )
             ):
                 continue
             if selected.setdefault(registration.name, choice) != choice:
