@@ -1,6 +1,6 @@
 {
   "captured_on": "2026-12-23",
-  "capture": "Discord Gateway MESSAGE_UPDATE events observed after opening a thread and after Discord added a link preview. The capture logged unchanged text, edit time, flags, and embed counts. Text and the link are substituted. Each empty embed object preserves one observed embed.",
+  "capture": "Discord Gateway MESSAGE_UPDATE events observed after opening a thread and after Discord added a link preview. The capture logged unchanged text, edit time, flags, and embed counts. Text and the link are substituted. Each empty embed object preserves one observed embed. The empty attachments list is supplied for the test: the capture did not log that field.",
   "updates": {
     "thread-opened": {
       "t": "MESSAGE_UPDATE",
