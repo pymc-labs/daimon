@@ -19,7 +19,9 @@ from daimon.core.pricing import ProviderPrice, provider_cost_of
 from daimon.core.session_compat import ChangeReason, ReplaceSession
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
+from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -58,10 +60,9 @@ from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
-from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import ProviderBinding, Session, SessionSpec
 from mux.contracts.usage import UsageObservation
-from mux.drivers.gemini import compile_environment
+from mux.drivers.gemini import GeminiManagedAgents, compile_environment
 from mux.errors import (
     BindingConflict,
     ContinuityLost,
@@ -74,6 +75,7 @@ from mux.profiles.gemini import INLINE_REUSE, SESSION_NAMESPACE, WITHHOLD_BUILTI
 from mux.state.lease import Slot
 from mux.state.operations import request_digest
 from mux.state.store import ERA_REF, StateStore, adopted_identity
+from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger(__name__)
 SETUP_REF = "environment_setup"
@@ -425,15 +427,35 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         session_ref = ref_of(binding)
     else:
-        session = await _readable_session(backend, scope, ref_of(prior), binding_id=prior.id)
+        ref = ref_of(prior)
+        unresolved = False
+        try:
+            session = await _readable_session(backend, scope, ref, binding_id=prior.id)
+        except UnsupportedCapability as error:
+            if error.missing != ("unreconciled_delivery",):
+                raise
+            session, unresolved = None, True
         if session is None:
-            # The last reply's interaction cannot be read, and a new one would chain on
-            # it. Start a fresh session from the stored transcript instead.
+            # Do not chain another question onto an unknown send or unreadable history.
+            # Start from the transcript of confirmed interactions.
             binding, continuity = await replaced(
-                OldSession(binding=prior, ref=ref_of(prior), backend=backend),
-                ("history_unreadable",),
+                OldSession(binding=prior, ref=ref, backend=backend),
+                ("delivery_unknown",) if unresolved else ("history_unreadable",),
             )
             session_ref = ref_of(binding)
+            if unresolved:
+                try:
+                    async with request.deps.sessionmaker.begin() as db:
+                        await record_agent_notices(
+                            db,
+                            tenant_id=request.tenant_id,
+                            platform=request.platform,
+                            thread_id=request.thread_id,
+                            agent_id=admission.agent.id,
+                            texts=(DELIVERY_UNKNOWN_NOTICE,),
+                        )
+                except SQLAlchemyError as error:
+                    log.warning("turn.gemini_delivery_notice_failed", error=type(error).__name__)
         else:
             binding = prior
             if (
@@ -575,7 +597,7 @@ async def _settle_hold(
 
 
 async def _readable_session(
-    backend: ManagedAgents, scope: Scope, ref: ResourceRef, *, binding_id: str
+    backend: GeminiManagedAgents, scope: Scope, ref: ResourceRef, *, binding_id: str
 ) -> Session | None:
     """The reused session, or None when its last interaction cannot be read in time.
 
@@ -592,7 +614,7 @@ async def _readable_session(
     deadline = asyncio.timeout(PRIOR_READ_BUDGET_S)
     try:
         async with deadline:
-            return await backend.sessions.retrieve(scope, ref)
+            return await backend.sessions.retrieve(scope, ref, for_reuse=True)
     except TimeoutError:
         if not deadline.expired():
             raise

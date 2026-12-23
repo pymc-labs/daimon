@@ -482,6 +482,10 @@ class OpenAISessions:
                         status = text(raw["status"])
                         if status not in ("idle", "failed", "in_progress", "requires_action"):
                             raise ValueError("unknown native session status")
+                        if status == "requires_action":
+                            raise ProviderError(
+                                "conflict", retryable=False, native_code="session_requires_action"
+                            )
                         if status in ("idle", "failed"):
                             try:
                                 deleting = True

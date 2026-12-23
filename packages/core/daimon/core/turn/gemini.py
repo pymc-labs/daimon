@@ -328,6 +328,7 @@ class GeminiTurnIO:
             persistence.check_session(scope, session)
         self.root: str | None = None
         self._ready = False
+        self._delivery_unknown = False
         self._streams: list[_LazyStream] = []
         self._tool_ids: dict[tuple[str | None, str], str] = {}
         self._actions: dict[str, str] = {}
@@ -399,11 +400,11 @@ class GeminiTurnIO:
                 )
             )
         except UncertainSend as error:
-            raise TurnConnectionLost(
-                "Gemini delivery was already claimed; replay required"
-            ) from error
+            self._delivery_unknown = True
+            raise TurnConnectionLost("Gemini delivery was already claimed") from error
         if receipt.status == "outcome_unknown":
-            raise TurnConnectionLost("Gemini input acceptance is unknown; replay before recovery")
+            self._delivery_unknown = True
+            raise TurnConnectionLost("Gemini input acceptance is unknown")
         if receipt.status not in {"queued", "processed"} or receipt.turn_id is None:
             raise ProviderError("upstream", retryable=False, native_code="gemini_send_rejected")
         self.root, self._ready = receipt.turn_id, True
@@ -646,6 +647,9 @@ class GeminiTurnIO:
     async def replay_turn_events(
         self, *, timeout_s: float = REPLAY_TIMEOUT_S, reconcile: bool = True
     ) -> list[TurnEvent]:
+        if self._delivery_unknown:
+            # The latest readable root can belong to the previous question.
+            raise TurnError(kind="connection_lost", message="Gemini input acceptance is unknown")
         try:
             async with asyncio.timeout(timeout_s):
                 if reconcile:
@@ -709,6 +713,8 @@ class GeminiTurnIO:
         raise InterruptedDuringRecovery(phase="replay")
 
     async def replay_usage(self) -> Sequence[UsageObservation]:
+        if self._delivery_unknown and self.root is None:
+            return ()
         async with asyncio.timeout(REPLAY_TIMEOUT_S):
             await self.backend.usage.reconcile(self.scope, self.session)
             return await self._local_usage()

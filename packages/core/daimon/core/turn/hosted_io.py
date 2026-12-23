@@ -18,12 +18,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol, cast
 
+import structlog
 from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentMCPToolUseEvent,
     BetaManagedAgentsAgentToolUseEvent,
     BetaManagedAgentsEventParams,
     BetaManagedAgentsSessionEvent,
 )
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
@@ -56,12 +58,15 @@ from mux.contracts.events import (
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, StopObservation
+from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
+
+log = structlog.get_logger(__name__)
 
 _INPUTS = TypeAdapter(list[dict[str, JsonValue]])
 # The OpenAI journal keeps 100,000 events (`openai_state`); a page is the largest allowed.
@@ -570,6 +575,9 @@ class HostedTurnIO:
             source = await self._open_source()
         return _HostedStream(source, self, await self._initial_frames())
 
+    def _observe_replay(self, snapshot: ProjectionSnapshot) -> None:
+        """Observe the reconciled state after identifying this invocation's root."""
+
     async def replay(
         self, *, timeout_s: float = REPLAY_TIMEOUT_S
     ) -> list[BetaManagedAgentsSessionEvent]:
@@ -594,6 +602,7 @@ class HostedTurnIO:
                     )
                 if candidates:
                     self._root = next(iter(candidates))
+            self._observe_replay(snapshot)
             # Commit native order; reorder only display records. Saved turn
             # pages precede saved item pages, including their own terminal.
             outcomes = {
@@ -816,10 +825,47 @@ class OpenAITurnIO(HostedTurnIO):
             spend_guard=spend_guard,
         )
         self._baseline_loader = baseline_loader
+        self._awaiting_action = False
         # An eval session's: its executor starts when the session asks for it, and the
         # turn answers its function calls.
         self._connect = connect
         self.host_calls = connect is not None
+
+    async def abandon_native(self, *, timeout_s: float = 5.0) -> None:
+        """Stop an unanswered root before releasing its admitted turn lease."""
+        if (
+            not self._awaiting_action
+            or self._root is None
+            or self._terminal is not None
+            or self._terminated
+            or self._stop_asked
+        ):
+            return
+        try:
+            async with asyncio.timeout(timeout_s):
+                current = await self._edge(
+                    self._backend.sessions.retrieve(self._scope, self._session)
+                )
+                if (
+                    current.ref == self._session
+                    and current.state == "requires_action"
+                    and current.active_root_turn == self._root
+                    and self._has_unanswered_actions(current.required_actions)
+                ):
+                    await self.interrupt(timeout_s=timeout_s)
+        except (
+            ProviderError,
+            ScopeViolation,
+            TimeoutError,
+            TurnConnectionLost,
+            TurnError,
+            UnsupportedCapability,
+        ) as error:
+            log.warning(
+                "turn.openai_pause_stop_unconfirmed",
+                session_id=self._session.id,
+                causes=backend_refusal_causes(error),
+            )
 
     async def _connect_pending(self, actions: Sequence[RequiredAction]) -> bool:
         """Start the executor each environment connection asks for; whether any did."""
@@ -837,9 +883,42 @@ class OpenAITurnIO(HostedTurnIO):
             await self._connect_pending(payload.actions)
         return frames
 
+    def _has_unanswered_actions(self, actions: Sequence[RequiredAction]) -> bool:
+        return any(
+            action.payload.get("turn_id") in (None, self._root)
+            and (action.kind != "environment_connection" or self._connect is None)
+            for action in actions
+        )
+
+    def _observe_replay(self, snapshot: ProjectionSnapshot) -> None:
+        self._awaiting_action = (
+            self._root is not None
+            and snapshot.active_root_turn == self._root
+            and snapshot.state == "requires_action"
+            and self._has_unanswered_actions(snapshot.required_actions)
+        )
+
+    async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
+        await super().send(events)
+        if any(
+            event["type"] in ("user.tool_confirmation", "user.custom_tool_result")
+            for event in events
+        ):
+            self._awaiting_action = False
+
+    def _frames(self, event: Event) -> list[TurnEvent]:
+        if (
+            event.type == "session.requires_action"
+            and event.turn_id == self._root
+            and event.thread_id is None
+        ):
+            payload = RequiresActionPayload.model_validate(event.payload)
+            self._awaiting_action = self._has_unanswered_actions(payload.actions)
+        return super()._frames(event)
+
     def _display(self, event: Event) -> tuple[DisplayEvent, ...]:
-        payload = event.typed_payload() if self._connect is not None else None
-        if isinstance(payload, RequiresActionPayload):
+        if event.type == "session.requires_action" and self._connect is not None:
+            payload = RequiresActionPayload.model_validate(event.payload)
             # A connection request is the executor's to answer, not a pause to show.
             kept = tuple(a for a in payload.actions if a.kind != "environment_connection")
             if not kept:

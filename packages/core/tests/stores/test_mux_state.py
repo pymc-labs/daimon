@@ -161,13 +161,15 @@ async def _behind(
         await holder
 
 
-async def _setup(factory: async_sessionmaker[AsyncSession]) -> tuple[PostgresStateStore, Lease]:
+async def _setup(
+    factory: async_sessionmaker[AsyncSession], *, ttl: timedelta = TTL
+) -> tuple[PostgresStateStore, Lease]:
     store = PostgresStateStore(factory)
     await store.put_binding(_owner_binding(), expected_generation=0)
     await store.begin_operation(
         SCOPE, key="k", request_digest="d", operation_id="o", now=NOW, slot=_slot()
     )
-    return store, await store.acquire_lease(_slot(), holder="w1", turn_id="t", now=NOW, ttl=TTL)
+    return store, await store.acquire_lease(_slot(), holder="w1", turn_id="t", now=NOW, ttl=ttl)
 
 
 async def test_a_claim_that_waited_past_expiry_is_refused(
@@ -184,8 +186,10 @@ async def test_a_claim_that_waited_past_expiry_is_refused(
 async def test_an_advance_that_waited_past_expiry_is_refused(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    store, lease = await _setup(factory)
+    # The claim itself must not race the short lease on a slow machine.
+    store, lease = await _setup(factory, ttl=timedelta(minutes=5))
     await store.claim_send(SCOPE, "k", now=NOW, fence=lease)
+    lease = await store.renew_lease(lease, now=NOW, ttl=TTL)
     advance = store.advance_operation(SCOPE, "k", "accepted", now=NOW, fence=lease)
     with pytest.raises(StaleFence):
         await _behind(factory, "SELECT 1 FROM operation FOR UPDATE", advance)

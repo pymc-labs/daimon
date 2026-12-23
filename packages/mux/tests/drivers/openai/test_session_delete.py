@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -17,7 +18,7 @@ from .conftest import REF, SCOPE, native_session
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("initial", ["idle", "in_progress", "requires_action"])
+@pytest.mark.parametrize("initial", ["idle", "in_progress"])
 async def test_delete_waits_for_idle_and_recovers_a_definite_conflict(
     initial: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -61,6 +62,44 @@ async def test_delete_waits_for_idle_and_recovers_a_definite_conflict(
     assert deletes == 2
     assert reads == (2 if initial == "idle" else 4)
     assert all(r.headers["Idempotency-Key"] == "cleanup-key" for r in seen if r.method == "DELETE")
+
+
+@pytest.mark.asyncio
+async def test_delete_leaves_a_paused_session_after_one_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[httpx.Request] = []
+
+    async def no_poll(_seconds: float) -> None:
+        pytest.fail("deletion must not poll an unanswered action")
+
+    monkeypatch.setattr(
+        sessions, "asyncio", SimpleNamespace(sleep=no_poll, timeout=asyncio.timeout)
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.method == "GET"
+        return httpx.Response(200, json=native_session("requires_action"))
+
+    async with build_async_openai(
+        transport=httpx.MockTransport(handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+        driver = OpenAIDriver(
+            SDKTransport(sdk),
+            account_scope_id="project",
+            journal=MemoryRecoveryJournal(),
+            usage_revisions=MemoryUsageRevisions(),
+            authorization=lambda s, k, i: s == SCOPE,
+        )
+        with pytest.raises(ProviderError) as caught:
+            await driver.sessions.delete(SCOPE, REF, key="cleanup-key")
+    assert caught.value.category == "conflict"
+    assert caught.value.native_code == "session_requires_action"
+    assert not caught.value.retryable
+    assert len(seen) == 1
 
 
 @pytest.mark.asyncio

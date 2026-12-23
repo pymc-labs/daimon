@@ -725,6 +725,102 @@ async def test_restart_replays_same_claim_without_second_post(composed):
     assert all(source.closed for source in wire.sources)
 
 
+@pytest.mark.parametrize("reuse_existing", [True, False], ids=["paused", "concurrent-replacement"])
+async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(
+    composed, reuse_existing
+):
+    from daimon.core.turn.run import run_prepared_turn
+
+    request, wire, _, _, runtime = composed
+    first = await prepare_openai(request)
+    original = wire.handle
+    retirement_reads = 0
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        nonlocal retirement_reads
+        path = req.url.path.removeprefix("/v1")
+        if path == f"/agents/sessions/{SESSION_ID}":
+            assert req.method == "GET", "an unanswered action prevents deletion"
+            if wire.session_id == "successor":
+                retirement_reads += 1
+                assert retirement_reads == 1, "retirement must not poll the paused session"
+            value = wire.session()
+            value.update(
+                id=SESSION_ID,
+                status="requires_action",
+                required_actions=[
+                    {
+                        "type": "computer_use_approval_request",
+                        "request_id": "approval",
+                        "turn_id": "paused",
+                        "request": {
+                            "type": "browser_origin_access",
+                            "origin": "https://example.com",
+                        },
+                    }
+                ],
+            )
+            return httpx.Response(200, json=value)
+        if path == f"/agents/sessions/{SESSION_ID}/turns":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "paused",
+                            "session_id": SESSION_ID,
+                            "agent_id": "native-agent",
+                            "subagent_id": None,
+                            "status": "waiting",
+                            "created_at": 0,
+                        }
+                    ],
+                    "has_more": False,
+                    "last_id": "paused",
+                },
+            )
+        if path == f"/agents/sessions/{SESSION_ID}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if path == "/agents/sessions" and req.method == "POST":
+            wire.session_id = "successor"
+        return original(req)
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    ) as sdk:
+        runtime = replace(runtime, transport_factory=lambda revision, scope: SDKTransport(sdk))
+        next_request = replace(
+            request, deps=replace(request.deps, turn_runtimes={PROFILE: runtime})
+        )
+        successor = await prepare_openai(replace(next_request, reuse_existing=reuse_existing))
+        assert not successor.reused and successor.ma_session_id != first.ma_session_id
+
+        async def reseed() -> str:
+            raise AssertionError("OpenAI must finish the new question in its replacement")
+
+        outcome = await run_prepared_turn(
+            next_request.deps,
+            successor,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="next question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            operation_key="after-paused-openai",
+        )
+        assert outcome.state.error is None
+        assert "answer turn-1" in str(outcome.state.content)
+        again = await prepare_openai(next_request)
+        assert again.reused and again.session_ref == successor.session_ref
+        assert retirement_reads == 1
+
+
 async def test_actual_cancel_ack_waits_and_completes_claim(composed):
     from daimon.core.mux_backend import TurnBackendRequest
     from daimon.core.turn.io import turn_io

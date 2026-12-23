@@ -274,7 +274,7 @@ class PreparedTurn:
     session_ref: ResourceRef | None = None
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
-    hosted_receiver_mounted: bool = field(default=False, kw_only=True)
+    hosted_receiver_names: tuple[str, ...] = field(default=(), kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -283,6 +283,10 @@ class PreparedTurn:
     _native_spec: AgentSpec | None = field(default=None, kw_only=True, compare=False, repr=False)
     # The provider created this turn's session without the agent's built-in tools.
     _builtins_withheld: bool = field(default=False, kw_only=True, compare=False, repr=False)
+
+    @property
+    def hosted_receiver_mounted(self) -> bool:
+        return bool(self.hosted_receiver_names)
 
 
 @dataclass(frozen=True)
@@ -1957,14 +1961,15 @@ async def bind_session_impl(
                 from daimon.core.turn.unattended import without_builtins
 
                 native_spec = without_builtins(native_spec)
-            from daimon.core.turn.runtime_manifest import has_hosted_receiver
+            from daimon.core.turn.runtime_manifest import hosted_receiver_names
 
             result = replace(
                 result,
                 _native_spec=native_spec,
-                hosted_receiver_mounted=(
-                    result.native_chat_session_id is None
-                    and has_hosted_receiver(deps.settings, selected)
+                hosted_receiver_names=(
+                    hosted_receiver_names(deps.settings, selected)
+                    if result.native_chat_session_id is None
+                    else ()
                 ),
             )
             ref = result.session_ref

@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 from daimon.core._models import PlatformPrincipal, TurnOrigin
 from daimon.core.session_fence_retry import try_fence
 from daimon.core.stores import read_persisted_columns
-from daimon.core.stores.domain import ReadStamp, Role, TurnOriginRow
+from daimon.core.stores.domain import HostedReceiverOriginRow, ReadStamp, Role, TurnOriginRow
 from daimon.core.stores.mux_state import current_lease, require_lease
 from mux.errors import ScopeViolation
 from mux.state.lease import Lease, StaleFence
@@ -30,6 +30,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import undefer
 from sqlalchemy.sql.selectable import ScalarSelect
 
 
@@ -197,25 +198,31 @@ async def get_session_origin(
     platform: str | None,
     chat_session_id: str,
     now: datetime,
+    include_hosted_receivers: bool = False,
 ) -> TurnOriginRow | None:
     """Resolve exactly one live origin bound to the signed execution grant.
 
     `platform` None finds it wherever the turn runs: one person's grant can be on the web.
+    Only the hosted relay's undeclared route needs the recorded receiver names.
     """
-    rows = list(
-        await session.scalars(
-            select(TurnOrigin)
-            .where(
-                TurnOrigin.tenant_id == tenant_id,
-                TurnOrigin.account_id == account_id,
-                *(() if platform is None else (TurnOrigin.platform == platform,)),
-                TurnOrigin.chat_session_id == chat_session_id,
-                TurnOrigin.expires_at > now,
-            )
-            .limit(2)
+    statement = (
+        select(TurnOrigin)
+        .where(
+            TurnOrigin.tenant_id == tenant_id,
+            TurnOrigin.account_id == account_id,
+            *(() if platform is None else (TurnOrigin.platform == platform,)),
+            TurnOrigin.chat_session_id == chat_session_id,
+            TurnOrigin.expires_at > now,
         )
+        .limit(2)
     )
-    return TurnOriginRow.model_validate(rows[0]) if len(rows) == 1 else None
+    if include_hosted_receivers:
+        statement = statement.options(undefer(TurnOrigin.hosted_receivers))
+    rows = (await session.scalars(statement)).all()
+    if len(rows) != 1:
+        return None
+    row_type = HostedReceiverOriginRow if include_hosted_receivers else TurnOriginRow
+    return row_type.model_validate(rows[0])
 
 
 async def lock_origin_grant(session: AsyncSession, *, grant: str) -> None:
@@ -569,6 +576,7 @@ async def bind_origin_session(
     memory_read_only: bool | None = None,
     attended: bool | None = None,
     lease: Lease | None = None,
+    hosted_receivers: tuple[str, ...] | None = None,
     direct_mention_message_id: str | None = None,
     direct_mention_user_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
@@ -619,6 +627,8 @@ async def bind_origin_session(
             {"key": f"turn-origin-session:{chat_session_id}"},
         )
     values: dict[str, Any] = {"chat_session_id": chat_session_id}
+    if chat_session_id is None or hosted_receivers is not None:
+        values["hosted_receivers"] = list(hosted_receivers) if hosted_receivers else None
     if chat_session_id is None or memory_read_only is not None:
         values["memory_read_only"] = memory_read_only if chat_session_id is not None else None
     if attended is not None:
@@ -629,7 +639,7 @@ async def bind_origin_session(
     displaced = (
         update(TurnOrigin)
         .where(TurnOrigin.chat_session_id == chat_session_id, TurnOrigin.id != origin_id)
-        .values(chat_session_id=None, lease_holder=None, lease_fence=None)
+        .values(chat_session_id=None, lease_holder=None, lease_fence=None, hosted_receivers=None)
     )
     if lease is not None:
         if chat_session_id is not None:
