@@ -22,6 +22,7 @@ from daimon.core.door_execution import (
     require_write_dispatch,
 )
 from daimon.core.door_selection import PRIVATE_DRAFT, DoorChoice
+from daimon.core.door_write_face import ThreadApproval
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
@@ -471,6 +472,7 @@ async def test_a_private_card_is_refused_in_a_room(world):
     # The public card reaches a person in this very room, so the next refusal is the card's.
     assert (await run("revise"))["deny_message"] == "Cancelled"
     assert len(issued) == 1
+    assert isinstance(issued[0].approval, ThreadApproval)
     refused = await run("share")
     assert refused["result"] == "deny" and refused["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
     assert len(issued) == 1 and [row.tool for row in await _rows(world)] == ["revise"]

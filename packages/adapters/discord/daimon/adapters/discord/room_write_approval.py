@@ -21,7 +21,7 @@ from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_issue import ApplyCardEvent, IssuedApproval
 from daimon.core.door_registration import registration_digest
-from daimon.core.door_write_face import Card, Notice, Quote, write_notices
+from daimon.core.door_write_face import Card, Notice, Quote, ThreadApproval, write_notices
 from daimon.core.posted_controls.lifecycle import edit_card_within, queue_card_edit
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.stores import write_proofs as proofs
@@ -722,7 +722,8 @@ class RoomWriteApprovals:
         row, approval = issued.row, issued.approval
         source = row.evidence.source
         if (
-            approval is None
+            # This card posts to a thread. A private chat's approval has another shape.
+            not isinstance(approval, ThreadApproval)
             or row.id in self._running
             or row.status != "pending"
             or row.card.message_ids

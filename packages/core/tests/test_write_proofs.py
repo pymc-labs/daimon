@@ -1211,3 +1211,34 @@ async def test_purge_wins_against_maintenance_discovered_before_deletion(
             await holder.rollback()
     assert purged.result().db.write_proofs == 1
     assert await case.rows() == {}
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_press_must_come_from_the_rows_own_place(case: Case, private: bool) -> None:
+    if private:
+        evidence = case.subject.evidence
+        source = evidence.source.model_copy(update={"thread_id": "dm:chat"})
+        case = replace(
+            case,
+            subject=replace(case.subject, evidence=evidence.model_copy(update={"source": source})),
+            run=run_id(case.tenant, "workspace", "room", "dm:chat", "message"),
+        )
+    row = await case.issue_row()
+    assert row.evidence.source.private is private
+    await case.post(row)
+    in_room = press(row)
+    in_chat = replace(in_room, guild=None, thread="room")
+    genuine, other_kind = (in_chat, in_room) if private else (in_room, in_chat)
+    for forged in (
+        other_kind,
+        replace(genuine, requester="another"),
+        replace(genuine, thread="another"),
+        replace(genuine, message="another"),
+        replace(genuine, guild="workspace" if private else None),
+        replace(genuine, guild="None"),
+        replace(genuine, enabled_control=False),
+        replace(genuine, thread="dm:chat"),
+    ):
+        assert (await case.commit(forged, seconds=2)).outcome is proofs.Outcome.REFUSED
+    assert (await case.rows())[row.id].status == "pending"
+    assert (await case.commit(genuine, seconds=2)).outcome is proofs.Outcome.ANSWERED

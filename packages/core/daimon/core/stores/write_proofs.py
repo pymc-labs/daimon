@@ -28,6 +28,7 @@ from daimon.core.stores.domain import (
     ProofExecution,
     ProofIdentifier,
     ProofReceipt,
+    ProofSource,
     WriteProofRow,
     WriteProofStatus,
 )
@@ -155,8 +156,10 @@ class Answer(StrEnum):
 
 @dataclass(frozen=True)
 class Press(_ForProof, _LiveEvent):
+    """What the interaction itself carried. A private chat has no server, so `guild` is None."""
+
     requester: str
-    guild: str
+    guild: str | None
     thread: str
     message: str
     enabled_control: bool
@@ -793,12 +796,22 @@ async def _enable_ack(session: AsyncSession, facts: _Facts, row: WriteProofRow) 
     return Result(Outcome.DISABLE, row)
 
 
+def press_route(source: ProofSource) -> tuple[str | None, str]:
+    """The server id and channel id that a genuine press on this row's card carries.
+
+    A private row names the workspace that authorized it, but its press comes from the
+    private channel and carries no server. Never fill in a server for it.
+    """
+    if source.private:
+        return None, source.parent_channel_id
+    return source.guild_id, source.thread_id
+
+
 def _authentic_press(event: Press, row: WriteProofRow) -> bool:
-    source = row.evidence.source
     return (
         event.enabled_control
-        and (event.requester, event.guild, event.thread)
-        == (row.platform_user_id, source.guild_id, source.thread_id)
+        and event.requester == row.platform_user_id
+        and (event.guild, event.thread) == press_route(row.evidence.source)
         and row.card.message_ids[-1:] == (event.message,)
     )
 
