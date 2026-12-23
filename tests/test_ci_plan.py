@@ -64,6 +64,7 @@ def _ci() -> dict[str, Any]:
         ("packages/core/daimon/core/_models.py", "migrations"),
         ("alembic.ini", "migrations"),
         ("tests/test_ci_plan.py", "repo"),
+        ("scripts/check_probe_line.py", "repo"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
