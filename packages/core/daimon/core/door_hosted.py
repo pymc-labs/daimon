@@ -63,6 +63,7 @@ from daimon.core.door_selection import (
     operator_permits_door_read,
     saved_agent_matches,
 )
+from daimon.core.permissions import limiting_ids_at
 from daimon.core.place_decision import Operation
 from daimon.core.signed_evidence import EvidenceRefused, confirm_signed_evidence
 from daimon.core.stores import mux_state
@@ -319,6 +320,10 @@ async def _confirm_room(
     if isinstance(evidence, EvidenceRefused):
         if evidence.reason == "unavailable":
             raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+        raise ReadRefused("access")
+    if limiting_ids_at(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    ):
         raise ReadRefused("access")
     if room_is_narrow(evidence) and pin.origin.memory_read_only is not True:
         raise ReadRefused("access")
