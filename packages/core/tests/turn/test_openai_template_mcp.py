@@ -411,17 +411,19 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
     from daimon.adapters.mcp.door_relay import build_door_handler
     from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.core._models import PlatformPrincipal
     from daimon.core.authz import Surface
     from daimon.core.discord_admission import DiscordAdmission
     from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
     from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
     from daimon.core.stores.domain import Role
     from daimon.core.turn_origin import turn_origin
+    from sqlalchemy import update
     from starlette.applications import Starlette
     from starlette.routing import Route
     from structlog.testing import capture_logs
 
-    from ..test_signed_evidence import _policy, _tie_address
+    from ..test_signed_evidence import NONVIEWER, _policy, _tie_address
     from .test_run_prepared_turn import with_invocation
 
     request, _, wire, _ = template
@@ -539,10 +541,13 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
                 headers={"Authorization": f"Bearer {token}"},
             )
 
-        async def new_connection(token):
+        async def connect(token):
             initialized = await send(token, "initialize")
             assert initialized.status_code == 200
             assert (await send(token, "notifications/initialized")).status_code == 202
+
+        async def new_connection(token):
+            await connect(token)
             listed = await send(token, "tools/list")
             assert listed.status_code == 200
             return [tool["name"] for tool in listed.json()["result"]["tools"]]
@@ -551,8 +556,29 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
             pytest.fail("the turn changed its admitted source or session")
 
         call_params = {"name": "read", "arguments": {}}
+        kept_tools = []
         for index in range(3):
             message = str(740000000000000100 + index)
+            denied = not private and index == 1
+            asker = NONVIEWER if denied else request.external_user_id
+            turn_admission = admission
+            if not private and index:
+                # Keep the account-bound session and change its Discord principal
+                # for the second turn. The second asker cannot read this room.
+                async with sessions.begin() as db:
+                    await db.execute(
+                        update(PlatformPrincipal)
+                        .where(PlatformPrincipal.account_id == admission.account_id)
+                        .values(external_id=asker)
+                    )
+                turn_admission = with_invocation(
+                    admission,
+                    request.tenant_id,
+                    human=True,
+                    external_user_id=asker,
+                    channel_id=channel,
+                    thread_id=request.thread_id,
+                )
             if private:
                 async with sessions.begin() as db:
                     await start_conversation(
@@ -577,10 +603,10 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
                     )
             prepared = await bind_session_impl(
                 request.deps,
-                admission,
+                turn_admission,
                 tenant_id=request.tenant_id,
                 platform="discord",
-                external_user_id=request.external_user_id,
+                external_user_id=asker,
                 thread_id=request.thread_id,
                 session_account_id=request.session_account_id,
                 reuse_existing=bool(index),
@@ -608,13 +634,34 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
             probe_errors = []
 
             async def probe(
-                call, *, index=index, before=before, observed=observed, probe_errors=probe_errors
+                call,
+                *,
+                index=index,
+                before=before,
+                denied=denied,
+                observed=observed,
+                probe_errors=probe_errors,
             ):
                 if call.method != "POST" or not call.url.path.endswith("/events"):
                     return
                 try:
                     token = bearer(wire.vault_credential["auth"])
                     assert token != before
+                    if denied:
+                        assert call_params["name"] in kept_tools
+                        upstream_before = len(exchanges)
+                        await connect(token)
+                        with capture_logs() as logs:
+                            refused = await send(token, "tools/call", call_params)
+                        assert refused.status_code == 200
+                        observed.append(refused.json()["result"]["isError"])
+                        assert len(exchanges) == upstream_before
+                        assert [
+                            entry["reason"]
+                            for entry in logs
+                            if entry["event"] == "door.hosted_request_refused"
+                        ] == ["access"]
+                        return
                     # The first turn retries both refused connections. The
                     # third turn replays a provider refresh after an idle gap.
                     for _ in range((2, 0, 1)[index]):
@@ -645,7 +692,7 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
                 platform_channel_id=channel if private else request.thread_id,
                 platform_message_id=message,
                 direct_mention_message_id=None if private else message,
-                direct_mention_user_id=None if private else request.external_user_id,
+                direct_mention_user_id=None if private else asker,
                 mention_check=lambda: True,
             ):
                 outcome = await run_prepared_turn(
@@ -654,7 +701,7 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
                     tenant_id=request.tenant_id,
                     platform="discord",
                     thread_id=request.thread_id,
-                    external_user_id=request.external_user_id,
+                    external_user_id=asker,
                     user_message="Use the data server.",
                     lifecycle=RecordingLifecycle(),
                     cancel=asyncio.Event(),
@@ -668,8 +715,13 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
             if probe_errors:
                 raise probe_errors[0]
             offered = list(tools) if private else ["read"]
-            assert observed == [offered] * (3, 1, 2)[index] + [{"content": content}]
-            assert signed_calls == ["read"] * (index + 1)
+            if denied:
+                assert observed == [True]
+            else:
+                assert observed == [offered] * (3, 1, 2)[index] + [{"content": content}]
+            if index == 0:
+                kept_tools.extend(observed[0])
+            assert signed_calls == ["read"] * (index + 1 - int(not private and index >= 1))
 
             # Inspect the relay's revoked-bearer answers separately from the
             # scripted provider connections above.
@@ -681,6 +733,7 @@ async def test_openai_live_receiver_discovery(certified_room, template, monkeypa
                 {"event": "mcp.token_rejected", "log_level": "warning", "reason": "revoked"}
             ]
             assert (await send(ended, "tools/call", call_params)).status_code == 401
+        assert len(wire.posts) == 1
 
 
 async def _revoked(request, token: str) -> bool:

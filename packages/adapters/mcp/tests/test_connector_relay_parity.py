@@ -1202,6 +1202,7 @@ def discovery_app() -> Starlette:
     [
         "openai-unbound",
         "openai-bound",
+        "openai-non-provider",
         "gemini-unbound",
         "gemini-bound",
         "forged",
@@ -1247,7 +1248,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
                 now=now,
                 ttl_days=0.005,  # pyright: ignore[reportArgumentType]
                 chat_execution=True,
-                surface="provider_turn",
+                surface=None if case == "openai-non-provider" else "provider_turn",
             )
             if case == "revoked":
                 await revoke_mcp_token(session, jti=token_jti(bearer), now=now)
@@ -1262,6 +1263,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
             access = await verifier.verify_receiver_token(bearer, receiver=key)
             assert access is not None
             assert access.claims[TOKEN_LABEL_CLAIM] == label
+            assert access.claims["no_confirmation_surface"] is (case != "openai-non-provider")
 
     app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
     headers = {"Authorization": f"Bearer {bearer}"} if bearer is not None else {}
@@ -1300,6 +1302,8 @@ async def test_openai_template_initialize_waits_for_a_turn(
             ]
             assert not any(entry["event"] == "connector_relay.hosted_failure" for entry in logs)
             assert not events
+        elif not declared and case == "openai-non-provider":
+            assert (initialized.status_code, initialized.content) == (403, b"")
         elif not declared and case in {"revoked", "rejected", "anonymous"}:
             assert (initialized.status_code, initialized.content) == (401, b"")
         else:
