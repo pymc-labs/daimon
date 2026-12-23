@@ -39,6 +39,7 @@ from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
 from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.connections.agent_use import own_turn
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -981,6 +982,7 @@ class ConnectorRelay:
         async with self._sessionmaker() as session:
             # Only the person who asked presses: read who that is, never a claim.
             person = await get_account_with_tenant(session, account_id=turn.requester)
+            own = await own_turn(session, origin, now=self._clock())
         if person is None or person.tenant_id != turn.tenant_id or not person.platform_user_id:
             return _tool_text(REFUSED_TEXT)
         now = self._clock()
@@ -1006,6 +1008,7 @@ class ConnectorRelay:
                     "server_key": connector.key,
                     "args": args,
                     "admin": False,
+                    host_calls.OWN_TURN: own,
                 },
                 expires_at=now + timedelta(seconds=timeout),
             )

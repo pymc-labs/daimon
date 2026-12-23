@@ -223,6 +223,37 @@ def wake_key(card_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"confirmed_call:{card_id}")
 
 
+#: On a card: the person's own message began the turn that asked (`agent_use.own_turn`).
+OWN_TURN: Final[str] = "own_turn"
+
+
+async def card_behind(
+    session: AsyncSession, origin: TurnOriginRow, *, now: dt.datetime
+) -> HostCallCardRow | None:
+    """The card whose approval started `origin`'s turn: that turn took its wake's claim as its
+    id. None for every other turn, and for a card of someone else, another place or agent."""
+    from daimon.core.stores import host_call_cards as cards
+    from daimon.core.stores.task_continuations import get_running_wake_row
+
+    wake = await get_running_wake_row(
+        session, tenant_id=origin.tenant_id, platform=origin.platform,
+        thread_id=origin.thread_id, owner=origin.id.hex, now=now,
+    )  # fmt: skip
+    if wake is None or wake.reason != "confirmed_call":
+        return None
+    held = await cards.list_cards(session, tenant_id=origin.tenant_id, thread_ids=(wake.thread_id,))
+    return next(
+        (
+            card
+            for card in held
+            if wake_key(card.id) == wake.idempotency_key
+            and card.requester_account_id == origin.account_id
+            and card.executing_ma_agent_id == origin.responder_ma_agent_id
+        ),
+        None,
+    )
+
+
 async def press_host_call(
     *,
     sessionmaker: async_sessionmaker[AsyncSession],

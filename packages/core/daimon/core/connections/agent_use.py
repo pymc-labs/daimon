@@ -17,12 +17,14 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.call_place import CallPlace
+from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
+from daimon.core.host_calls import OWN_TURN, card_behind
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
     Operation,
@@ -38,6 +40,7 @@ from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import SignIn
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.spaces import space_ids
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,12 +93,14 @@ _ROOM: Final = Operation(agent="", server="connections", server_url="", listing=
 class AgentTurn:
     """The running turn, from what Daimon recorded for it and never from a tool's input.
     `agent_id` is the Managed Agents id and `conversation` the turn's session thread.
-    `person` is who asks now; None in a routine or any run nobody attends."""
+    `person` is who asks now; None in a routine or any run nobody attends. `own` is `own_turn`:
+    only then does On count, so text another agent wrote never uses it."""
 
     place: CallPlace
     agent_id: str
     person: Person | None = None
     conversation: str = ""
+    own: bool = False
 
     def __post_init__(self) -> None:
         if self.person is None:
@@ -122,14 +127,34 @@ class AgentTurn:
         )
 
 
-async def turn_of(session: AsyncSession, origin: TurnOriginRow, place: CallPlace) -> AgentTurn:
+async def own_turn(session: AsyncSession, origin: TurnOriginRow, *, now: datetime) -> bool:
+    """Whether the person's own message began the turn, or their press on a card that such a
+    turn showed. A task another agent hands over is not their message."""
+    if is_live_person_turn(origin, now=now):
+        return True
+    card = await card_behind(session, origin, now=now)
+    return card is not None and card.reference.get(OWN_TURN) is True
+
+
+async def turn_of(
+    session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
+) -> AgentTurn:
     """The turn a record is of, with the person who asks now: `place.person`, never the
-    session's or the credential's owner. Nobody asks in a turn no person started, in a
-    helper's turn (its person asked another agent), in one held for outsiders or when the
-    sender is one."""
+    session's or the credential's owner. Nobody asks in a turn that no person's message or
+    press on this conversation's card started (a page's question is none), in a helper's turn
+    (its person asked another agent), in one held for outsiders or when the sender is one."""
     person = None
     asks = place.entry == "turn" and place.attended and place.held is None
-    if asks and origin.helper_of is None and not origin.sender_foreign and place.person:
+    if (
+        asks
+        and origin.helper_of is None
+        and not origin.sender_foreign
+        and place.person
+        and (
+            origin.human_invocation is True
+            or await card_behind(session, origin, now=now) is not None
+        )
+    ):
         found = await get_account_with_tenant(session, account_id=place.person)
         if (
             found is not None
@@ -144,7 +169,13 @@ async def turn_of(session: AsyncSession, origin: TurnOriginRow, place: CallPlace
                 found.platform_user_id,
                 found.external_id,
             )
-    return AgentTurn(place, origin.responder_ma_agent_id, person, origin.session_thread_id)
+    return AgentTurn(
+        place,
+        origin.responder_ma_agent_id,
+        person,
+        origin.session_thread_id,
+        own=person is not None and await own_turn(session, origin, now=now),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,16 +325,20 @@ async def _read(
     sessions: Sessions, settings: Settings, turn: AgentTurn, now: datetime
 ) -> AgentUse | Refused:
     tenant_id, person = turn.place.tenant_id, turn.person
-    # The person's own chat app: the web app shows that app's workspace.
-    platform = turn.place.platform if person is None else person.platform
+    async with sessions() as session:
+        tenant = await get_tenant(session, tenant_id)
+    # The workspace's own chat app, also in the web app, which shows that workspace.
+    platform = turn.place.platform if tenant is None else tenant.platform
     where = FeaturePlace(tenant_id, platform, agent_id=turn.agent_id)
     features = await resolve_features(sessions, settings, where, keys=CONNECTION_KEYS)
     if not connections_open(features.features):
         return Refused(OFF)
     allowed = False
     if (consent := turn.consent) is not None:
-        allowed = features.get("agent_connections").value == "on" and await owners_are_admins(
-            sessions, tenant_id=tenant_id, agent_id=turn.agent_id
+        allowed = (
+            turn.own
+            and features.get("agent_connections").value == "on"
+            and await owners_are_admins(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
         )
         if not allowed:
             async with sessions() as session:
@@ -370,6 +405,7 @@ __all__ = [
     "Room",
     "Named",
     "agent_use",
+    "own_turn",
     "owners_are_admins",
     "pick",
     "reasons",

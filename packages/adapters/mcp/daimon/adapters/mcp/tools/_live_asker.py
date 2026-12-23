@@ -3,13 +3,14 @@
 Read afresh for every call from the credential Daimon signed and the turn record it wrote,
 in one database session. The person is the turn's own asker: never the credential's account
 alone (in a shared hosted thread that is the thread's), and never anyone a tool's input
-names. Nobody asks in a routine, a watch, a timer, a helper's turn, an agent chat or an
-eval, and with two live turns in one session nobody can tell who does.
+names. Nobody asks in a routine, a watch, a timer, a page's question, a helper's turn, an
+agent chat or an eval, and with two live turns in one session nobody can tell who does.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import find_executing_agent
@@ -37,7 +38,7 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
         place, origin = await placed_turn(runtime, auth, session=session)
         alone = auth.fire_bound or auth.eval_item_id is not None
         if origin is not None and not alone:
-            return Asking(await turn_of(session, origin, place), origin)
+            return Asking(await turn_of(session, origin, place, now=datetime.now(UTC)), origin)
     if origin is not None:
         return Asking(AgentTurn(place, origin.responder_ma_agent_id), None)
     agent = await find_executing_agent(runtime, auth, auth.chat_agent_id)

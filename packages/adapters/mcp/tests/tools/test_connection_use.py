@@ -36,6 +36,7 @@ from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connection_consents, mux_state
@@ -47,6 +48,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -68,6 +70,7 @@ PROVIDERS: tuple[Provider, ...] = ("claude", "hosted", "selfhosted")
 CARDED = ["use_my_connections", "make_change"]
 _URL = "https://mcp.example.com/mcp"
 _CARD_MESSAGE = "msg-1"
+ASK_THREAD = "w1"
 
 
 async def _public(_host: str, _port: int) -> str:
@@ -179,13 +182,13 @@ class Scene:
     async def change(self, **kwargs: Any) -> str:
         return await self.call("make_change", CHANGE, **kwargs)
 
-    async def allow(self, conversation: str = DM) -> None:
+    async def allow(self, conversation: str = DM, platform: str = "discord") -> None:
         """Ana's yes, as a press on the first question keeps it."""
         async with self.sessions.begin() as session:
             await connection_consents.allow(
                 session,
                 connection_consents.ConsentKey(
-                    self.turns.tenant.id, self.turns.ana.id, AGENT, "discord", conversation
+                    self.turns.tenant.id, self.turns.ana.id, AGENT, platform, conversation
                 ),
             )
 
@@ -635,6 +638,61 @@ async def test_nobody_s_connections_are_used_where_nobody_asks(scene: Scene) -> 
     with pytest.raises(ToolError):
         await scene.change()
     assert scene.server.called == ["list_issues"], "and changes nothing"
+
+
+async def _refusal(scene: Scene, name: str, sent: dict[str, Any]) -> str:
+    with pytest.raises(ToolError) as refused:
+        await scene.call(name, sent)
+    return str(refused.value)
+
+
+async def test_a_page_s_question_is_not_the_viewer_asking(scene: Scene) -> None:
+    """Claim 1: an ask thread is attended, but its text is the page's. A yes or On is not used."""
+    await scene.turns.feature("agent_connections", "on")
+    await scene.allow(ASK_THREAD, "web")
+    await scene.turns.turn(
+        platform="web", parent_channel_id="web", thread_id=ASK_THREAD,
+        platform_channel_id=ASK_THREAD, human_invocation=human_invocation("page", True),
+    )  # fmt: skip
+    assert "Tracker" not in await scene.call("what_can_i_use")
+    assert await _refusal(scene, "use_tool", READ) == rule.NOBODY
+
+
+async def test_a_handed_over_task_asks_first_though_the_agent_is_on(scene: Scene) -> None:
+    """Claim 9: the turn acts for Ana on another agent's words, so On waits for her yes."""
+    await scene.turns.feature("agent_connections", "on")
+    await scene.turns.turn(platform_message_id=None)
+    assert await _refusal(scene, "use_tool", READ) == rule.ASK_FIRST
+    await scene.allow()
+    assert await scene.call("use_tool", READ) == "ran list_issues", "a yes she gave counts"
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["her_message", "handed_over"])
+async def test_the_turn_after_her_press_is_as_much_hers_as_the_one_that_asked(
+    scene: Scene, own: bool
+) -> None:
+    """Claims 1 and 9: a wake names her only for the card she pressed here, and On counts in it
+    only where her own message began the turn that showed the card."""
+    await scene.turns.feature("agent_connections", "on")
+    await scene.allow()
+    asking = await scene.turns.turn(platform_message_id="m-1" if own else None)
+    await scene.change(identity=scene.identity("hosted"))
+    key = host_calls.wake_key(await _press(scene))
+    await _ended(scene, asking)
+    async with scene.sessions.begin() as session:
+        await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
+    later = {"human_invocation": False, "platform_message_id": None}
+    other = await scene.turns.turn(**later)
+    assert await _refusal(scene, "use_tool", READ) == rule.NOBODY, "any other wake"
+    await _ended(scene, other)
+    now = datetime.now(UTC)
+    claim = await claim_wake(scene.sessions, idempotency_key=key, now=now)
+    assert claim is not None and await start_wake(scene.sessions, claim, now=now)
+    await scene.turns.turn(origin_id=uuid.UUID(claim.owner), **later)
+    if own:
+        assert await scene.call("use_tool", READ) == "ran list_issues"
+    else:
+        assert await _refusal(scene, "use_tool", READ) == rule.ASK_FIRST
 
 
 async def test_a_list_ends_with_the_company_data_the_session_already_has(

@@ -247,7 +247,8 @@ class Scene:
         async def verdict(*_: object) -> Rule:
             return rule
 
-        return ByAgent(AgentTurn(place, AGENT, person, "" if person is None else "t"), verdict)
+        thread = "" if person is None else "t"
+        return ByAgent(AgentTurn(place, AGENT, person, thread, own=person is not None), verdict)
 
     async def reach(self, person: Person):
         (found,) = await reachable(self.sessions, person, now=NOW)

@@ -197,11 +197,12 @@ class World:
     def agent_id(self) -> uuid.UUID:
         return derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
 
-    def turn(self, place: CallPlace = DM, *, asked: bool = True) -> AgentTurn:
+    def turn(self, place: CallPlace = DM, *, asked: bool = True, own: bool = True) -> AgentTurn:
         place = replace(place, tenant_id=self.tenant.id, person=self.asker.id)
         if not asked:
             return AgentTurn(replace(place, entry="routine", attended=False), AGENT)
-        return AgentTurn(place, AGENT, Person(self.tenant.id, self.asker.id, "discord", "u1"), "t")
+        person = Person(self.tenant.id, self.asker.id, "discord", "u1")
+        return AgentTurn(place, AGENT, person, "t", own=own)
 
     async def use(self, turn: AgentTurn | None = None) -> AgentUse | Refused:
         return await rule.agent_use(
@@ -362,6 +363,15 @@ async def test_on_counts_only_while_every_owner_is_an_admin(
     await _own(world, how, role, web_admin=web_admin)
     use = await world.ready()
     assert (use.allowed, use.note) == ((True, None) if counts else (False, rule.ASK_FIRST))
+
+
+async def test_on_acts_as_ask_first_in_a_turn_another_agent_s_text_began(world: World) -> None:
+    """Claim 9: a handed-over task is not the person's message; a yes they gave still counts."""
+    await world.set("agent_connections", "on")
+    handed = world.turn(own=False)
+    assert (await world.ready(handed)).note == rule.ASK_FIRST
+    await world.allow()
+    assert (await world.ready(handed)).allowed
 
 
 async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(

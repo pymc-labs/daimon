@@ -142,18 +142,15 @@ def connection_card_lookup(
     async def lookup(call: ToolCall) -> ConnectionCard | str:
         if settings is None or origin_id is None:
             return UNCHECKED
+        now = datetime.now(UTC)
         async with sessions() as session:
             origin = await get_live_origin(
-                session,
-                origin_id=origin_id,
-                tenant_id=tenant_id,
-                platform=platform,
-                now=datetime.now(UTC),
+                session, origin_id=origin_id, tenant_id=tenant_id, platform=platform, now=now
             )
             if origin is None:
                 return UNCHECKED
             place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
-            turn = await turn_of(session, origin, place)
+            turn = await turn_of(session, origin, place, now=now)
         card = await connection_card(sessions, settings, turn, origin.responder_name, call)
         return card.text if isinstance(card, Refused) else card
 

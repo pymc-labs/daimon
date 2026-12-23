@@ -171,6 +171,7 @@ class HostCallGate:
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
         from daimon.core.connections.agent_safety import connection_card
+        from daimon.core.connections.agent_use import own_turn
         from daimon.core.connections.model import Refused
         from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
@@ -289,6 +290,8 @@ class HostCallGate:
             if isinstance(card, Refused):
                 raise _refuse("no_connection_card", card.text)
             title, note = host_calls.headline_words(card.title), card.note
+        async with self._runtime.session_factory() as session:
+            own = await own_turn(session, origin, now=now)
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
         async with self._runtime.session_factory.begin() as session:
             created = await cards.create_card(
@@ -313,6 +316,7 @@ class HostCallGate:
                     "note": note,
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
+                    host_calls.OWN_TURN: own,
                     # The confirmed call's credential answers for the same eval item.
                     "eval_item": str(identity.eval_item_id) if identity.eval_item_id else None,
                 },

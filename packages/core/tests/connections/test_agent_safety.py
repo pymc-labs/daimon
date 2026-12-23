@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from daimon.core._models import TurnOrigin
 from daimon.core.authz import Subject
 from daimon.core.confirmation import ConfirmationPrompt, ConnectionCard, prompt_for_tool_call
 from daimon.core.connections import agent_safety, agent_use
@@ -33,6 +34,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
@@ -253,14 +255,20 @@ async def _origin(world: World, **fields: Any) -> TurnOriginRow:
         "shared_channel": False,
         "chat_session_id": "grant-1",
         "platform_channel_id": None,
+        "platform_message_id": "m-1",
     }
+    human = fields.get("attended", True)
     async with world.sessions.begin() as session:
-        return await create_origin(
+        made = await create_origin(
             session, tenant_id=world.tenant.id, account_id=world.asker.id, platform="discord",
             responder_ma_agent_id=AGENT, responder_name="Analyst",
             configuration_target_ma_agent_id=None, configuration_target_name=None,
             role=Role.USER, expires_at=now.replace(year=now.year + 1), now=now, **(given | fields),
         )  # fmt: skip
+        await session.execute(
+            update(TurnOrigin).where(TurnOrigin.id == made.id).values(human_invocation=human)
+        )
+    return made
 
 
 async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World) -> None:
