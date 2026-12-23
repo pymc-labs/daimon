@@ -44,6 +44,7 @@ _ENDED = "This request has ended. Ask again."
 _CONTROL = re.compile(r"room-write:([0-9a-f]{32}):(approve|deny)")
 _DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
 _EDIT_BUDGET_S = 2.0
+_SETTLEMENT_WATCH_S = 90
 # Leave space in Discord's 4,000-unit message budget for the notice and its timestamp.
 _PAGE_UNITS = 3400
 _MAX_PAGES = 6
@@ -253,6 +254,12 @@ def _stored_notice(
     return notices[status]
 
 
+def _startup_notice_ready(row: WriteProofRow, now: datetime) -> bool:
+    if row.status == "claimed" and row.claimed_at is not None:
+        return now >= row.claimed_at + proofs.CLAIM_ABANDON_AFTER
+    return row.status != "approved"
+
+
 async def _close_unanswered(
     sessions: Sessions,
     row: WriteProofRow,
@@ -353,6 +360,7 @@ class RoomWriteApprovals:
         self._running: set[UUID] = set()
         self._waiters: dict[UUID, _Waiter] = {}
         self._refreshing: dict[UUID, asyncio.Task[None]] = {}
+        self._startup_refreshes: set[asyncio.Task[None]] = set()
         self._posting: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def _retry_edit(
@@ -429,6 +437,31 @@ class RoomWriteApprovals:
             {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
         )
 
+    async def _observe_card(
+        self, sessions: Sessions, row: WriteProofRow, *, startup_clock: Clock | None = None
+    ) -> tuple[WriteProofRow, datetime] | None:
+        async with sessions() as db:
+            observed = await proofs.read_card_proof(
+                db,
+                tenant=row.tenant_id,
+                run=row.run_id,
+                proof=row.id,
+                clock=startup_clock or database_clock,
+            )
+        if observed is None:
+            return None
+        current, now = observed
+        if startup_clock is not None and current.status == "approved" and now >= current.expires_at:
+            # Expire under the store's locks. A relay that claimed first keeps its claim.
+            expired = await _close_unanswered(sessions, current, expired=True, clock=startup_clock)
+            return expired or current, now
+        return observed
+
+    def stop_startup_refreshes(self) -> None:
+        """Cancel startup watches without waiting for a poll or Discord edit."""
+        for task in self._startup_refreshes:
+            task.cancel()
+
     def _start_settlement_refresh(
         self,
         row: WriteProofRow,
@@ -436,35 +469,57 @@ class RoomWriteApprovals:
         sessions: Sessions,
         show: Callable[[WriteProofRow], Awaitable[None]],
         may_edit: Callable[[], bool] | None = None,
+        observed_at_startup: datetime | None = None,
+        db_clock: Clock = database_clock,
     ) -> None:
-        if row.status not in ("claimed", "unconfirmed") or row.id in self._refreshing:
+        watched = ("claimed", "unconfirmed")
+        startup = observed_at_startup is not None
+        if startup:
+            watched += ("approved",)
+        if row.status not in watched or row.id in self._refreshing:
             return
+
+        approval_wait = (
+            max(0.0, (row.expires_at - observed_at_startup).total_seconds())
+            if row.status == "approved" and observed_at_startup is not None
+            else 0.0
+        )
 
         async def refresh() -> None:
             # Relay settlement and its recovery sweep can run in other processes.
             last = row
-            async with asyncio.timeout(90):
-                while last.status in ("claimed", "unconfirmed"):
+            notice_ready = observed_at_startup is None or _startup_notice_ready(
+                row, observed_at_startup
+            )
+            loop = asyncio.get_running_loop()
+            timer = self._timeout_at(loop.time() + approval_wait + _SETTLEMENT_WATCH_S)
+            async with timer:
+                while last.status in watched:
                     await self._wait_for_poll()
                     if may_edit is not None and not may_edit():
                         return
                     try:
-                        async with sessions() as db:
-                            latest = await proofs.read_card_proof(
-                                db, tenant=row.tenant_id, run=row.run_id, proof=row.id
-                            )
+                        observed = await self._observe_card(
+                            sessions, row, startup_clock=db_clock if startup else None
+                        )
                     except Exception as error:
                         if not is_database_io_failure(error):
                             raise
                         continue
-                    if latest is None:
+                    if observed is None:
                         return
-                    if latest.status != last.status:
+                    latest, now = observed
+                    if last.status == "approved" and latest.status in ("claimed", "unconfirmed"):
+                        timer.reschedule(loop.time() + _SETTLEMENT_WATCH_S)
+                    ready = not startup or _startup_notice_ready(latest, now)
+                    if ready and (latest.status != last.status or not notice_ready):
                         await show(latest)
+                    notice_ready = ready
                     last = latest
 
         def finished(task: asyncio.Task[None]) -> None:
             self._refreshing.pop(row.id, None)
+            self._startup_refreshes.discard(task)
             if (
                 not task.cancelled()
                 and (error := task.exception()) is not None
@@ -474,6 +529,8 @@ class RoomWriteApprovals:
 
         task = asyncio.create_task(refresh(), name="door.approval_notice")
         self._refreshing[row.id] = task
+        if startup:
+            self._startup_refreshes.add(task)
         task.add_done_callback(finished)
 
     async def reconcile_startup(
@@ -488,22 +545,6 @@ class RoomWriteApprovals:
     ) -> None:
         """Recover card outcomes using the pre-gateway snapshot of message locators."""
         registered = {server.name: (server, registration_digest(server)) for server in servers}
-
-        async def read_outcome(candidate: WriteProofRow) -> tuple[WriteProofRow | None, bool]:
-            async with sessions() as db:
-                row = await proofs.read_card_proof(
-                    db, tenant=candidate.tenant_id, run=candidate.run_id, proof=candidate.id
-                )
-                waiting = (
-                    row is not None
-                    and row.status == "claimed"
-                    and row.claimed_at is not None
-                    and await db_clock(db) < row.claimed_at + proofs.CLAIM_ABANDON_AFTER
-                )
-                return row, waiting
-
-        async def show_latest(row: WriteProofRow) -> None:
-            await self._retry_edit(lambda: close_card(row))
 
         async def close_card(candidate: WriteProofRow) -> None:
             user = client.user
@@ -526,51 +567,71 @@ class RoomWriteApprovals:
             ):
                 return
 
-            row, waiting = await read_outcome(candidate)
-            if row is not None and row.status == "approved" and may_edit():
-                # This races with the relay's claim under the proof store's locks.
-                await _close_unanswered(sessions, row, confirmation_failed=True, clock=db_clock)
-                row, waiting = await read_outcome(candidate)
-            if row is None or row.status == "approved" or not may_edit():
+            observed = await self._observe_card(sessions, candidate, startup_clock=db_clock)
+            if observed is None or not may_edit():
                 return
-            if waiting:
-                self._start_settlement_refresh(
-                    row, sessions=sessions, show=show_latest, may_edit=may_edit
-                )
-                return
-
-            server, digest = registered.get(row.server, (None, None))
-            if digest != row.evidence.attachment.registration_digest:
-                server = None
-            if (
-                row.status == "done"
-                and server is None
-                and len(container.children) == 1
-                and row.finished_at is not None
-                and display.content.endswith(f"\n\nat <t:{int(row.finished_at.timestamp())}:F>")
-            ):
-                # The original registration may be gone, but its receipt is still on the card.
-                return
-            if row.status == "pending":
-                notice = Notice(_ENDED)
-            else:
-                notice = _stored_notice(row, server, after_restart=True)
+            row, now = observed
             # Request pages use single newlines. The displayed outcome follows a
             # blank line, including on cards posted before pagination labels.
             page = display.content.partition("\n\n")[0]
-            view = _view(page, notice=notice, proof=row.id)
-            text = next(
-                item.content
-                for item in view.walk_children()
-                if isinstance(item, discord.ui.TextDisplay)
-            )
-            if may_edit() and (text != display.content or len(container.children) > 1):
-                await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+            current_text = display.content
+            has_controls = len(container.children) > 1
+
+            async def show(latest: WriteProofRow) -> None:
+                nonlocal current_text, has_controls
+                server, digest = registered.get(latest.server, (None, None))
+                if digest != latest.evidence.attachment.registration_digest:
+                    server = None
+                if (
+                    latest.status == "done"
+                    and server is None
+                    and not has_controls
+                    and latest.finished_at is not None
+                    and current_text.endswith(f"\n\nat <t:{int(latest.finished_at.timestamp())}:F>")
+                ):
+                    # The original registration may be gone, but its receipt is still on the card.
+                    return
+                notice = (
+                    Notice(_ENDED)
+                    if latest.status == "pending"
+                    else _stored_notice(latest, server, after_restart=True)
+                )
+                view = _view(page, notice=notice, proof=latest.id)
+                text = next(
+                    item.content
+                    for item in view.walk_children()
+                    if isinstance(item, discord.ui.TextDisplay)
+                )
+                if text == current_text and not has_controls:
+                    return
+
+                async def edit() -> None:
+                    nonlocal current_text, has_controls
+                    if may_edit():
+                        await message.edit(
+                            view=view, allowed_mentions=discord.AllowedMentions.none()
+                        )
+                        current_text = text
+                        has_controls = False
+
+                await self._retry_edit(edit)
+
+            if _startup_notice_ready(row, now):
+                await show(row)
+            if may_edit():
+                self._start_settlement_refresh(
+                    row,
+                    sessions=sessions,
+                    show=show,
+                    may_edit=may_edit,
+                    observed_at_startup=now,
+                    db_clock=db_clock,
+                )
 
         for row in rows:
             if not may_edit():
                 return
-            await show_latest(row)
+            await self._retry_edit(lambda row=row: close_card(row))
 
     async def handle_press(self, interaction: discord.Interaction) -> bool:
         """Handle this card's controls, even if this process has no matching turn."""

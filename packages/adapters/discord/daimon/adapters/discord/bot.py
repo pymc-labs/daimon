@@ -1329,6 +1329,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
+        self._room_write_cards.stop_startup_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
         # Pending auto batches are unasked-for turns that have not started;

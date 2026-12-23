@@ -997,16 +997,24 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
 
 
 async def read_card_proof(
-    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID
-) -> WriteProofRow | None:
-    row = await session.scalar(
-        select(WriteProof).where(
-            WriteProof.tenant_id == tenant,
-            WriteProof.run_id == run,
-            WriteProof.id == proof,
+    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID, clock: Clock = database_clock
+) -> tuple[WriteProofRow, datetime] | None:
+    """Read the proof and its observation time in the same polling query."""
+    observed = (
+        await session.execute(
+            select(WriteProof, func.clock_timestamp()).where(
+                WriteProof.tenant_id == tenant,
+                WriteProof.run_id == run,
+                WriteProof.id == proof,
+            )
         )
+    ).one_or_none()
+    if observed is None:
+        return None
+    row, now = observed
+    return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
+        session
     )
-    return WriteProofRow.model_validate(row) if row is not None else None
 
 
 async def recent_posted_cards(

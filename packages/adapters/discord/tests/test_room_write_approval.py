@@ -761,20 +761,24 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
 
 
 @pytest.mark.parametrize(
-    ("state", "notice"),
+    ("state", "notice", "status"),
     [
-        ("pending", "This request has ended."),
-        ("approved", "Nothing changed."),
-        ("stale_claim", "Check whether it was saved before asking again."),
-        ("claimed", "Change saved"),
-        ("claimed_during_retirement", "Change saved"),
-        ("settled_after_snapshot", "Change saved"),
-        ("done", "Change saved"),
-        ("already_closed", "Change saved in the data server"),
+        ("pending", "This request has ended.", "pending"),
+        ("approved_claimed", "Change saved", "done"),
+        ("approved_expires", "Expired", "expired"),
+        ("expired_at_start", "Expired", "expired"),
+        ("claimed", "Change saved", "done"),
+        ("claim_ages", "Change saved", "done"),
+        ("stale_claim", "Change saved", "done"),
+        ("unconfirmed", "Change saved", "done"),
+        ("settled_after_snapshot", "Change saved", "done"),
+        ("already_closed", "Change saved in the data server", "done"),
+        ("shutdown", "Approved.", "approved"),
+        ("watch_timeout", "Approved.", "approved"),
     ],
 )
 async def test_startup_closes_recent_cards_from_stored_message_ids(
-    card_case, state, notice, monkeypatch
+    card_case, state, notice, status, monkeypatch
 ):
     from packages.core.tests.write_proof_support import settlement
 
@@ -790,13 +794,21 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
         card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
         async with asyncio.timeout(4):
             assert (await card.run()).allow
-        active_view = card.transport.edits[0]
+        active_view = card.transport.edits[-1]
     claimed = None
-    if state in ("stale_claim", "claimed", "settled_after_snapshot", "done", "already_closed"):
+    if state in (
+        "claimed",
+        "claim_ages",
+        "stale_claim",
+        "unconfirmed",
+        "settled_after_snapshot",
+        "already_closed",
+    ):
         claimed = await card.case.claimed()
-        if state in ("done", "already_closed"):
-            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+        if state == "unconfirmed":
+            await card.case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
         if state == "already_closed":
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
             active_view = _view(
                 "Request", notice=_stored_notice(await card.stored(), card.server), proof=row.id
             )
@@ -810,49 +822,48 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     async def edit(*, view, allowed_mentions):
         DiscordTransport.check_payload(view)
         assert allowed_mentions.to_dict()["parse"] == []
-        if state == "approved":
-            assert (await card.stored()).status == "retired"
+        if status == "expired":
+            assert (await card.stored()).status == "expired"
         message.components = [discord.Container(view.to_components()[0], None)]
+        return message
 
     message.edit = AsyncMock(side_effect=edit)
     fetch = AsyncMock(return_value=message)
     channel = SimpleNamespace(fetch_message=fetch)
     client = SimpleNamespace(user=message.author, get_partial_messageable=lambda *_, **__: channel)
-    polling = asyncio.Event()
-    release = asyncio.Event()
+    ticks = asyncio.Queue()
     poller = None
+    timer = None
 
     async def wait_for_poll():
         nonlocal poller
         poller = asyncio.current_task()
-        polling.set()
-        await release.wait()
+        tick = asyncio.get_running_loop().create_future()
+        ticks.put_nowait(tick)
+        await tick
 
-    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll)
+    def timeout_at(deadline):
+        nonlocal timer
+        timer = asyncio.timeout_at(deadline)
+        return timer
+
+    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll, timeout_at=timeout_at)
+    card.now = at(40 if state in ("stale_claim", "expired_at_start") else 10)
+    read = AsyncMock(wraps=proofs.read_card_proof)
+    monkeypatch.setattr(proofs, "read_card_proof", read)
     async with card.case.factory() as db:
-        older = await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601)))
-        assert older == []
-        candidates = await proofs.recent_posted_cards(db, clock=fixed_clock(at(10)))
-    assert [row.id for row in candidates] == [card.issued.row.id]
+        assert await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601))) == []
+        candidates = await proofs.recent_posted_cards(db, clock=card.db_clock)
+    assert [row.id for row in candidates] == [row.id]
 
     if state == "settled_after_snapshot":
 
         async def settle_before_returning_message(_message_id):
+            assert claimed is not None
             await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
             return message
 
         fetch.side_effect = settle_before_returning_message
-
-    if state == "claimed_during_retirement":
-        apply = proofs.apply
-
-        async def claim_first(db, *, tenant, run, event, clock):
-            nonlocal claimed
-            if isinstance(event, proofs.ConfirmFailed):
-                claimed = await card.case.claimed()
-            return await apply(db, tenant=tenant, run=run, event=event, clock=clock)
-
-        monkeypatch.setattr(proofs, "apply", claim_first)
 
     server = card.server
     if state == "already_closed":
@@ -865,43 +876,74 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
             servers=(server,),
             may_edit=lambda: True,
             sessions=card.case.factory,
-            db_clock=fixed_clock(at(40 if state == "stale_claim" else 10)),
+            db_clock=card.db_clock,
         )
+
+    def displayed():
+        (container,) = message.components
+        (display,) = container.children
+        return display.content
 
     await recover()
     fetch.assert_awaited_once_with(44)
     fetch.side_effect = None
-    if state in ("claimed", "claimed_during_retirement"):
-        async with asyncio.timeout(4):
-            await polling.wait()
+    async with asyncio.timeout(4):
+        if state in ("approved_claimed", "approved_expires", "shutdown", "watch_timeout"):
+            tick = await ticks.get()
             message.edit.assert_not_awaited()
+            assert (await card.stored()).status == "approved"
+            if state == "approved_claimed":
+                claimed = await card.case.claimed(seconds=11)
+                tick.set_result(None)
+                tick = await ticks.get()
+                message.edit.assert_not_awaited()
+                await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=12)
+                tick.set_result(None)
+            elif state == "approved_expires":
+                card.now = row.expires_at
+                tick.set_result(None)
+            elif state == "shutdown":
+                restarted.stop_startup_refreshes()
+            else:
+                assert timer is not None
+                timer.reschedule(asyncio.get_running_loop().time() - 1)
+        elif state in ("claimed", "claim_ages", "stale_claim", "unconfirmed"):
+            tick = await ticks.get()
+            if state in ("stale_claim", "unconfirmed"):
+                assert "couldn't confirm" in displayed()
+            else:
+                message.edit.assert_not_awaited()
+            if state == "claim_ages":
+                read.reset_mock()
+                card.now = at(33)
+                tick.set_result(None)
+                tick = await ticks.get()
+                assert "couldn't confirm" in displayed()
+                assert (await card.stored()).status == "claimed"
+                read.assert_awaited_once()
             assert claimed is not None
-            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
-            release.set()
-            assert poller is not None
-            await poller
-    (container,) = message.components
-    (display,) = container.children
-    assert display.content.startswith(_text(active_view).partition("\n\n")[0])
-    assert notice in display.content
-    assert "Only the person who asked" not in display.content
-    await recover()
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=41)
+            tick.set_result(None)
+
+        if poller is not None:
+            result = (await asyncio.gather(poller, return_exceptions=True))[0]
+            if state == "shutdown":
+                assert isinstance(result, asyncio.CancelledError)
+            elif state == "watch_timeout":
+                assert isinstance(result, TimeoutError)
+            else:
+                assert result is None
+
+    assert displayed().startswith(_text(active_view).partition("\n\n")[0])
+    assert notice in displayed()
+    assert "Only the person who asked" not in displayed()
+    assert (await card.stored()).status == status
+    edits = message.edit.await_count
+    if state not in ("shutdown", "watch_timeout"):
+        await recover()
+        assert message.edit.await_count == edits
     if state == "already_closed":
         message.edit.assert_not_awaited()
-    else:
-        message.edit.assert_awaited_once()
-    if state == "approved":
-        assert (
-            await card.case.commit(card.case.claim(), seconds=11)
-        ).outcome is not proofs.Outcome.CLAIMED
-    assert (await card.stored()).status == {
-        "approved": "retired",
-        "claimed": "done",
-        "claimed_during_retirement": "done",
-        "stale_claim": "claimed",
-        "settled_after_snapshot": "done",
-        "already_closed": "done",
-    }.get(state, state)
 
 
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
