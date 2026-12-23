@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[2] / "packages"
 # Modules that open access and add no block, each with its reason.
 WITHOUT = {
     "core/daimon/core/github_app_session.py": (
-        "Refreshes the tokens of a running session, whose prompt was set when it started."
+        "Refreshes the tokens of a running session. Its prompt was set when it started, so "
+        "a Claude conversation keeps the file as it was then."
     ),
     "core/daimon/core/github_turn_router.py": (
         "Opens access for its callers: the hosts that check out are scanned here, and a "
