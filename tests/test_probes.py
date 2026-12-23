@@ -1,5 +1,6 @@
-"""The live probes' contract (probes/README.md) against a local server."""
+"""The live probes' contract (probes/README.md) and the nightly run, against a local server."""
 
+import importlib.util
 import json
 import os
 import shutil
@@ -13,9 +14,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+import yaml
 
 _ROOT = Path(__file__).resolve().parents[1]
 _READ = _ROOT / "probes/read"
+_spec = importlib.util.spec_from_file_location(
+    "nightly_probes", _ROOT / "scripts/nightly_probes.py"
+)
+assert _spec and _spec.loader
+nightly = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(nightly)
+
 _TEAMS = _READ / "teams_token_keys.py"
 # Metadata constants are observed. Key values and failure responses are synthetic.
 _METADATA: dict[str, object] = {
@@ -330,3 +339,71 @@ def test_every_read_probe_has_its_facts_and_changes_nothing() -> None:
         facts = json.loads(probe.with_suffix(".json").read_text(encoding="utf-8"))
         assert isinstance(facts, dict) and facts, probe
         assert "compare(" in probe.read_text(encoding="utf-8"), probe
+
+
+@pytest.mark.parametrize(
+    ("output", "exit_code"),
+    [
+        (b'{"same": false}', 3),
+        (b"\xff", 0),
+        (b'{"fact": "x", "same": false, "seen": 1}', 2),
+        (b'{"fact": "x", "same": false, "seen": 1}', 0),
+        (b'{"cannot_ask": "down"}', 3),
+        (b'{"cannot_ask": "down"}', 0),
+        (b"", 3),
+        (b"", 1),
+    ],
+)
+def test_nightly_rejects_broken_output(tmp_path, output, exit_code):
+    probe = tmp_path / "synthetic.py"
+    probe.write_text(f"import sys\nsys.stdout.buffer.write({output!r})\nsys.exit({exit_code})")
+    assert nightly.ask(probe, 2)[0] == 1
+
+
+def test_the_nightly_run_reads_only_and_runs_from_main_only() -> None:
+    assert _READ == nightly.PROBES
+    workflow = yaml.safe_load((_ROOT / ".github/workflows/probes.yml").read_text())
+    job = workflow["jobs"]["read"]
+    assert "github.ref == 'refs/heads/main'" in job["if"] and job["environment"] == "probes"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "env" not in job
+
+
+def test_nightly_reports_every_probe_and_retries_only_an_unavailable_one(
+    tmp_path, monkeypatch, capsys
+):
+    folder = tmp_path / "read"
+    folder.mkdir()
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert nightly.main(folder, retry_after=0) == 1
+    assert "no read-only probes found" in summary.read_text()
+    capsys.readouterr()
+    for name, result, code in (
+        ("a_changed", {"fact": "limit", "same": False, "seen": "x|\n::error::" + "z" * 1000}, 3),
+        ("b_broken", {"same": False}, 3),
+        ("c_unavailable", {"cannot_ask": "down"}, 2),
+        ("d_unchanged", {"fact": "limit", "same": True, "seen": 1}, 0),
+    ):
+        counter = tmp_path / name
+        first_attempt = (
+            f"from pathlib import Path\nif Path({str(counter)!r}).read_text() == 'x':\n"
+            f"    print({json.dumps({'cannot_ask': 'down'})!r})\n    raise SystemExit(2)\n"
+            if name == "d_unchanged"
+            else ""
+        )
+        (folder / f"{name}.py").write_text(
+            f"with open({str(counter)!r}, 'a') as count: count.write('x')\n"
+            + first_attempt
+            + f"print({json.dumps(result)!r})\nraise SystemExit({code})"
+        )
+    assert nightly.main(folder, retry_after=0) == 1
+    table = summary.read_text()
+    assert table == capsys.readouterr().out
+    assert table.count("\n") == 6 and table.count("|") == 18
+    assert "::" not in table and len(table) < 800
+    assert "warning" in table and "unchanged" in table
+    assert [path.read_text() for path in sorted(tmp_path.glob("[a-d]_*"))] == ["x", "x", "xx", "xx"]
+    (folder / "a_changed.py").unlink()
+    (folder / "b_broken.py").unlink()
+    assert nightly.main(folder, retry_after=0) == 0

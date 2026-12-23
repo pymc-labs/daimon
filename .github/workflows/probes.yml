@@ -1,0 +1,26 @@
+name: Nightly probes
+
+# Off until the repository variable NIGHTLY_PROBES is `true`. Only main runs the probes.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probes
+  cancel-in-progress: false
+
+jobs:
+  read:
+    name: Read-only probes
+    if: github.ref == 'refs/heads/main' && vars.NIGHTLY_PROBES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: probes
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: run the probes
+        run: python3 scripts/nightly_probes.py
