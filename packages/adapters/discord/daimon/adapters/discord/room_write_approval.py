@@ -13,6 +13,7 @@ from weakref import WeakValueDictionary
 import aiohttp
 import structlog
 from daimon.adapters.discord.card import CardView, card_rows, notice_card
+from daimon.adapters.discord.post_transport import discord_retry_after
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.db_transient import is_database_io_failure
@@ -369,10 +370,15 @@ class RoomWriteApprovals:
                 # discord.py normally waits itself and exposes this if it cannot.
                 delay = error.retry_after
             except discord.HTTPException as error:
-                if error.status in (403, 404):
+                if error.status == 429:
+                    delay = discord_retry_after(error)
+                elif 400 <= error.status < 500:
                     return
-            except (aiohttp.ClientError, OSError):
-                pass
+            except Exception as error:
+                if not isinstance(
+                    error, (aiohttp.ClientError, OSError)
+                ) and not is_database_io_failure(error):
+                    raise
             finally:
                 if first_attempt is not None:
                     first_attempt.set_result(None)
@@ -423,6 +429,53 @@ class RoomWriteApprovals:
             {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
         )
 
+    def _start_settlement_refresh(
+        self,
+        row: WriteProofRow,
+        *,
+        sessions: Sessions,
+        show: Callable[[WriteProofRow], Awaitable[None]],
+        may_edit: Callable[[], bool] | None = None,
+    ) -> None:
+        if row.status not in ("claimed", "unconfirmed") or row.id in self._refreshing:
+            return
+
+        async def refresh() -> None:
+            # Relay settlement and its recovery sweep can run in other processes.
+            last = row
+            async with asyncio.timeout(90):
+                while last.status in ("claimed", "unconfirmed"):
+                    await self._wait_for_poll()
+                    if may_edit is not None and not may_edit():
+                        return
+                    try:
+                        async with sessions() as db:
+                            latest = await proofs.read_card_proof(
+                                db, tenant=row.tenant_id, run=row.run_id, proof=row.id
+                            )
+                    except Exception as error:
+                        if not is_database_io_failure(error):
+                            raise
+                        continue
+                    if latest is None:
+                        return
+                    if latest.status != last.status:
+                        await show(latest)
+                    last = latest
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._refreshing.pop(row.id, None)
+            if (
+                not task.cancelled()
+                and (error := task.exception()) is not None
+                and not isinstance(error, TimeoutError)
+            ):
+                log.warning("door.approval_notice_read_failed", error_type=type(error).__name__)
+
+        task = asyncio.create_task(refresh(), name="door.approval_notice")
+        self._refreshing[row.id] = task
+        task.add_done_callback(finished)
+
     async def reconcile_startup(
         self,
         rows: Sequence[WriteProofRow],
@@ -430,18 +483,36 @@ class RoomWriteApprovals:
         client: discord.Client,
         servers: Sequence[DoorServer],
         may_edit: Callable[[], bool],
+        sessions: Sessions,
+        db_clock: Clock = database_clock,
     ) -> None:
-        """Close cards from the pre-gateway snapshot using only Discord message edits."""
+        """Recover card outcomes using the pre-gateway snapshot of message locators."""
         registered = {server.name: (server, registration_digest(server)) for server in servers}
 
-        async def close_card(row: WriteProofRow) -> None:
+        async def read_outcome(candidate: WriteProofRow) -> tuple[WriteProofRow | None, bool]:
+            async with sessions() as db:
+                row = await proofs.read_card_proof(
+                    db, tenant=candidate.tenant_id, run=candidate.run_id, proof=candidate.id
+                )
+                waiting = (
+                    row is not None
+                    and row.status == "claimed"
+                    and row.claimed_at is not None
+                    and await db_clock(db) < row.claimed_at + proofs.CLAIM_ABANDON_AFTER
+                )
+                return row, waiting
+
+        async def show_latest(row: WriteProofRow) -> None:
+            await self._retry_edit(lambda: close_card(row))
+
+        async def close_card(candidate: WriteProofRow) -> None:
             user = client.user
             if not may_edit() or user is None:
                 return
-            source = row.evidence.source
+            source = candidate.evidence.source
             try:
                 thread_id = int(source.thread_id)
-                message_id = int(row.card.message_ids[-1])
+                message_id = int(candidate.card.message_ids[-1])
             except ValueError:
                 return
             channel = client.get_partial_messageable(thread_id, guild_id=int(source.guild_id))
@@ -454,10 +525,33 @@ class RoomWriteApprovals:
                 or not isinstance(display := container.children[0], discord.TextDisplay)
             ):
                 return
+
+            row, waiting = await read_outcome(candidate)
+            if row is not None and row.status == "approved" and may_edit():
+                # This races with the relay's claim under the proof store's locks.
+                await _close_unanswered(sessions, row, confirmation_failed=True, clock=db_clock)
+                row, waiting = await read_outcome(candidate)
+            if row is None or row.status == "approved" or not may_edit():
+                return
+            if waiting:
+                self._start_settlement_refresh(
+                    row, sessions=sessions, show=show_latest, may_edit=may_edit
+                )
+                return
+
             server, digest = registered.get(row.server, (None, None))
             if digest != row.evidence.attachment.registration_digest:
                 server = None
-            if row.status in ("pending", "approved"):
+            if (
+                row.status == "done"
+                and server is None
+                and len(container.children) == 1
+                and row.finished_at is not None
+                and display.content.endswith(f"\n\nat <t:{int(row.finished_at.timestamp())}:F>")
+            ):
+                # The original registration may be gone, but its receipt is still on the card.
+                return
+            if row.status == "pending":
                 notice = Notice(_ENDED)
             else:
                 notice = _stored_notice(row, server, after_restart=True)
@@ -476,7 +570,7 @@ class RoomWriteApprovals:
         for row in rows:
             if not may_edit():
                 return
-            await self._retry_edit(lambda row=row: close_card(row))
+            await show_latest(row)
 
     async def handle_press(self, interaction: discord.Interaction) -> bool:
         """Handle this card's controls, even if this process has no matching turn."""
@@ -565,35 +659,9 @@ class RoomWriteApprovals:
                     await self._show_notice(message, posted_page, row.id, closed, server)
             return closed
 
-        async def refresh_settlement(last: WriteProofRow) -> None:
-            # Relay settlement and its recovery sweep can run in other processes.
-            # Only a still-open or unknown claim needs to be watched.
-            async with asyncio.timeout(90):
-                while last.status in ("claimed", "unconfirmed"):
-                    await self._wait_for_poll()
-                    try:
-                        async with sessions() as db:
-                            latest = await proofs.read_card_proof(
-                                db, tenant=row.tenant_id, run=row.run_id, proof=row.id
-                            )
-                    except Exception as error:
-                        if not is_database_io_failure(error):
-                            raise
-                        continue
-                    if latest is None:
-                        return
-                    if latest.status != last.status and message is not None:
-                        await self._show_notice(message, posted_page, row.id, latest, server)
-                    last = latest
-
-        def refresh_finished(task: asyncio.Task[None]) -> None:
-            self._refreshing.pop(row.id, None)
-            if (
-                not task.cancelled()
-                and (error := task.exception()) is not None
-                and not isinstance(error, TimeoutError)
-            ):
-                log.warning("door.approval_notice_read_failed", error_type=type(error).__name__)
+        async def show_settlement(latest: WriteProofRow) -> None:
+            if message is not None:
+                await self._show_notice(message, posted_page, row.id, latest, server)
 
         retired = False
         retirement_lock = asyncio.Lock()
@@ -605,16 +673,8 @@ class RoomWriteApprovals:
                     return
                 closed = await close_unsent()
                 retired = closed is not None
-                if (
-                    closed is not None
-                    and closed.status in ("claimed", "unconfirmed")
-                    and row.id not in self._refreshing
-                ):
-                    task = asyncio.create_task(
-                        refresh_settlement(closed), name="door.approval_notice"
-                    )
-                    self._refreshing[row.id] = task
-                    task.add_done_callback(refresh_finished)
+                if closed is not None:
+                    self._start_settlement_refresh(closed, sessions=sessions, show=show_settlement)
 
         try:
             try:

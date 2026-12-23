@@ -45,7 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 
 _UNUSED = ("pending", "approved")
-_ABANDON_AFTER = timedelta(seconds=30)
+CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
 _RECENT_CARD_AGE = timedelta(hours=1)
 _RECENT_CARD_LIMIT = 50
@@ -926,7 +926,7 @@ async def _settle(
                 # Lost write answer or abandonment, with atomic repeat prohibition.
                 if (
                     resolution == WriteResolution.ABANDONED
-                    and facts.now < event.claimed_at + _ABANDON_AFTER
+                    and facts.now < event.claimed_at + CLAIM_ABANDON_AFTER
                 ):
                     return Result(Outcome.UNCHANGED)
                 finish = _transition_time(facts.now, row)
@@ -1044,7 +1044,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
                             or_(
                                 WriteProof.status.in_(_UNUSED) & (WriteProof.expires_at <= now),
                                 (WriteProof.status == "claimed")
-                                & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
+                                & (WriteProof.claimed_at <= now - CLAIM_ABANDON_AFTER),
                             )
                         )
                         .order_by(WriteProof.id)

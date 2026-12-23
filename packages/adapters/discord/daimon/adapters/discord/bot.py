@@ -1965,7 +1965,7 @@ class DaimonBot(commands.Bot):
         if self._room_write_recovery_started or not may_edit():
             return
         self._room_write_recovery_started = True
-        # Snapshot before the gateway accepts a turn. Only REST edits run in the background.
+        # Snapshot the card locators before the gateway accepts a turn.
         try:
             async with asyncio.timeout(2), self.runtime.sessionmaker() as session:
                 rows = await write_proofs.recent_posted_cards(session)
@@ -1984,6 +1984,7 @@ class DaimonBot(commands.Bot):
                     client=self,
                     servers=self.runtime.settings.mcp_identity.doors,
                     may_edit=may_edit,
+                    sessions=self.runtime.sessionmaker,
                 )
             )
 

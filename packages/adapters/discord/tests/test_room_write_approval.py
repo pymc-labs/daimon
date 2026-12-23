@@ -115,7 +115,7 @@ async def card_case(db_committing_engine, db_clean, request):
                     "change": {
                         "question": "Save this change?",
                         "button": "Save change",
-                        "done": "Change saved",
+                        "done": "Change saved in the data server",
                         "fields": [
                             ["person.name", "Name"],
                             ["person.n", "Number"],
@@ -405,7 +405,7 @@ async def test_pages_from_same_thread_are_posted_together(card_case, interruptio
         second.stopped.set()
 
 
-@pytest.mark.parametrize("status", [503, 429, 404, 403])
+@pytest.mark.parametrize("status", [503, 429, "sdk429", 400, 401, 403, 404])
 async def test_final_edit_retries_without_holding_the_turn(card_case, status):
     card = RunningCard(card_case)
     delays = asyncio.Queue()
@@ -428,9 +428,12 @@ async def test_final_edit_retries_without_holding_the_turn(card_case, status):
             return
         attempts += 1
         if attempts < 3:
-            if status == 429:
+            if status == "sdk429":
                 raise discord.RateLimited(retry_after)
-            raise discord.HTTPException(SimpleNamespace(status=status, reason="Test"), None)
+            response = SimpleNamespace(
+                status=status, reason="Test", headers={"Retry-After": str(retry_after)}
+            )
+            raise discord.HTTPException(response, None)
         finished.set()
 
     card.transport.before_edit = fail_final_edit
@@ -440,14 +443,14 @@ async def test_final_edit_retries_without_holding_the_turn(card_case, status):
         card.stopped.set()
         assert not (await running).allow
         assert (await card.stored()).status == "retired"
-        if status in (403, 404):
+        if status in (400, 401, 403, 404):
             assert attempts == 1 and sleeps == []
         else:
             for _ in range(2):
                 (await delays.get()).set_result(None)
             await finished.wait()
             assert attempts == 3
-            if status == 429:
+            if status in (429, "sdk429"):
                 assert sleeps == [retry_after, retry_after]
             else:
                 assert 0 < sleeps[0] < sleeps[1]
@@ -761,12 +764,18 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     ("state", "notice"),
     [
         ("pending", "This request has ended."),
-        ("approved", "This request has ended."),
-        ("claimed", "Check whether it was saved before asking again."),
+        ("approved", "Nothing changed."),
+        ("stale_claim", "Check whether it was saved before asking again."),
+        ("claimed", "Change saved"),
+        ("claimed_during_retirement", "Change saved"),
+        ("settled_after_snapshot", "Change saved"),
         ("done", "Change saved"),
+        ("already_closed", "Change saved in the data server"),
     ],
 )
-async def test_startup_closes_recent_cards_from_stored_message_ids(card_case, state, notice):
+async def test_startup_closes_recent_cards_from_stored_message_ids(
+    card_case, state, notice, monkeypatch
+):
     from packages.core.tests.write_proof_support import settlement
 
     card = RunningCard(card_case)
@@ -782,10 +791,15 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(card_case, st
         async with asyncio.timeout(4):
             assert (await card.run()).allow
         active_view = card.transport.edits[0]
-    if state in ("claimed", "done"):
+    claimed = None
+    if state in ("stale_claim", "claimed", "settled_after_snapshot", "done", "already_closed"):
         claimed = await card.case.claimed()
-        if state == "done":
+        if state in ("done", "already_closed"):
             await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+        if state == "already_closed":
+            active_view = _view(
+                "Request", notice=_stored_notice(await card.stored(), card.server), proof=row.id
+            )
 
     message = SimpleNamespace(
         id=44,
@@ -796,34 +810,98 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(card_case, st
     async def edit(*, view, allowed_mentions):
         DiscordTransport.check_payload(view)
         assert allowed_mentions.to_dict()["parse"] == []
+        if state == "approved":
+            assert (await card.stored()).status == "retired"
         message.components = [discord.Container(view.to_components()[0], None)]
 
     message.edit = AsyncMock(side_effect=edit)
     fetch = AsyncMock(return_value=message)
     channel = SimpleNamespace(fetch_message=fetch)
     client = SimpleNamespace(user=message.author, get_partial_messageable=lambda *_, **__: channel)
-    restarted = RoomWriteApprovals()
+    polling = asyncio.Event()
+    release = asyncio.Event()
+    poller = None
+
+    async def wait_for_poll():
+        nonlocal poller
+        poller = asyncio.current_task()
+        polling.set()
+        await release.wait()
+
+    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll)
     async with card.case.factory() as db:
         older = await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601)))
         assert older == []
         candidates = await proofs.recent_posted_cards(db, clock=fixed_clock(at(10)))
     assert [row.id for row in candidates] == [card.issued.row.id]
 
+    if state == "settled_after_snapshot":
+
+        async def settle_before_returning_message(_message_id):
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+            return message
+
+        fetch.side_effect = settle_before_returning_message
+
+    if state == "claimed_during_retirement":
+        apply = proofs.apply
+
+        async def claim_first(db, *, tenant, run, event, clock):
+            nonlocal claimed
+            if isinstance(event, proofs.ConfirmFailed):
+                claimed = await card.case.claimed()
+            return await apply(db, tenant=tenant, run=run, event=event, clock=clock)
+
+        monkeypatch.setattr(proofs, "apply", claim_first)
+
+    server = card.server
+    if state == "already_closed":
+        server = server.model_copy(update={"agents": (*server.agents, "another")})
+
     async def recover():
         await restarted.reconcile_startup(
-            candidates, client=client, servers=(card.server,), may_edit=lambda: True
+            candidates,
+            client=client,
+            servers=(server,),
+            may_edit=lambda: True,
+            sessions=card.case.factory,
+            db_clock=fixed_clock(at(40 if state == "stale_claim" else 10)),
         )
 
     await recover()
     fetch.assert_awaited_once_with(44)
+    fetch.side_effect = None
+    if state in ("claimed", "claimed_during_retirement"):
+        async with asyncio.timeout(4):
+            await polling.wait()
+            message.edit.assert_not_awaited()
+            assert claimed is not None
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+            release.set()
+            assert poller is not None
+            await poller
     (container,) = message.components
     (display,) = container.children
     assert display.content.startswith(_text(active_view).partition("\n\n")[0])
     assert notice in display.content
     assert "Only the person who asked" not in display.content
     await recover()
-    message.edit.assert_awaited_once()
-    assert (await card.stored()).status == state
+    if state == "already_closed":
+        message.edit.assert_not_awaited()
+    else:
+        message.edit.assert_awaited_once()
+    if state == "approved":
+        assert (
+            await card.case.commit(card.case.claim(), seconds=11)
+        ).outcome is not proofs.Outcome.CLAIMED
+    assert (await card.stored()).status == {
+        "approved": "retired",
+        "claimed": "done",
+        "claimed_during_retirement": "done",
+        "stale_claim": "claimed",
+        "settled_after_snapshot": "done",
+        "already_closed": "done",
+    }.get(state, state)
 
 
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
