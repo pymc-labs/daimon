@@ -44,6 +44,7 @@ from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import declared_door_choice, door_connections, door_declaration
 from daimon.core.door_write_face import (
     Facts,
+    PrivateApproval,
     Refusal,
     Requester,
     ThreadApproval,
@@ -102,7 +103,7 @@ type ApplyCardEvent = Callable[
 @dataclass(frozen=True, slots=True, repr=False)
 class IssuedApproval:
     row: WriteProofRow
-    approval: ThreadApproval | None
+    approval: ThreadApproval | PrivateApproval | None
     apply_live: ApplyCardEvent | None = None
 
 

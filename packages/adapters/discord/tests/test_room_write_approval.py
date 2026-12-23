@@ -18,7 +18,13 @@ from daimon.core.config import DoorServer
 from daimon.core.door_approval import run_id
 from daimon.core.door_issue import IssuedApproval
 from daimon.core.door_registration import registration_digest
-from daimon.core.door_write_face import Facts, Requester, ThreadApproval, render_stored_approval
+from daimon.core.door_write_face import (
+    Facts,
+    PrivateApproval,
+    Requester,
+    ThreadApproval,
+    render_stored_approval,
+)
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
 from daimon.core.stores.domain import ProofEvidence
@@ -119,6 +125,9 @@ class DiscordTransport:
 
 @pytest.fixture
 async def card_case(db_committing_engine, db_clean, request):
+    mode = getattr(request, "param", None)
+    private = mode == "private"
+    thread = "dm:chat" if private else "22"
     server = DoorServer.model_validate(
         {
             "name": "sample",
@@ -140,7 +149,7 @@ async def card_case(db_committing_engine, db_clean, request):
                             ["person.n", "Number"],
                             ["person.note", "Note"],
                         ],
-                        "private": False,
+                        "private": private,
                     }
                 },
             },
@@ -151,7 +160,7 @@ async def card_case(db_committing_engine, db_clean, request):
         principal = await make_platform_principal(db, platform="discord", external_id="55")
     evidence = proof_evidence(principal.id)
     evidence["source"].update(
-        guild_id="11", parent_channel_id="33", thread_id="22", message_id="66"
+        guild_id="11", parent_channel_id="33", thread_id=thread, message_id="66"
     )
     evidence["attachment"]["registration_digest"] = registration_digest(server)
     subject = proofs.Subject(
@@ -163,9 +172,12 @@ async def card_case(db_committing_engine, db_clean, request):
         ProofEvidence.model_validate(evidence),
     )
     case = Case(
-        sessions, principal.tenant_id, run_id(principal.tenant_id, "11", "33", "22", "66"), subject
+        sessions,
+        principal.tenant_id,
+        run_id(principal.tenant_id, "11", "33", thread, "66"),
+        subject,
     )
-    if mode := getattr(request, "param", None):
+    if mode not in (None, "private"):
         args = {
             "fence": {"name": "a ``` b", "n": 1},
             "multipart": {"name": "a" * 2500, "n": "b" * 2500},
@@ -183,7 +195,7 @@ async def card_case(db_committing_engine, db_clean, request):
         server=server,
         facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
     )
-    assert isinstance(approval, ThreadApproval)
+    assert isinstance(approval, PrivateApproval if private else ThreadApproval)
     return case, IssuedApproval(row, approval), server
 
 
@@ -1153,3 +1165,10 @@ async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement
         await asyncio.gather(*pollers)
     assert len(pollers) == 1
     assert "Change saved" in _text(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("card_case", ["private"], indirect=True)
+async def test_a_private_card_is_not_posted_in_a_thread(card_case):
+    card = RunningCard(card_case)
+    assert not (await card.run()).allow
+    assert not card.transport.sent and (await card.stored()).status == "pending"

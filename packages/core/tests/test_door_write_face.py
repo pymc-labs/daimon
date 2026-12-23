@@ -16,6 +16,7 @@ from daimon.core.door_write_face import (
     Facts,
     Line,
     Notice,
+    PrivateApproval,
     Quote,
     Refusal,
     Requester,
@@ -386,6 +387,10 @@ def test_a_write_without_a_public_card_has_no_face() -> None:
     assert _render({}, cards={"change": _WORDS | {"private": True}}) == _NO_CARD
     unknown = render_write_face(server=_server(), tool="<@123>", arguments="{}", facts=_FACTS)
     assert unknown == _refused("It has no approval card for a shared thread.", "This tool")
+    private = render_write_face(
+        server=_server(cards={}), tool="change", arguments="{}", facts=_FACTS, private=True
+    )
+    assert private == _refused("It has no approval card.")
 
 
 def test_record_and_requester_must_be_displayable() -> None:
@@ -650,3 +655,21 @@ def test_realistic_requests_show_every_argument(
     card = _render(data, cards={"change": _WORDS | {"fields": fields}})
     assert isinstance(card, Card)
     assert card.lines == (*_lines(*expected), _REQUESTER)
+
+
+def test_a_private_row_shows_a_private_card_for_its_real_channel() -> None:
+    server = _server(cards={"change": _WORDS | {"private": True}})
+    row = WriteProofRow.model_validate(proof_values(uuid4(), uuid4(), uuid4()))
+    evidence = row.evidence.model_copy(
+        update={
+            "attachment": row.evidence.attachment.model_copy(
+                update={"registration_digest": registration_digest(server)}
+            )
+        }
+    )
+    in_room = row.model_copy(update={"evidence": evidence})
+    assert render_stored_approval(in_room, server=server, facts=_FACTS) == _NO_CARD
+    source = evidence.source.model_copy(update={"thread_id": "dm:chat", "parent_channel_id": "777"})
+    private = row.model_copy(update={"evidence": evidence.model_copy(update={"source": source})})
+    shown = render_stored_approval(private, server=server, facts=_FACTS)
+    assert isinstance(shown, PrivateApproval) and shown.channel_id == "777"

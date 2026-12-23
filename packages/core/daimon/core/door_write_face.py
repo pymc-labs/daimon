@@ -83,6 +83,14 @@ class ThreadApproval:
 
 
 @dataclass(frozen=True)
+class PrivateApproval:
+    """A card for the asker's own chat, addressed by its real channel."""
+
+    channel_id: str
+    card: Card
+
+
+@dataclass(frozen=True)
 class Refusal:
     title: str
     detail: str
@@ -90,6 +98,7 @@ class Refusal:
 
 Reason = Literal[
     "It has no approval card for a shared thread.",
+    "It has no approval card.",
     "The request is too long to show in full.",
     "The receiver declares no label for one of the arguments.",
     "The request has text that can’t be shown safely.",
@@ -266,15 +275,21 @@ def _largest(card: Card, notices: Mapping[WriteProofStatus, Notice]) -> int:
 
 
 def render_write_face(
-    *, server: DoorServer, tool: str, arguments: str, facts: Facts
+    *, server: DoorServer, tool: str, arguments: str, facts: Facts, private: bool = False
 ) -> Card | Refusal:
-    """Show the recorded `arguments` on a declared public card, whole or not at all.
+    """Show the recorded `arguments` on a card this place may show, whole or not at all.
 
     Later states need the same requester's name as the first one.
     """
-    words = server.door.public_card(tool)
+    words = server.door.card_in(tool, private=private)
     if words is None:
-        return _refusal(server, tool, "It has no approval card for a shared thread.")
+        return _refusal(
+            server,
+            tool,
+            "It has no approval card."
+            if private
+            else "It has no approval card for a shared thread.",
+        )
     try:
         exact = prepare_arguments(server.name, tool, arguments.encode()).ordered == arguments
     except (ArithmeticError, LookupError, RecursionError, TypeError, ValueError):
@@ -305,7 +320,7 @@ def render_write_face(
 
 def render_stored_approval(
     row: WriteProofRow, *, server: DoorServer, facts: Facts
-) -> ThreadApproval | Refusal:
+) -> ThreadApproval | PrivateApproval | Refusal:
     """The first message of a pending approval, built from its own record. No other has one."""
     if row.status != "pending" or row.card.message_ids:
         return _refusal(server, row.tool, "This approval was already posted or answered.")
@@ -325,7 +340,11 @@ def render_stored_approval(
         tool=row.tool,
         arguments=row.arguments,
         facts=replace(facts, status=row.status, expires_at=int(row.expires_at.timestamp())),
+        private=row.evidence.source.private,
     )
-    return (
-        face if isinstance(face, Refusal) else ThreadApproval(row.evidence.source.thread_id, face)
-    )
+    if isinstance(face, Refusal):
+        return face
+    source = row.evidence.source
+    if source.private:
+        return PrivateApproval(source.parent_channel_id, face)
+    return ThreadApproval(source.thread_id, face)

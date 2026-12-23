@@ -2418,6 +2418,14 @@ class ProofSource(_ProofValue):
     provider_session_id: ProofIdentifier
     principal_id: CanonicalUUID
 
+    @property
+    def private(self) -> bool:
+        """A private chat's row keeps its `dm:` scope as its thread, which no room can have.
+
+        `guild_id` is then the workspace the request was made for, not where the chat is.
+        """
+        return self.thread_id.startswith("dm:")
+
 
 class ProofExecution(_ProofValue):
     origin_id: CanonicalUUID
