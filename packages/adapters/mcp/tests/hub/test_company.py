@@ -32,6 +32,7 @@ from packages.adapters.mcp.tests.test_company_data_inputs import company as comp
 from packages.adapters.mcp.tests.test_personal_decision import evidence_time as evidence_time
 from packages.core.tests import test_personal_access as private
 from packages.core.tests.conftest import origin_clock as origin_clock
+from packages.core.tests.test_door_decision import DECLARATION_SKEW, skewed_declaration
 from packages.core.tests.test_door_decision import read_setup as read_setup
 from packages.core.tests.test_personal_access import pinned_identity as pinned_identity
 from packages.core.tests.test_signed_evidence import ASKER
@@ -265,6 +266,7 @@ async def test_the_server_gives_the_discord_hub_the_receiver_s_own_decision(
     assert given["company"].decide is app.state.decide_personal
 
 
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
 async def test_the_agent_s_line_shows_only_while_its_session_holds_the_receiver(read_setup):
     setup = read_setup
     settings = setup.request["settings"]
@@ -290,6 +292,13 @@ async def test_the_agent_s_line_shows_only_while_its_session_holds_the_receiver(
     assert await note() == AGENT_NOTE
     assert await note(None) is None, "a coding key has no session"
     assert await note("another-session") is None, "a session elsewhere says nothing of this one"
+
+    declared = runtime
+    for change in DECLARATION_SKEW:
+        runtime = replace(declared, settings=skewed_declaration(settings, change))
+        listed = change != "remove-agent"
+        assert await note() == (AGENT_NOTE if listed else None), f"calls follow {change} at once"
+    runtime = declared
 
     bare = {"declared_receivers": (), "receiver_vault_id": None}
     config = setup.snapshot.model_copy(update=bare).model_dump(mode="json")

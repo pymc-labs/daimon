@@ -35,12 +35,13 @@ from daimon.core.connections.agent_use import UNKNOWN
 from daimon.core.connections.calls import Result
 from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered
-from daimon.core.door_comparison import recorded_door_registration
+from daimon.core.door_comparison import installed_door_registration
 from daimon.core.door_registration import (
     PersonalRegistration,
     eligible_door_registrations,
     personal_registrations,
 )
+from daimon.core.door_selection import door_declaration
 from daimon.core.hub_identity import HubTenant
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
@@ -263,8 +264,13 @@ async def agent_note(runtime: McpRuntime, auth: AuthIdentity) -> str | None:
             held = None if live is None else live.effective_config
             if held is None or held.chat_session_id != grant:
                 return None
-            kept = (recorded_door_registration(settings, held, r) for r in registrations)
-            return AGENT_NOTE if any(kept) else None
+            for registration in registrations:
+                declared = door_declaration(settings, registration)
+                if declared is None or held.agent_name not in declared.agents:
+                    continue  # The operator took the agent off it, so its calls are refused.
+                if installed_door_registration(settings, held, registration) is not None:
+                    return AGENT_NOTE
+            return None
         origin = await get_session_origin(
             db,
             tenant_id=auth.tenant_id,
