@@ -67,6 +67,12 @@ describe("ModelEditor", () => {
     expect(c.model, "picked model").toMatchObject({ id: "gpt-6-luna", backend: "openai", speed: "standard" })
   })
 
+  it("says what fast mode costs on a model that has it", () => {
+    show({ id: "claude-opus-5-5", backend: "anthropic", speed: "standard", effort: "high" })
+    expect(screen.getByRole("switch"), "fast on offer").toBeEnabled()
+    expect(screen.getByText("2x price")).toBeInTheDocument()
+  })
+
   it("offers the profile's efforts where it declares them and keeps fast off", async () => {
     const update = show({ id: "gpt-6-luna", backend: "openai", speed: "standard", effort: "medium" })
     expect(screen.getByRole("switch"), "fast off").toBeDisabled()
