@@ -2340,7 +2340,11 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
         assert renewing.is_set(), "the scheduled renewal ran"
         raise Reached
 
+    async def start_card_recovery() -> None:
+        pass
+
     bot._audience_sync.run = run
+    bot._start_room_write_card_recovery = start_card_recovery
     bot._retire_orphaned_turns = retire_orphaned_turns
     with pytest.raises(Reached):
         await DaimonBot.on_ready(bot)

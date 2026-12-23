@@ -25,11 +25,12 @@ from daimon.core.access_policy import (
     DM_SCOPE_PREFIX,
     TenantAccessPolicy,
 )
-from daimon.core.authz import Action, Place, Subject, Surface, authorize, build_subject
-from daimon.core.channel_audience import requester_standing
+from daimon.core.authz import build_subject
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
-from daimon.core.dm_access import DmAgent, dm_agent_of, permits_dm
+from daimon.core.dm_access import dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.dm_access import source_is_sealed as _source_is_sealed
+from daimon.core.dm_access import tenant_ready as tenant_ready
 from daimon.core.errors import UserFacingError
 from daimon.core.features.model_input import DEFAULT_DM_HISTORY, DmHistoryCap
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
@@ -42,7 +43,7 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.permissions import dm_source_limited, limited_among, limited_ids
+from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
@@ -69,14 +70,14 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.dm_carry_overs import take_carry_over
-from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow, TenantRow
+from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
     delete_slack_turn_context,
 )
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
+from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     mark_dead,
@@ -88,7 +89,6 @@ from daimon.core.turn.admission import (
     AdmissionGrant,
     DmSource,
     admit,
-    dm_agent_subject,
     reauthorize,
 )
 from daimon.core.turn.approvals import RoomWriteHost
@@ -169,16 +169,6 @@ async def load_dm_access_policy(
         raise DirectMessageAccessRevoked("policy_unreadable", message=str(error)) from error
 
 
-def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:
-    """A provisioned, unarchived tenant, on `platform` when one is named."""
-    return (
-        tenant is not None
-        and (platform is None or tenant.platform == platform)
-        and tenant.archived_at is None
-        and tenant.provision_status == "ready"
-    )
-
-
 async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
@@ -197,31 +187,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         user_id=conversation.external_user_id,
         require_fresh=True,
     )
-    async with deps.sessionmaker() as session:
-        policy = await load_dm_access_policy(session, tenant_id=conversation.tenant_id)
-        tenant = await get_tenant(session, conversation.tenant_id)
-        enabled = await dm_enabled(session, tenant_id=conversation.tenant_id)
-        current = await get_conversation(
-            session,
-            platform=conversation.platform,
-            route_key=conversation.route_key,
-            external_user_id=conversation.external_user_id,
-        )
-    if (
-        not enabled
-        or not tenant_ready(tenant)
-        or current is None
-        or current.scope_id != conversation.scope_id
-        or current.account_id != conversation.account_id
-        or subject.verified_membership is False
-    ):
-        raise DirectMessageAccessRevoked(
-            "delivery_access_revoked", message="Private access revoked."
-        )
-    if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
-        raise DirectMessageAccessRevoked("claim_superseded", message="This reply was replaced.")
     membership_unknown = subject.verified_membership is None
-    # What the lookup just proved; an unknown lookup proves no role (`on` then refuses).
     resolved_roles = subject.role_ids
     if membership_unknown:
         admitted = reply.grant.subject
@@ -231,101 +197,40 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
             role_ids=admitted.role_ids,
             verified_membership=True,
         )
-    if not authorize(policy, subject=subject, action=Action.START_TURN):
-        raise DirectMessageAccessRevoked(
-            "delivery_access_revoked", message="Private access revoked."
-        )
-    if conversation.platform == "discord" and await _recipient_is_outsider(
-        deps, conversation, resolved_roles
-    ):
-        raise DirectMessageAccessRevoked("delivery_outsider", message="Private access revoked.")
-    if _source_is_sealed(policy, conversation):
-        await _quarantine(deps, conversation)
-    agent_subject = dm_agent_subject(
-        subject,
-        cold_dm=conversation.is_cold or reply.grant.cold_dm,
-        unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
-    )
-    for action in (Action.DIRECT_MESSAGE, Action.RUN_AGENT):
-        decision = authorize(
+    async with deps.sessionmaker() as session:
+        policy = await load_dm_access_policy(session, tenant_id=conversation.tenant_id)
+        reason = await private_chat_refusal(
+            session,
+            deps.settings,
             policy,
-            subject=agent_subject,
-            action=action,
-            surface=Surface.DM,
+            conversation=conversation,
+            subject=subject,
+            resolved_roles=resolved_roles,
             agent=reply.grant.agent,
-            place=Place(),
-            recipient_id=conversation.external_user_id,
+            cold_dm=reply.grant.cold_dm,
+            unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
+            check_claim=True,
         )
-        if not decision:
-            raise DirectMessageAccessRevoked(
-                f"delivery_{decision.reason}", message="Private agent access revoked."
-            )
-    await _require_dm_grant(deps, reply, subject=agent_subject, policy=policy)
+    if reason == "source_sealed":
+        await _quarantine(deps, conversation)
+    if reason == "delivery_outsider":
+        _log.info(
+            "audience.private_delivery_refused",
+            tenant_id=str(conversation.tenant_id),
+            scope_id=conversation.scope_id,
+        )
+    if reason is not None:
+        raise DirectMessageAccessRevoked(reason, message=private_delivery_refusal_message(reason))
     if membership_unknown:
         raise DirectMessageMembershipUnknown()
 
 
-async def _recipient_is_outsider(
-    deps: TurnDeps, conversation: DirectMessageRow, role_ids: tuple[str, ...]
-) -> bool:
-    """Whether `audience_hold` is `on` and the recipient holds no internal role now.
-
-    The roles are the ones just resolved for this delivery; none when the lookup failed, so
-    an unknown standing refuses in `on`. Mode `shadow` logs and allows."""
-    async with deps.sessionmaker() as session:
-        standing = await requester_standing(
-            session,
-            tenant_id=conversation.tenant_id,
-            user_id=conversation.external_user_id,
-            is_dm=True,
-            event_role_ids=role_ids,
-        )
-    if standing is not RequesterOrg.OUTSIDER:
-        return False
-    _log.info(
-        "audience.private_delivery_refused",
-        tenant_id=str(conversation.tenant_id),
-        scope_id=conversation.scope_id,
-    )
-    return True
-
-
-async def _require_dm_grant(
-    deps: TurnDeps, reply: DirectMessageReply, *, subject: Subject, policy: TenantAccessPolicy
-) -> None:
-    """The bound agent must still admit this person: DMs on for it, its grant, and any lock.
-
-    The roles are the ones the rest of the check used, so a refusal here is proved revocation.
-    """
-    conversation = reply.conversation
-    names = reply.grant.agent.names
-    async with deps.sessionmaker() as session:
-        binding = await get_binding(
-            session,
-            tenant_id=conversation.tenant_id,
-            platform=conversation.platform,
-            parent_channel_id=conversation.channel_id,
-            thread_id=conversation.scope_id,
-        )
-        if binding is None or not names or names[0] is None:
-            raise DirectMessageAccessRevoked(
-                "delivery_agent_unbound", message="Private agent access revoked."
-            )
-        permitted = await permits_dm(
-            session,
-            deps.settings,
-            policy,
-            tenant_id=conversation.tenant_id,
-            platform=conversation.platform,
-            agent=DmAgent(names[0], binding.responder_ma_agent_id, reply.grant.agent),
-            subject=subject,
-            groups=frozenset(subject.role_ids),  # a Discord member's roles are their groups
-            admin_exempt=True,  # The caller already applied the chat's admin rule.
-        )
-    if not permitted:
-        raise DirectMessageAccessRevoked(
-            "delivery_dm_grant", message="Private agent access revoked."
-        )
+def private_delivery_refusal_message(reason: str) -> str:
+    return {
+        "delivery_access_revoked": "Private access revoked.",
+        "delivery_outsider": "Private access revoked.",
+        "claim_superseded": "This reply was replaced.",
+    }.get(reason, "Private agent access revoked.")
 
 
 async def require_dm_turn_grant(
@@ -483,16 +388,6 @@ def is_sealed_slack_message(
     """
     thread_ts = message.get("thread_ts") or message.get("ts")
     return f"{channel_id}:{thread_ts}" in sealed
-
-
-def _source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow) -> bool:
-    """Whether any recorded source of this conversation is sealed now (fails closed)."""
-    return not conversation.is_cold and dm_source_limited(
-        policy,
-        source_channel_id=conversation.source_channel_id,
-        source_thread_id=conversation.source_thread_id,
-        source_thread_keys=tuple(conversation.source_thread_keys or ()),
-    )
 
 
 def dm_source_of(conversation: DirectMessageRow) -> DmSource | None:

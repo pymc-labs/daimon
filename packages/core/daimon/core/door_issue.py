@@ -49,10 +49,11 @@ from daimon.core.door_execution import (
 from daimon.core.door_private import (
     PrivateReadScope,
     confirm_private_scope,
+    live_private_access_refusal,
     private_document_person,
     private_read_document,
+    private_reader_grant,
     private_scope_in,
-    require_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_routine import live_private_proof
@@ -87,6 +88,7 @@ from daimon.core.signed_evidence import (
     signed_write_evidence_in,
 )
 from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import (
@@ -791,8 +793,7 @@ async def _private_write_comparison(
         if credential_deadline is None or turn_ends_at <= loop.time():
             raise ExecutionRefused("expired")
         cutoff = min(credential_deadline, scope.live.ready_by, turn_ends_at)
-        access = await confirm_private_scope(db, scope=scope, deadline=cutoff)
-        if access is None:
+        if await confirm_private_scope(db, scope=scope, deadline=cutoff) is None:
             raise WriteAuthorityRefused("unavailable")
         if session_write_execution(current, credential) != execution:
             raise ExecutionRefused("changed")
@@ -817,13 +818,21 @@ async def _private_write_comparison(
             restrictions=await scope.calculation.restrictions_in(db, operation),
         ):
             raise WriteAuthorityRefused("policy_denied")
-        require_private_reader(
-            access,
+        grant = private_reader_grant(
             scope=scope,
             origin=current.origin,
             agent=build_agent_ref(saved.name, saved.metadata, p.agent_name),
             cold_dm=conversation.is_cold,
         )
+        try:
+            access = await load_access_policy(db, tenant_id=p.tenant_id, report_shadow=False)
+        except AccessPolicyUnreadable as error:
+            raise WriteAuthorityRefused("policy_denied") from error
+        reason = await live_private_access_refusal(
+            db, settings, access, conversation=conversation, grant=grant, ma_agent_id=p.ma_agent_id
+        )
+        if reason is not None:
+            raise WriteAuthorityRefused(reason)
         read_pin = private_pin(current)
         if (
             not relay_scope_clear(settings, snapshot, saved, provider_session)

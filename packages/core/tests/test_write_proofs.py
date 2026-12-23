@@ -23,6 +23,7 @@ from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from structlog.testing import capture_logs
 
 from .write_proof_support import LIVE, Case, at, compare, only, press, settlement
 from .write_proof_support import case as case
@@ -528,6 +529,69 @@ async def test_lost_reply_blocks_approved_twin(case: Case) -> None:
     await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=8)
     assert (await case.commit(case.claim(), seconds=9)).outcome is proofs.Outcome.UNCONFIRMED
     assert (await case.rows())[twin.id].status == "retired"
+
+
+async def test_recent_posted_cards_reads_newest_matching_cards_in_one_query(
+    case: Case, db_committing_engine: AsyncEngine
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    async with case.factory.begin() as session:
+        await session.execute(
+            text("""
+                INSERT INTO write_proofs
+                SELECT (jsonb_populate_record(proof, jsonb_build_object(
+                    'id', gen_random_uuid(), 'decision_id', 'more-' || number,
+                    'created_at', proof.created_at + number * interval '1 millisecond'
+                ))).*
+                FROM write_proofs proof CROSS JOIN generate_series(1, 1000) AS number
+                WHERE proof.id = :id
+                """),
+            {"id": row.id},
+        )
+        await session.execute(
+            text("""
+                INSERT INTO write_proofs
+                SELECT (jsonb_populate_record(proof, jsonb_build_object(
+                    'id', gen_random_uuid(), 'decision_id', 'other-workspace',
+                    'created_at', proof.created_at + interval '2 seconds',
+                    'evidence', jsonb_set(proof.evidence, '{source,guild_id}', '"other"')
+                ))).*
+                FROM write_proofs proof WHERE proof.id = :id
+                """),
+            {"id": row.id},
+        )
+    queries: list[str] = []
+
+    def record(sql: str) -> bool:
+        queries.append(sql)
+        return False
+
+    async with case.factory() as session:
+        with observe_sql(db_committing_engine, record):
+            assert await proofs.recent_posted_cards(session, guild_ids=()) == []
+        assert queries == []
+
+        clock = fixed_clock(at(10))
+        with capture_logs() as logs:
+            found = await proofs.recent_posted_cards(
+                session, guild_ids=(row.evidence.source.guild_id,), clock=clock
+            )
+        assert logs == [
+            {"event": "door.approval_startup_card_limit", "count": 1000, "log_level": "warning"}
+        ]
+
+        with observe_sql(db_committing_engine, record):
+            await proofs.recent_posted_cards(session)
+        assert len(queries) == 1
+        assert "LIMIT" in queries[0]
+
+    assert len({card.id for card in found}) == 1000
+    assert row.id not in {card.id for card in found}
+    assert {card.evidence.source.guild_id for card in found} == {row.evidence.source.guild_id}
+    assert [card.created_at for card in found] == sorted(
+        (card.created_at for card in found), reverse=True
+    )
 
 
 @pytest.mark.parametrize(

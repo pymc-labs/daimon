@@ -20,13 +20,22 @@ from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import door_issue, door_send
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_WRITE_NEEDS_PERSON,
     CallerRefused,
 )
-from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm, start_dm
+from daimon.core.config import DirectMessagePolicy
+from daimon.core.direct_messages import (
+    DirectMessageAccessRevoked,
+    admit_cold_dm,
+    reply_to_dm_result,
+    require_dm_delivery,
+    start_cold_dm,
+    start_dm,
+)
 from daimon.core.door_approval import REFUSE_WRITE_RETRY, WRITE_ALREADY_DONE
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_comparison import (
@@ -45,20 +54,28 @@ from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import PRIVATE_DRAFT, DoorChoice
 from daimon.core.door_send import claim_write
 from daimon.core.door_write_face import PrivateApproval, Refusal, ThreadApproval
+from daimon.core.features.service import FeatureActor, change_feature
+from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.membership import Membership
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import dm_access
 from daimon.core.stores import write_proofs as proofs
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
+from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
 from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.routines import create_routine
+from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id
-from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.stores.turn_origins import revoke_origin_read_stamp
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import RoomWriteHost
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_origin import turn_origin
@@ -66,12 +83,13 @@ from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
 from daimon.testing.ma_sessions import session_turn_sse
+from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import CardWrite, Document, History, LiveCaller, Placed, UnattendedCaller
 from sqlalchemy import text
 
 from packages.core.tests.test_door_decision import MESSAGE
-from packages.core.tests.test_place_decision import _rule
+from packages.core.tests.test_place_decision import _rule, _switch
 from packages.core.tests.test_signed_evidence import (
     AGENT,
     ASKER,
@@ -241,7 +259,7 @@ async def _open(world: World, *, sourced=False):
     )
 
 
-async def _say(world: World, chat, suffix):
+async def _say(world: World, chat, suffix, *, on_agent=None):
     reply = await reply_to_dm_result(
         world.deps,
         platform="discord",
@@ -254,6 +272,7 @@ async def _say(world: World, chat, suffix):
         role_ids=(TEAM,),
         verified_membership=True,
         platform_channel_id=ROUTE,
+        on_agent=on_agent,
     )
     assert reply is not None
     return reply
@@ -653,6 +672,246 @@ async def test_a_change_after_the_press_sends_nothing(world, change):
 
     await _approve(world, chat, "share", change_then_send)
     assert results[0]["isError"] and not _sent(world)
+
+
+@pytest.mark.usefixtures("opened")
+@pytest.mark.parametrize(
+    ("change", "sourced", "audience_on", "reply_refusal"),
+    [
+        pytest.param("private_chat_off", False, False, "delivery_access_revoked", id="chat-off"),
+        pytest.param("invoker_removed", False, False, "delivery_access_revoked", id="invoker"),
+        pytest.param("excluded", False, False, "delivery_dm_grant", id="excluded"),
+        pytest.param("delisted", False, False, "delivery_dm_grant", id="delisted"),
+        pytest.param("locked_to_another_agent", False, False, "delivery_dm_grant", id="locked"),
+        pytest.param("agent_private_chat_off", False, False, "delivery_dm_grant", id="agent-off"),
+        pytest.param("settings_allowlist", False, False, "delivery_dm_grant", id="env-allowlist"),
+        pytest.param("sealed_source", True, False, "source_sealed", id="written-seal"),
+        pytest.param("source_narrow", True, True, "source_sealed", id="automatic-seal"),
+        pytest.param("source_facts_expired", True, True, "source_sealed", id="expired-facts"),
+        pytest.param("lost_internal_role", False, True, "delivery_outsider", id="outsider"),
+        pytest.param("source_shared", True, False, "source_sealed", id="shared-source"),
+        pytest.param("source_outsider", True, True, "source_sealed", id="source-outsider"),
+        pytest.param("foreign_home", False, False, "client_requester", id="foreign-home"),
+        pytest.param("workspace_unready", False, False, "delivery_access_revoked", id="unready"),
+        pytest.param("workspace_archived", False, False, "delivery_access_revoked", id="archived"),
+        pytest.param("cold_chat_with_sealed_channel", False, False, None, id="cold-chat"),
+        pytest.param("moved_chat_admin", True, False, None, id="moved-admin"),
+    ],
+)
+@pytest.mark.parametrize("when", ["reply", "before_press", "before_claim"])
+async def test_private_chat_checks_current_access(
+    world, private_chat, change, sourced, audience_on, reply_refusal, when
+):
+    await _start(world)
+    tenant_id = world.room.tenant_id
+    if audience_on or change == "moved_chat_admin":
+        async with world.sessions.begin() as db:
+            await _switch(db, tenant_id, "on" if audience_on else "shadow", key="audience_hold")
+    resolver = world.deps.membership_resolver
+    assert isinstance(resolver, FixtureMembershipResolver)
+    resolver.members[ASKER] = Membership(is_member=True, role_ids=(TEAM,))
+    if change == "moved_chat_admin":
+        admin_role = "730000000000000078"
+        raw = world.room.raw
+        world.discord.load(
+            replace(
+                raw,
+                roles=raw.roles | {admin_role: 8},
+                members=tuple(
+                    replace(member, role_ids=(*member.role_ids, admin_role))
+                    if member.id == ASKER
+                    else member
+                    for member in raw.members
+                ),
+            )
+        )
+        resolver.members[ASKER] = Membership(
+            is_member=True, role_ids=(TEAM, admin_role), is_admin=True
+        )
+    chat = await _open(world, sourced=sourced)
+
+    async def revoke_access():
+        if change in ("invoker_removed", "moved_chat_admin"):
+            await _set_spaces(world.room, {"member": _space()}, invoker_user_ids=(OTHER,))
+        elif change in ("sealed_source", "cold_chat_with_sealed_channel"):
+            await _set_spaces(
+                world.room, {"member": _space()}, channel_rules={GENERAL: {"readers": "inside"}}
+            )
+        elif change == "lost_internal_role":
+            await _set_spaces(world.room, {"member": _space()}, internal_role_ids=(OTHER,))
+        elif change in ("source_narrow", "source_outsider", "source_facts_expired"):
+            now = datetime.now(UTC)
+            async with world.sessions.begin() as db:
+                await publish_facts(
+                    db,
+                    tenant_id=tenant_id,
+                    rooms=world.room.rows
+                    | {
+                        GENERAL: StoredRoom(
+                            RoomFacts(
+                                contained=change == "source_outsider",
+                                narrow=change == "source_narrow",
+                            )
+                        ),
+                    },
+                    now=now - timedelta(minutes=2),
+                    fresh_until=now
+                    + (
+                        timedelta(seconds=-1)
+                        if change == "source_facts_expired"
+                        else timedelta(minutes=2)
+                    ),
+                )
+        elif change in ("workspace_unready", "workspace_archived"):
+            await set_provision_status(
+                world.sessions,
+                tenant_id=tenant_id,
+                status="pending" if change == "workspace_unready" else None,
+                archive=change == "workspace_archived",
+            )
+        elif change == "settings_allowlist":
+            world.settings.direct_message_policies[tenant_id] = DirectMessagePolicy(
+                mode="allowlist", recipient_ids=[OTHER]
+            )
+        elif change == "agent_private_chat_off":
+
+            async def is_admin(_agent_id):
+                return True
+
+            await change_feature(
+                world.sessions,
+                world.settings,
+                FeatureActor(tenant_id, None, "web", None, is_admin),
+                key="direct_messages",
+                tier="agent",
+                value="off",
+                place=FeaturePlace(tenant_id, "discord", agent_id=AGENT),
+            )
+        else:
+            async with world.sessions.begin() as db:
+                if change == "private_chat_off":
+                    await set_dm_enabled(db, tenant_id=tenant_id, enabled=False)
+                elif change == "source_shared":
+                    await mark_channel_shared(
+                        db,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        channel_id=GENERAL,
+                        source="platform",
+                    )
+                elif change == "foreign_home":
+                    principal = await find_platform_principal(
+                        db, tenant_id=tenant_id, platform="discord", external_id=ASKER
+                    )
+                    assert principal is not None
+                    await mark_principal_foreign(db, principal_id=principal.id, home_id=OTHER)
+                elif change == "locked_to_another_agent":
+                    await dm_access.add_rule(
+                        db, tenant_id=tenant_id, subject="user", subject_id=ASKER,
+                        agent_name="other", locked=True, set_by=None, now=datetime.now(UTC),
+                    )  # fmt: skip
+                else:
+                    await dm_access.set_grant(
+                        db, tenant_id=tenant_id, agent_name="reader",
+                        who="excluded" if change == "excluded" else "listed",
+                        user_ids=[ASKER if change == "excluded" else OTHER],
+                        group_ids=[], set_by=None, now=datetime.now(UTC),
+                    )  # fmt: skip
+
+    if when == "reply":
+        if change in ("source_shared", "source_outsider", "foreign_home"):
+            # These facts are rechecked when the admitted turn binds its session.
+            async def change_after_admission(_agent):
+                await revoke_access()
+
+            error = AdmissionDenied if change == "foreign_home" else DirectMessageAccessRevoked
+            with pytest.raises(error) as denied:
+                await _say(world, chat, 1, on_agent=change_after_admission)
+            assert denied.value.reason == reply_refusal
+        else:
+            reply = await _say(world, chat, 1)
+            await revoke_access()
+            if reply_refusal is None:
+                await require_dm_delivery(world.deps, reply)
+            else:
+                with pytest.raises(DirectMessageAccessRevoked) as denied:
+                    await require_dm_delivery(world.deps, reply)
+                assert denied.value.reason == reply_refusal
+        return
+
+    world.monkeypatch.setattr(
+        "daimon.adapters.discord.commands.direct_messages.debounce_seconds",
+        AsyncMock(return_value=0),
+    )
+    http, bot, cog = private_chat()
+    # Progress updates also check delivery and can quarantine the chat while
+    # the provider is claiming the approval. Exercise that guard in the reply cases.
+    world.monkeypatch.setattr(cog, "_turn_card", lambda *_args: lambda *_args: RecordingLifecycle())
+    cards = bot._room_write_cards
+    results = []
+    waiting_for_press = asyncio.Event()
+    run_proof_transaction = door_issue.run_proof_transaction
+
+    async def observe_enable(*args, **kwargs):
+        result = await run_proof_transaction(*args, **kwargs)
+        if result.outcome is proofs.Outcome.ENABLED:
+            waiting_for_press.set()
+        return result
+
+    # Discord can show the button before the transaction that enables it finishes.
+    world.monkeypatch.setattr(door_issue, "run_proof_transaction", observe_enable)
+
+    async def claim():
+        if when == "before_claim":
+            await revoke_access()
+        world.wire.replies.append(relay._json_reply(relay.RESULT))
+        try:
+            results.append(await _send(world, "share"))
+        finally:
+            world.wire.replies.clear()
+
+    world.while_running = claim
+    world.own_connector_call = True
+    world.next_stream = _asks("share")
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(cog.on_message(http.says("Save this change", 730000000000000091)))
+        ready = tasks.create_task(waiting_for_press.wait())
+        await asyncio.wait({turn, ready}, return_when=asyncio.FIRST_COMPLETED)
+        if not ready.done():
+            ready.cancel()
+            await turn
+            pytest.fail("the turn ended with no card")
+        (row,) = await _rows(world)
+        assert row.status == "pending" and row.evidence.source.thread_id == chat.scope_id
+        message, _ = http.button("approve")
+        if when == "before_press":
+            await revoke_access()
+        assert await cards.handle_press(http.press("approve"))
+        await turn
+        await asyncio.gather(*cards._refreshing.values())
+
+    decision = _decisions(world)[-1]
+    if reply_refusal is None:
+        assert decision["result"] == "allow"
+        assert results[0].get("isError") is not True
+        assert len(_sent(world)) == 1
+        return
+    if when == "before_press":
+        assert decision["result"] == "deny"
+        assert decision["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+        assert "Nothing changed." in http.text(http.messages[message["id"]])
+        assert not results
+    else:
+        assert decision["result"] == "allow"
+        (result,) = results
+        assert result.get("isError") is True
+        refusal = (
+            REFUSE_WRITE_RETRY if change == "workspace_archived" else REFUSE_WRITE_NEEDS_PERSON
+        )
+        assert result["content"] == [
+            {"type": "text", "text": refusal.removeprefix("Nothing changed. ")}
+        ]
+    assert not _sent(world)
 
 
 @pytest.mark.usefixtures("opened")

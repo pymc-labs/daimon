@@ -318,3 +318,32 @@ async def test_hosted_room_read_refuses_release_after_discord_permissions_narrow
     with pytest.raises(ReadRefused) as refused:
         await decision.confirm_release(decision.deadline)
     assert refused.value.reason == ("access" if fresh_evidence else "unavailable")
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("surface", ["managed", "hosted"])
+@pytest.mark.parametrize("change", ["private-chat-off", "source-restricted"])
+async def test_live_private_reads_observe_access_changes(
+    read_setup: ReadSetup, surface: str, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core import door_routine
+    from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
+    from daimon.core.stores.direct_messages import set_dm_enabled
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    if change == "private-chat-off":
+        async with setup.sessions.begin() as db:
+            await set_dm_enabled(db, tenant_id=setup.origin.tenant_id, enabled=False)
+        message = "Private access revoked."
+    else:
+        await _set_readers_rule(setup)
+        message = SEALED_SINCE_MESSAGE
+
+    with pytest.raises(ReadRefused) as refused:
+        if surface == "hosted":
+            await _hosted_read(setup)
+        else:
+            setup.queue()
+            await door_decision.decide_read(setup.sessions, **setup.request)
+    assert refused.value.message == message

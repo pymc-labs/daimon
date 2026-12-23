@@ -356,6 +356,9 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 account=account,
             )
             if private:
+                from daimon.core.stores.direct_messages import set_dm_enabled
+
+                await set_dm_enabled(db, tenant_id=tenant.id, enabled=True)
                 db.add(
                     DirectMessageConversation(
                         platform="discord",

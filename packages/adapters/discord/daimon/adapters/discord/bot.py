@@ -159,6 +159,7 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_threa
 from daimon.core.continuity.watch_notices import poll_watch_notices
 from daimon.core.continuity.watch_reports import run_watch_report_poller
 from daimon.core.credential_form_expiry import run_credential_form_expiry_poller
+from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -1990,14 +1991,24 @@ class DaimonBot(commands.Bot):
 
         if self._room_write_recovery_started or not may_edit():
             return
-        self._room_write_recovery_started = True
-        # Snapshot the card locators before the gateway accepts a turn.
+        discord_settings = self.runtime.settings.discord
+        guild_ids = None
+        if self._non_production:
+            guild_ids = (
+                tuple(str(guild) for guild in discord_settings.command_guild_ids)
+                if discord_settings
+                else ()
+            )
+        # Finish the bounded startup read before editing any cards.
         try:
-            async with asyncio.timeout(2), self.runtime.sessionmaker() as session:
-                rows = await write_proofs.recent_posted_cards(session)
+            async with asyncio.timeout(2), read_only_snapshot(self.runtime.sessionmaker) as session:
+                rows = await write_proofs.recent_posted_cards(session, guild_ids=guild_ids)
         except Exception as error:
             log.warning("door.approval_startup_read_failed", error_type=type(error).__name__)
             return
+        if self._room_write_recovery_started or not may_edit():
+            return
+        self._room_write_recovery_started = True
         if rows:
             self._spawn(
                 self._room_write_cards.reconcile_startup(
@@ -2587,6 +2598,7 @@ class DaimonBot(commands.Bot):
         # First, so no slower step of the ready holds up the room facts.
         self._audience_sync.connected()
         self._start_audience_renewal()
+        await self._start_room_write_card_recovery()
         await self._retire_orphaned_turns()
         # Every ready: events missed while disconnected are not replayed. Without the
         # members intent there is no list to load.
