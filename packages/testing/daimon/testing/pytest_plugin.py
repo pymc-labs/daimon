@@ -6,8 +6,9 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -44,7 +45,28 @@ def use_plain_console_tracebacks() -> None:
             processor.exception_formatter = structlog.dev.plain_traceback
 
 
-def pytest_configure() -> None:
+def ignore_env_file(path: Path) -> None:
+    """Make every settings class read the developer's own `.env` as empty.
+
+    Settings default to `.env` in the working directory, so a run from a checkout set up to
+    start the stack would test that developer's values. Only this one file is skipped: a test
+    that writes its own `.env` and reads it from there still can.
+    """
+    from pydantic_settings import DotEnvSettingsSource
+
+    skipped = path.resolve()
+    read = DotEnvSettingsSource._read_env_file  # pyright: ignore[reportPrivateUsage]
+
+    def read_unless_skipped(
+        self: DotEnvSettingsSource, file_path: Path
+    ) -> Mapping[str, str | None]:
+        return {} if file_path.resolve() == skipped else read(self, file_path)
+
+    DotEnvSettingsSource._read_env_file = read_unless_skipped  # pyright: ignore[reportPrivateUsage]
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    ignore_env_file(config.rootpath / ".env")
     use_plain_console_tracebacks()
     # Tests run with artifacts in every workspace, off for an agent as deployed; a test of
     # the list sets its own, and one of pages turns them on (`features={"artifacts": "on"}`).
