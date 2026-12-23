@@ -2799,7 +2799,9 @@ def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None
     ):
         # Unattended: only a freshly verified owner holding every required role.
         raise AdmissionDenied(reason="invoker_not_allowed")
-    subject = dm_agent_subject(grant.subject, cold_dm=grant.cold_dm, unattended=unattended)
+    subject = grant.subject
+    if grant.is_dm:
+        subject = dm_agent_subject(subject, cold_dm=grant.cold_dm, unattended=unattended)
     if grant.cold_dm and not authorize(
         policy,
         subject=subject,

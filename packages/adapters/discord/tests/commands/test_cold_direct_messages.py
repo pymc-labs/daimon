@@ -415,7 +415,7 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     task = await offered(cog, expired)
     pending = cog._pending[(999, 555)]
     pending.expires_at = 0
-    cog._bursts.wake((999, 555))
+    cog._bursts.wake(pending)
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()  # an expired pick answers nothing
     last = message(104)

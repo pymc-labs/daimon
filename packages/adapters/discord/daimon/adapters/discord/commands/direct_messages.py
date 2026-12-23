@@ -84,7 +84,7 @@ from daimon.core.dm_access import (
     list_dm_agents,
     list_routable_dm_agents,
 )
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBursts, debounce_seconds
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmRefused, DmUnchecked
 from daimon.core.dm_settings import DmActor, set_default
@@ -177,7 +177,7 @@ def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachme
     return list(getattr(message, "attachments", None) or ())
 
 
-@dataclass
+@dataclass(eq=False)
 class _PendingSelection:
     message: discord.Message | _DmRequest
     expected_scope_id: str | None
@@ -239,9 +239,7 @@ class DirectMessageCog(commands.Cog):
         self._unloaded = False
         self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
         self._pending: dict[tuple[int, int], _PendingSelection] = {}
-        self._bursts = DmBursts[tuple[int, int], discord.Message](
-            lambda m: m.content, lambda m: str(m.id)
-        )
+        self._bursts = DmBursts[object, discord.Message](lambda m: m.content, lambda m: str(m.id))
         self._switch_views: dict[tuple[int, int], ServerSwitch] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
@@ -464,7 +462,7 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None = None,
         tried: list[uuid.UUID] | None = None,
-    ) -> DirectMessageRow | None:
+    ) -> DirectMessageRow | _PendingSelection | None:
         """`tried` collects each server looked at, so a failure can name the last one."""
         if self._unloaded or not self._claim_discovery(message.author.id):
             return None
@@ -502,8 +500,7 @@ class DirectMessageCog(commands.Cog):
                 return await self._start(
                     message, only.tenant, only.admission, expected_scope_id=None
                 )
-        await self._offer(message, candidates, expected_scope_id=expected_scope_id)
-        return None
+        return await self._offer(message, candidates, expected_scope_id=expected_scope_id)
 
     async def _offer(
         self,
@@ -511,11 +508,13 @@ class DirectMessageCog(commands.Cog):
         candidates: list[_Choice],
         *,
         expected_scope_id: str | None,
-    ) -> None:
+    ) -> _PendingSelection:
         """Post a selector of servers or agents; a click starts the chosen conversation."""
         key = (message.author.id, message.channel.id)
         pending = _PendingSelection(message, expected_scope_id, monotonic() + SELECTION_SECONDS)
         self._pending[key] = pending
+        if expected_scope_id is None:
+            self._bursts.rekey(key, pending)
 
         async def tell_failure(text: str) -> None:
             if pending.waiting:
@@ -590,7 +589,7 @@ class DirectMessageCog(commands.Cog):
                 finally:
                     if self._pending.get(key) is pending:
                         del self._pending[key]
-                    self._bursts.wake(key)
+                    self._bursts.wake(pending)
 
         several = len({choice.tenant.id for choice in candidates}) > 1
         picking_agent = any(choice.agent is not None for choice in candidates)
@@ -605,9 +604,10 @@ class DirectMessageCog(commands.Cog):
             servers.append((choice.value, label))
 
         def expire() -> None:
-            if self._pending.get(key) is pending and not pending.consumed:
-                del self._pending[key]
-                self._bursts.wake(key)
+            if not pending.consumed:
+                if self._pending.get(key) is pending:
+                    del self._pending[key]
+                self._bursts.wake(pending)
 
         view = ServerSelector(
             user_id=key[0],
@@ -634,9 +634,12 @@ class DirectMessageCog(commands.Cog):
         except BaseException:
             expire()
             view.complete()
+            if expected_scope_id is None:
+                self._bursts.rekey(pending, key)
             raise
         pending.selector_id = sent.id
         view.message = sent
+        return pending
 
     async def _start(
         self,
@@ -1265,10 +1268,12 @@ class DirectMessageCog(commands.Cog):
         )
         if await claim_message(self.bot.runtime, message, tenants):
             return
-        # A workflow lookup can outlast the pick. Keep that message with its original
-        # selector even if another burst has since opened on this route.
-        same_pick = pending is None or self._open_pick(key) is pending
-        if same_pick and (burst := self._bursts.join(key, message)) is not None:
+        # A workflow lookup can outlast the pick. Such a message still belongs to
+        # that picker, but it no longer joins a burst.
+        burst_key: object = key
+        if pending is not None:
+            burst_key = pending if self._open_pick(key) is pending else object()
+        if (burst := self._bursts.join(burst_key, message)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once, files and all (`daimon.core.turn.steering`).
             await burst.offer(
@@ -1281,22 +1286,21 @@ class DirectMessageCog(commands.Cog):
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its
         # reply -- is in progress for the shutdown drain, not only the turn.
         with self.bot.runtime.turn_deps.running_turns.track():
-            burst = (
-                self._bursts.open(key, message)
-                if same_pick
-                else DmBurst(message, lambda m: m.content, lambda m: str(m.id))
-            )
+            burst = self._bursts.open(burst_key, message)
             found: DirectMessageRow | None = None
             fresh = False
+            selected_scope: str | Literal[False] | None = None
             try:
                 if pending is None:
                     async with self._lock(key):
                         found = await self._conversation(message)
                         fresh = found is None
-                        pending = self._open_pick(key)
-                        if fresh and pending is None:
-                            found = await self._open(message)
-                            pending = self._open_pick(key)
+                        if fresh and self._open_pick(key) is None:
+                            opened = await self._open(message)
+                            if isinstance(opened, _PendingSelection):
+                                pending = burst_key = opened
+                            else:
+                                found = opened
                 if pending is not None:
                     pending.waiting = True
                     try:
@@ -1307,10 +1311,14 @@ class DirectMessageCog(commands.Cog):
                         pending.waiting = False
                     if burst.stopped:
                         return  # The drain reports what was held.
-                    found = await self._conversation(message) if selected_scope else None
-                    if found is None or found.scope_id != selected_scope:
-                        await self._bursts.end(key, burst)
-                        if pending.consumed or pending.expected_scope_id is not None:
+                async with self._lock(key):
+                    if pending is not None:
+                        found = await self._conversation(message) if selected_scope else None
+                        if found is not None and found.scope_id != selected_scope:
+                            found = None
+                    if found is None:
+                        await self._bursts.end(burst_key, burst)
+                        if pending is not None and (pending.consumed or pending.expected_scope_id):
                             await self._tell_dropped(
                                 message,
                                 reason="switch_failed"
@@ -1320,12 +1328,7 @@ class DirectMessageCog(commands.Cog):
                                 notice=pending.drop_notice,
                             )
                         return
-                if found is None:
-                    # The refusal, the failed pick or the expired selector speaks for the burst.
-                    await self._bursts.end(key, burst)
-                    return
-                tenant_id = found.tenant_id
-                async with self._lock(key):
+                    tenant_id = found.tenant_id
                     seconds = 0.0
                     if not fresh:
                         seconds = await debounce_seconds(
@@ -1345,15 +1348,16 @@ class DirectMessageCog(commands.Cog):
                     await burst.answer(seconds, self._react, answer)
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
-                if await self._bursts.end(key, burst):
+                if await self._bursts.end(burst_key, burst):
                     await self._tell_dropped(
                         message,
                         reason="burst_interrupted",
                         tenant_id=found.tenant_id if found is not None else None,
+                        notice=pending.drop_notice if pending is not None else _DROPPED_NOTICE,
                     )
 
-    async def _open(self, message: discord.Message) -> DirectMessageRow | None:
-        """The conversation a first message starts; None once it offered a pick or said why not."""
+    async def _open(self, message: discord.Message) -> DirectMessageRow | _PendingSelection | None:
+        """Open a first chat or offer a picker. Return None if discovery refused it."""
         tried: list[uuid.UUID] = []
         try:
             return await self._discover(message, tried=tried)

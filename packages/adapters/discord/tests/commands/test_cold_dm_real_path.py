@@ -315,7 +315,8 @@ async def test_active_route_unavailable_authority_is_silent_no_model_no_rediscov
 
 
 @pytest.mark.parametrize(
-    "outcome", ["selected", "unconfirmed", "refused", "interrupted", "expired"]
+    "outcome",
+    ["selected", "unconfirmed", "refused", "interrupted", "expired", "stopped", "cancelled"],
 )
 async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypatch, outcome):
     opened = message(101)
@@ -334,7 +335,14 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
     view = selector(opened)
     one, two = _typed("first for the new server", 102), _typed("second for the new server", 103)
     waiting = asyncio.Event()
-    one.add_reaction.side_effect = lambda _: waiting.set()
+    release_mark = asyncio.Event()
+
+    async def mark(_emoji):
+        waiting.set()
+        if outcome in ("stopped", "cancelled"):
+            await release_mark.wait()
+
+    one.add_reaction.side_effect = mark
 
     with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
         async with asyncio.TaskGroup() as tasks:
@@ -347,7 +355,7 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
                 view.stop()
                 assert "`/dm-settings`" in view.message.edit.await_args.kwargs["content"]
             else:
-                if outcome == "unconfirmed":
+                if outcome in ("unconfirmed", "stopped", "cancelled"):
                     real_dm.fetch.return_value = Membership()
                 elif outcome == "refused":
                     real_dm.fetch.return_value = Membership(is_member=False)
@@ -358,7 +366,15 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
                         await view.choose(click, str(target.id))
                 else:
                     await view.choose(click, str(target.id))
-            await clock.finish(first)
+            if outcome == "stopped":
+                await real_dm.cog.on_drain()
+                release_mark.set()
+            if outcome == "cancelled":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await clock.finish(first)
+            else:
+                await clock.finish(first)
 
     after = await active(real_dm)
     if outcome == "selected":
@@ -374,12 +390,64 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
             "Your message wasn't sent. Open the private conversation you want in "
             "`/dm-settings`, then send it again."
         )
-        if outcome == "unconfirmed":
+        if outcome in ("unconfirmed", "stopped", "cancelled"):
             assert "Try again in a minute." in notice
             assert notice.endswith(drop_notice)
         else:
             assert notice == drop_notice
     two.channel.send.assert_not_awaited()
+
+
+async def test_second_picker_owns_messages_while_the_expired_burst_is_still_open(
+    real_dm, monkeypatch
+):
+    cog = real_dm.cog
+    opened = message(101)
+    await cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    click = interaction(channel=opened.channel)
+    await switch.children[0].callback(click)
+    first_view = selector(opened)
+    earlier, later = _typed("for the expired picker", 102), _typed("for the second picker", 103)
+    earlier_held, later_held = asyncio.Event(), asyncio.Event()
+    earlier.add_reaction.side_effect = lambda _: earlier_held.set()
+    later.add_reaction.side_effect = lambda _: later_held.set()
+    read_conversation = cog._conversation
+
+    async def read_under_route_lock(msg):
+        if msg is later:
+            assert cog._lock((999, 555)).locked()
+        return await read_conversation(msg)
+
+    monkeypatch.setattr(cog, "_conversation", read_under_route_lock)
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(cog.on_message(earlier))
+            await clock.finish(earlier_held.wait())
+            cog._pending[(999, 555)].expires_at = 0
+            opened.channel.send.reset_mock()
+            await switch.children[0].callback(click)
+            second_view = selector(opened)
+            second = tasks.create_task(cog.on_message(later))
+            await clock.finish(later_held.wait())
+            await second_view.choose(interaction(), str(target.id))
+            await first_view.on_timeout()
+            first_view.stop()
+            await clock.finish(first)
+            await clock.finish(second)
+
+    assert (await active(real_dm)).tenant_id == target.id
+    initial, answer = model_prompts(real_dm.provider)
+    assert answer.endswith(later.content)
+    assert earlier.content not in initial + answer
 
 
 @pytest.mark.parametrize("cancelled", [False, True], ids=["refused", "cancelled"])
