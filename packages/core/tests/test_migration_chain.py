@@ -404,6 +404,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             "door_offers",
             "company_data_changes",
             "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
         }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}
@@ -599,7 +601,12 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         ]
         assert all(f"'{name}'" in offer_kind["sqltext"] for name in ("file", "teams"))
         # `compare_metadata` ignores checks: compare their names and the values they allow.
-        for table in ("company_data_changes", "company_data_switch"):
+        for table in (
+            "company_data_changes",
+            "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
+        ):
             mapped = {
                 str(c.name): set(re.findall(r"'(\w+)'", str(c.sqltext)))
                 for c in Base.metadata.tables[table].constraints

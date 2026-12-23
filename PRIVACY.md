@@ -28,6 +28,8 @@ organisation a Teams deployment serves), Daimon stores:
   selected workspace, an excerpt of the channel conversation and the 12 most
   recent private messages, up to 16,000 characters each. Both go to the agent
   with each private message. `/dm-me` replaces that copy.
+- **Files you let Daimon edit.** The file's title and ID, when you allowed it and
+  how it ended, and the time and outcome of each edit.
 - **Names.** The display name and username each platform last sent for a
   person, and the last name of each channel.
 - **Teams installations.** The ID, group ID and name of each team the app is
@@ -105,6 +107,7 @@ workspace retired.
 | The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
 | File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
+| A permission to edit a file, and the record of its edits | 24 hours after it ended; it lasts at most 30 minutes | Fixed |
 | Feedback and support notes | 365 days | [`DAIMON_RETENTION__FEEDBACK_DAYS`](docs/configuration.md#daimon_retention__feedback_days) |
 | Channel names | 365 days after last seen | [`DAIMON_RETENTION__CHANNEL_NAMES_DAYS`](docs/configuration.md#daimon_retention__channel_names_days) |
 | Reports | 365 days after last update | [`DAIMON_REPORT__RETENTION_DAYS`](docs/configuration.md#daimon_report__retention_days) |

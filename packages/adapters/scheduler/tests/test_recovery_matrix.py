@@ -3538,6 +3538,7 @@ RUNS_NO_AGENT = frozenset(
         "_sweep_compute",
         "_sweep_erasure",
         "_sweep_company_data_changes",
+        "_sweep_file_grants",
         "_sweep_github_app_tokens",
         "_sweep_github_connect_flows",
         "_sweep_github_issued_tokens",
