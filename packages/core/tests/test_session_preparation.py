@@ -6324,7 +6324,8 @@ async def test_receiver_installation_keeps_the_private_routines_relay_binding(
         return None
 
     try:
-        with current_intake_execution.set((routine_id, execution)):
+        intake_token = current_intake_execution.set((routine_id, execution))
+        try:
             native = await create_session(
                 deps.anthropic,
                 agent=admission.agent,
@@ -6346,6 +6347,8 @@ async def test_receiver_installation_keeps_the_private_routines_relay_binding(
                 relay_session_key=session_key,
                 relay_dm_routine=fire,
             )
+        finally:
+            current_intake_execution.reset(intake_token)
         (mount,) = mounts
         assert mount.receiver_only
         (token,) = signed

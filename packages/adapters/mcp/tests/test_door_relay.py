@@ -1085,7 +1085,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
                 seal_ids=(GENERAL,) if case == "sealed" else (),
             )
-        with current_execution_origin_id.set(origin.id):
+        origin_token = current_execution_origin_id.set(origin.id)
+        try:
             return await bind_execution_session(
                 setup.sessions,
                 token=token,
@@ -1095,6 +1096,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 now=_at(3),
                 requester_account_id=origin.account_id if case == "shared" else None,
             )
+        finally:
+            current_execution_origin_id.reset(origin_token)
 
     token = await turn_token(origin, lease, routine=case == "routine")
     if case == "missing-mention":
