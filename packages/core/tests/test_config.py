@@ -2349,7 +2349,6 @@ def test_personal_registration_preserves_independent_roots(
     from daimon.core.door_registration import (
         personal_registration,
         personal_registrations,
-        personal_root,
     )
 
     settings = _personal_registration_settings(
@@ -2365,9 +2364,6 @@ def test_personal_registration_preserves_independent_roots(
     if public_url in (None, "http://app.example/mcp"):
         assert registrations == (), "an HTTPS application root is required"
         assert selected is None, "an invalid application root cannot supply an exact registration"
-        if public_url is not None:
-            with pytest.raises(ValueError, match="^invalid personal resource$"):
-                personal_root("http://app.example")
     else:
         assert selected is not None, "the account address is independent of the hub"
         assert registrations == (selected,)
@@ -2376,3 +2372,25 @@ def test_personal_registration_preserves_independent_roots(
             == "https://app.example/base/personal/discord/mcp-identity/19/receiver-a"
         )
         assert selected.hub_url == expected_hub_url
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "http://login.example.test/base",
+        "https:///base",
+        "https://login.example.test:65536/base",
+        "https://user@login.example.test/base",
+        "https://login.example.test/base?query",
+        "https://login.example.test/base#",
+        "https://login.example.test/base//inside",
+        "https://login.example.test/base/../inside",
+        "https://login.example.test/base/%20",
+        "https://login.example.test/base/with space",
+    ],
+)
+def test_personal_root_rejects_unsafe_urls(root: str) -> None:
+    from daimon.core.door_registration import personal_root
+
+    with pytest.raises(ValueError, match="^invalid personal resource$"):
+        personal_root(root)

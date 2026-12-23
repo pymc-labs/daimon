@@ -25,9 +25,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     DoorAuthority,
     DoorTokenFacts,
-    PersonalKeyFacts,
     SessionCredential,
-    confirm_personal_key_status,
     live_session_token_row,
 )
 from daimon.core.mcp_identity import parse_door_binding
@@ -43,7 +41,6 @@ from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import (
-    McpTokenRow,
     PersonalKeyOwnerFailure,
     PlatformPrincipalRow,
     ReadStamp,
@@ -56,11 +53,9 @@ from daimon.core.stores.external_ids import personal_email
 from daimon.core.stores.identity import (
     PersonalIdentity,
     lock_personal_identity,
-    lock_personal_key_person,
     lock_platform_principal,
-    valid_personal_key_owner,
 )
-from daimon.core.stores.mcp_tokens import lock_personal_cli_key, read_locked_door_token
+from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
@@ -86,7 +81,6 @@ from sqlalchemy.pool import PoolProxiedConnection, StaticPool
 from sqlalchemy.util import greenlet_spawn
 
 if TYPE_CHECKING:
-    from daimon.core.config import Settings
     from daimon.core.door_hosted import HostedCredential
     from daimon.core.personal_access import (
         ConfirmedPersonalScope,
@@ -247,8 +241,6 @@ class LockedPersonalRead:
     evidence: Callable[
         [PersonalEvidenceRequest], Awaitable[ConfirmedPersonalScope | PersonalEvidenceRefusal]
     ]
-    lock_key: Callable[[Settings, str, PersonalKeyFacts], Awaitable[float]]
-    lock_cli: Callable[[McpTokenRow, datetime, str], Awaitable[float]]
     lock_hub: Callable[[datetime], Awaitable[float]]
 
 
@@ -1582,64 +1574,6 @@ async def locked_personal_read(
             credential_expiry = expiry
             return end
 
-        async def lock_key(settings: Settings, token: str, expected: PersonalKeyFacts) -> float:
-            with operation("unused"):
-                start_credential()
-                owner = expected.owner
-                if (
-                    owner.tenant_id != tenant_id
-                    or owner.account_id != account_id
-                    or owner.principal_id != principal_id
-                    or owner.platform_user_id != platform_user_id
-                    or not valid_personal_key_owner(owner)
-                ):
-                    transaction.refuse_use()
-                db = transaction.original.db
-                if failure := await lock_personal_key_person(db, expected=owner):
-                    raise PersonalIdentityChanged(failure)
-                confirmed = await confirm_personal_key_status(
-                    db,
-                    settings=settings,
-                    token=token,
-                    expected=expected,
-                )
-                if isinstance(confirmed, str):
-                    raise PersonalIdentityChanged(confirmed)
-                if confirmed is None or confirmed.facts != expected:
-                    raise ExecutionRefused("expired")
-                return bind_credential(
-                    confirmed.sampled_at,
-                    confirmed.checked_at,
-                    expected.expires_at,
-                )
-
-        async def lock_cli(
-            expected: McpTokenRow,
-            signed_expiry: datetime,
-            user: str,
-        ) -> float:
-            with operation("unused"):
-                start_credential()
-                if (
-                    expected.tenant_id != tenant_id
-                    or expected.account_id != account_id
-                    or user != platform_user_id
-                ):
-                    transaction.refuse_use()
-                sampled_at = _credential_now()
-                locked = await lock_personal_cli_key(transaction.original.db, jti=expected.jti)
-                if locked is None:
-                    raise ExecutionRefused("expired")
-                row, checked_at = locked
-                if row != expected or row.expires_at is None:
-                    raise ExecutionRefused("expired")
-                if not valid_evidence_timestamp(row.expires_at):
-                    raise ExecutionRefused("unavailable")
-                if not valid_evidence_timestamp(signed_expiry):
-                    raise ExecutionRefused("unavailable")
-                expiry = min(row.expires_at, signed_expiry)
-                return bind_credential(sampled_at, checked_at, expiry)
-
         async def lock_hub(expiry: datetime) -> float:
             with operation("unused"):
                 start_credential()
@@ -1759,8 +1693,6 @@ async def locked_personal_read(
             lock_identity=lock_identity,
             snapshot=snapshot,
             evidence=evidence,
-            lock_key=lock_key,
-            lock_cli=lock_cli,
             lock_hub=lock_hub,
         )
         with _execution_errors():

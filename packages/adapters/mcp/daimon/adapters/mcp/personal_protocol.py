@@ -1,4 +1,4 @@
-"""Request admission and public replies for a personal receiver connection."""
+"""Public replies for a personal read."""
 
 from __future__ import annotations
 
@@ -7,53 +7,10 @@ from daimon.adapters.mcp.door_transport import (
     CatalogueEvidence,
     CatalogueUnreadable,
     DoorRequest,
-    canonical_post,
-    parse_door_body,
     project_door_reply,
-    supported_door_protocol,
 )
 from daimon.core.config import DoorSettings
-from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon_door import JsonValue
-from starlette.requests import Request
-
-
-def canonical_personal_post(
-    request: Request,
-    *,
-    path: str,
-) -> bool:
-    return canonical_post(request, path)
-
-
-async def parse_personal_request(
-    request: Request,
-    *,
-    path: str,
-) -> DoorRequest | BufferedDoorReply:
-    if not canonical_personal_post(request, path=path):
-        return BufferedDoorReply(400)
-
-    authorizations = 0
-    versions: list[bytes] = []
-    for key, value in request.headers.raw:
-        name = key.lower()
-        if name == b"authorization":
-            authorizations += 1
-        elif name == b"mcp-protocol-version":
-            versions.append(value)
-    if authorizations > 1:
-        return BufferedDoorReply(401)
-    if len(versions) > 1:
-        return BufferedDoorReply(400)
-    protocol = versions[0].decode("latin-1") if versions else PROTOCOL_VERSION
-    if not supported_door_protocol(protocol):
-        return BufferedDoorReply(400)
-
-    admitted = await parse_door_body(request)
-    if isinstance(admitted, BufferedDoorReply):
-        return admitted
-    return DoorRequest(admitted.body, protocol)
 
 
 def catalogue_agrees(
