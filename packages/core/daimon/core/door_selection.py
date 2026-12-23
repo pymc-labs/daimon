@@ -121,16 +121,23 @@ def routine_read_receivers(
     )
 
 
-def declared_door_choice(registration: DoorRegistration, declaration: DoorServer) -> DoorChoice:
-    """Every operation of this declaration that a session may be offered."""
-    tools, public_card = declaration.door.tools, declaration.door.public_card
+def declared_door_choice(
+    registration: DoorRegistration, declaration: DoorServer, *, private: bool = False
+) -> DoorChoice:
+    """Every operation of this declaration that a session in this kind of place may be offered."""
+    door = declaration.door
+    tools = door.tools
     return DoorChoice(
         registration,
         tuple(name for name, kind in tools if kind == "read" and name != PRIVATE_DRAFT),
         tuple(
             name
             for name, kind in tools
-            if (kind == "write" if name == PRIVATE_DRAFT else kind != "read" and public_card(name))
+            if (
+                kind == "write"
+                if name == PRIVATE_DRAFT
+                else kind != "read" and door.card_in(name, private=private)
+            )
         ),
     )
 
@@ -279,6 +286,7 @@ def installed_door_choice(
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     tool_name: str | None = None,
+    private: bool = False,
 ) -> DoorChoice | None:
     """Recover the nonempty intersection of a generated toolset and the live declaration.
 
@@ -287,7 +295,7 @@ def installed_door_choice(
     if declaration.name != registration.name or declaration.channel_scoped is not False:
         return None
     return _installed_pair(
-        declared_door_choice(registration, declaration),
+        declared_door_choice(registration, declaration, private=private),
         servers=servers,
         tools=tools,
         tool_name=tool_name,
@@ -1052,7 +1060,9 @@ async def select_door_mount(
             or agent.name not in declaration.agents
         ):
             continue
-        declared = declared_door_choice(registration, declaration)
+        declared = declared_door_choice(
+            registration, declaration, private=_private_catalogue_caller(caller)
+        )
         for choice in choices:
             if (
                 choice.registration != registration

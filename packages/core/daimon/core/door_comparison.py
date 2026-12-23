@@ -367,6 +367,12 @@ def private_session_matches(
     )
 
 
+def _private_session(session: BetaManagedAgentsSession) -> bool:
+    """Which cards the session could have been offered. This grants nothing."""
+    metadata = session.metadata
+    return _string_metadata(metadata) and MA_METADATA_KEY_PRIVATE_DM in metadata
+
+
 def installed_session_door_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
@@ -379,7 +385,12 @@ def installed_session_door_choice(
     except ValueError:
         return None
     return installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
+        private=_private_session(session),
     )
 
 
@@ -593,7 +604,11 @@ def installed_door_pairs(
         if declaration is None or snapshot.agent_name not in declaration.agents:
             continue
         choice = installed_door_choice(
-            registration, declaration, servers=live_servers, tools=live_tools
+            registration,
+            declaration,
+            servers=live_servers,
+            tools=live_tools,
+            private=_private_session(session),
         )
         if choice is not None and not door_conflicts(
             registration,
