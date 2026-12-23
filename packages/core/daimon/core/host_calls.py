@@ -148,16 +148,21 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
     from daimon.core.confirmation import exact_json
     from daimon.core.posted_controls import CardButton, PostedCard
 
-    args, note = canonical_args(row.reference.get("args", {})), row.reference.get("note")
+    args = canonical_args(row.reference.get("args", {}))
+    title, note = row.reference.get("title"), row.reference.get("note")
+    plain = row.platform == "web"  # its chat shows a card's words as they are
+    if note and not plain:
+        title, note = title and headline_words(title), headline_words(note)
     # A note that says all the call does stands alone: nothing it leaves out may take effect.
     shown = args if row.reference.get("values", True) else {}
+    values = exact_json(shown)
     return PostedCard(
         kind="call",
         state="requested",
-        headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
+        headline=title or f"🔧 {row.agent_name} wants to run {row.tool_name}",
         facts=(
             *((note,) if note else ()),
-            *((json_block(exact_json(shown)),) if shown or not note else ()),
+            *((values if plain else json_block(values),) if shown or not note else ()),
         ),
         buttons=(
             CardButton(

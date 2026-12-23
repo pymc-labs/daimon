@@ -40,7 +40,7 @@ async def placed_turn(
     unknown = CallPlace.unknown(auth.tenant_id, auth.platform or "", held=held)
     if auth.routine_id is not None:
         return await _routine_place(runtime, auth, unknown, session=session), None
-    origin = await get_session_turn_origin(runtime, auth, session=session) or await _web_origin(
+    origin = await get_session_turn_origin(runtime, auth, session=session) or await web_origin(
         runtime, auth, session=session
     )
     if origin is not None:
@@ -110,8 +110,8 @@ async def _routine_place(
     )
 
 
-async def _web_origin(
-    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None
+async def web_origin(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
 ) -> TurnOriginRow | None:
     """A web app turn: its record says `web`, the credential its person's chat app."""
     if auth.chat_agent_id is None or auth.chat_session_id is None:
@@ -136,4 +136,4 @@ async def _web_origin(
     return origin
 
 
-__all__ = ["call_place", "placed_turn"]
+__all__ = ["call_place", "placed_turn", "web_origin"]

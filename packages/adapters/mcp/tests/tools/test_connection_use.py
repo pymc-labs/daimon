@@ -53,6 +53,7 @@ from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_car
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
+from daimon.core.stores.web_notices import WebControlNotice
 from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
@@ -349,7 +350,7 @@ def _journaled(name: str, arguments: dict[str, Any], *, press: str | None) -> li
     return [call, decision_event(session, "call-1", answer, cursor=None, on_card=press == "allow")]
 
 
-async def _press(scene: Scene) -> uuid.UUID:
+async def _press(scene: Scene, message_id: str = _CARD_MESSAGE) -> uuid.UUID:
     """Ana presses Approve on the hosted card posted last."""
     *_, card = await scene.cards()
 
@@ -358,7 +359,7 @@ async def _press(scene: Scene) -> uuid.UUID:
 
     pressed = await host_calls.press_host_call(
         sessionmaker=scene.sessions, enabled=True, tenant_id=scene.turns.tenant.id,
-        card_id=card.id, action="approve", clicker="u-ana", message_id=_CARD_MESSAGE,
+        card_id=card.id, action="approve", clicker="u-ana", message_id=message_id,
         current_admin=admin, now=datetime.now(UTC),
     )  # fmt: skip
     assert pressed is not None and pressed.approved, f"her press approves it: {pressed}"
@@ -838,6 +839,36 @@ async def test_a_press_is_for_the_connection_the_card_named(
     async with scene.sessions() as session:
         assert await store.list_shares(session, tenant_id=scene.turns.tenant.id) == []
     await _approved(scene, provider, name, sent, **who)
+
+
+async def test_a_web_chat_asks_and_runs_on_the_press(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hosted agent's first question and a change, in a chat no chat app holds."""
+    shown: list[WebControlNotice] = []
+
+    async def notified(_: AsyncSession, notice: WebControlNotice) -> None:
+        shown.append(notice)
+
+    monkeypatch.setattr("daimon.core.stores.web_notices.send_web_notice", notified)
+    place: dict[str, Any] = {
+        "platform": "web", "parent_channel_id": "web", "thread_id": "web:1",
+        "platform_channel_id": None, "platform_message_id": None,
+    }  # fmt: skip
+    origin = await scene.turns.turn(**place)
+    for name, sent in (("use_my_connections", {}), ("make_change", CHANGE)):
+        sent = sent or {"origin_context_id": str(origin.id)}
+        asked = await scene.call(name, sent, identity=scene.identity("hosted"))
+        assert asked == host_calls.waiting_text("the person who asked"), f"{name} waits: {asked}"
+        assert "\\" not in shown[-1].title + shown[-1].details[0], "its words show as they are"
+        card_id = await _press(scene, shown[-1].card_id)
+        # The press's reply is a turn of its own.
+        await _ended(scene, origin)
+        origin = await scene.turns.turn(**place)
+        pressed = {"confirmed_call_id": card_id, "no_confirmation_surface": False}
+        await scene.call(name, sent, identity=scene.identity("hosted", **pressed))
+    assert '"title": "Late"' in shown[-1].details[-1], "a change shows its values"
+    assert scene.server.called == ["create_issue"], "her press ran it once"
 
 
 async def _ended(scene: Scene, origin: TurnOriginRow) -> None:

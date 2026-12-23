@@ -161,6 +161,10 @@ class HostCallGate:
         """Whether the host call gate is off on this credential's platform."""
         return not deployment_on(self._runtime.settings, "host_call_gate", identity.platform or "")
 
+    def _off(self, name: str) -> ToolError:
+        connections = name in CONNECTION_CARD_TOOLS
+        return _refuse("off", APPROVALS_OFF_TEXT if connections else host_calls.REFUSED_TEXT)
+
     async def ask(
         self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
     ) -> object:
@@ -168,6 +172,7 @@ class HostCallGate:
         A call Claude's session runs without a card runs through `run` here too, and so
         does a call that only an agent tool rule sent here, where the rule allows it."""
         from daimon.adapters.mcp.tools._admin import current_admin
+        from daimon.adapters.mcp.tools._call_place import web_origin
         from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
@@ -191,9 +196,7 @@ class HostCallGate:
         # here still runs where its rule allows it.
         off = self.off_for(identity)
         if off and name in confirmation_gated_tools():
-            if name in CONNECTION_CARD_TOOLS:
-                raise _refuse("off", APPROVALS_OFF_TEXT)
-            raise _refuse("off")
+            raise self._off(name)
         # A held turn gets here only with a held-allowlisted tool, as Claude's card asks.
         if (
             identity.chat_agent_id is None
@@ -211,6 +214,8 @@ class HostCallGate:
                 chat_session_id=identity.chat_session_id,
                 now=now,
             )
+        # A web app turn's record says `web`, and its press answers to that platform's switch.
+        origin = origin or await web_origin(self._runtime, identity)
         if (
             origin is None
             or derive_agent_uuid(
@@ -219,6 +224,7 @@ class HostCallGate:
             != identity.chat_agent_id
         ):
             raise _refuse("no_origin")
+        off = off or not deployment_on(settings, "host_call_gate", origin.platform)
         fastmcp_ctx = context.fastmcp_context
         tool = None if fastmcp_ctx is None else await fastmcp_ctx.fastmcp.get_tool(name)
         if tool is None:
@@ -280,7 +286,7 @@ class HostCallGate:
             # An unattended, operator or rule refusal, in Claude's words.
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
-            raise _refuse("off")
+            raise self._off(name)
         if name in CONNECTION_CARD_TOOLS:
             asking = await live_asker(self._runtime, identity)
             if asking is None:
@@ -298,7 +304,7 @@ class HostCallGate:
             )
             if isinstance(card, Refused):
                 raise _refuse("no_connection_card", card.text)
-            title, note = map(host_calls.headline_words, (card.title, card.note))
+            title, note = card.title, card.note
             values = card.values
         async with self._runtime.session_factory() as session:
             own = await own_turn(session, origin, now=now)
