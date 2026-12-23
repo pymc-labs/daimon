@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import os
 import subprocess
+import sys
 import tarfile
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
 def _run(*args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -40,7 +42,7 @@ def test_installed_receiver_and_relay(tmp_path: Path) -> None:
     }
 
     door_env = tmp_path / "door"
-    _run("uv", "venv", "--python", "3.14", str(door_env), env=env)
+    _run("uv", "venv", "--python", PYTHON, str(door_env), env=env)
     _run(
         "uv",
         "pip",
@@ -97,7 +99,7 @@ asyncio.run(check())
     _run(str(door_env / "bin/python"), "-I", "-c", receiver, env=env)
 
     core_env = tmp_path / "core"
-    _run("uv", "venv", "--python", "3.14", str(core_env), env=env)
+    _run("uv", "venv", "--python", PYTHON, str(core_env), env=env)
     _run(
         "uv",
         "pip",
@@ -150,7 +152,7 @@ assert McpIdentitySettings.model_validate_json(
     _run(str(core_env / "bin/python"), "-I", "-c", registration, env=env)
 
     mcp_env = tmp_path / "mcp"
-    _run("uv", "venv", "--python", "3.14", str(mcp_env), env=env)
+    _run("uv", "venv", "--python", PYTHON, str(mcp_env), env=env)
     _run(
         "uv",
         "pip",
