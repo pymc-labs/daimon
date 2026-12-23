@@ -122,11 +122,12 @@ class UsageCounts(Protocol):
 # provider cost. `test_pricing.py` pins every row and has an opt-in live check
 # (`pytest -m contract packages/core/tests/test_pricing.py`) against the page.
 AGENT_PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-AGENT_PRICING_CHECKED_ON = "2026-11-10"
+AGENT_PRICING_CHECKED_ON = "2026-12-23"
 # Server web search, $10 per 1,000 searches with no free allowance; a failed search
 # is not billed. Checked 2026-11-15 against AGENT_PRICING_SOURCE.
 AGENT_WEB_SEARCH_USD = Decimal("0.01")
 AGENT_MODEL_PRICING: dict[str, ModelRates] = {
+    "claude-opus-5-6": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     "claude-opus-5-5": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     # Local preset/tariff key, resolved before provider I/O.
     "claude-opus-5-5-fast": ModelRates(input=8.0, output=40.0, cache_write=10.0, cache_read=0.40),
@@ -134,6 +135,7 @@ AGENT_MODEL_PRICING: dict[str, ModelRates] = {
     "claude-opus-5": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-8": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-7": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
+    "claude-sonnet-5-6": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.20),
     "claude-sonnet-4-6": ModelRates(input=3.0, output=15.0, cache_write=3.75, cache_read=0.30),

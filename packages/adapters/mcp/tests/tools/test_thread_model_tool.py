@@ -113,9 +113,9 @@ async def test_a_persons_turn_switches_its_own_conversation_only(
             runtime, _auth(tenant.id, caller.id), origin_context_id=str(origin.id), model="opus"
         )
 
-    assert result.model == "claude-opus-5-5"
-    assert result.note == "This conversation runs on Opus 5.5 from the next reply."
-    assert await _stored(committing_sessionmaker, tenant.id, "T_THREAD") == "claude-opus-5-5"
+    assert result.model == "claude-opus-5-6"
+    assert result.note == "This conversation runs on Opus 5.6 from the next reply."
+    assert await _stored(committing_sessionmaker, tenant.id, "T_THREAD") == "claude-opus-5-6"
     assert await _stored(committing_sessionmaker, tenant.id, "T_OTHER") is None
 
 

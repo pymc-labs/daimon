@@ -2439,8 +2439,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Create an agent called, for example, churn-explorer. Pass fields directly —
         there is NO ``spec`` wrapper.
 
-        Required: ``name`` and ``model``. Use ``"claude-sonnet-5-5"`` when the user
-        asks for Sonnet and ``"claude-opus-5-5"`` when they ask for Opus — always
+        Required: ``name`` and ``model``. Use ``"claude-sonnet-5-6"`` when the user
+        asks for Sonnet and ``"claude-opus-5-6"`` when they ask for Opus — always
         the current generation. For the cheapest Claude, use ``"claude-haiku-5-5"``:
         Haiku is the cheapest current generation, never ``claude-haiku-4-5``. Use
         ``"claude-fable-5-2"`` only when the user asks for Fable: it costs four
@@ -2496,8 +2496,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``list_models`` model, another provider's too; in chat move providers with
         ``request_agent_backend_switch``.
 
-        Prefer current-generation ``claude-sonnet-5-5`` for Sonnet,
-        ``claude-opus-5-5`` for Opus and ``claude-haiku-5-5`` for the cheapest
+        Prefer current-generation ``claude-sonnet-5-6`` for Sonnet,
+        ``claude-opus-5-6`` for Opus and ``claude-haiku-5-5`` for the cheapest
         Claude unless an older version is explicitly requested. List fields
         (``tools``, ``mcp_servers``, ``skills``) are added to, never replaced; shorter
         lists remove nothing. Use ``remove_skill`` or ``detach_mcp_server`` to remove.

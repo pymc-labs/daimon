@@ -19,8 +19,10 @@ const clone = <T,>(x: T): T => structuredClone(x)
 const LEVELS: Effort[] = ["low", "medium", "high"]
 const MODELS: CatalogModel[] = [
   { id: "claude-fable-5-2", label: "Fable 5.2", backend: "anthropic", group: "Anthropic", in_usd: 8, out_usd: 40 },
+  { id: "claude-opus-5-6", label: "Opus 5.6", backend: "anthropic", group: "Anthropic", in_usd: 4, out_usd: 20 },
   { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", group: "Anthropic", in_usd: 4, out_usd: 20, fast: true },
   { id: "claude-opus-4-8", label: "Opus 4.8", backend: "anthropic", group: "Anthropic", in_usd: 5, out_usd: 25 },
+  { id: "claude-sonnet-5-6", label: "Sonnet 5.6", backend: "anthropic", group: "Anthropic", in_usd: 2, out_usd: 10 },
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5", backend: "anthropic", group: "Anthropic", in_usd: 2, out_usd: 10 },
   { id: "claude-haiku-5-5", label: "Haiku 5.5", backend: "anthropic", group: "Anthropic", in_usd: 0.1, out_usd: 0.5 },
   { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", backend: "openai", group: "OpenAI", in_usd: 8, out_usd: 40, efforts: LEVELS },

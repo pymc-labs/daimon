@@ -9,10 +9,12 @@ from mux.profiles.gemini import OPT_IN_MODELS
 @pytest.mark.parametrize(
     ("name", "model"),
     [
+        ("opus 5.6", "claude-opus-5-6"),
         ("opus 5.5", "claude-opus-5-5"),
-        ("CLAUDE OPUS", "claude-opus-5-5"),
-        ("opus", "claude-opus-5-5"),
-        ("sonnet", "claude-sonnet-5-5"),
+        ("CLAUDE OPUS", "claude-opus-5-6"),
+        ("opus", "claude-opus-5-6"),
+        ("sonnet", "claude-sonnet-5-6"),
+        ("sonnet 5.5", "claude-sonnet-5-5"),
         ("haiku", "claude-haiku-5-5"),
         ("fable", "claude-fable-5-2"),
         ("fable 5.2", "claude-fable-5-2"),
@@ -118,6 +120,8 @@ def test_family_shorthand_never_means_the_pricier_fast_preset():
 @pytest.mark.parametrize(
     ("provider", "model_id", "name"),
     [
+        ("anthropic", "claude-opus-5-6", "Claude Opus 5.6"),
+        ("anthropic", "claude-sonnet-5-6", "Claude Sonnet 5.6"),
         ("anthropic", "claude-opus-5-5", "Claude Opus 5.5"),
         ("anthropic", "claude-fable-5-2", "Claude Fable 5.2"),
         ("anthropic", "claude-opus-5-5-fast", "Claude Opus 5.5 fast"),

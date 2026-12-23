@@ -57,8 +57,8 @@ if TYPE_CHECKING:
 # What someone can pick, by the word they would use. "default" is the agent's own.
 THREAD_MODEL_CHOICES: Final[Mapping[str, str]] = {
     "fable": "claude-fable-5-2",
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
 }
 
@@ -80,10 +80,12 @@ _MODEL_EFFORTS: Final[Mapping[str, tuple[str, ...]]] = {
             "claude-fable-5-2",
             "claude-mythos-5-1",
             "claude-mythos-5-2",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
             "claude-opus-4-7",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-haiku-5-5",
