@@ -168,7 +168,8 @@ async def test_a_handoff_runs_after_the_turn_as_the_requester(
         "dm",
     )
     assert follow.thread_id == (setup or CONVERSATION_ID), "a setup handoff stays in setup"
-    assert kw["reraise"] is True and kw["handoff"] is not None
+    assert kw["reraise"] is True
+    assert kw["handoff"](ContinuityOutcome()).requested_work == "finish the writeup"
     assert await _status(db_session_factory, keys[0]) == ("delivered", None)
 
 
