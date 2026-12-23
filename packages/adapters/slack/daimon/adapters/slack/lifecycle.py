@@ -832,7 +832,7 @@ class SlackTurnLifecycle(OutputGate):
                     state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS
                 )
             ]
-            final_response = extract_final_response(state.content)
+            final_response = extract_final_response(state.content, display=True)
             if final_response:
                 answer_parts.append(final_response)
             final_text = await self._cap_pings(await self._untag("\n\n".join(answer_parts)))

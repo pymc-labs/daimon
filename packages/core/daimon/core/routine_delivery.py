@@ -98,6 +98,7 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import RefusalNouns, render_termination_notice
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.state import ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_hold import RequesterOrg
@@ -707,6 +708,10 @@ async def record_routine_failure(
     return await record_failure(session, row.id, error=error, reason=reason, expected_row=row)
 
 
+def _fallback_text(row: DeliveryFacts) -> str:
+    return display_reply_links(decode_payload(payload_for(row)).text).strip()
+
+
 def render_fallback_post(
     row: DeliveryFacts,
     *,
@@ -726,7 +731,7 @@ def render_fallback_post(
     only where `routine_phrase` can say it exactly. A queued failure notice
     says the run failed instead of introducing a result.
     """
-    payload = decode_payload(payload_for(row)).text.strip()
+    payload = _fallback_text(row)
     phrase = routine_phrase(row.cron_expr, row.timezone)
     name = agent_name or row.agent_name
     if row.delivery_note == FAILURE_NOTICE:
@@ -892,7 +897,7 @@ def render_fallback_dm(row: DeliveryFacts, reason: str, agent_name: str | None =
     result is here, then the result.
     """
     schedule = schedule_words(row.cron_expr, row.timezone)
-    payload = decode_payload(payload_for(row)).text.strip()
+    payload = _fallback_text(row)
     if row.delivery_note == FAILURE_NOTICE:
         why: tuple[str, ...] = ("Your routine failed, so there's no result this time.",)
     else:

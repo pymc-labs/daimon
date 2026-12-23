@@ -82,6 +82,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, ended_label, render_termination_notice
 from daimon.core.turn.output import OutputGate, output_authorization, replaceable_output
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
     ToolUseBlock,
@@ -432,7 +433,7 @@ def _without_adjacent_repeats(messages: list[str], previous: str | None) -> list
     """``messages`` with each one dropped that repeats the one before it (or ``previous``)."""
     kept: list[str] = []
     for message in messages:
-        text = message.strip()
+        text = display_reply_links(message).strip()
         if not text or text != previous:
             kept.append(message)
         previous = text

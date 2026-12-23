@@ -1089,7 +1089,7 @@ class TestCleanReplace:
 
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
-        state = _make_success_state("Hello response")
+        state = _make_success_state("Hello [response](/workspace/outputs/reply.txt)")
         await lc.on_terminal_success(state)
 
         card_edit = edits[-1]
@@ -1833,19 +1833,23 @@ class TestSealedResponsePersistence:
         assert operations[-1][0] == "edit"
         assert _card(operations[-1][1]).title, "the error card: its bold title"
 
-    async def test_terminal_success_does_not_repost_already_flushed_answer(self) -> None:
+    @pytest.mark.parametrize("repeat", [False, True])
+    async def test_terminal_success_does_not_repost_already_flushed_answer(
+        self, repeat: bool
+    ) -> None:
         """A sealed answer posted by on_render is not re-posted at terminal."""
         lc, sends, edits = _make_lifecycle()
         await lc.on_sse_event(_thinking_event())
         initial_sends = len(sends)
 
-        answer = "z" * 800
-        state = _sealed_state(answer, trailing="Recap.")
+        raw = "z" * 800 + " [report](/workspace/outputs/report.txt)"
+        answer = "z" * 800 + " report"
+        state = _sealed_state(raw, trailing=raw if repeat else "Recap.")
         await lc.on_render(state)
         await lc.on_terminal_success(state)
 
         content_sends = [without_summary_line(c) for c in _posted(sends[initial_sends:])]
-        assert content_sends == [answer, "Recap."], "sealed answer posts exactly once end-to-end"
+        assert content_sends == ([answer] if repeat else [answer, "Recap."])
 
     async def test_terminal_success_with_sealed_answer_and_no_final_text_keeps_done_card(
         self,
