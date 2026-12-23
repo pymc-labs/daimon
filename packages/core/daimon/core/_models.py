@@ -8805,3 +8805,31 @@ class AgentChatBundle(Base):
     sha256: Mapped[str]
     content: Mapped[bytes]
     expires_at: Mapped[datetime]
+
+
+class DoorOffer(Base):
+    """What a data server said about one file, or one tool's teams, in a conversation.
+
+    Shown on the approval of a change the same person asks for next. Not used after
+    30 minutes (`stores.door_offers`), and deleted with the person.
+    """
+
+    __tablename__ = "door_offers"
+    __table_args__ = (
+        CheckConstraint("kind IN ('file', 'teams')", name="ck_door_offers_kind"),
+        Index("ix_door_offers_account_id", "account_id"),
+        Index("ix_door_offers_seen_at", "seen_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    conversation: Mapped[str] = mapped_column(primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    server: Mapped[str] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    subject: Mapped[str] = mapped_column(primary_key=True)
+    facts: Mapped[dict[str, Any]]
+    asked_at: Mapped[datetime]
+    seen_at: Mapped[datetime]

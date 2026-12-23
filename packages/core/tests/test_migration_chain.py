@@ -390,6 +390,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             "feature_values",
             "discord_signed_evidence",
             "erasure_work",
+            "door_offers",
         }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}

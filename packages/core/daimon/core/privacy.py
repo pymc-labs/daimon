@@ -89,6 +89,7 @@ class PurgePreview(BaseModel):
     dm_carry_overs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     held_timers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     tag_opt_outs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    door_offers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_picks: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_rules: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_grant_users: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -172,6 +173,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.dm_carry_overs, "imported earlier conversation"),
         (preview.held_timers, "imported timer"),
         (preview.tag_opt_outs, "never-tag setting"),
+        (preview.door_offers, "file or team lookup"),
         (preview.dm_picks, "private conversation agent choice"),
         (preview.dm_rules, "private conversation routing rule"),
         (preview.dm_grant_users, "private conversation access entry"),

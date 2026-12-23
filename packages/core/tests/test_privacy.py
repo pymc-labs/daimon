@@ -1084,6 +1084,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "github_user_links": "github_user_links",
         "mcp_tokens": "mcp_tokens",
         "tag_opt_outs": "tag_opt_outs",
+        "door_offers": "door_offers",
         "dm_picks": "dm_picks",
         "dm_rules": "dm_rules",
         "dm_grant_users": "dm_grant_users",
