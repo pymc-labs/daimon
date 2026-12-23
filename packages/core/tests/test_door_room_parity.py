@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -13,12 +14,19 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import door_decision, door_hosted
 from daimon.core.authz import Subject
 from daimon.core.channel_rules import set_channel_rule
+from daimon.core.db import read_only_snapshot
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_hosted import HostedCredential
 from daimon.core.mcp_auth import mint_agent_mcp_token
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import origin_stamp, seal_ids
-from daimon.core.stores import mux_state
+from daimon.core.signed_evidence import (
+    EvidenceCandidate,
+    confirm_signed_evidence,
+    signed_evidence_in,
+)
+from daimon.core.stores import discord_admission_kv, mux_state
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.prepare import stamp_session_seal
 from mux.contracts.resources import ProviderBinding
@@ -27,7 +35,7 @@ from mux.testing.isolated_sdk import build_async_anthropic
 
 from .test_door_decision import SECRET, SESSION, SESSION_PATH, ReadSetup
 from .test_door_decision import read_setup as read_setup
-from .test_signed_evidence import ASKER, GENERAL, TEAM, THREAD, VR, _at
+from .test_signed_evidence import ASKER, GENERAL, GUILD, OPERATION, TEAM, THREAD, VR, _at
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -156,16 +164,20 @@ async def _stamp_reused_session(setup: ReadSetup, effective: dict) -> None:
         ("guest", False, False),
         ("narrowed-during-turn-read-only-memory", False, False),
         ("narrowed-during-turn-writable-memory", False, False),
-        ("narrow-from-start-read-only-memory", True, False),
-        ("narrow-from-start-writable-memory", False, False),
-        ("narrow-from-start-read-only-mount-writable-turn", True, False),
-        ("next-turn-after-narrowing", True, False),
+        # test_door_relay.py's sealed case checks hosted mount and relay refusal.
+        ("narrow-from-start-read-only-memory", True, "sealed-relay"),
+        ("narrow-from-start-writable-memory", False, "sealed-relay"),
+        ("narrow-from-start-read-only-mount-writable-turn", True, "sealed-relay"),
+        ("next-turn-after-narrowing", True, "sealed-relay"),
         ("next-turn-after-widening", True, True),
         ("stored-readers-rule-during-turn", False, False),
     ],
 )
 async def test_room_read_verdicts(
-    read_setup: ReadSetup, case: str, claude_allowed: bool, hosted_allowed: bool
+    read_setup: ReadSetup,
+    case: str,
+    claude_allowed: bool,
+    hosted_allowed: bool | Literal["sealed-relay"],
 ) -> None:
     setup = read_setup
     unstamped = {
@@ -217,10 +229,7 @@ async def test_room_read_verdicts(
     except ReadRefused as refusal:
         claude_refusal = refusal.reason
 
-    if case.startswith("narrow-from-start") or case == "next-turn-after-narrowing":
-        # A hosted turn carrying a seal has no company receiver and is refused at
-        # the relay. The sealed case in test_door_relay verifies both gates.
-        assert not hosted_allowed
+    if hosted_allowed == "sealed-relay":
         assert (claude_refusal is None) == claude_allowed, f"Claude: {claude_refusal or 'allowed'}"
         return
 
@@ -237,13 +246,51 @@ async def test_room_read_verdicts(
         assert claude_refusal == hosted_refusal == "access"
 
 
-async def test_hosted_room_read_refuses_release_after_a_readers_rule_is_added(
-    read_setup: ReadSetup,
+@pytest.mark.parametrize("fresh_evidence", [False, True], ids=["invalidated", "fresh-evidence"])
+async def test_hosted_room_read_refuses_release_after_discord_permissions_narrow(
+    read_setup: ReadSetup, monkeypatch: pytest.MonkeyPatch, fresh_evidence: bool
 ) -> None:
+    now = _at(3)
+
+    async def clock(_session):
+        return now
+
+    monkeypatch.setattr(discord_admission_kv, "database_now", clock)
+    read_setup.discord.reader = DiscordAdmission(
+        read_setup.request["settings"], read_setup.sessions
+    )
     decision = await _hosted_read(read_setup)
+    assert decision.confirm_release is not None
     await decision.confirm_release(decision.deadline)
-    await _set_readers_rule(read_setup)
+
+    _narrow_room(read_setup)
+    now = _at(4)
+    await discord_admission_kv.mark_material_change(read_setup.sessions, read_setup.room.tenant_id)
+    now = _at(5)
+
+    if fresh_evidence:
+        # Release normally confirms the original observation. Supply a fresh one
+        # at the evidence boundary to exercise the room guard during release.
+        live = await read_setup.discord.reader.read_for_room(
+            tenant_id=read_setup.room.tenant_id,
+            guild_id=GUILD,
+            parent_id=GENERAL,
+            thread_id=THREAD,
+            ready_by=decision.deadline,
+        )
+        assert isinstance(live, LiveGuild)
+        async with read_only_snapshot(read_setup.sessions) as db:
+            refreshed = await signed_evidence_in(
+                db, caller=read_setup.room.caller, operation=OPERATION, live=live
+            )
+        assert isinstance(refreshed, EvidenceCandidate)
+
+        async def confirm_fresh(db, *, candidate: EvidenceCandidate):
+            assert candidate.facts.policy_rev == refreshed.facts.policy_rev
+            return await confirm_signed_evidence(db, candidate=refreshed)
+
+        monkeypatch.setattr(door_hosted, "confirm_signed_evidence", confirm_fresh)
 
     with pytest.raises(ReadRefused) as refused:
         await decision.confirm_release(decision.deadline)
-    assert refused.value.reason == "unavailable", "the decision's policy revision is stale"
+    assert refused.value.reason == ("access" if fresh_evidence else "unavailable")
