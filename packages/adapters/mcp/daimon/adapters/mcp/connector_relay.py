@@ -286,15 +286,12 @@ def _handshake(request_id: JsonValue, method: str, key: str) -> Response | None:
     return None
 
 
-def _rpc_error(response: Response) -> dict[str, JsonValue] | None:
+def _rpc_body(response: Response) -> dict[str, JsonValue]:
     try:
         body = strict_json(bytes(response.body).decode("utf-8"))
     except (McpCallError, UnicodeDecodeError):
-        return None
-    if not isinstance(body, dict) or "error" not in body:
-        return None
-    error = body["error"]
-    return error if isinstance(error, dict) else {}
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def _tool_text(text: str) -> dict[str, JsonValue]:
@@ -417,11 +414,20 @@ class ConnectorRelay:
         if isinstance(parsed, Response):
             return parsed
         message, raw_body = parsed
+        method = str(message["method"])
+        hosted_request = provider_turn and "id" in message
+        # Unsupported probes are protocol answers and need no discovery or alert.
+        if (
+            hosted_request
+            and method not in ("initialize", "ping")
+            and (unsupported := _handshake(message["id"], method, key)) is not None
+        ):
+            return unsupported
         progress = _RelayProgress()
         pending = self._handle_message(
             key, claims, turn, credential, message, raw_body, declared, relay_off, progress
         )
-        if not provider_turn or "id" not in message:
+        if not hosted_request:
             return await pending
         return await self._hosted_answer(key, claims, turn, message, pending, progress)
 
@@ -440,7 +446,7 @@ class ConnectorRelay:
         code: OpsCode = "connector.call_failed"
         try:
             response = await answer
-            rpc_error = _rpc_error(response)
+            body = _rpc_body(response)
         except Exception as error:
             reason = type(error).__name__
             if isinstance(error, (McpCallError, McpOAuthFlowError, httpx.HTTPError)):
@@ -458,15 +464,29 @@ class ConnectorRelay:
             )
         else:
             status = response.status_code
-            if 200 <= status < 300 and rpc_error is None:
+            if (
+                status == 200
+                and body.get("jsonrpc") == "2.0"
+                and "id" in body
+                and body["id"] == request_id
+                and "result" in body
+                and "error" not in body
+            ):
                 return response
-            reason = f"http_{status}" if rpc_error is None else "rpc_error"
+            if "error" in body:
+                reason = "rpc_error"
+            elif status == 200:
+                reason = "invalid_response"
+            else:
+                reason = f"http_{status}"
             if progress.failure_kind == "no_token":
                 code, reason = "connector.reconnect_needed", "no_token"
-            detail = rpc_error.get("message") if rpc_error is not None else None
+            rpc_error = body.get("error")
+            fields = rpc_error if isinstance(rpc_error, dict) else {}
+            detail = fields.get("message")
             if isinstance(detail, str) and detail:
                 text = detail
-            rpc_code = rpc_error.get("code") if rpc_error is not None else None
+            rpc_code = fields.get("code")
             log.error(
                 "connector_relay.hosted_failure",
                 server_key=key,
@@ -508,7 +528,7 @@ class ConnectorRelay:
         unbound = turn is None and credential is None
         # Provider reconnects can negotiate MCP without accessing the turn or its tools.
         if provider_turn and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID:
-            if method == "notifications/initialized":
+            if method == "notifications/initialized" and "id" not in message:
                 return Response(status_code=202)
             if method in ("initialize", "ping") and "id" in message:
                 answer = _handshake(request_id, method, key)
@@ -596,7 +616,6 @@ class ConnectorRelay:
                     turn.expires_at,
                     asker,
                 )
-                progress.dispatched = method == "tools/call"
                 return await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )

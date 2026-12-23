@@ -292,6 +292,7 @@ class Rig:
         relay: ConnectorRelay | None = None,
         verb: str = "POST",
         valid_credential: bool = True,
+        request_id: int | None = None,
     ) -> httpx.Response:
         bearer = f"t-{uuid.uuid4()}"
         if valid_credential:
@@ -302,8 +303,8 @@ class Rig:
             transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
         ) as client:
             body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params or {}}
-            if method != "notifications/initialized":
-                body["id"] = 1
+            if request_id is not None or method != "notifications/initialized":
+                body["id"] = 1 if request_id is None else request_id
             return await client.request(
                 verb,
                 f"/connectors/{key}",
@@ -1490,12 +1491,27 @@ _UNKNOWN_RESULT = "I couldn't confirm whether this finished. Check before asking
             "reconnect-rpc-error",
             "signed-rpc-error",
             "signed-http-error",
+            "signed-accepted",
+            "signed-no-content",
+            "signed-empty",
+            "signed-non-json",
+            "signed-non-object",
+            "signed-no-result",
+            "signed-wrong-version",
+            "signed-wrong-id",
             "signed-raises",
             "token-raises",
         )
         for method in ("tools/list", "tools/call")
     ]
-    + [("upstream-rpc-error", "tools/list"), ("confirmed-exception", "tools/call")],
+    + [
+        ("upstream-rpc-error", "tools/list"),
+        ("confirmed-exception", "tools/call"),
+        ("unsupported", "resources/list"),
+        ("unsupported", "prompts/list"),
+        ("unsupported", "notifications/initialized"),
+        ("unsupported-declared", "resources/list"),
+    ],
 )
 async def test_hosted_relay_failures_have_normal_mcp_answers(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, case: str, method: str
@@ -1504,7 +1520,7 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     args = {"text": "hi"}
     key = "removed" if case.startswith(("removed-load-", "older-turn")) else _KEY
     name = "read"
-    if case.startswith(("hosted-agent-", "signed-")):
+    if case.startswith(("hosted-agent-", "signed-")) or case == "unsupported-declared":
         rig.receivers = (_receiver(),)
     if case == "relay-off":
         rig.features = {"mcp_connector_relay": "off"}
@@ -1561,6 +1577,22 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
             rig.signed.append(req)
             if case == "signed-http-error":
                 return Response(status_code=503)
+            if case == "signed-accepted":
+                return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {}}, status_code=202)
+            if case == "signed-no-content":
+                return Response(status_code=204)
+            if case == "signed-empty":
+                return Response()
+            if case == "signed-non-json":
+                return Response("Upstream unavailable")
+            if case == "signed-non-object":
+                return JSONResponse([])
+            if case == "signed-no-result":
+                return JSONResponse({"jsonrpc": "2.0", "id": 1})
+            if case == "signed-wrong-version":
+                return JSONResponse({"jsonrpc": "1.0", "id": 1, "result": {}})
+            if case == "signed-wrong-id":
+                return JSONResponse({"jsonrpc": "2.0", "id": 2, "result": {}})
             if case == "signed-raises":
                 raise RuntimeError("answer lost")
             return JSONResponse(
@@ -1572,8 +1604,6 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
         monkeypatch.setattr(relay, "_signed_door", signed_door)
         if case == "signed-rpc-error":
             expected_text = REFUSED_TEXT
-        elif case == "signed-raises":
-            expected_text = _UNKNOWN_RESULT
     if case == "hold-rpc-error":
         expected_text = REFUSED_TEXT
     if case == "reconnect-rpc-error":
@@ -1607,8 +1637,18 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
         connector_relay.log, "error", lambda _event, **fields: errors.append(fields)
     )
     response = await rig.send(
-        method, {"name": name, "arguments": args}, claims=claims, key=key, relay=relay
+        method, {"name": name, "arguments": args}, claims=claims, key=key, relay=relay, request_id=1
     )
+    if case.startswith("unsupported"):
+        assert response.status_code == 200
+        assert response.json() == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32601, "message": "Method not found"},
+        }
+        assert not errors and not events
+        assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+        return
     expected = (
         {"tools": []}
         if method == "tools/list"
