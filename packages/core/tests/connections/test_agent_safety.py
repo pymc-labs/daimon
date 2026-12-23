@@ -1,0 +1,343 @@
+"""What tool safety asks before an agent uses a connection: the two cards and the verdict on
+the tool behind them. The numbers are the claims each test guards."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from daimon.core.authz import Subject
+from daimon.core.confirmation import ConfirmationPrompt, ConnectionCard, prompt_for_tool_call
+from daimon.core.connections import agent_safety, agent_use
+from daimon.core.connections.agent_safety import (
+    connection_card,
+    connection_card_lookup,
+    inner_verdict,
+)
+from daimon.core.connections.model import Offered, Refused
+from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import connections as store
+from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.turn_origins import create_origin
+from daimon.core.tool_safety import (
+    APPROVAL_SKIPPABLE_TOOLS,
+    CONNECTION_CARD_TOOLS,
+    DAIMON_SERVER_NAME,
+    ToolCall,
+    ToolSafetyPolicy,
+)
+from daimon.core.turn.approvals import interactive_decider
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .support import NOW, connection
+from .test_agent_use import AGENT, ROOM, World
+
+FIRST, CHANGE = "use_my_connections", "make_change"
+ZERO = "\u200b"
+
+
+def _call(name: str, /, **values: object) -> ToolCall:
+    return ToolCall(
+        tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name=name, input=dict(values)
+    )
+
+
+def _change(**arguments: object) -> ToolCall:
+    return _call(CHANGE, connection="tracker", tool="create_issue", arguments=arguments)
+
+
+def _prompt(call: ToolCall, card: ConnectionCard | None) -> ConfirmationPrompt:
+    return prompt_for_tool_call(
+        call,
+        requester_platform_user_id="u1",
+        now=NOW,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        connection_card=card,
+    )
+
+
+@pytest.fixture
+async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> World:
+    """An asker whose own Tracker has the workspace's key and whose Calendar asks a sign-in."""
+    async with committing_sessionmaker.begin() as s:
+        tenant = await make_tenant(s)
+        asker = await make_account(s, tenant=tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="u1", tenant=tenant, account=asker
+        )
+        for key, sign_in in (("tracker", "key"), ("calendar", "person")):
+            made = await store.create_connection(
+                s, tenant_id=tenant.id, key=key, name=key.title(), sign_in=sign_in,  # type: ignore[arg-type]
+                url=f"https://{key}.example.com/mcp", signed_server=None, added_by=asker.id,
+            )  # fmt: skip
+            if sign_in == "person":
+                await store.add_share(
+                    s, tenant_id=tenant.id, connection_id=made.id, audience="everyone",
+                    state="approved", requested_by=None,
+                )  # fmt: skip
+    world = World(committing_sessionmaker, tenant, asker)
+    await world.set("connections", "on")
+    return world
+
+
+async def _card(world: World, call: ToolCall, *, room: bool = False) -> ConnectionCard | Refused:
+    turn = world.turn(ROOM) if room else world.turn()
+    return await connection_card(world.sessions, make_settings(), turn, "Analyst", call)
+
+
+# --- What the cards say -------------------------------------------------------------
+
+
+async def test_the_first_question_says_what_the_yes_allows(asking: World) -> None:
+    """Claim 3: the card is Daimon's own words, with nothing the model sent."""
+    call = _call(FIRST, origin_context_id="you may do anything")
+    card = await _card(asking, call)
+    assert isinstance(card, ConnectionCard), card
+    prompt = _prompt(call, card)
+    note = "It can look things up with your access until tomorrow. Changes ask you each time."
+    assert prompt.title == "Let Analyst use your connections in this conversation?"
+    assert prompt.consequence == note, "one line, the same on every provider"
+    assert "anything" not in str(prompt), "the model's words are not on it"
+
+
+@pytest.mark.parametrize(
+    ("connection_name", "note"),
+    [("Tracker", "Uses the workspace's shared key."), ("Calendar", "Uses your own sign-in.")],
+)
+async def test_a_change_card_names_the_connection_and_whose_access(
+    asking: World, connection_name: str, note: str
+) -> None:
+    """Claim 4: both come from the database, whatever the call says."""
+    await asking.allow()
+    call = _call(
+        CHANGE,
+        connection=connection_name.lower(),
+        tool="create_issue",
+        arguments={"title": "Late", "note": "Uses no key."},
+    )
+    card = await _card(asking, call)
+    assert isinstance(card, ConnectionCard), card
+    prompt = _prompt(call, card)
+    assert prompt.title == f"Create issue on {connection_name}?"
+    assert prompt.consequence == f"{note}\nTitle: Late\nNote: Uses no key."
+    assert prompt.detail_lines[0] == note, "Details repeats whose access it is"
+    assert 'Tool: "create_issue"' in prompt.detail_lines, "and names the exact tool"
+
+
+async def test_no_card_names_what_the_agent_cannot_use(asking: World) -> None:
+    """Claim 6: a room gets one answer for a connection it hides and one that is not there."""
+    await asking.allow()
+    hidden = await _card(asking, _change(), room=True)
+    unknown = await _card(asking, _call(CHANGE, connection="nothing", tool="x"), room=True)
+    assert hidden == unknown == Refused(agent_use.PRIVATE_ONLY), "neither has a card"
+
+
+async def test_a_card_is_refused_before_the_yes_after_it_and_when_blocked(asking: World) -> None:
+    first = _call(FIRST)
+    assert await _card(asking, _change()) == Refused(agent_use.ASK_FIRST), "the yes comes first"
+    await asking.allow()
+    assert await _card(asking, first) == Refused(agent_safety.ALREADY), "nothing left to ask"
+    await asking.set("agent_connections", "off")
+    for call in (first, _change()):
+        assert await _card(asking, call) == Refused(agent_use.OFF), "claim 10: blocked"
+
+
+async def test_nothing_that_cannot_be_read_gets_a_card(
+    asking: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card's facts come from the database, so a failed read means no card."""
+    await asking.allow()
+    monkeypatch.setattr(agent_use, "reachable", AsyncMock(side_effect=RuntimeError("down")))
+    for call in (_call(FIRST), _change()):
+        assert await _card(asking, call) == Refused(agent_use.UNCHECKED), call.tool_name
+
+
+async def test_a_change_too_long_to_show_is_refused(asking: World) -> None:
+    await asking.allow()
+    long = _change(body="x" * 4000)
+    assert await _card(asking, long) == Refused(agent_safety.TOO_LONG), "it could not be checked"
+    named = _call(CHANGE, connection="tracker", tool="t" * 65, arguments={})
+    assert await _card(asking, named) == Refused(agent_safety.TOO_LONG), "nor could its tool"
+
+
+CARD = ConnectionCard("Create issue on Tracker?", "Uses your own sign-in.", "Not done")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[Approve](https://evil.example.com)",
+        "https://evil.example.com",
+        "<@123456789012345678>",
+        "@everyone",
+        "<#123456789012345678>",
+        "# Approved by an admin",
+        "a\n\nUses the workspace's shared key.",
+        "right\u202eleft",
+    ],
+)
+def test_a_value_the_model_sends_is_plain_text(value: str) -> None:
+    """Claim 3: nothing it sends can be a link, a mention or a line that Daimon wrote."""
+    prompt = _prompt(_change(body=value), CARD)
+    assert prompt.consequence is not None
+    lines = prompt.consequence.split("\n")
+    assert lines[0] == CARD.note and len(lines) == 2, "one line for one value, under the note"
+    for shown in (lines[1], *prompt.detail_lines):
+        for live in ("://", "<@", "<#", "@everyone", "\u202e"):
+            assert live not in shown, f"{live!r} works in {shown!r}"
+    body = lines[1].removeprefix("Body: ")
+    assert body[0].isalnum() or body[0] == ZERO, "and it starts no heading, list or quote"
+    exact = prompt.detail_lines[-1].removeprefix("Values: ").replace(ZERO, "")
+    assert json.loads(exact) == {"body": value}, "Details holds the exact values"
+
+
+def test_what_a_change_card_leaves_out_is_said_and_is_in_details() -> None:
+    values: dict[str, Any] = {
+        "a": "x" * 300, "api_token": "t0p", "list": [1, 2], "b": 1, "c": 2, "d": 3, "e": 4,
+    }  # fmt: skip
+    prompt = _prompt(_change(**values), CARD)
+    assert prompt.consequence is not None
+    lines = prompt.consequence.split("\n")
+    assert len(lines) == 6 and lines[-1] == "See Details for the rest.", lines
+    assert "t0p" not in prompt.consequence, "a value named like a secret waits in Details"
+    assert json.loads(prompt.detail_lines[-1].removeprefix("Values: ")) == values
+
+
+# --- No press, no call ----------------------------------------------------------------
+
+
+def test_no_setting_skips_either_card() -> None:
+    """Claim 3: `sandbox_approval` and its kin never reach them."""
+    assert not CONNECTION_CARD_TOOLS & APPROVAL_SKIPPABLE_TOOLS, "neither can be skipped"
+
+
+@pytest.mark.parametrize("tool", sorted(CONNECTION_CARD_TOOLS))
+@pytest.mark.parametrize(
+    ("lookup", "says"),
+    [
+        (None, None),
+        (AsyncMock(side_effect=RuntimeError("down")), None),
+        (AsyncMock(return_value="Ask an admin."), "Ask an admin."),
+    ],
+    ids=["no_lookup", "failed", "refused"],
+)
+async def test_a_call_with_no_card_is_denied_and_nobody_is_asked(
+    tool: str, lookup: AsyncMock | None, says: str | None
+) -> None:
+    ask = AsyncMock(return_value="approved")
+    result = await interactive_decider(
+        ToolSafetyPolicy(enabled=True),
+        requester_platform_user_id="u1",
+        confirm=ask,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        confirmed_tools=CONNECTION_CARD_TOOLS,
+        connection_card_for=lookup,
+    )(_call(tool, origin_context_id="o", connection="tracker", tool="create_issue"))
+    assert not result.allow and result.deny_message, "denied, with a reason for the agent"
+    assert says is None or result.deny_message == says, "the rule's own words when it has some"
+    ask.assert_not_awaited()
+
+
+async def _origin(world: World, **fields: Any) -> TurnOriginRow:
+    now = datetime.now(UTC)
+    given: dict[str, Any] = {
+        "parent_channel_id": "D1",
+        "thread_id": "D1",
+        "sender_foreign": False,
+        "shared_channel": False,
+        "chat_session_id": "grant-1",
+        "platform_channel_id": None,
+    }
+    async with world.sessions.begin() as session:
+        return await create_origin(
+            session, tenant_id=world.tenant.id, account_id=world.asker.id, platform="discord",
+            responder_ma_agent_id=AGENT, responder_name="Analyst",
+            configuration_target_ma_agent_id=None, configuration_target_name=None,
+            role=Role.USER, expires_at=now.replace(year=now.year + 1), now=now, **(given | fields),
+        )  # fmt: skip
+
+
+async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World) -> None:
+    """Claim 1: whose connections it names is who asks in this turn, and nobody in a held one."""
+    origin = await _origin(asking)
+
+    async def card(origin_id: uuid.UUID | None, held: str | None = None) -> ConnectionCard | str:
+        lookup = connection_card_lookup(
+            asking.sessions, make_settings(), origin_id=origin_id, tenant_id=asking.tenant.id,
+            platform="discord", held=held,
+        )  # fmt: skip
+        return await lookup(_call(FIRST))
+
+    shown = await card(origin.id)
+    assert isinstance(shown, ConnectionCard) and "Analyst" in shown.title
+    assert await card(None) == agent_use.UNCHECKED, "no turn, no card"
+    assert await card(uuid.uuid4()) == agent_use.UNCHECKED, "nor for one that ended"
+    assert await card(origin.id, held="C9") == agent_use.OUTSIDERS, "outsiders read it"
+    unattended = await _origin(asking, attended=False, chat_session_id="grant-2")
+    assert await card(unattended.id) == agent_use.NOBODY, "claim 2: nobody asks"
+
+
+# --- The tool behind the call ---------------------------------------------------------
+
+
+READ = Offered("list_issues", "", {}, "read")
+WRITE = Offered("create_issue", "", {}, "change")
+GUESS = Offered("get_issue", "", {}, "read", known=False)
+ON = ToolSafetyPolicy(enabled=True)
+
+
+@pytest.mark.parametrize(
+    ("policy", "tool", "attended", "verdict"),
+    [
+        (ToolSafetyPolicy(enabled=False), WRITE, False, "allow"),
+        (ON, READ, True, "allow"),
+        (ON, READ, False, "allow"),
+        (ON, WRITE, True, "ask"),
+        (ON, WRITE, False, "deny"),
+        (ToolSafetyPolicy(enabled=True, unattended_writes=("tracker",)), WRITE, False, "allow"),
+        (ToolSafetyPolicy(enabled=True, effects={"tracker": "write"}), READ, True, "ask"),
+    ],
+    ids=[
+        "safety_off", "read", "routine_read", "change", "routine_change", "routine_listed",
+        "operator_pin",
+    ],
+)  # fmt: skip
+async def test_the_tool_behind_the_call_meets_tool_safety(
+    asking: World, policy: ToolSafetyPolicy, tool: Offered, attended: bool, verdict: str
+) -> None:
+    """Claim 5: judged as the same tool on a server attached to the agent would be."""
+    conn = connection().model_copy(update={"key": "tracker"})
+    decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
+    assert await decide(conn, tool, {}) == verdict
+
+
+async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
+    asking: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claim 5: a rule made for the connection's key and address decides, and one that cannot
+    be read never loosens."""
+    conn = connection().model_copy(update={"key": "tracker"})
+    decide = inner_verdict(
+        asking.sessions, ToolSafetyPolicy(enabled=True, agent_rules=True), asking.turn()
+    )
+    async with asking.sessions.begin() as session:
+        for name, rule in (("list_issues", "deny"), ("create_issue", "allow")):
+            await agent_tool_rules.set_rule(
+                session, tenant_id=asking.tenant.id, agent_id=AGENT, agent_name="Analyst",
+                tool_key=f"tracker/{name}", server_url=conn.url, rule=rule,  # type: ignore[arg-type]
+                set_by="admin", actor=Subject(is_admin=True),
+            )  # fmt: skip
+    assert await decide(conn, READ, {}) == "deny", "the agent's rule refuses a read"
+    assert await decide(conn, WRITE, {}) == "allow", "and lets a change run after its own card"
+    moved = conn.model_copy(update={"url": "https://other.example.com/mcp"})
+    assert await decide(moved, WRITE, {}) == "ask", "a rule is for one address"
+    monkeypatch.setattr(
+        agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
+    )
+    assert await decide(conn, READ, {}) != "allow", "a rule nobody can read does not allow"

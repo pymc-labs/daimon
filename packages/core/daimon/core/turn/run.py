@@ -3099,6 +3099,9 @@ async def run_prepared_turn_impl(
                 tool_confirmation, tool_allowlist=_JOB_ALLOWLIST if job_row is not None else None
             )
         else:
+            # Deferred: the connection rules import the turn's own machinery.
+            from daimon.core.connections.agent_safety import connection_card_lookup
+
             tool_confirmation = chat_tool_confirmation(
                 deps.tool_safety,
                 provider_permissions=(
@@ -3112,6 +3115,14 @@ async def run_prepared_turn_impl(
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
+                connection_card_for=connection_card_lookup(
+                    deps.sessionmaker,
+                    deps.settings,
+                    origin_id=current_origin_id.get(),
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    held=prepared.admission.hold and prepared.admission.hold.channel_id,
+                ),
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),
                 rules_for=(

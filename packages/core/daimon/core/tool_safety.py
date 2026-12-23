@@ -209,7 +209,13 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "set_agent_owners": "agent_id",
     "restore_library_skill_version": "skill_id",
     "approve_server_skill_update": "skill_id",
+    "use_my_connections": "origin_context_id",
+    "make_change": "tool",
 }
+
+#: The carded tools about a person's connections. Their cards name what the database says,
+#: so each needs `daimon.core.connections.agent_safety.connection_card`.
+CONNECTION_CARD_TOOLS: Final[frozenset[str]] = frozenset({"use_my_connections", "make_change"})
 
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
 #: admin's approval at its revision (`routine_approval`): tool name to the input that names

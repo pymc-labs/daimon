@@ -36,6 +36,7 @@ from daimon.core.confirmation import (
     ApprovedConfirmation,
     CardRefusal,
     ConfirmationHook,
+    ConnectionCard,
     ServerSkillUpdateCard,
     StalePreview,
     ToolRuleCardReference,
@@ -54,6 +55,7 @@ from daimon.core.door_approval import (
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
     WITHHELD_ANNOTATIONS,
@@ -110,6 +112,10 @@ RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
 """The waiting update a skill-approval call names, read from the mirror."""
+
+
+ConnectionCardFor = Callable[[ToolCall], Awaitable[ConnectionCard | str]]
+"""What a card about connections shows, read from the database, or why there is no card."""
 
 
 def channel_for_tool_rules(
@@ -1162,6 +1168,7 @@ def interactive_decider(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    connection_card_for: ConnectionCardFor | None = None,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1255,6 +1262,21 @@ def interactive_decider(
             if skill_update is None:
                 # Approving what the card cannot show would be approving unseen changes.
                 return ToolConfirmationResult(allow=False, deny_message=SKILL_UPDATE_UNREADABLE)
+        connection_card: ConnectionCard | None = None
+        if call.tool_name in CONNECTION_CARD_TOOLS and call.server_name in trusted_servers:
+            why = _card_failed_message(call)
+            try:
+                found = None if connection_card_for is None else await connection_card_for(call)
+            except Exception:
+                # Named boundary: a failed read means no card, so the call is denied below.
+                log.warning("tool_safety.connection_card_read_failed", tool=call.key)
+            else:
+                if isinstance(found, ConnectionCard):
+                    connection_card = found
+                elif found is not None:
+                    why = found
+            if connection_card is None:
+                return ToolConfirmationResult(allow=False, deny_message=why)
         try:
             prompt = prompt_for_tool_call(
                 call,
@@ -1263,6 +1285,7 @@ def interactive_decider(
                 timeout=timeout,
                 trusted_servers=trusted_servers,
                 server_skill_update=skill_update,
+                connection_card=connection_card,
             )
             if policy.enabled and policy.agent_rules:
                 prompt = prompt.model_copy(update={"tool_rules_enabled": True})
@@ -1345,6 +1368,7 @@ def chat_tool_confirmation(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    connection_card_for: ConnectionCardFor | None = None,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1374,6 +1398,7 @@ def chat_tool_confirmation(
             approval_gate_for=approval_gate_for,
             server_urls=server_urls,
             skill_update_for=skill_update_for,
+            connection_card_for=connection_card_for,
         )
         if attended
         else unattended_decider(

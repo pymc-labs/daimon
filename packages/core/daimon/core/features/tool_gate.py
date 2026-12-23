@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Final
 
 from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS
@@ -57,6 +57,8 @@ SESSION_KEPT_TOOLS: Final[frozenset[str]] = frozenset(
 """Compute Off hides the rest of its tools from a session but not these two: a running sandbox
 session must stay stoppable from chat. Long jobs have no such exception; their tools all go."""
 
+CONNECTION_KEYS: Final = ("connections", "agent_connections")
+
 _TOOLS: Final[dict[str, frozenset[str]]] = {
     **CAPABILITY_TOOLS,
     "repo_memory": REPO_MEMORY_TOOLS,
@@ -65,6 +67,13 @@ _TOOLS: Final[dict[str, frozenset[str]]] = {
 }
 _FEATURE_OF: Final[dict[str, str]] = {tool: key for key, tools in _TOOLS.items() for tool in tools}
 _TOOLS.update({second: _TOOLS[first] for second, first in ALSO_GATED.items()})
+
+
+def connections_open(features: Mapping[str, ResolvedFeature]) -> bool:
+    """Whether the workspace has connections on and the agent is not blocked from them. One
+    that was not read counts as Off."""
+    found = [features.get(key) for key in CONNECTION_KEYS]
+    return all(each is not None and each.on for each in found)
 
 
 def hides_tools(found: ResolvedFeature) -> bool:

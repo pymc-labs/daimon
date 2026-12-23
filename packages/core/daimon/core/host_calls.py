@@ -138,16 +138,26 @@ def json_block(text: str) -> str:
     return f"{fence}json\n{text}\n{fence}"
 
 
+def headline_words(text: str) -> str:
+    """`text` for a card's headline, which is printed in bold as it is: its marks show."""
+    return re.sub(r"([\\*_~`|\[\]()])", r"\\\1", text)
+
+
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
+    from daimon.core.confirmation import exact_json
     from daimon.core.posted_controls import CardButton, PostedCard
 
-    args = json.dumps(canonical_args(row.reference.get("args", {})), indent=2, ensure_ascii=False)
+    args, note = canonical_args(row.reference.get("args", {})), row.reference.get("note")
     return PostedCard(
         kind="call",
         state="requested",
         headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        facts=(json_block(args),),
+        # A card whose note says it all, for a call that sends nothing, shows no empty values.
+        facts=(
+            *((note,) if note else ()),
+            *((json_block(exact_json(args)),) if args or not note else ()),
+        ),
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")

@@ -48,6 +48,7 @@ from daimon.core.server_skills.gate import may_run
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
     PUBLISH_TOOLS,
@@ -78,6 +79,9 @@ __all__ = [
     "ConfirmationPrompt",
     "ToolRuleCardReference",
     "ServerSkillUpdateCard",
+    "ConnectionCard",
+    "exact_json",
+    "card_words",
     "PendingConfirmations",
     "no_confirmation_surface",
     "prompt_for_tool_call",
@@ -244,6 +248,62 @@ def _update_lines(update: ServerSkillUpdateCard) -> tuple[str, ...]:
         shown = ", ".join(paths[:_UPDATE_PATHS])
         lines.append(f"{label}: {shown}" + (f" and {more} more" if more > 0 else ""))
     return tuple(lines)
+
+
+@dataclass(frozen=True)
+class ConnectionCard:
+    """What a card about connections says of Daimon's own facts, read from the database and
+    never from the call: `title` asks, `note` says whose access is used, `denied` is the
+    answered card's line. The call's own values are added when the card is made."""
+
+    title: str
+    note: str
+    denied: str
+
+
+#: The most a change's values may take on its card, as `exact_json` writes them. They fit both
+#: one Discord message and Details even where every character is escaped.
+CHANGE_VALUES_LIMIT: Final[int] = 3300
+_CHANGE_LINES: Final[int] = 4
+_CHANGE_LINE_WIDTH: Final[int] = 200
+_SENSITIVE_WORDS: Final[tuple[str, ...]] = ("token", "secret", "password")
+
+
+def card_words(value: object, *, limit: int) -> str:
+    """A value a person or a model wrote, as one short plain line where nothing in it works."""
+    text = _inert(_one_line(value, limit=limit))
+    # A leading mark (`#`, `>`, `-`) would start a heading, a quote or a list.
+    return text if not text or text[0].isalnum() else f"\u200b{text}"
+
+
+def _inert(text: str) -> str:
+    """`text` with no link, mention or Discord tag that works: an invisible space breaks each."""
+    return re.sub(r"(?<=:)(?=//)|(?<=[<@])", "\u200b", text)
+
+
+def exact_json(value: object, *, indent: int | None = 2) -> str:
+    """`value` as JSON a person can check: a character they could not see is written out."""
+    text = json.dumps(value, indent=indent, ensure_ascii=False, default=str)
+    return "".join(ch if ch == "\n" or is_plain(ch) else json.dumps(ch)[1:-1] for ch in text)
+
+
+def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
+    """A change's first plain values, one line each. What is left out is said, and Details
+    holds all of it."""
+    lines: list[str] = []
+    cut = False
+    for key, value in arguments.items():
+        hidden = any(word in key.lower() for word in _SENSITIVE_WORDS)
+        if hidden or not isinstance(value, str | int | float) or len(lines) == _CHANGE_LINES:
+            cut = True
+            continue
+        label = key.replace("_", " ")
+        cut = cut or len(str(value)) > _CHANGE_LINE_WIDTH
+        lines.append(
+            f"{card_words(label[:1].upper() + label[1:], limit=40)}: "
+            f"{card_words(value, limit=_CHANGE_LINE_WIDTH)}"
+        )
+    return (*lines, *(("See Details for the rest.",) if cut else ()))
 
 
 def _short(value: object, *, limit: int = 80) -> str:
@@ -549,11 +609,13 @@ def prompt_for_tool_call(
     timeout: timedelta = CONFIRMATION_TIMEOUT,
     trusted_servers: frozenset[str] = frozenset({DAIMON_SERVER_NAME}),
     server_skill_update: ServerSkillUpdateCard | None = None,
+    connection_card: ConnectionCard | None = None,
 ) -> ConfirmationPrompt:
     """The card for one gated write, with short product-facing details.
 
     `server_skill_update` is what `approve_server_skill_update` shows, read from the
-    mirror; without it that call gets the generic card."""
+    mirror; without it that call gets the generic card. `connection_card` is the same for
+    `CONNECTION_CARD_TOOLS`, which get no card at all without it."""
     own_server = call.server_name in trusted_servers
     publishing = call.tool_name in PUBLISH_TOOLS and own_server
     data = call.input
@@ -797,6 +859,20 @@ def prompt_for_tool_call(
             ("Its files and allowed tools change for every agent that uses it.", *lines)
         )
         detail_lines = (f"Skill: {skill}", *lines)
+    elif call.tool_name in CONNECTION_CARD_TOOLS and own_server:
+        if connection_card is None:
+            raise ValueError("a card about connections needs what Daimon knows of them")
+        title, denied_action = connection_card.title, connection_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = connection_card.note, (connection_card.note,)
+        if call.tool_name == "make_change":
+            sent = cast("Mapping[str, object]", data.get("arguments") or {})
+            consequence = "\n".join((connection_card.note, *_change_lines(sent)))
+            detail_lines = (
+                connection_card.note,
+                f"Tool: {_inert(exact_json(data.get('tool')))}",
+                f"Values: {_inert(exact_json(sent))}",
+            )
     elif call.tool_name == "create_watch" and own_server:
         action = "Create watch"
         title = "Create this watch?"

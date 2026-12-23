@@ -299,6 +299,7 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "create_watch",
                 "delete_allowance",
                 "delete_post",
+                "make_change",
                 "remove_my_data",
                 "restore_library_skill_version",
                 "resume_watch",
@@ -310,6 +311,7 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "start_long_job",
                 "update_watch",
                 "update_web_person",
+                "use_my_connections",
             )
         ],
     }, "Daimon confirms skill installation and standing watch authority"

@@ -15,6 +15,13 @@ SIGN_IN: Final[dict[SignIn, str]] = {
     "person": "Each person signs in",
     "signed": "Signed by Daimon",
 }
+#: Whose access a use has, as the card that approves it says it.
+USES: Final[dict[SignIn, str]] = {
+    "none": "It needs no sign-in.",
+    "key": "Uses the workspace's shared key.",
+    "person": "Uses your own sign-in.",
+    "signed": "Daimon signs in as you.",
+}
 CHANGES: Final = CHANGES_LABEL
 SKILLS: Final[dict[SkillsMode, str]] = {"review": "Wait for review", "free": "Flow freely"}
 STATUS: Final[dict[ConnectionStatus, str]] = {
@@ -23,4 +30,4 @@ STATUS: Final[dict[ConnectionStatus, str]] = {
     "review": "Needs review",
     "paused": "Paused",
 }
-__all__ = ["CHANGES", "SIGN_IN", "SKILLS", "STATUS"]
+__all__ = ["CHANGES", "SIGN_IN", "SKILLS", "STATUS", "USES"]

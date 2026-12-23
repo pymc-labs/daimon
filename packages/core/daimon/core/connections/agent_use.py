@@ -10,10 +10,10 @@ room it gets the same answer as a name that does not exist.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.call_place import CallPlace
@@ -22,6 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
     Operation,
@@ -81,7 +82,6 @@ UNCHECKED: Final = "I couldn't check your connections. Nothing was done. Try aga
 UNKNOWN: Final = "You have no connection by that name. Check the list of connections."
 
 _OWN_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"person", "signed"})
-_KEYS: Final = ("connections", "agent_connections")
 #: Asks only who reads the room: no server's settings or rules are involved.
 _ROOM: Final = Operation(agent="", server="connections", server_url="", listing=True)
 
@@ -240,7 +240,43 @@ class AgentUse:
         for reach in self.usable:
             if reach.connection.key == key:
                 return reach
-        return Refused(self.closed or (UNKNOWN if self.room.kind == "private" else PRIVATE_ONLY))
+        return Refused(self.missing)
+
+    @property
+    def missing(self) -> str:
+        """The answer to a name that is not among `usable`: the same for a connection hidden
+        here and for one that does not exist."""
+        return self.closed or (UNKNOWN if self.room.kind == "private" else PRIVATE_ONLY)
+
+
+class Named(Protocol):
+    """Something a caller picks by name in a list of connections."""
+
+    @property
+    def handle(self) -> str:
+        """The one name that is only its own in this list."""
+        ...
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """What the caller may call it, besides `handle`."""
+        ...
+
+
+def pick[T: Named](items: Sequence[T], wanted: str, *, missing: str) -> T | Refused:
+    """The one `wanted` names. A handle is its own; a name or key that is not only one's is
+    refused, never guessed. A card and the call it approves both pick with this."""
+    if own := next((item for item in items if item.handle == wanted), None):
+        return own
+    word = wanted.strip().casefold()
+    match [item for item in items if word in (name.casefold() for name in item.names)]:
+        case []:
+            return Refused(missing)
+        case [one]:
+            return one
+        case many:
+            handles = ", ".join(item.handle for item in many)
+            return Refused(f"More than one connection has that name. Use one of: {handles}.")
 
 
 async def agent_use(
@@ -261,8 +297,8 @@ async def _read(
     # The person's own chat app: the web app shows that app's workspace.
     platform = turn.place.platform if person is None else person.platform
     where = FeaturePlace(tenant_id, platform, agent_id=turn.agent_id)
-    features = await resolve_features(sessions, settings, where, keys=_KEYS)
-    if not all(features.on(key) for key in _KEYS):
+    features = await resolve_features(sessions, settings, where, keys=CONNECTION_KEYS)
+    if not connections_open(features.features):
         return Refused(OFF)
     allowed = False
     if (consent := turn.consent) is not None:
@@ -332,8 +368,10 @@ __all__ = [
     "AgentTurn",
     "AgentUse",
     "Room",
+    "Named",
     "agent_use",
     "owners_are_admins",
+    "pick",
     "reasons",
     "room_answer",
     "room_of",

@@ -160,6 +160,16 @@ class Reach:
     shares: tuple[ShareRow, ...] = ()
     given: bool = False
 
+    @property
+    def handle(self) -> str:
+        """The key, which is only its own in a workspace."""
+        return self.connection.key
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """What people call it. A name can be another connection's too."""
+        return (self.connection.name, self.connection.key)
+
 
 @dataclass(frozen=True, slots=True)
 class Offered:

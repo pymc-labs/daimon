@@ -140,6 +140,13 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "unshare_agent",
             "set_connection_key",
             "sign_in_to_connection",
+            "what_can_i_use",
+            "find_tools",
+            "use_tool",
+            "make_change",
+            "read_skill",
+            "read_knowledge",
+            "use_my_connections",
         }
     ),
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,
