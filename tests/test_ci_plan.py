@@ -1,6 +1,7 @@
 """scripts/ci/plan.py: which CI jobs a change runs and what a staging deploy refreshes."""
 
 import ast
+import fnmatch
 import functools
 import importlib.util
 import io
@@ -10,6 +11,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tokenize
 import tomllib
 from pathlib import Path
@@ -87,6 +89,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/lint_anti_patterns.sh", "repo"),
         ("scripts/check_test_patches.py", "repo"),
         ("scripts/never_patch.txt", "repo"),
+        ("scripts/ci/tests_ran.py", "repo"),
         ("newfile", "all"),
     ],
 )
@@ -231,6 +234,7 @@ def test_jobs_match_ci_yml() -> None:
         "changes",
         "conventions",
         "journeys-offline",
+        "tests-ran",
         "docker-publish-candidate",
         "staging-quiet",
         "deploy-gcp",
@@ -933,3 +937,220 @@ def test_every_test_file_is_run_or_named() -> None:
         or not _why_not_run(path, (_ROOT / path).read_text(), destinations, slow)
     )
     assert not named, f"named as not run, but gone or run: {named}"
+
+
+_ran_spec = importlib.util.spec_from_file_location("tests_ran", _ROOT / "scripts/ci/tests_ran.py")
+assert _ran_spec and _ran_spec.loader
+tests_ran = importlib.util.module_from_spec(_ran_spec)
+_ran_spec.loader.exec_module(tests_ran)
+
+
+def test_the_final_check_waits_for_every_job_that_reports_tests() -> None:
+    jobs = _ci()
+    reporting = {
+        name
+        for name, job in jobs.items()
+        for step in job.get("steps", [])
+        if str(step.get("with", {}).get("name", "")).endswith("-junit")
+    }
+    assert set(jobs["tests-ran"]["needs"]) == {"changes"} | reporting
+    assert jobs["tests-ran"]["if"] == "${{ !cancelled() }}"
+    assert "tests-ran" not in jobs["deploy-gcp"]["needs"]
+
+
+def test_junit_uploads_require_a_fresh_report_on_reruns() -> None:
+    uploads = [
+        step["with"]
+        for job in _ci().values()
+        for step in job.get("steps", [])
+        if str(step.get("with", {}).get("name", "")).endswith("-junit")
+    ]
+    assert uploads
+    assert [
+        upload["name"]
+        for upload in uploads
+        if upload.get("overwrite") is not True or upload.get("if-no-files-found") != "error"
+    ] == []
+
+
+def test_each_ci_pytest_run_uploads_its_own_report() -> None:
+    for name, job in _ci().items():
+        steps = job.get("steps", [])
+        paths = [
+            step["with"]["path"]
+            for step in steps
+            if str(step.get("with", {}).get("name", "")).endswith("-junit")
+        ]
+        reports = set()
+        for step in steps:
+            for command in pytest_runs(step.get("run", "")):
+                found = re.search(r"--junitxml=([^'\n]+?\.xml)", command)
+                assert found, (name, command)
+                report = Path(found[1]).name
+                assert report not in reports, (name, report)
+                suite = re.fullmatch(r"matrix\.suite == '([\w-]+)'", step.get("if", ""))
+                assert any(
+                    fnmatch.fnmatchcase(
+                        report, path.replace("${{ matrix.suite }}", suite[1]) if suite else path
+                    )
+                    for path in paths
+                ), (name, report)
+                reports.add(report)
+        if name == "door-standalone":
+            assert "door-standalone-unicode.xml" in reports
+
+
+def _junit(root: Path, reports: dict[str, tuple[int, int]]) -> Path:
+    # Synthetic pytest XML. The artifact name identifies the suite or shard.
+    for name, (tests, skipped) in reports.items():
+        folder = root / f"{name}-junit"
+        folder.mkdir()
+        (folder / f"{name}.xml").write_text(
+            f'<testsuites><testsuite tests="{tests}" skipped="{skipped}"/></testsuites>'
+        )
+    return root
+
+
+@pytest.mark.parametrize(
+    ("paths", "results", "reports", "expected"),
+    [
+        (["README.md"], {}, {"door": (9, 0)}, []),
+        (["README.md"], {}, {"door": (9, 9)}, ["door was selected and ran no test"]),
+        (["README.md"], {}, {"door": (1, 2)}, ["door was selected and ran no test"]),
+        (["README.md"], {}, {}, ["door was selected and ran no test"]),
+        (["README.md"], {"pytest-light": "cancelled"}, {"door": (9, 0)},
+         ["pytest-light was selected and ended cancelled"]),
+        (["README.md"], {"pytest-db": "skipped"}, {"door": (9, 0)}, []),
+        (["README.md"], {"changes": "failure"}, {},
+         ["changes ended failure, so nobody knows which tests were needed"]),
+        (["packages/core/tests/test_x.py"], {}, None, []),
+        (["packages/core/tests/test_x.py"], {}, {"core-shard-0": (0, 0)}, []),
+        (["packages/core/tests/test_x.py"], {}, {"core-shard-0": (0, 0), "core-shard-1": (0, 0)},
+         ["core was selected and ran no test"]),
+        (["packages/core/tests/test_x.py"], {}, {"mux-standalone": (4, 4)},
+         ["mux-standalone was selected and ran no test"]),
+    ],
+    ids=["docs-only", "all-skipped", "negative-count", "no-report", "cancelled", "not-selected", "changes-failed", "everything",
+         "one-empty-part", "every-part-empty", "standalone"],
+)  # fmt: skip
+def test_selected_tests_must_succeed_and_run(
+    tmp_path: Path,
+    paths: list[str],
+    results: dict[str, str],
+    reports: dict[str, tuple[int, int]] | None,
+    expected: list[str],
+) -> None:
+    needs: dict[str, Any] = {name: {"result": "success"} for name in _ci()["tests-ran"]["needs"]}
+    needs["changes"]["outputs"] = plan.plan_tests(paths)
+    needs |= {name: {"result": result} for name, result in results.items()}
+    full = {
+        "core-shard-0": (3, 1), "core-shard-1": (5, 0), "mcp-shard-0": (1, 0), "slack-shard-0": (1, 0),
+        "teams-shard-0": (1, 0), "web-shard-0": (1, 0), "parity-shard-0": (1, 0),
+        "simulated-shard-0": (1, 0), "recorded-shard-0": (1, 0), "discord-shard-1": (1, 0),
+        "staging-config-enabled": (1, 0), "journeys-mux": (1, 0), "mux": (1, 0),
+        "mux-standalone": (1, 0), "compute-session": (1, 0), "door": (1, 0),
+        "image-smoke": (1, 0),
+    }  # fmt: skip
+    given = (reports or {}) if paths == ["README.md"] else full | (reports or {})
+    counts, errors = tests_ran.ran(_junit(tmp_path, given))
+    assert errors == [
+        f"{name}-junit/{name}.xml ran no test"
+        for name, (tests, skipped) in sorted(given.items())
+        if tests <= skipped and "-shard-" not in name
+    ]
+    assert tests_ran.problems(needs, counts) == expected
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["several-artifacts", "lone-artifact"])
+@pytest.mark.parametrize("skipped", [0, 2], ids=["ran", "all-skipped"])
+def test_reports_in_one_artifact_count_toward_the_same_suite(
+    tmp_path: Path, flat: bool, skipped: int
+) -> None:
+    folder = tmp_path if flat else tmp_path / "report-host-junit"
+    folder.mkdir(exist_ok=True)
+    (folder / "report-host.xml").write_text('<testsuite tests="4" skipped="1"/>')
+    browser = folder / "report-host-browser.xml"
+    browser.write_text(f'<testsuite tests="2" skipped="{skipped}"/>')
+    counts, errors = tests_ran.ran(tmp_path)
+    assert counts == {"report-host": 5 - skipped}
+    assert errors == ([f"{browser.relative_to(tmp_path)} ran no test"] if skipped else [])
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["several-artifacts", "lone-artifact"])
+def test_door_unicode_report_counts_toward_standalone(tmp_path: Path, flat: bool) -> None:
+    folder = tmp_path if flat else tmp_path / "door-standalone-junit"
+    folder.mkdir(exist_ok=True)
+    (folder / "door-standalone.xml").write_text('<testsuite tests="4" skipped="1"/>')
+    (folder / "door-standalone-unicode.xml").write_text('<testsuite tests="18" skipped="0"/>')
+    counts, errors = tests_ran.ran(tmp_path)
+    assert counts == {"door-standalone": 21}
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("with_report", "lines"),
+    [(False, ["no tests selected"]), (True, ["door: 8", "8 tests ran"])],
+    ids=["nothing-selected", "lone-door-artifact"],
+)
+def test_tests_ran_cli_reports_totals_in_the_job_summary(
+    tmp_path: Path, with_report: bool, lines: list[str]
+) -> None:
+    # The downloader writes a lone artifact directly to the target directory.
+    outputs = {"suites": "[]", "jobs": "[]"}
+    if with_report:
+        (tmp_path / "door.xml").write_text('<testsuite tests="9" skipped="1"/>')
+        outputs = plan.plan_tests(["README.md"])
+    summary = tmp_path / "summary.md"
+    summary.write_text("Earlier summary\n")
+    needs = {
+        "changes": {"result": "success", "outputs": outputs},
+        "pytest-light": {"result": "success" if with_report else "skipped"},
+    }
+    result = subprocess.run(
+        [sys.executable, str(_ROOT / "scripts/ci/tests_ran.py"), str(tmp_path)],
+        env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == lines
+    assert summary.read_text().splitlines() == ["Earlier summary", *(f"- {line}" for line in lines)]
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "<testsuites><testsuite",
+        "",
+        '<testsuites><testsuite tests="3"/><testsuite tests="invalid"/></testsuites>',
+    ],
+    ids=["truncated", "empty", "non-numeric"],
+)
+def test_tests_ran_cli_reports_bad_xml_alongside_other_findings(tmp_path: Path, xml: str) -> None:
+    # Synthetic reports, including a bad file that sorts before the valid one.
+    (tmp_path / "bad.xml").write_text(xml)
+    (tmp_path / "door.xml").write_text('<testsuite tests="9" skipped="1"/>')
+    summary = tmp_path / "summary.md"
+    needs = {
+        "changes": {
+            "result": "success",
+            "outputs": {"jobs": '["pytest-light", "pytest-db"]', "suites": '["door", "core"]'},
+        },
+        "pytest-light": {"result": "success"},
+        "pytest-db": {"result": "skipped"},
+    }
+    result = subprocess.run(
+        [sys.executable, str(_ROOT / "scripts/ci/tests_ran.py"), str(tmp_path)],
+        env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stderr == ""
+    assert result.stdout.splitlines()[:2] == ["door: 8", "8 tests ran"]
+    for finding in ("bad.xml", "pytest-db was selected and ended skipped"):
+        assert any(
+            line.startswith("::error ") and finding in line for line in result.stdout.splitlines()
+        )
+        assert finding in summary.read_text()
