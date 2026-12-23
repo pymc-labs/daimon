@@ -186,7 +186,7 @@ async def _live_credential(
     "state",
     ["valid", "missing", "different account", "foreign home", "ambiguous", "held"],
 )
-async def test_live_private_turn_evidence(
+async def test_live_turn_evidence(
     certified_room: CertifiedRoom, state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = NOW
@@ -200,7 +200,7 @@ async def test_live_private_turn_evidence(
         credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
 
     async with certified_room.sessions() as db:
-        evidence = await door_private.live_private_turn_evidence(
+        evidence = await door_private.live_turn_evidence(
             db, credential=credential, turn=SessionTurn(origin, granted=True)
         )
     assert evidence.person == credential.account_id and evidence.asker_user_id == ASKER
@@ -229,7 +229,7 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
     now = NOW
     credential, origin = await _live_credential(room, now=now, principal_state="valid")
     async with room.sessions() as db:
-        evidence = await door_private.live_private_turn_evidence(
+        evidence = await door_private.live_turn_evidence(
             db, credential=credential, turn=SessionTurn(origin, granted=True)
         )
     proof = classify_caller(evidence, tool_name="summary", now=now)

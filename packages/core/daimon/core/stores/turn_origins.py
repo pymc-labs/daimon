@@ -533,6 +533,7 @@ async def revoke_origin_read_stamp(
     *,
     origin_id: uuid.UUID,
     expected_binding: tuple[str, str, int],
+    hosted: bool = False,
 ) -> None:
     """Withdraw signed-read evidence without changing execution ownership.
 
@@ -551,7 +552,10 @@ async def revoke_origin_read_stamp(
         )
         .values(
             direct_mention_message_id=None,
-            lease_holder=case((private, None), else_=TurnOrigin.lease_holder),
+            # Keep the stamped holder as evidence that Stop withdrew a hosted DM stamp.
+            lease_holder=TurnOrigin.lease_holder
+            if hosted
+            else case((private, None), else_=TurnOrigin.lease_holder),
             lease_fence=case((private, None), else_=TurnOrigin.lease_fence),
         )
     )
@@ -684,7 +688,10 @@ async def bind_origin_session(
                 # Stop may have already withdrawn this private binding's stamp.
                 and_(
                     TurnOrigin.thread_id.startswith("dm:"),
-                    TurnOrigin.lease_holder.is_(None),
+                    or_(
+                        TurnOrigin.lease_holder.is_(None),
+                        TurnOrigin.lease_holder == expected_holder,
+                    ),
                     TurnOrigin.lease_fence.is_(None),
                 ),
             ),

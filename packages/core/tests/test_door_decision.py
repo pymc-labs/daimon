@@ -111,7 +111,7 @@ def api():
 async def test_database_boundary_refuses_every_database_failure(api):
     for error in database_failures():
         with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
-            async with api._database_io():
+            async with api.read_decision_io():
                 raise error
         assert refused.value.reason == "unavailable", type(error)
         assert str(refused.value) == "unavailable"
@@ -126,7 +126,7 @@ async def test_database_boundary_refuses_every_database_failure(api):
 async def test_database_boundary_preserves_caller_errors(api):
     for error in propagation_cases():
         with capture_logs() as logs, pytest.raises(BaseException) as caught:
-            async with api._database_io():
+            async with api.read_decision_io():
                 raise error
         assert caught.value is error
         assert logs == []
@@ -134,7 +134,7 @@ async def test_database_boundary_preserves_caller_errors(api):
 
 async def test_database_boundary_preserves_invalid_results(api):
     with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
-        async with api._database_io():
+        async with api.read_decision_io():
             raise exc.MultipleResultsFound("private")
     assert refused.value.reason == "invalid"
     assert logs == []
@@ -160,7 +160,7 @@ async def test_database_boundary_preserves_invalid_results(api):
 )
 async def test_read_database_diagnostic(api, error, expected):
     with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
-        async with api._database_io():
+        async with api.read_decision_io():
             raise error
     assert refused.value.reason == "unavailable"
     assert logs == [

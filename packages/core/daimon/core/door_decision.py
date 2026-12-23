@@ -243,7 +243,7 @@ def _check_json(value: object) -> None:
     raise ValueError
 
 
-def _freeze_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue]]:
+def freeze_read_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue]]:
     try:
         if type(arguments) is not dict:
             raise ValueError
@@ -432,13 +432,13 @@ def _check_deadline(now: float, ready_by: float, deadline: float) -> None:
 
 
 @asynccontextmanager
-async def _database_io() -> AsyncIterator[None]:
+async def read_decision_io() -> AsyncIterator[None]:
     try:
         yield
     except ReadRefused:
         raise
     except ExecutionRefused as refusal:
-        raise ReadRefused(refusal.reason) from None
+        raise ReadRefused(refusal.reason, refusal.message) from None
     except AdmissionDenied:
         raise ReadRefused("access") from None
     except (UnflushedReadState, ValidationError, MultipleResultsFound):
@@ -451,7 +451,7 @@ async def _database_io() -> AsyncIterator[None]:
 
 
 @asynccontextmanager
-async def _readiness(ready_by: float) -> AsyncIterator[None]:
+async def read_readiness(ready_by: float) -> AsyncIterator[None]:
     timeout = asyncio.timeout_at(ready_by)
     try:
         async with timeout:
@@ -466,7 +466,7 @@ async def confirm_private_read_release(
     confirm: Callable[[float], Awaitable[float]], *, ready_by: float
 ) -> float:
     """Confirm a buffered private reply within its original signing window."""
-    async with _readiness(ready_by), _database_io():
+    async with read_readiness(ready_by), read_decision_io():
         return min(ready_by, await confirm(ready_by))
 
 
@@ -490,7 +490,7 @@ async def decide_read(
     ready_by = loop.time() + FACTS_WAIT_S
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
-    arguments_json, admitted_arguments = _freeze_arguments(arguments)
+    arguments_json, admitted_arguments = freeze_read_arguments(arguments)
     if isinstance(token, SessionCredential) and (
         token.routine_execution is not None or token.session_kind == "private"
     ):
@@ -498,7 +498,7 @@ async def decide_read(
 
         if previous is not None:
             raise ReadRefused("invalid")
-        async with _readiness(ready_by), _database_io():
+        async with read_readiness(ready_by), read_decision_io():
             return await decide_private_read(
                 sessions,
                 settings=settings,
@@ -536,10 +536,10 @@ async def decide_read(
     identified = (prior.pin, prior.execution()) if prior is not None else None
     expected_viewers = frozenset(prior.released[1].viewer_ids) if prior is not None else None
     operation = None
-    async with _readiness(ready_by):
+    async with read_readiness(ready_by):
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
-            async with _database_io(), read_only_snapshot(sessions) as db:
+            async with read_decision_io(), read_only_snapshot(sessions) as db:
                 if isinstance(token, SessionCredential):
                     if identified is None:
                         identified = await identify_read(db, facts=token)
@@ -641,7 +641,7 @@ async def decide_read(
 
             decision = None
             async with (
-                _database_io(),
+                read_decision_io(),
                 locked_read(
                     sessions,
                     pin=pin,

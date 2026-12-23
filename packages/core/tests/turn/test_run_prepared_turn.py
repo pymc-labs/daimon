@@ -4555,7 +4555,7 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "no-grant",
     ],
 )
-def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(case: str) -> None:
+def test_direct_mention_admission_requires_a_personal_human_turn(case: str) -> None:
     from daimon.core.turn.admission import is_direct_mention_admission
     from daimon.core.turn_hold import TurnHold
     from mux.contracts.config import ConfigRevision
@@ -4632,7 +4632,7 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
         case "no-grant":
             admission = dataclasses.replace(admission, grant=None)
     assert is_direct_mention_admission(admission, thread_id="thread-1") is (
-        case in ("personal", "managed-profile", "non-client-hold", "handoff")
+        case in ("personal", "managed-profile", "native-profile", "non-client-hold", "handoff")
     )
 
 
@@ -5460,14 +5460,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         return stamped
 
     async def revoke(
-        db: AsyncSession, *, origin_id: uuid.UUID, expected_binding: tuple[str, str, int]
+        db: AsyncSession,
+        *,
+        origin_id: uuid.UUID,
+        expected_binding: tuple[str, str, int],
+        hosted: bool,
     ) -> None:
+        assert not hosted
         read_revocations.append(expected_binding)
         if kind == "stop-clear-failed":
             raise TimeoutError("database deadline")
         if overlap and asyncio.current_task() is early_database_task:
             await hold_clear(delay_unwind=True)
-        await original_revoke(db, origin_id=origin_id, expected_binding=expected_binding)
+        await original_revoke(
+            db, origin_id=origin_id, expected_binding=expected_binding, hosted=hosted
+        )
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
     monkeypatch.setattr(run_module, "revoke_origin_read_stamp", revoke)

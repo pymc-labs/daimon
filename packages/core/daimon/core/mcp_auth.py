@@ -77,6 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.door_hosted import HostedCredential
     from daimon.core.door_registration import DoorRegistration
 
 
@@ -533,7 +534,10 @@ async def check_door_authority(
 
 
 def _live_agent_row(
-    row: McpTokenRow, *, authority: DoorAuthority | SessionCredential, jti: uuid.UUID
+    row: McpTokenRow,
+    *,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
+    jti: uuid.UUID,
 ) -> bool:
     """What the registry must say about either credential.
 
@@ -558,7 +562,7 @@ def _live_agent_row(
 def live_session_token_row(
     row: McpTokenRow,
     *,
-    authority: DoorAuthority | SessionCredential,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
     jti: uuid.UUID,
     expires_at: dt.datetime,
 ) -> bool:
