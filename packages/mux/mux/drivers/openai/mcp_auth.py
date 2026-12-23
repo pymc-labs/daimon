@@ -269,6 +269,16 @@ class _SharedIntent(BaseModel):
     digest: str
 
 
+def tool_policy(native: Object) -> Object:
+    """A saved server's policy. The API echoes an unset `allowed_tools` as null and an
+    unset `required` as false."""
+    allowed = native.get("allowed_tools")
+    policy: Object = {} if allowed is None else {"allowed_tools": allowed}
+    if native.get("required"):
+        policy["required"] = True
+    return policy
+
+
 def _decode_shared(value: str, tools: Sequence[Object]) -> tuple[MCPConnection, ...]:
     """Rebuild a shared-credential intent from the native tools; its digest must match."""
     intent = _SharedIntent.model_validate_json(value)
@@ -280,10 +290,7 @@ def _decode_shared(value: str, tools: Sequence[Object]) -> tuple[MCPConnection, 
         found = native.get(name)
         if found is None:
             raise ValueError("MCP credential destination or policy changed")
-        policy = {"allowed_tools": found["allowed_tools"]} if "allowed_tools" in found else {}
-        if found.get("required"):
-            # The API echoes an unset `required` as false; keep it only when set.
-            policy["required"] = True
+        policy = tool_policy(found)
         connections.append(
             MCPConnection(
                 name=name, url=intent.url + suffix, credential_ref=intent.ref, tool_policy=policy
