@@ -232,13 +232,12 @@ async def test_ordinary_agent_copy_preserves_resolved_effort_without_backend_swi
     copied = source.model_copy(update={"id": "copied", "name": "copy"})
     monkeypatch.setattr("daimon.core.agent_fork.queue_agent_face", lambda *a, **kw: None)
     transport = ScriptedTransport()
-    for method, path, agent in (
-        ("GET", "/v1/agents/source", source),
-        ("POST", "/v1/agents", copied),
+    for method, path, answer in (
+        ("GET", "/v1/agents", {"data": [], "next_page": None}),
+        ("GET", "/v1/agents/source", source.model_dump(mode="json")),
+        ("POST", "/v1/agents", copied.model_dump(mode="json")),
     ):
-        transport.queue(
-            ScriptedReply(method, path, httpx.Response(200, json=agent.model_dump(mode="json")))
-        )
+        transport.queue(ScriptedReply(method, path, httpx.Response(200, json=answer)))
     async with transport.client() as client:
         await copy_agent(
             client,
@@ -251,4 +250,4 @@ async def test_ordinary_agent_copy_preserves_resolved_effort_without_backend_swi
             default_agent_name="daimon",
         )
     transport.assert_consumed()
-    assert transport.requests[1].json()["model"] == model
+    assert transport.requests[-1].json()["model"] == model

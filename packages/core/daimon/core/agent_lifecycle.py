@@ -13,10 +13,12 @@ MCP) use different field names for the same collaborators.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import anthropic as anthropic_errors
 import anyio
@@ -76,33 +78,43 @@ class AgentDiscardFailedError(UserFacingError):
         )
 
 
-async def discard_created(
+type CreatedAgentCheck = Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[bool]]
+type CreatedAgentDiscard = Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[None]]
+
+
+async def _discard_created(
     client: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession] | None,
     ma_agent_id: str,
     *,
     tenant_id: uuid.UUID,
     scope: Scope,
-    name: str | None = None,
-) -> bool:
-    """Archive an agent this create made and couldn't finish; False when that failed too."""
+    name: str | None,
+    may_remove: CreatedAgentCheck | None,
+    discard: CreatedAgentDiscard | None,
+) -> Literal["removed", "kept", "failed"]:
+    """Check and remove on the same connection, after the create transaction ends."""
     try:
-        with anyio.CancelScope(shield=True):
-            async with contextlib.AsyncExitStack() as stack:
-                records = sessionmaker
-                if records is not None and name is not None:
-                    session = await stack.enter_async_context(
-                        agent_name_lock(records, tenant_id=tenant_id, name=name)
-                    )
-                    records = await agent_records_in_transaction(session)
-                try:
+        async with contextlib.AsyncExitStack() as stack:
+            records = sessionmaker
+            if records is not None and name is not None:
+                session = await stack.enter_async_context(
+                    agent_name_lock(records, tenant_id=tenant_id, name=name)
+                )
+                records = await agent_records_in_transaction(session)
+            if may_remove is not None and not await may_remove(records, ma_agent_id):
+                return "kept"
+            try:
+                if discard is None:
                     await archive_agent(client, ma_agent_id, scope=scope, records=records)
-                except anthropic_errors.NotFoundError:
-                    pass  # The provider record is already gone.
-                except ProviderError as exc:
-                    if exc.category != "not_found":
-                        raise  # A local record may already be gone after a rollback.
-    except Exception as exc:  # cleanup errors stay separate from the failure that triggered them
+                else:
+                    await discard(records, ma_agent_id)
+            except anthropic_errors.NotFoundError:
+                pass  # The provider record is already gone.
+            except ProviderError as exc:
+                if exc.category != "not_found":
+                    raise  # A local record may already be gone after a rollback.
+    except Exception as exc:
         _log.error(
             "create_agent.discard_failed",
             agent_name=name,
@@ -110,17 +122,32 @@ async def discard_created(
             error_type=type(exc).__name__,
             exc_info=True,
         )
-        return False
-    return True
+        return "failed"
+    return "removed"
+
+
+async def _despite_cancellation[T](work: Awaitable[T]) -> T:
+    """Finish cleanup despite cancellation, then propagate a native task cancellation."""
+    task = asyncio.ensure_future(work)
+    with anyio.CancelScope(shield=True):
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                await asyncio.wait({task})
+            raise
+    return task.result()
 
 
 @dataclass
 class AgentCreation:
     name: str | None
     agent_id: str | None = None
+    created_scope: Scope | None = None
 
-    def remember(self, agent_id: str) -> None:
+    def remember(self, agent_id: str, scope: Scope | None = None) -> None:
         self.agent_id = agent_id
+        self.created_scope = scope
 
 
 @contextlib.asynccontextmanager
@@ -132,6 +159,8 @@ async def clean_up_failed_creation(
     name: str | None,
     scope: Scope,
     discard_error: Callable[[], Exception] | None = None,
+    may_remove: CreatedAgentCheck | None = None,
+    discard: CreatedAgentDiscard | None = None,
 ) -> AsyncIterator[AgentCreation]:
     """Track a create through commit. Callers migrating their lock use `agent_creation`."""
     creation = AgentCreation(name=name)
@@ -139,15 +168,19 @@ async def clean_up_failed_creation(
         yield creation
     except BaseException as exc:
         if creation.agent_id is not None:
-            removed = await discard_created(
-                client,
-                sessionmaker,
-                creation.agent_id,
-                tenant_id=tenant_id,
-                scope=scope,
-                name=creation.name,
+            outcome = await _despite_cancellation(
+                _discard_created(
+                    client,
+                    sessionmaker,
+                    creation.agent_id,
+                    tenant_id=tenant_id,
+                    scope=creation.created_scope or scope,
+                    name=creation.name,
+                    may_remove=may_remove,
+                    discard=discard,
+                )
             )
-            if not removed and discard_error is not None and isinstance(exc, Exception):
+            if outcome == "failed" and discard_error is not None and isinstance(exc, Exception):
                 raise discard_error() from exc
         raise
 
@@ -162,12 +195,15 @@ async def agent_creation(
     scope: Scope,
     discard_error: Callable[[], Exception],
     start: Callable[[str], Awaitable[object]] | None = None,
+    may_remove: CreatedAgentCheck | None = None,
+    discard: CreatedAgentDiscard | None = None,
 ) -> AsyncIterator[tuple[AgentCreation, async_sessionmaker[AsyncSession] | None]]:
     """Create under the name lock, with record operations on its transaction.
 
     Remember the provider ID as soon as the create returns it. The guard covers
     commit and essential follow-up. Follow-up runs after the transaction closes
     so it can read the committed agent and owner on its own connections.
+    When may_remove returns False, keep the agent and propagate the original error.
     """
     async with clean_up_failed_creation(
         client,
@@ -176,6 +212,8 @@ async def agent_creation(
         name=name,
         scope=scope,
         discard_error=discard_error,
+        may_remove=may_remove,
+        discard=discard,
     ) as creation:
         async with contextlib.AsyncExitStack() as stack:
             records = None

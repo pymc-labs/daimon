@@ -79,6 +79,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Scope
 from mux.contracts.resources import Agent
 from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -263,7 +264,7 @@ async def copy_agent(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
-    source: BetaManagedAgentsAgent,
+    source: BetaManagedAgentsAgent | str,
     new_name: str,
     public_url: str | None,
     subject: Subject,
@@ -274,9 +275,9 @@ async def copy_agent(
     hold: TurnHold | None = None,
     hide_setup: bool = False,
     queue_face: bool = True,
-    on_provider_create: Callable[[str], None] | None = None,
+    on_provider_create: Callable[[str, Scope], None] | None = None,
 ) -> AgentCopy:
-    """Create `new_name` as a copy of `source`; raise `DaimonError` if `subject` may not.
+    """Create a copy of the source record or name, subject to the source's copy policy.
 
     `extra_metadata` is stamped on the copy too (an isolation copy's channel).
     `default_agent_name` is the deployment default, which gets no face.
@@ -288,78 +289,99 @@ async def copy_agent(
     inherited setup its non-admin owner may not read (`MA_METADATA_KEY_SETUP_HIDDEN`).
     The copy gets every tool rule its source has, so it runs no looser.
     Callers using a transaction-bound session factory queue the face after commit.
-    When supplied, `on_provider_create` receives the ID before any follow-up writes
-    and the caller owns cleanup through commit. Otherwise this function handles cleanup.
+    When supplied, `on_provider_create` receives the ID and the scope used to create it
+    before any follow-up writes. The caller owns cleanup through commit.
     """
-    async with sessionmaker() as session:
-        try:
-            policy = await load_access_policy(session, tenant_id=tenant_id)
-        except AccessPolicyUnreadable as exc:
-            raise UserFacingError(
-                "The access settings can't be read. Ask an admin to check them."
-            ) from exc
-    source_name = source.metadata.get(MA_METADATA_KEY_NAME) or source.name
-    decision = authorize(
-        policy,
-        subject=subject,
-        action=Action.FORK,
-        agent=build_agent_ref(source.name, source.metadata),
-        answering=answering,
-        hold=hold,
-    )
-    if decision.reason == "agent_has_rule":
-        # The copy would run anywhere with the prompt and skills of one that may not.
-        raise UserFacingError(
-            "This agent has an agent rule limiting where it runs, so it can't be copied."
-        )
-    if not decision:
-        raise UserFacingError("Only an admin can copy an agent.")
-    await refuse_reader_name_in_tenant(
-        anthropic, tenant_id=tenant_id, name=new_name, records=sessionmaker
-    )
-    # Callers may already hold the name lock. The fallback archives by ID
-    # without taking the lock again, using the caller's independent session factory.
     async with (
-        agent_lifecycle.clean_up_failed_creation(
+        agent_lifecycle.agent_creation(
             anthropic,
             sessionmaker,
             tenant_id=tenant_id,
-            name=None,
+            name=new_name,
             scope=resource_scope(tenant_id=str(tenant_id)),
+            discard_error=lambda: agent_lifecycle.AgentDiscardFailedError(new_name),
         )
         if on_provider_create is None
-        else nullcontext()
-    ) as creation:
-        if creation is not None:
-            on_provider_create = creation.remember
+        else nullcontext((None, sessionmaker))
+    ) as (creation, records):
+        assert records is not None
+        remember = creation.remember if creation is not None else on_provider_create
+        assert remember is not None
+        if (creation is not None or isinstance(source, str)) and await find_agents_by_daimon_tag(
+            anthropic, tenant_id=tenant_id, name=new_name, records=records
+        ):
+            raise AgentNameCollision(
+                f"An agent named {new_name} already exists. Pick another name."
+            )
+        if isinstance(source, str):
+            found = await find_agent_by_daimon_tag(
+                anthropic, tenant_id=tenant_id, name=source, records=records
+            )
+            if found is None:
+                raise UserFacingError(
+                    "The agent you want to copy is missing. Choose another agent."
+                )
+            source = found
+        async with records() as session:
+            try:
+                policy = await load_access_policy(session, tenant_id=tenant_id)
+            except AccessPolicyUnreadable as exc:
+                raise UserFacingError(
+                    "The access settings can't be read. Ask an admin to check them."
+                ) from exc
+        source_name = source.metadata.get(MA_METADATA_KEY_NAME) or source.name
+        decision = authorize(
+            policy,
+            subject=subject,
+            action=Action.FORK,
+            agent=build_agent_ref(source.name, source.metadata),
+            answering=answering,
+            hold=hold,
+        )
+        if decision.reason == "agent_has_rule":
+            # The copy would run anywhere with the prompt and skills of one that may not.
+            raise UserFacingError(
+                "This agent has an agent rule limiting where it runs, so it can't be copied."
+            )
+        if not decision:
+            raise UserFacingError("Only an admin can copy an agent.")
+        await refuse_reader_name_in_tenant(
+            anthropic, tenant_id=tenant_id, name=new_name, records=records
+        )
         if source.id.startswith(DAIMON_ID_PREFIXES):
-            return await _copy_owned_agent(
-                sessionmaker,
+            made = await _copy_owned_agent(
+                records,
                 tenant_id=tenant_id,
                 source=source,
                 new_name=new_name,
-                default_agent_name=default_agent_name,
                 extra_metadata=extra_metadata,
                 owner=owner,
                 hide_setup=hide_setup,
-                queue_face=queue_face,
-                on_provider_create=on_provider_create,
+                on_provider_create=remember,
             )
-        return await _copy_managed_agent(
-            anthropic,
+        else:
+            made = await _copy_managed_agent(
+                anthropic,
+                records,
+                tenant_id=tenant_id,
+                source=source,
+                source_name=source_name,
+                new_name=new_name,
+                public_url=public_url,
+                extra_metadata=extra_metadata,
+                owner=owner,
+                hide_setup=hide_setup,
+                on_provider_create=remember,
+            )
+    if queue_face:
+        queue_agent_face(
             sessionmaker,
             tenant_id=tenant_id,
-            source=source,
-            source_name=source_name,
-            new_name=new_name,
-            public_url=public_url,
+            agent_name=new_name,
+            metadata=made.agent.metadata,
             default_agent_name=default_agent_name,
-            extra_metadata=extra_metadata,
-            owner=owner,
-            hide_setup=hide_setup,
-            queue_face=queue_face,
-            on_provider_create=on_provider_create,
         )
+    return made
 
 
 async def _copy_managed_agent(
@@ -371,12 +393,10 @@ async def _copy_managed_agent(
     source_name: str,
     new_name: str,
     public_url: str | None,
-    default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
-    queue_face: bool,
-    on_provider_create: Callable[[str], None] | None,
+    on_provider_create: Callable[[str, Scope], None],
 ) -> AgentCopy:
     source_ma = await retrieve_agent(
         anthropic, source.id, scope=resource_scope(tenant_id=str(tenant_id))
@@ -429,11 +449,9 @@ async def _copy_managed_agent(
     )
     if "skills" in fork_params:
         fork_params["skills"] = split.kept
-    created = await create_agent(
-        anthropic, fork_params, scope=resource_scope(tenant_id=str(tenant_id))
-    )
-    if on_provider_create is not None:
-        on_provider_create(created.id)
+    scope = resource_scope(tenant_id=str(tenant_id))
+    created = await create_agent(anthropic, fork_params, scope=scope)
+    on_provider_create(created.id, scope)
     await _copy_rules(
         sessionmaker,
         tenant_id=tenant_id,
@@ -444,14 +462,6 @@ async def _copy_managed_agent(
     await _record_copy_owner(
         sessionmaker, tenant_id=tenant_id, source_id=str(source.id), copy_id=created.id, owner=owner
     )
-    if queue_face:
-        queue_agent_face(
-            sessionmaker,
-            tenant_id=tenant_id,
-            agent_name=new_name,
-            metadata=created.metadata,
-            default_agent_name=default_agent_name,
-        )
     if not split.own:
         return AgentCopy(created, tuple(split.dropped))
     copied, failed = await _copy_own_skills(
@@ -519,12 +529,10 @@ async def _copy_owned_agent(
     tenant_id: uuid.UUID,
     source: BetaManagedAgentsAgent,
     new_name: str,
-    default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
-    queue_face: bool,
-    on_provider_create: Callable[[str], None] | None,
+    on_provider_create: Callable[[str, Scope], None],
 ) -> AgentCopy:
     """Copy a Daimon-owned agent as another Daimon record on the same model.
 
@@ -572,14 +580,14 @@ async def _copy_owned_agent(
             or None,
         }
     )
+    write_scope = owned_scope(tenant_id, None)
     created = await create_owned_record(
         sessionmaker,
         type(spec).model_validate(copy.model_dump(mode="json")),
-        scope=owned_scope(tenant_id, None),
+        scope=write_scope,
         tenant_id=tenant_id,
     )
-    if on_provider_create is not None:
-        on_provider_create(created.id)
+    on_provider_create(created.id, write_scope)
     await _copy_rules(
         sessionmaker,
         tenant_id=tenant_id,
@@ -590,14 +598,6 @@ async def _copy_owned_agent(
     await _record_copy_owner(
         sessionmaker, tenant_id=tenant_id, source_id=source.id, copy_id=created.id, owner=owner
     )
-    if queue_face:
-        queue_agent_face(
-            sessionmaker,
-            tenant_id=tenant_id,
-            agent_name=new_name,
-            metadata=created.metadata,
-            default_agent_name=default_agent_name,
-        )
     return AgentCopy(created, ())
 
 
@@ -668,28 +668,22 @@ async def fork_agent(
     default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None = None,
     owner: uuid.UUID | Literal["source"] | None = None,
+    on_provider_create: Callable[[str, Scope], None] | None = None,
 ) -> AgentCopy:
-    """Copy the agent named `source_name` to `new_name`; raise `DaimonError` if either is wrong."""
-    if await find_agents_by_daimon_tag(
-        anthropic, tenant_id=tenant_id, name=new_name, records=sessionmaker
-    ):
-        raise AgentNameCollision(f"An agent named {new_name} already exists. Pick another name.")
-    source = await find_agent_by_daimon_tag(
-        anthropic, tenant_id=tenant_id, name=source_name, records=sessionmaker
-    )
-    if source is None:
-        raise UserFacingError("The agent you want to copy is missing. Choose another agent.")
+    """Resolve and copy an agent by name on the creation transaction."""
     return await copy_agent(
         anthropic,
         sessionmaker,
         tenant_id=tenant_id,
-        source=source,
+        source=source_name,
         new_name=new_name,
         public_url=public_url,
         subject=subject,
         default_agent_name=default_agent_name,
         extra_metadata=extra_metadata,
         owner=owner,
+        queue_face=on_provider_create is None,
+        on_provider_create=on_provider_create,
     )
 
 
@@ -703,6 +697,7 @@ async def fork_host_agent(
     default_agent_name: str | None,
     public_url: str | None = None,
     extra_metadata: Mapping[str, str] | None = None,
+    on_provider_create: Callable[[Agent], None] | None = None,
 ) -> HostAgentCopy:
     """The same fork policy, with explicit neutral catalog/native resources.
 
@@ -746,14 +741,16 @@ async def fork_host_agent(
         recheck=recheck,
         public_url=public_url,
         extra_metadata=extra_metadata,
+        on_provider_create=on_provider_create,
     )
-    queue_agent_face(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_name=new_name,
-        metadata=made.agent.metadata,
-        default_agent_name=default_agent_name,
-    )
+    if on_provider_create is None:
+        queue_agent_face(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_name=new_name,
+            metadata=made.agent.metadata,
+            default_agent_name=default_agent_name,
+        )
     return made
 
 
