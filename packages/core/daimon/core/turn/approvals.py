@@ -582,6 +582,7 @@ def installed_read_pause(
     registration: DoorRegistration,
     declaration: DoorServer | None,
     *,
+    agent_name: str,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     policy: ToolSafetyPolicy,
@@ -597,6 +598,7 @@ def installed_read_pause(
 
     if (
         declaration is None
+        or agent_name not in declaration.agents
         or call.server_name != slot.name
         or registration.name != slot.name
         or registration.local_url != slot.local_url

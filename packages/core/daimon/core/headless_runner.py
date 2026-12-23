@@ -1074,6 +1074,7 @@ async def run_turn_impl(
                     slot,
                     registration,
                     door_declaration(feature_settings, registration),
+                    agent_name=session.agent.name,
                     servers=session.agent.mcp_servers,
                     tools=session.agent.tools,
                     policy=tool_safety,

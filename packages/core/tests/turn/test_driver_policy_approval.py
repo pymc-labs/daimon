@@ -33,6 +33,7 @@ from daimon.core.turn.approvals import (
     chat_tool_confirmation,
     door_pause,
     door_posture,
+    installed_read_pause,
     interactive_decider,
     unattended_decider,
 )
@@ -434,6 +435,26 @@ def installed_reads():
     server, toolset = door_pair(choice)
     assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="summary")
     return settings, _slot(registration), choice
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_installed_read_pause_checks_the_live_agent(installed_reads, removed):
+    settings, slot, choice = installed_reads
+    (declaration,) = settings.mcp_identity.doors
+    if removed:
+        declaration = declaration.model_copy(update={"agents": ("another",)})
+    server, toolset = door_pair(choice)
+    result = installed_read_pause(
+        ToolCall(tool_use_id="tu_read", server_name=slot.name, tool_name="summary", input={}),
+        slot,
+        choice.registration,
+        declaration,
+        agent_name="reader",
+        servers=(server,),
+        tools=(toolset,),
+        policy=settings.tool_safety,
+    )
+    assert result.allow is not removed
 
 
 def _event(tool_use_id, message=None):

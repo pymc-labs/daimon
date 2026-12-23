@@ -259,7 +259,9 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
 
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
-@pytest.mark.parametrize("case", ["room", "held", "routine", "observer", "denied", "old_session"])
+@pytest.mark.parametrize(
+    "case", ["room", "held", "routine", "observer", "denied", "old_session", "removed-write"]
+)
 async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, case):
     from daimon.core.tool_safety import ToolSafetyPolicy
 
@@ -280,6 +282,12 @@ async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, c
         )
         await read_setup.change_mapping(effective_config=snapshot.model_dump(mode="json"))
     settings = issuer["settings"]
+    if case == "removed-write":
+        from .test_door_decision import changed_declaration
+
+        settings = changed_declaration(
+            settings, door={"tools": [["read", "read"], ["summary", "read"]]}
+        )
     (declaration,) = settings.mcp_identity.doors
     policy = (
         ToolSafetyPolicy(denied=("tools/revise",)) if case == "denied" else settings.tool_safety
@@ -289,7 +297,7 @@ async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, c
         settings=settings,
         declaration=declaration,
         credential=credential,
-        registration=issuer["registration"],
+        registration=eligible_door_registrations(settings)[0],
         policy=policy,
         clock=read_setup.clock.now,
     )

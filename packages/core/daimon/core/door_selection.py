@@ -233,7 +233,7 @@ def _installed_pair(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
-    tool_name: str,
+    tool_name: str | None,
 ) -> DoorChoice | None:
     try:
         checked_servers, checked_tools = checked_door_arrays(servers=servers, tools=tools)
@@ -251,17 +251,20 @@ def _installed_pair(
         return None
     (server,) = matching_servers
     (toolset,) = matching_toolsets
-    selected = {config.name for config in toolset.configs}
-    if tool_name not in selected or not selected.issubset(choice.names):
+    configs = sorted(toolset.configs, key=lambda config: config.name)
+    selected = tuple(config.name for config in configs)
+    installed = choice.subset(selected)
+    if not installed.names or (tool_name is not None and tool_name not in installed.names):
         return None
 
-    installed = choice.subset(selected)
-    expected_server, expected_toolset = door_pair(installed)
+    # Generated permissions have the same shape for every tool, including stale names.
+    expected_server, expected_toolset = door_pair(DoorChoice(choice.registration, selected))
+    ordered_toolset = toolset.model_copy(update={"configs": configs})
     if (
         server != expected_server
-        or toolset != expected_toolset
+        or ordered_toolset != expected_toolset
         or _plain(server) != _plain(expected_server)
-        or _plain(toolset) != _plain(expected_toolset)
+        or _plain(ordered_toolset) != _plain(expected_toolset)
     ):
         return None
     return installed
@@ -273,9 +276,12 @@ def installed_door_choice(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
-    tool_name: str,
+    tool_name: str | None = None,
 ) -> DoorChoice | None:
-    """Recover the enabled subset from one exact generated server and toolset."""
+    """Recover the nonempty intersection of a generated toolset and the live declaration.
+
+    For a call, require its tool to be in that intersection.
+    """
     if declaration.name != registration.name or declaration.channel_scoped is not False:
         return None
     return _installed_pair(

@@ -5788,6 +5788,7 @@ async def _receiver_creation_world(
     before_request=None,
     account_id=None,
     writes=(),
+    reads=("summary",),
 ):
     from daimon.core import sessions
     from daimon.core._models import FeatureValue
@@ -5823,7 +5824,10 @@ async def _receiver_creation_world(
                         "workspaces": [f"discord:{_RECEIVER_GUILD}"],
                         "channel_scoped": False,
                         "door": {
-                            "tools": [["summary", "read"], *[[tool, "write"] for tool in writes]],
+                            "tools": [
+                                *[[tool, "read"] for tool in reads],
+                                *[[tool, "write"] for tool in writes],
+                            ],
                             "cards": {tool: REVISE for tool in writes},
                         },
                     }
@@ -6110,6 +6114,59 @@ async def test_a_read_only_receiver_is_replaced_once_to_offer_public_writes(
         await deps.anthropic.close()
 
 
+async def test_a_thread_keeps_its_reads_when_an_added_tool_is_rolled_back(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core.door_comparison import installed_read_present
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    settings = deps.settings
+    assert settings is not None
+    doors = [door.model_dump(mode="json") for door in settings.mcp_identity.doors]
+    doors[0]["door"]["tools"].append(["detail", "read"])
+    expanded = settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings.model_validate({"servers": doors})}
+    )
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+
+    def presents(turn, live_settings, tool):
+        session = transport.state.sessions[turn.ma_session_id]
+        registration = next(
+            item for item in eligible_door_registrations(live_settings) if item.name == "reports"
+        )
+        declaration = next(
+            door for door in live_settings.mcp_identity.doors if door.name == "reports"
+        )
+        return installed_read_present(
+            session, declaration, registration.for_session(_PUBLIC_URL), tool
+        )
+
+    try:
+        admission = create.args[1]
+        first = await bind_session(deps, admission, **kwargs)
+        assert presents(first, settings, "summary")
+        updated = await bind_session(replace(deps, settings=expanded), admission, **kwargs)
+        assert updated.ma_session_id != first.ma_session_id and transport.creates == 2
+        assert presents(updated, expanded, "summary")
+        assert presents(updated, expanded, "detail")
+        assert presents(updated, settings, "summary")
+        assert not presents(updated, settings, "detail")
+
+        rolled_back = await bind_session(deps, admission, **kwargs)
+        assert presents(rolled_back, settings, "summary")
+        assert not presents(rolled_back, settings, "detail")
+    finally:
+        await deps.anthropic.close()
+
+
 async def test_fresh_personal_creation_records_verified_receivers(
     committing_sessionmaker, monkeypatch
 ):
@@ -6248,29 +6305,46 @@ async def test_receiver_overrides_preserve_all_ordinary_inputs(
 
 
 @pytest.mark.parametrize(
-    "case", ["unchanged", "changed-registration", "agent-removed", "unregistered", "own-server"]
+    "case",
+    [
+        "unchanged",
+        "changed-registration",
+        "first-tool-removed",
+        "agent-removed",
+        "unregistered",
+        "own-server",
+    ],
 )
 async def test_receiver_snapshot_survives_real_preparation_refresh(
     committing_sessionmaker, monkeypatch, case
 ):
-    """An ordinary tool change keeps each installed receiver that is still registered as
-    it was, and never adds one or lets it stand in for a server the agent now has."""
+    """An ordinary tool change keeps each installed receiver that is still declared for
+    the agent, and never adds one or lets it stand in for a server the agent now has."""
     deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch
+        committing_sessionmaker, monkeypatch, reads=("summary", "detail")
     )
     try:
         fresh = await create()
         assert fresh.snapshot.declared_receivers
         admitted = create.args[1]
         installed = transport.state.sessions[fresh.ma_session_id].agent
-        kept = {"unchanged": ["reports", "totals"], "unregistered": []}.get(case, ["totals"])
+        kept = (
+            []
+            if case == "unregistered"
+            else ["totals"]
+            if case in ("agent-removed", "own-server")
+            else ["reports", "totals"]
+        )
         servers = []
-        if case in ("changed-registration", "agent-removed"):
+        if case in ("changed-registration", "agent-removed", "first-tool-removed"):
             doors = [door.model_dump() for door in deps.settings.mcp_identity.doors]
             assert doors[0]["name"] == "reports"
-            doors[0].update(
-                {"agents": ["another"]} if case == "agent-removed" else {"issuer": "other"}
-            )
+            if case == "first-tool-removed":
+                doors[0]["door"]["tools"] = [["detail", "read"]]
+            else:
+                doors[0].update(
+                    {"agents": ["another"]} if case == "agent-removed" else {"issuer": "other"}
+                )
             identity = McpIdentitySettings.model_validate({"servers": doors})
             deps = replace(
                 deps, settings=deps.settings.model_copy(update={"mcp_identity": identity})
@@ -6311,11 +6385,16 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
         (update,) = transport.updates
         tools = update["agent"]["tools"]
         assert [tool["name"] for tool in tools[:2]] == ["ordinary", "lookup"]
-        assert tools[2:] == [
+        expected_toolsets = [
             tool.model_dump(mode="json")
             for tool in installed.tools
             if tool.type == "mcp_toolset" and tool.mcp_server_name in kept
         ]
+        if case == "first-tool-removed":
+            reports = expected_toolsets[0]
+            assert reports["mcp_server_name"] == "reports"
+            assert reports["configs"].pop(0)["name"] == "summary"
+        assert tools[2:] == expected_toolsets
         assert update["agent"]["mcp_servers"] == [
             server.model_dump(mode="json")
             for server in (*servers, *(s for s in installed.mcp_servers if s.name in kept))

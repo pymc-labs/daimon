@@ -532,9 +532,8 @@ def installed_door_pairs(
 ) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
     """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
 
-    Each is exactly what the session has now, and only while its recorded slot still
-    matches the current registration. A server the agent has under that name or address
-    takes its place. Nothing is ever installed here.
+    Keep the installed tools still permitted by the live declaration. A server the
+    agent has under that name or address takes its place.
     """
     if snapshot.door_mount is not None or not snapshot.receiver_bindings:
         return ()
@@ -542,27 +541,16 @@ def installed_door_pairs(
         live_servers, live_tools = _effective_arrays(session)
     except ValueError:
         return ()
-    slots = {slot.name: slot for slot in snapshot.receiver_bindings}
-    offered = {
-        tool.mcp_server_name: tool.configs[0].name
-        for tool in live_tools
-        if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.configs
-    }
     kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
     for candidate in eligible_door_registrations(settings):
-        registration = recorded_door_registration(settings, snapshot, candidate)
+        registration = installed_door_registration(settings, snapshot, candidate)
         if registration is None:
             continue
-        tool_name = offered.get(registration.name)
         declaration = door_declaration(settings, registration)
-        if (
-            tool_name is None
-            or declaration is None
-            or snapshot.agent_name not in declaration.agents
-        ):
+        if declaration is None or snapshot.agent_name not in declaration.agents:
             continue
         choice = installed_door_choice(
-            registration, declaration, servers=live_servers, tools=live_tools, tool_name=tool_name
+            registration, declaration, servers=live_servers, tools=live_tools
         )
         if choice is not None and not door_conflicts(
             registration,
@@ -573,7 +561,8 @@ def installed_door_pairs(
             on_name_conflict=on_name_conflict,
         ):
             kept.append(door_pair(choice))
-    if dropped := sorted(slots.keys() - {server.name for server, _ in kept}):
+    recorded_names = {slot.name for slot in snapshot.receiver_bindings}
+    if dropped := sorted(recorded_names - {server.name for server, _ in kept}):
         log.info("session.door_dropped", receivers=dropped)
     return tuple(kept)
 
