@@ -27,12 +27,15 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelReaders, ChannelWriters, TenantAccessPolicy
 from daimon.core.agent_fork import fork_agent, fork_host_agent
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import AgentDiscardFailedError, agent_creation
+from daimon.core.agent_lifecycle import (
+    AgentDiscardFailedError,
+    ChannelCopyUnconfirmed,
+    agent_creation,
+)
 from daimon.core.agent_ownership import agent_name_lock, agent_records_in_transaction
 from daimon.core.agent_pins import agent_aliases, agent_pin_names
 from daimon.core.agent_reach import load_agent_reach
 from daimon.core.authz import Action, AgentRef, Decision, Place, Subject, authorize
-from daimon.core.channel_copies import may_remove_unused_copy
 from daimon.core.channel_environments import (
     LIMITED_OPEN_NETWORK_WARNING,
     limited_readers_network_warning,
@@ -738,10 +741,9 @@ async def set_channel_rule(
     copy would answer on Claude.
 
     A copy is made only when `copy` is set, readers become own and the
-    channel has no agent that may be its own, so repeating a request never
-    copies twice; `subject` is who asks for it (`authorize(FORK)`). A copy
-    the locked re-check refuses, or one whose write fails, is archived unless
-    the channel names it or its default cannot be read back.
+    channel has no agent that may be its own. Repeating a saved request
+    reuses the channel's agent. The `subject` asks for the copy (`authorize(FORK)`).
+    Cleanup archives a failed copy before the channel save reaches commit.
     """
     if resource_host is not None and (
         # A native host acts for exactly one account; the caller must name it,
@@ -808,17 +810,13 @@ async def set_channel_rule(
             )
         }
     else:
-        taken = {
-            (row.agent.spec.metadata or {}).get(MA_METADATA_KEY_NAME) or row.agent.spec.name
-            for row in await resource_host.agents()
-        }
+        taken = await resource_host.used_names()
     new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
     source_agent: _PolicyAgent | None = None
     native_created: Agent | None = None
-    channel_write_started = False
 
     async def finish_copy(copy_id: str) -> None:
-        nonlocal change, channel_write_started
+        nonlocal change
         if start_copy is not None and resource_host is None:
             if source_agent is None:
                 raise DaimonError(
@@ -834,7 +832,6 @@ async def set_channel_rule(
             )
             if current.readers == "own":
                 raise StaleChannelValue("access", rule_json(current))
-            channel_write_started = True
             await write_channel_default(
                 session,
                 tenant_id=tenant_id,
@@ -858,14 +855,7 @@ async def set_channel_rule(
             )
             if checked is not None and checked.refusal is not None:
                 raise ChannelRuleRefused(checked.refusal, agent_name=new_name)
-
-    async def may_remove(records: async_sessionmaker[AsyncSession] | None, agent_id: str) -> bool:
-        if not channel_write_started:
-            return True
-        assert records is not None
-        return await may_remove_unused_copy(
-            records, tenant_id=tenant_id, channel_id=channel_id, name=new_name, agent_id=agent_id
-        )
+            creation.keep(ChannelCopyUnconfirmed(new_name))
 
     def remember_native(agent: Agent) -> None:
         nonlocal native_created
@@ -888,7 +878,6 @@ async def set_channel_rule(
         scope=resource_scope(tenant_id=str(tenant_id)),
         discard_error=lambda: AgentDiscardFailedError(new_name),
         start=finish_copy,
-        may_remove=may_remove,
         discard=discard_native if resource_host is not None else None,
     ) as (creation, records):
         assert records is not None

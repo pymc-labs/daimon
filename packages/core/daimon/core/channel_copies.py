@@ -36,7 +36,7 @@ from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
-from daimon.core.scope import ChannelConfigRow, ChannelScopeRef, DeploymentDefault, TenantConfigRow
+from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -44,36 +44,11 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
 )
 from daimon.core.stores.agent_avatars import normalize_agent_name
-from daimon.core.stores.scoped_config_read import get_scope, list_propagations_for_tenant
+from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import clear_agent_references
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
-
-
-async def may_remove_unused_copy(
-    records: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    channel_id: str,
-    name: str,
-    agent_id: str,
-) -> bool:
-    """A lost commit reply can leave the channel pointing at the copy."""
-    log_fields = {"tenant_id": str(tenant_id), "channel_id": channel_id, "agent_id": agent_id}
-    try:
-        async with records() as session:
-            scope = await get_scope(
-                session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=channel_id)
-            )
-    except (SQLAlchemyError, OSError):
-        _log.warning("channel_rules.copy_kept", reason="unreadable", exc_info=True, **log_fields)
-        return False
-    if isinstance(scope, ChannelConfigRow) and scope.agent_name == name:
-        _log.warning("channel_rules.copy_kept", reason="channel_points_at_it", **log_fields)
-        return False
-    return True
 
 
 ArchiveRefusal = Literal[

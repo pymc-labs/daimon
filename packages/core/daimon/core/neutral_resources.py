@@ -269,6 +269,17 @@ class NeutralResourceHost:
             self.check(row.agent)
         return tuple(row for row in rows if row.agent.lifecycle == "active")
 
+    async def used_names(self) -> set[str]:
+        """Reserve catalog IDs with any history and the display names of active agents."""
+        names: set[str] = set()
+        for row in await self.catalog.list_agents(self.scope):
+            self.check(row.agent)
+            names.add(row.catalog_id)
+            if row.agent.lifecycle == "active":
+                spec = row.agent.spec
+                names.add((spec.metadata or {}).get(MA_METADATA_KEY_NAME) or spec.name)
+        return names
+
     async def find(self, name: str) -> HostAgentView | None:
         matches = [
             row
