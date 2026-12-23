@@ -889,10 +889,13 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     assert inspect_pair("submit") is None
     assert inspect_pair("summary", servers=(SERVER, SERVER)) is None
     assert inspect_pair("summary", tools=(installed, installed)) is None
-    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) is None
+    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) == expected
     with_write = {**installed, "configs": [first, {**last, "name": "submit"}]}
     disabled = {**installed, "configs": [{**first, "enabled": False}, last]}
-    assert inspect_pair("summary", tools=(with_write,)) is None
+    assert inspect_pair("summary", tools=(with_write,)) == DoorChoice(registration, ("summary",))
+    dead_always_allowed = deepcopy(with_write)
+    dead_always_allowed["configs"][1]["permission_policy"]["type"] = "always_allow"
+    assert inspect_pair("summary", tools=(dead_always_allowed,)) is None
     assert inspect_pair("summary", tools=(disabled,)) is None
 
 
@@ -939,7 +942,7 @@ async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
     assert installed(mixed, "summary") == choice
     assert installed(TOOLSET) is None
     assert installed(mixed, "submit") is None
-    assert installed({**mixed, "configs": [write, read]}) is None
+    assert installed({**mixed, "configs": [write, read]}) == choice
     assert installed({**mixed, "configs": [read, {**write, "enabled": False}]}) is None
     allowed = {**write, "permission_policy": {"type": "always_allow"}}
     assert installed({**mixed, "configs": [read, allowed]}) is None

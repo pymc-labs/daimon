@@ -659,7 +659,6 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
     for change in (
         {"enabled": False},
         {"permission_policy": {"type": "always_allow"}},
-        {"name": "other"},
     ):
         changed = toolset.model_copy(update={"configs": [read, write.model_copy(update=change)]})
         malformed = _arrays(session, tools=[changed])
@@ -669,6 +668,11 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
         assert not door_comparison.installed_read_present(
             malformed, declaration, registration, "summary"
         )
+
+    stale = _with_pairs(DoorChoice(registration, ("summary", "other")))
+    assert door_comparison.installed_read_present(stale, declaration, registration, "summary")
+    assert not door_comparison.installed_write_present(stale, declaration, registration, "revise")
+    assert not door_comparison.installed_read_present(stale, declaration, registration, "other")
 
 
 def test_ordinary_connections_leave_every_competing_entry_visible(choices):

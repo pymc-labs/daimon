@@ -1667,23 +1667,26 @@ DECLARATION_SKEW = {
     "add-agent": "agents",
     "remove-agent": "agents",
     "add-tool": "door.tools",
+    "remove-tool": "door.tools",
     "card-words": "door.cards",
     "undo-mark": "door.cannot_undo",
     "upstream-url": "url",
     "issuer": "issuer",
 }
 
-# Fields outside the skew matrix either define the binding, are forbidden by
-# DoorServer validation, or control a separate capability rather than this call.
 REFUSED_SKEW_FIELDS = {
-    "name",
-    "auth",
-    "audience",
-    "workspaces",
-    "channel_scoped",
-    "requester_meta",
-    "wake_tools",
-    "agent_chat_requester",
+    "name": {"name": "other", "audience": "other"},
+    "workspaces": {"workspaces": ["slack:other"]},
+    "channel_scoped": {"channel_scoped": True},
+}
+INVALID_SKEW_FIELDS = {
+    "auth": {"auth": "bearer", "issuer": "", "audience": ""},
+    "audience": {"audience": "other"},
+    "requester_meta": {"requester_meta": True},
+    "wake_tools": {"wake_tools": ["read"], "requester_meta": True},
+    "agent_chat_requester": {"agent_chat_requester": True, "requester_meta": True},
+}
+READ_COMPATIBLE_FIELDS = {
     "ca_certificate",
     "door.erasure",
     "door.personal_claims",
@@ -1692,13 +1695,123 @@ REFUSED_SKEW_FIELDS = {
 
 
 def test_declaration_skew_accounts_for_every_field():
-    tested = set(DECLARATION_SKEW.values())
-    assert tested.isdisjoint(REFUSED_SKEW_FIELDS)
-    fields = tested | REFUSED_SKEW_FIELDS
+    groups = [
+        set(DECLARATION_SKEW.values()),
+        set(REFUSED_SKEW_FIELDS),
+        set(INVALID_SKEW_FIELDS),
+        READ_COMPATIBLE_FIELDS,
+    ]
+    fields = set.union(*groups)
+    assert len(fields) == sum(map(len, groups))
     assert {field.partition(".")[0] for field in fields} == DoorServer.model_fields.keys()
     assert {
         field.removeprefix("door.") for field in fields if field.startswith("door.")
     } == DoorSettings.model_fields.keys()
+
+
+@pytest.mark.parametrize("field", INVALID_SKEW_FIELDS)
+def test_invalid_skew_is_rejected_by_declaration_validation(field):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="invalid door"):
+        McpIdentitySettings(
+            servers=[
+                {
+                    "name": "tools",
+                    "audience": "tools",
+                    "issuer": "example",
+                    "url": "https://receiver.example/mcp",
+                    "agents": ["reader"],
+                    "workspaces": [f"discord:{GUILD}"],
+                    "channel_scoped": False,
+                    "door": {"tools": [["read", "read"]]},
+                }
+                | INVALID_SKEW_FIELDS[field]
+            ]
+        )
+
+
+def changed_declaration(settings, **updates):
+    (server,) = settings.mcp_identity.doors
+    return settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(
+                servers=[server.model_dump(mode="json") | updates],
+                signing_key=settings.mcp_identity.signing_key,
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("field", REFUSED_SKEW_FIELDS)
+async def test_room_read_refuses_binding_skew(api, read_setup, field):
+    settings = changed_declaration(read_setup.request["settings"], **REFUSED_SKEW_FIELDS[field])
+    candidates = eligible_door_registrations(settings)
+    registration = next(
+        (item for item in candidates if item.name == "tools"), read_setup.request["registration"]
+    )
+    await _refused(read_setup, api, "access", settings=settings, registration=registration)
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("field", sorted(READ_COMPATIBLE_FIELDS))
+async def test_room_read_survives_other_declaration_changes(api, read_setup, field):
+    settings = read_setup.request["settings"]
+    (server,) = settings.mcp_identity.doors
+    if field == "ca_certificate":
+        from .test_erasure_fanout import _public_ca
+
+        ca, _ = _public_ca()
+        settings = changed_declaration(settings, ca_certificate=ca)
+    else:
+        door = server.door.model_dump(mode="json") | {field.removeprefix("door."): True}
+        settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    assert (
+        await _dispatch(read_setup, api, settings=settings, registration=registration)
+    ).tool == "read"
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("case", ["first", "middle", "reordered", "write-becomes-read"])
+async def test_room_read_uses_the_installed_tools_still_declared(api, read_setup, case):
+    settings = read_setup.request["settings"]
+    (server,) = settings.mcp_identity.doors
+    door = server.door.model_dump(mode="json")
+    removed = None
+    if case == "reordered":
+        door["tools"].reverse()
+    elif case == "write-becomes-read":
+        door["tools"][-1] = ["revise", "read"]
+        door["cards"].pop("revise")
+    else:
+        removed, _ = door["tools"].pop(0 if case == "first" else 1)
+    settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    options = {"settings": settings, "registration": registration}
+    if removed is not None:
+        await _refused(read_setup, api, "access", tool_name=removed, **options)
+    survivor = {"first": "summary", "write-becomes-read": "revise"}.get(case, "read")
+    assert (await _dispatch(read_setup, api, tool_name=survivor, **options)).tool == survivor
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+async def test_rolling_back_an_added_tool_keeps_the_same_thread_working(api, read_setup):
+    original = read_setup.request["settings"]
+    expanded = skewed_declaration(original, "add-tool")
+    (registration,) = eligible_door_registrations(expanded)
+    options = {"settings": expanded, "registration": registration}
+    first = await _dispatch(read_setup, api)
+    assert (await _dispatch(read_setup, api, **options)).tool == "read"
+    # The relay can roll back while the provider still advertises the expanded toolset.
+    configs = read_setup.effective["agent"]["tools"][0]["configs"]
+    configs.append(configs[0] | {"name": "extra"})
+    assert (await _dispatch(read_setup, api, tool_name="extra", **options)).tool == "extra"
+    await _refused(read_setup, api, "access", tool_name="extra")
+    last = await _dispatch(read_setup, api)
+    assert last.tool == first.tool == "read"
+    assert last.pin.execution.slot == first.pin.execution.slot
 
 
 def skewed_declaration(settings, case):
@@ -1710,6 +1823,8 @@ def skewed_declaration(settings, case):
         data["agents"] = ["another"]
     elif case == "add-tool":
         data["door"]["tools"].append(["extra", "read"])
+    elif case == "remove-tool":
+        data["door"]["tools"].remove(["summary", "read"])
     elif case == "card-words":
         data["door"]["cards"]["revise"]["question"] = "Save this edit?"
     elif case == "undo-mark":
