@@ -251,6 +251,9 @@ def _hosted_read_receiver() -> McpIdentitySettings:
     )
 
 
+HOSTED_RECEIVER_URL = f"{MCP.public_url}/connectors/records"
+
+
 async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
@@ -288,7 +291,12 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
         "and nobody is here to approve. Do not retry it."
     ], "the agent's ask is decided unattended, as on Claude"
 
-    assert all("mcp/connectors/records" not in repr(request.body) for request in w.gemini.seen)
+    # Keep the receiver in the private chat's provider configuration. The
+    # routine only called Daimon's own MCP tools and sent no receiver request.
+    (turn,) = w.gemini.interactions.values()
+    (receiver,) = [tool for tool in turn.raw["tools"] if tool.get("name") == "records"]
+    assert receiver["url"] == HOSTED_RECEIVER_URL
+    w.network.assert_clean()
 
 
 async def test_a_routine_into_a_thread_runs_on_the_provider_the_thread_kept(
@@ -349,7 +357,7 @@ async def test_a_channel_timer_runs_on_gemini_unattended_and_metered(
         assert not w.api.seen, f"no Anthropic request on a keyless install: {w.api.seen}"
 
 
-async def test_an_openai_owner_dm_routine_keeps_its_provider_without_a_receiver(
+async def test_an_openai_owner_dm_routine_keeps_its_provider_and_receiver_configuration(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
     from daimon.core.features.service import FeatureActor
@@ -388,5 +396,10 @@ async def test_an_openai_owner_dm_routine_keeps_its_provider_without_a_receiver(
         w.script.add(Turn("Here is the update."))
         fired = await _fire(w, routine)
         assert fired.last_error is None and fired.last_result_tail == "Here is the update."
-        assert w.openai.reported
-        assert all("mcp/connectors/records" not in repr(request.body) for request in w.openai.seen)
+        assert len(w.openai.reported) == 1
+        (session,) = [session for session in w.openai.sessions.values() if session.turns]
+        (receiver,) = [
+            tool for tool in session.raw["agent"]["tools"] if tool.get("server_label") == "records"
+        ]
+        assert receiver["transport"]["server_url"] == HOSTED_RECEIVER_URL
+        w.network.assert_clean()
