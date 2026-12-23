@@ -1132,6 +1132,38 @@ async def test_every_environment_lookup_takes_the_environment_its_agent_runs_in(
         assert resolved == expected, "both lookups follow one rule"
 
 
+async def test_resolve_environment_keeps_a_claude_agents_live_cached_environment(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    resolver_cache: ResolverCache,
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), environment_spec("daimon"), key="init"
+    )
+    claude_env = ma_environment(id="env_claude", name="daimon", tenant_id=tenant.id)
+    router = MARouter()
+    router.add_environment(claude_env)
+
+    resolved = await _resolve_environment(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        cached_id=claude_env.id,
+        cache=resolver_cache,
+        records=db_session_factory,
+        agent_id="ag_claude",
+    )
+
+    assert resolved == claude_env.id
+
+
 async def test_a_keyless_team_seeds_its_defaults_once_before_names_it_lacks_miss(
     db_session, db_session_factory, resolver_cache: ResolverCache
 ) -> None:
