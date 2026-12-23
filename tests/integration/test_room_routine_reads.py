@@ -56,6 +56,7 @@ from daimon_door import UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import SecretStr
 
+from packages.core.tests.test_door_decision import skewed_declaration
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
 
 from .test_signed_read import (
@@ -204,11 +205,14 @@ async def _credential(world: World) -> SessionCredential:
     return credential
 
 
-def _script_read(world: World) -> None:
+def _script_read(world: World, *, refresh_after_create: bool = False) -> None:
     """The provider requests confirmation before it sends its tool call."""
 
     async def script(*args, **kwargs):
         session = await create_session(*args, **kwargs)
+        if refresh_after_create:
+            changed = skewed_declaration(world.deps.settings, "add-agent")
+            world.monkeypatch.setattr(world.deps.settings, "mcp_identity", changed.mcp_identity)
         world.transport.state.stream_scripts[session.id] = [
             session_turn_sse(
                 make_mcp_tool_use(
@@ -250,7 +254,7 @@ async def _assert_refused(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["channel", "archived thread", "admin run now", "renamed agent"]
+    "scenario", ["channel", "archived thread", "admin run now", "renamed agent", "new declaration"]
 )
 async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: str) -> None:
     await _start(world)
@@ -274,7 +278,9 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
 
         world.discord.before = fetch_archived
 
-    _script_read(world)
+    if scenario == "new declaration":
+        world.deps = replace(world.deps, settings=world.settings.model_copy())
+    _script_read(world, refresh_after_create=scenario == "new declaration")
 
     async def read_after_confirmation() -> None:
         credential = await _credential(world)

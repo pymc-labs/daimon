@@ -550,6 +550,7 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
 async def listed_session_tools(
     sessions: async_sessionmaker[AsyncSession],
     *,
+    settings: Settings,
     declaration: DoorServer,
     credential: SessionCredential,
     registration: DoorRegistration,
@@ -557,6 +558,8 @@ async def listed_session_tools(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
+    from daimon.core.door_comparison import installed_door_registration
+
     room: ThreadSessionRow | str | None = None
     origin: TurnOriginRow | str = "missing"
     async with read_only_snapshot(sessions) as db:
@@ -644,13 +647,10 @@ async def listed_session_tools(
         and snapshot.chat_session_id == credential.grant
         and snapshot.mcp_hold is None
         and snapshot.memory_scope is None
+        and installed_door_registration(settings, snapshot, registration) is not None
         and (
             slot := next(
-                (
-                    slot
-                    for slot in snapshot.declared_receivers
-                    if (slot.name, slot.digest) == (registration.name, registration.digest)
-                ),
+                (slot for slot in snapshot.declared_receivers if slot.name == registration.name),
                 None,
             )
         )
