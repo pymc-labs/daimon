@@ -80,8 +80,8 @@ the schema rebuilt for the next one (`DAIMON_TEST_FRESH_SCHEMA=1` gives each suc
 private throwaway schema). Run `scripts/db/sweep_test_schemas.py` to reclaim schemas left
 behind by a killed run.
 
-Install pre-commit hooks once so the gates below run automatically on every
-commit:
+Install the git hooks once so the gates below run automatically when you commit
+and push:
 
 ```bash
 uv run pre-commit install
@@ -159,8 +159,11 @@ the planner does not know runs every job. A test that reads a file outside its
 own package, such as a manifest under `docs/`, needs that file in the planner's
 `FILES`; `tests/test_ci_plan.py` flags the reads it can find.
 
-The pre-commit hooks from the setup above run the linters and the generator
-checks on `git commit`; `pytest` stays a manual step.
+The pre-commit hooks from the setup above run the quick linters and the generator
+checks on `git commit`, and pyright and import-linter, which read the whole project
+and take two to three minutes, on `git push`; `pytest` stays a manual step. If you
+installed the hooks before the push stage existed, run `uv run pre-commit install` again:
+until then both checks are skipped without a warning, and only CI runs them.
 
 `tests/platform_contract/` checks every Slack and Discord payload offline, and against the real
 platform validators when you opt in with `pytest -m platform_contract` and QA bot tokens (see its
