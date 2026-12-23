@@ -103,7 +103,7 @@ repos:
         entry: uv run python scripts/rechain_migrations.py --check
         language: system
         pass_filenames: false
-        files: ^packages/core/alembic/(versions/.*\.py|head\.txt)$
+        files: ^packages/core/alembic/(versions/.*\.py|head\.txt|hashes\.txt)$
 
       - id: conventions
         name: delivery-flow conventions

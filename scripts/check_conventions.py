@@ -115,12 +115,12 @@ RULES = {
         'AGENTS.md "Changelog"',
     ),
     "migration-chain": Rule(
-        "The migration chain or head.txt is stale or broken.",
+        "The migration chain, head.txt, or hashes.txt is stale or broken.",
         "migrations form one linear chain and head.txt names its head, so two branches "
         "that add one conflict in git instead of breaking main at deploy.",
         "merge main, run scripts/rechain_migrations.py (add --base upstream/main from a "
-        "fork) and commit the result; if head.txt conflicts take main's copy, finish the "
-        "merge, then run it.",
+        "fork) and commit the result. If head.txt or hashes.txt conflicts, take main's "
+        "copy, finish the merge, then run it.",
         'AGENTS.md "Migrations"',
     ),
     "migration-markers": Rule(

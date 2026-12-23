@@ -267,6 +267,7 @@ def test_stale_head_says_to_merge_main_and_rechain(tmp_path: Path) -> None:
     found = conv.check_scripts(_repo(tmp_path, {"packages/core/alembic/head.txt": "0000_old\n"}))
     assert [v.rule for v in found] == ["migration-chain"], f"got {found}"
     assert "merge main, run scripts/rechain_migrations.py" in found[0].message(), "no fix command"
+    assert "If head.txt or hashes.txt conflicts" in found[0].message()
     _assert_explains(found[0], "Migrations")
 
 
