@@ -35,7 +35,6 @@ from daimon.core.config import Settings
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
-from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED
 from daimon.core.stores.domain import Platform
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import AuthProvider
@@ -92,13 +91,15 @@ def build_hub_app(
     billing_config: BillingConfig | None,
     desk: ChangeDesk | None = None,
 ) -> FastMCP:
+    if platform != "discord":
+        desk = None
     mcp = FastMCP(
         name=f"daimon-{platform}",
         auth=auth,
         instructions=(
             "Every daimon reachable here belongs to a chat space. "
             "Call list_daimons first; every other tool takes a daimon_id from that list."
-            + (_CHANGES if desk is not None and APP_CONFIRMATION_TOOLS_REGISTERED else "")
+            + (_CHANGES if desk is not None else "")
         ),
     )
     mcp.add_middleware(HubIdentityMiddleware(platform))
@@ -215,7 +216,7 @@ def mount_hub_apps(
             runtime=runtime,
             auth=provider,
             billing_config=billing_config,
-            desk=desk if platform == "discord" else None,
+            desk=desk,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):

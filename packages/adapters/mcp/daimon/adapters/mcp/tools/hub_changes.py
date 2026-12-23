@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Final
 
-from daimon.adapters.mcp.company_data_changes import ASK_IN_CHAT, CONFIRM_TOOLS, ChangeDesk
-from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED
-from fastmcp import Context
-from fastmcp.server.dependencies import get_http_headers
+from daimon.adapters.mcp.company_data_changes import (
+    CONFIRM_TOOLS,
+    NOT_FOUND,
+    ChangeDesk,
+    ChangeRefused,
+    outcome,
+)
+from daimon.adapters.mcp.hub.identity import _hub_auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
+from daimon.core.stores.company_data_changes import Change, Kind
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_access_token, get_http_headers
 from fastmcp.tools import ToolResult
 
 from mcp.types import TextContent
 
 _CLAUDE_CODE: Final = re.compile(r"claude-code/(\d+)\.(\d+)\.(\d+) \(cli[,)]")
 _FIRST_THAT_ASKS: Final = (2, 1, 356)
+SIGN_IN: Final = "Nothing changed. Sign in to Daimon again in your app, then confirm."
+_ASKS: Final = {"anthropic/requiresUserInteraction": True}
 
 
 def _app_asks(ctx: Context) -> bool:
@@ -55,7 +67,7 @@ async def with_waiting_changes(
     rows = [] if grant is None else await desk.waiting(conversation=grant, account_id=account)
     if not rows:
         return result
-    asks = APP_CONFIRMATION_TOOLS_REGISTERED and _app_asks(ctx)
+    asks = _app_asks(ctx)
     said: list[TextContent] = []
     values: list[dict[str, str]] = []
     for row in rows:
@@ -65,12 +77,8 @@ async def with_waiting_changes(
         given = {"change": row.change, "request": row.code}
         if row.details is not None:
             given["details"] = row.details
-        if APP_CONFIRMATION_TOOLS_REGISTERED:
-            values.append({"tool": tool, **given})
-            instruction = _instruction(tool, asks)
-        else:
-            values.append(given)
-            instruction = f"Nothing has changed yet. {ASK_IN_CHAT}"
+        values.append({"tool": tool, **given})
+        instruction = _instruction(tool, asks)
         lines = [instruction, *(f"{name}: {value}" for name, value in given.items())]
         said.append(TextContent(type="text", text="\n".join(lines)))
     if not values:
@@ -79,3 +87,74 @@ async def with_waiting_changes(
         content=[*result.content, *said],
         structured_content={**(result.structured_content or {}), "changes": values},
     )
+
+
+def _told(row: Change) -> ToolResult:
+    values = {"request": row.code, "state": row.state}
+    if row.data is not None:
+        values["data"] = row.data
+    return ToolResult(content=outcome(row), structured_content=values)
+
+
+def register_change_tools(
+    mcp: FastMCP, desk: ChangeDesk, *, wait_left: Callable[[], float]
+) -> None:
+    async def _confirm(
+        ctx: Context, kind: Kind, change: str, request: str, details: str | None
+    ) -> ToolResult:
+        hub = await _hub_auth(ctx)
+        access = get_access_token()
+        if access is None or access.expires_at is None:
+            raise ToolError(SIGN_IN)
+        try:
+            row = await desk.confirm(
+                kind=kind,
+                change=change,
+                code=request,
+                details=details,
+                platform_user_id=hub.platform_user_id,
+                accounts=[tenant.account_id for tenant in hub.tenants],
+                token=access.token,
+                expires_at=datetime.fromtimestamp(access.expires_at, UTC),
+                wait_left=wait_left,
+            )
+        except ChangeRefused as refused:
+            raise ToolError(str(refused)) from None
+        if row.state not in ("changed", "unchanged", "running"):
+            raise ToolError(outcome(row))
+        return _told(row)
+
+    @mcp.tool(annotations=HUB_LABELS["confirm_change"], meta=_ASKS)
+    async def confirm_change(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, change: str, request: str, details: str | None = None
+    ) -> ToolResult:
+        """Make one everyday change to company data (Notion, Toggl, Dub) that a Daimon prepared.
+
+        Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a
+        change the person confirmed."""
+        return await _confirm(ctx, "everyday", change, request, details)
+
+    @mcp.tool(annotations=HUB_LABELS["confirm_sensitive_change"], meta=_ASKS)
+    async def confirm_sensitive_change(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, change: str, request: str, details: str | None = None
+    ) -> ToolResult:
+        """Make one change to company data that gives others access, publishes, or can reach
+        customers (Google Drive sharing, LinkedIn posts, HubSpot records) that a Daimon prepared.
+
+        Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a
+        change the person confirmed."""
+        return await _confirm(ctx, "sensitive", change, request, details)
+
+    @mcp.tool(annotations=HUB_LABELS["check_change"])
+    async def check_change(ctx: Context, request: str) -> ToolResult:  # pyright: ignore[reportUnusedFunction]
+        """See what became of a change to company data (Notion, Toggl, Dub, HubSpot, LinkedIn,
+        Google Drive): waiting, done, not done, or not known. It changes nothing."""
+        hub = await _hub_auth(ctx)
+        row = await desk.find(
+            request,
+            platform_user_id=hub.platform_user_id,
+            accounts=[tenant.account_id for tenant in hub.tenants],
+        )
+        if row is None:
+            raise ToolError(NOT_FOUND)
+        return _told(row)

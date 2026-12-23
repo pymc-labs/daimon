@@ -18,6 +18,10 @@ _CHANGE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
 )
 
+_CONFIRM = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
+)
+
 HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "list_daimons": _READ,
     "describe_daimon": _READ,
@@ -27,6 +31,7 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "artifact_list": _READ,
     "artifact_source": _READ,
     "artifact_db_query": _READ,
+    "check_change": _READ,
     "await_turn": _AWAIT,
     "ask": _SEND,
     "start_turn": _SEND,
@@ -36,4 +41,6 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "artifact_db_write": _CHANGE,
     "artifact_delete": _CHANGE,
     "artifact_transfer": _CHANGE,
+    "confirm_change": _CONFIRM,
+    "confirm_sensitive_change": _CONFIRM,
 }

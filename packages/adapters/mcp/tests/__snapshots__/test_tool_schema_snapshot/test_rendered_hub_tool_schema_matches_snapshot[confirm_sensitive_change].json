@@ -1,0 +1,36 @@
+{
+  "description": [
+    "Make one change to company data that gives others access, publishes, or can reach",
+    "customers (Google Drive sharing, LinkedIn posts, HubSpot records) that a Daimon prepared.",
+    "",
+    "Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a",
+    "change the person confirmed."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "change": {
+        "type": "string"
+      },
+      "details": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "request": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "change",
+      "request"
+    ],
+    "type": "object"
+  }
+}

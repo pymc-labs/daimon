@@ -1,33 +1,54 @@
-"""Prepare one change to company data for the person's own app to confirm."""
+"""Prepare, confirm and check a change to company data from a person's own app."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from dataclasses import replace
-from datetime import UTC
-from typing import Final, Protocol
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any, Final, Protocol, cast
 
+import structlog
+from daimon.adapters.mcp.door_send import approved_body
 from daimon.adapters.mcp.door_transport import DoorRequest
+from daimon.adapters.mcp.door_write_protocol import classify_write_response_with_effect
+from daimon.adapters.mcp.door_write_transport import (
+    SendGuard,
+    WriteSuppressed,
+    WriteUnconfirmed,
+    exchange_guarded,
+)
 from daimon.adapters.mcp.personal_decision import (
     AgentChatDriver,
+    Entrance,
+    HubPerson,
     PersonalDecision,
     PersonalRefused,
     Step,
 )
 from daimon.adapters.mcp.personal_relay import refusal_answer
 from daimon.core.company_data_line import NotShowable, change_words
-from daimon.core.config import Settings
+from daimon.core.config import DoorServer, Settings
 from daimon.core.door_arguments import ExactArguments, prepare_arguments, validate_argument_text
-from daimon.core.door_registration import PersonalRegistration, registration_digest
+from daimon.core.door_registration import (
+    PersonalRegistration,
+    personal_registrations,
+    registration_digest,
+)
 from daimon.core.door_write_face import Unshowable, shown_string
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import company_data_changes as store
-from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED, Change, Kind
+from daimon.core.stores.company_data_changes import Change, Kind, Result
 from daimon.core.stores.tenants import list_tenants_by_platform
 from daimon.core.stores.workspace_members import list_member_tenant_ids, list_synced
-from daimon_door import CardWrite, JsonValue
+from daimon.core.stores.write_proofs import Success, WriteResolution
+from daimon_door import CardWrite, JsonValue, strict_json
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 CONFIRM_TOOLS: Final[dict[Kind, str]] = {
     "everyday": "confirm_change",
@@ -39,9 +60,19 @@ CHAT: Final = f"{NOTHING} This change can only be made in a Daimon chat."
 TOOL_DENIED: Final = f"{NOTHING} This person can't use this tool here."
 BAD_TEAM: Final = f"{NOTHING} Name the team exactly: it is missing, blank or has spaces around it."
 EXPIRED: Final = f"{NOTHING} This request expired. Ask the Daimon to prepare the change again."
-RUNNING: Final = "This is being done now."
-ASK_IN_CHAT: Final = "To make this change, ask in a Daimon chat."
+RUNNING: Final = "This is being done now. Use check_change with this request to see how it ended."
 UNKNOWN: Final = "I don't know if this happened. Check it before asking again."
+
+
+NOT_FOUND: Final = (
+    f"{NOTHING} I don't know this request. Ask the Daimon to prepare the change again."
+)
+DIFFERENT: Final = (
+    f"{NOTHING} This isn't the exact change Daimon prepared. Send every value exactly as given."
+)
+READ_S: Final = 125.0
+"""The receiver stops a call after 120 seconds and says so. Wait for that answer."""
+_FOR_AGENT: Final = "For you, not to pass on:"
 
 
 class ChangeRefused(Exception):
@@ -52,13 +83,29 @@ class _Decide(Protocol):
     async def __call__(
         self,
         *,
-        entrance: AgentChatDriver,
+        entrance: Entrance,
         token: str,
         target: PersonalRegistration,
         admitted: DoorRequest,
         approved: CardWrite | None = None,
         step: Step | None = None,
     ) -> PersonalDecision: ...
+
+
+class WriteExchange(Protocol):
+    def __call__(
+        self,
+        *,
+        server: DoorServer,
+        token: str,
+        protocol: str,
+        body: bytes,
+        dispatch_deadline: float,
+        request_deadline: float,
+        consume: Callable[[], bool],
+        guard: SendGuard,
+        io_seconds: float,
+    ) -> Coroutine[Any, Any, tuple[int, str, bool, bytes]]: ...
 
 
 def outcome(change: Change) -> str:
@@ -69,8 +116,6 @@ def outcome(change: Change) -> str:
         case "expired":
             return EXPIRED
         case "running":
-            if APP_CONFIRMATION_TOOLS_REGISTERED:
-                return f"{RUNNING} Use check_change with this request to see how it ended."
             return RUNNING
         case "changed":
             return change.result or "Done."
@@ -95,6 +140,47 @@ def _before(earlier: Change | None) -> str:
     return f"You already did this at {at}. " if earlier.state == "changed" else ""
 
 
+@dataclass(frozen=True, slots=True)
+class Ended:
+    """How one send ended: for the person, and the tool's own words."""
+
+    state: Result
+    result: str | None = None
+    data: str | None = None
+
+
+def _ended(card_done: str, status: int, media: str, session: bool, payload: bytes) -> Ended:
+    """Only the receiver says what its tool did. Without that a success is unknown."""
+    (resolution, answer), effect = classify_write_response_with_effect(
+        request_id=1,
+        status_code=status,
+        content_type=media,
+        mcp_session_id_present=session,
+        body=payload,
+    )
+    if isinstance(resolution, Success):
+        said = _for_person(resolution.receipt_text)
+        if effect == "changed":
+            return Ended("changed", card_done, said)
+        return Ended(effect or "unknown", said)
+    said = _for_person(answer if isinstance(answer, str) else None)
+    if effect == "partial":
+        # Part of it is certain, whatever became of the rest.
+        return Ended("partial", said)
+    if resolution is WriteResolution.LOST or effect == "changed":
+        return Ended("unknown", said)
+    return Ended("needs_input" if effect == "needs_input" else "refused", said)
+
+
+def _for_person(said: str | None) -> str | None:
+    """The receiver's words without the part it means for an agent alone."""
+    return None if said is None else said.partition(_FOR_AGENT)[0].strip() or None
+
+
+def plain(text: str | None) -> str:
+    return "" if text is None else text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 class ChangeDesk:
     def __init__(
         self,
@@ -103,11 +189,14 @@ class ChangeDesk:
         settings: Settings,
         signer: IdentitySigner,
         decide: _Decide,
+        exchange: WriteExchange = exchange_guarded,
     ) -> None:
         self._sessions = sessions
         self._settings = settings
         self._signer = signer
         self._decide = decide
+        self._write_exchange = exchange
+        self._running: set[asyncio.Task[None]] = set()
 
     async def enabled(self) -> bool:
         async with self._sessions() as db:
@@ -239,7 +328,7 @@ class ChangeDesk:
 
     async def _admit(
         self,
-        entrance: AgentChatDriver,
+        entrance: Entrance,
         token: str,
         target: PersonalRegistration,
         tool: str,
@@ -271,3 +360,157 @@ class ChangeDesk:
     async def waiting(self, *, conversation: str, account_id: uuid.UUID) -> list[Change]:
         async with self._sessions() as db:
             return await store.waiting_in(db, conversation=conversation, account_id=account_id)
+
+    async def find(
+        self, code: str, *, platform_user_id: str, accounts: Sequence[uuid.UUID]
+    ) -> Change | None:
+        async with self._sessions() as db:
+            return await store.find(
+                db,
+                code=code.strip().upper(),
+                platform_user_id=platform_user_id,
+                accounts=accounts,
+            )
+
+    async def confirm(
+        self,
+        *,
+        kind: Kind,
+        change: str,
+        code: str,
+        details: str | None,
+        platform_user_id: str,
+        accounts: Sequence[uuid.UUID],
+        token: str,
+        expires_at: datetime,
+        wait_left: Callable[[], float],
+    ) -> Change:
+        """Send the stored change once, if this is exactly it. The answer is its state, after at
+        most `wait_left` seconds."""
+        row = await self.find(code, platform_user_id=platform_user_id, accounts=accounts)
+        if row is None:
+            raise ChangeRefused(NOT_FOUND)
+        if row.state == "expired" and not await self.enabled():
+            raise ChangeRefused(OFF)
+        if row.state != "waiting":
+            return row
+        if row.kind != kind:
+            right = CONFIRM_TOOLS.get(row.kind)
+            if right is None:
+                raise ChangeRefused(CHAT)
+            raise ChangeRefused(f"{NOTHING} This change needs {right}.")
+        if plain(change) != plain(row.change) or plain(details) != plain(row.details):
+            raise ChangeRefused(DIFFERENT)
+        try:
+            async with self._sessions.begin() as db:
+                claim = await store.claim(db, row)
+        except store.SwitchedOff:
+            raise ChangeRefused(OFF) from None
+        except store.TooMany:
+            raise ChangeRefused(
+                f"{NOTHING} You confirmed {store.PER_HOUR[kind]} changes of this kind in the "
+                "last hour. Try again later."
+            ) from None
+        if claim is not None:
+            task = asyncio.create_task(self._send(row, claim, token, expires_at))
+            self._running.add(task)
+            task.add_done_callback(self._finished)
+            # The task goes on when the app disconnects or this wait ends.
+            await asyncio.wait({task}, timeout=wait_left())
+        row = await self.find(code, platform_user_id=platform_user_id, accounts=accounts)
+        if row is None:
+            raise ChangeRefused(NOT_FOUND)
+        return row
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._running.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            # The stored times determine what happened. Log only the failure type.
+            log.warning("company_data.change_failed", error_type=type(error).__name__)
+
+    async def _send(self, row: Change, claim: uuid.UUID, token: str, expires_at: datetime) -> None:
+        try:
+            ended = await self._exchange(row, claim, token, expires_at)
+        except ChangeRefused as refused:
+            ended = Ended("not_sent", str(refused).removeprefix(NOTHING).strip())
+        except WriteSuppressed:
+            ended = Ended("not_sent")
+        except WriteUnconfirmed:
+            ended = Ended("unknown")
+        async with self._sessions.begin() as db:
+            await store.settle(db, row.id, claim, ended.state, result=ended.result, data=ended.data)
+
+    async def _exchange(
+        self, row: Change, claim: uuid.UUID, token: str, expires_at: datetime
+    ) -> Ended:
+        targets = {t.registration.name: t for t in personal_registrations(self._settings)}
+        target = targets.get(row.server)
+        if target is None:
+            raise ChangeRefused(refusal_answer("connection")[1])
+        exact = prepare_arguments(row.server, row.tool, row.arguments.encode())
+        arguments = cast("dict[str, JsonValue]", strict_json(row.arguments))
+        person = HubPerson(
+            row.tenant_id, row.account_id, row.platform_user_id, row.agent_id, expires_at
+        )
+        first = await self._admit(person, token, target, row.tool, arguments, row.id, exact)
+        server = first.server
+        card = server.door.cards.get(row.tool)
+        if (
+            registration_digest(server) != row.registration
+            or card is None
+            or server.door.from_apps.get(row.tool) != row.kind
+        ):
+            raise ChangeRefused("The connection changed. Ask the Daimon to prepare it again.")
+        document = first.document
+        assert document is not None and server.workspaces is not None
+        (workspace,) = server.workspaces
+        signed, audience, _ = self._signer.approved_write_token(
+            server, workspace, datetime.now(UTC), document
+        )
+        assert audience is not None
+        sent = False
+        stopped: list[ChangeRefused] = []
+
+        def consume() -> bool:
+            nonlocal sent
+            mine, sent = not sent, True
+            return mine
+
+        async def start(db: AsyncSession, last: PersonalDecision) -> None:
+            # Everything is decided again under the erasure, tenant and person locks, and this
+            # mark commits with that decision.
+            if last.document != document or last.server != server:
+                raise ChangeRefused("Your access changed. Ask the Daimon to prepare it again.")
+            try:
+                started = await store.start_dispatch(db, row.id, claim)
+            except store.SwitchedOff:
+                raise ChangeRefused(OFF) from None
+            if not started:
+                raise ChangeRefused(EXPIRED)
+
+        @asynccontextmanager
+        async def guard(_deadline: float) -> AsyncGenerator[None]:
+            try:
+                await self._admit(person, token, target, row.tool, arguments, row.id, exact, start)
+            except ChangeRefused as refused:
+                stopped.append(refused)
+                raise
+            yield
+
+        try:
+            answer = await self._write_exchange(
+                server=server,
+                token=signed,
+                protocol=PROTOCOL_VERSION,
+                body=approved_body(1, row.tool, exact.ordered, audience),
+                dispatch_deadline=first.deadline,
+                request_deadline=asyncio.get_running_loop().time() + READ_S,
+                consume=consume,
+                guard=guard,
+                io_seconds=READ_S,
+            )
+        except WriteSuppressed:
+            if stopped:
+                raise stopped[0] from None
+            raise
+        return _ended(card.done, *answer)

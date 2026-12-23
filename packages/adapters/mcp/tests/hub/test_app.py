@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any, Literal
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet, MultiFernet
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.app import build_hub_app, mount_hub_apps
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
+from daimon.adapters.mcp.personal_decision import decide_personal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
@@ -23,8 +26,10 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.defaults.loader import DeploymentDefault
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.errors import BootstrapError
 from daimon.core.hub_identity import HubTenant
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -83,6 +88,23 @@ def _runtime(sessionmaker: Any, settings: Settings | None = None) -> McpRuntime:
         client=build_fake_anthropic(router.dispatch),
         settings=settings or _settings(),
         deployment_default=DeploymentDefault(environment_name=None),
+    )
+
+
+def inspection_desk(runtime: McpRuntime) -> ChangeDesk:
+    sessions, settings = runtime.session_factory, runtime.settings
+    return ChangeDesk(
+        sessions,
+        settings=settings,
+        signer=IdentitySigner(generate_signing_key(), door_names=frozenset()),
+        decide=partial(
+            decide_personal,
+            sessions,
+            settings=settings,
+            discord=DiscordAdmission(settings, sessions),
+            client=runtime.client,
+            deployment=runtime.deployment_default,
+        ),
     )
 
 
@@ -161,14 +183,18 @@ async def test_hub_app_lists_exactly_the_hub_tools(
 async def test_every_hub_tool_has_annotations(
     sessionmaker: async_sessionmaker[AsyncSession], platform: Literal["discord", "slack"]
 ) -> None:
+    runtime = _runtime(sessionmaker)
     mcp = build_hub_app(
         platform=platform,
-        runtime=_runtime(sessionmaker),
+        runtime=runtime,
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        desk=inspection_desk(runtime),
     )
     tools = await mcp.local_provider.list_tools()
-    assert {tool.name for tool in tools} == _HUB_TOOLS
+    confirms = {"confirm_change", "confirm_sensitive_change"}
+    expected = _HUB_TOOLS | confirms | {"check_change"} if platform == "discord" else _HUB_TOOLS
+    assert {tool.name for tool in tools} == expected
 
     groups: dict[tuple[bool, bool, bool, bool], set[str]] = {}
     for tool in tools:
@@ -182,7 +208,7 @@ async def test_every_hub_tool_has_annotations(
         assert isinstance(repeat, bool) and isinstance(outside, bool), tool.name
         groups.setdefault((read, destroy, repeat, outside), set()).add(tool.name)
 
-    assert groups == {
+    expected_groups = {
         (True, False, True, False): {
             "list_daimons",
             "describe_daimon",
@@ -202,6 +228,10 @@ async def test_every_hub_tool_has_annotations(
             "artifact_transfer",
         },
     }
+    if platform == "discord":
+        expected_groups[(False, True, True, True)] = confirms
+        expected_groups[(True, False, True, False)].add("check_change")
+    assert groups == expected_groups
 
 
 async def test_unconfigured_hub_mounts_nothing(

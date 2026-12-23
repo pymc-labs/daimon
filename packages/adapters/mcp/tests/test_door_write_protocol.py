@@ -668,17 +668,27 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
 
 @pytest.mark.parametrize("effect", ["changed", "unchanged", "needs_input", "partial"])
 def test_the_receiver_says_what_its_tool_did(effect: str) -> None:
+    def stated(body: bytes, media: str = JSON) -> protocol.WriteEffect | None:
+        _, claimed = protocol.classify_write_response_with_effect(
+            request_id=1,
+            status_code=200,
+            content_type=media,
+            mcp_session_id_present=False,
+            body=body,
+        )
+        return claimed
+
     for wrong in (False, True):
         said = {"content": [], "isError": wrong, "_meta": {"daimon/effect": effect}}
-        assert protocol.write_effect(_result(said), JSON) == effect
-        assert protocol.write_effect(b"data: " + _result(said) + b"\n\n", SSE) == effect
+        assert stated(_result(said)) == effect
+        assert stated(b"data: " + _result(said) + b"\n\n", SSE) == effect
     for meta in ({}, {"daimon/effect": effect.upper()}, {"daimon/effect": [effect]}, None):
-        assert protocol.write_effect(_result({"content": [], "_meta": meta}), JSON) is None
-    assert protocol.write_effect(OK, JSON) is None
-    assert protocol.write_effect(ERROR, JSON) is None
-    assert protocol.write_effect(b"{", JSON) is None
+        assert stated(_result({"content": [], "_meta": meta})) is None
+    assert stated(OK) is None
+    assert stated(ERROR) is None
+    assert stated(b"{") is None
     both = b'{"jsonrpc":"2.0","id":1,"error":{},"result":{"_meta":{"daimon/effect":"unchanged"}}}'
-    assert protocol.write_effect(both, JSON) is None
+    assert stated(both) is None
 
 
 def test_write_answer_keeps_only_the_public_rpc_refusal_message() -> None:
@@ -1158,5 +1168,8 @@ def test_write_protocol_has_only_the_approved_send_importer() -> None:
             continue
         for line in _protocol_references(ast.parse(text, filename=str(path))):
             importers.append((path.relative_to(REPO_ROOT).as_posix(), line))
-    send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
-    assert {path for path, _ in importers} == {send_path}
+    adapter = "packages/adapters/mcp/daimon/adapters/mcp"
+    assert {path for path, _ in importers} == {
+        f"{adapter}/door_send.py",
+        f"{adapter}/company_data_changes.py",
+    }

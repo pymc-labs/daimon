@@ -1217,7 +1217,8 @@ def test_write_transport_has_only_the_approved_send_importer() -> None:
 
     importers = [(relative, line) for relative, source in sources.items() for line in scan(source)]
     send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
-    assert {relative for relative, _ in importers} == {send_path}
+    confirm_path = "packages/adapters/mcp/daimon/adapters/mcp/company_data_changes.py"
+    assert {relative for relative, _ in importers} == {send_path, confirm_path}
 
 
 # Verified exchange and exact response values

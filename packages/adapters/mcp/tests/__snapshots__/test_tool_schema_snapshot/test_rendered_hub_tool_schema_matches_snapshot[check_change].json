@@ -1,0 +1,18 @@
+{
+  "description": [
+    "See what became of a change to company data (Notion, Toggl, Dub, HubSpot, LinkedIn,",
+    "Google Drive): waiting, done, not done, or not known. It changes nothing."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "request": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "request"
+    ],
+    "type": "object"
+  }
+}

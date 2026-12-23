@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from syrupy.assertion import SnapshotAssertion
 from syrupy.extensions.json import JSONSnapshotExtension
 
+from .hub.test_app import inspection_desk
+
 # Tool names whose absence would mean a whole registration group silently
 # failed to register (e.g. a Settings regression that drops discord/slack or
 # leaves a group unconfigured) — checked before the snapshot comparison so
@@ -194,16 +196,18 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
     instructions that tell it to call list_daimons first. The instructions are
     part of the snapshot because they are prompt text the model reads, and
     nothing else pins them."""
+    runtime = McpRuntime(
+        session_factory=schema_sessionmaker,
+        client=build_stub_anthropic(),
+        settings=_fully_configured_settings(),
+        deployment_default=DeploymentDefault(environment_name=None),
+    )
     mcp = build_hub_app(
         platform="discord",
-        runtime=McpRuntime(
-            session_factory=schema_sessionmaker,
-            client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
-            deployment_default=DeploymentDefault(environment_name=None),
-        ),
+        runtime=runtime,
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        desk=inspection_desk(runtime),
     )
     tools = await mcp.local_provider.list_tools()
 

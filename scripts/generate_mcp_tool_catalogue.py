@@ -36,11 +36,14 @@ import textwrap
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.app import build_hub_app
+from daimon.adapters.mcp.personal_decision import decide_personal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import (
@@ -58,6 +61,8 @@ from daimon.core.config import (
 )
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import DeploymentDefault
+from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools.tool import Tool
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -117,10 +122,9 @@ UNTAGGED_LABEL = "all callers"
 HUB_NOTE = (
     "A second surface, separate from the tools above: one app per platform, mounted at "
     "`/discord/mcp` and `/slack/mcp` behind that platform's OAuth login, and present "
-    "only when the matching `DAIMON_HUB__*` client credentials are set. These tools "
-    "carry no visibility tags, so a logged-in caller sees all of them; each takes a "
-    "`daimon_id` from `list_daimons`, because one person reaches several workspaces "
-    "here."
+    "only when the matching `DAIMON_HUB__*` client credentials are set. Use a "
+    "`daimon_id` from `list_daimons` to choose a workspace. The change tools are "
+    "available on the Discord mount and use `request` to identify a prepared change."
 )
 
 # Sentence-final periods that are not sentence ends.
@@ -198,23 +202,38 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
     # Lazily built and never connected: SQLAlchemy opens no connection until
     # a session is used, and nothing here uses one.
     sessionmaker = build_session_factory(build_engine(str(settings.database.url)))
+    client = AsyncAnthropic(api_key="placeholder")
+    deployment = DeploymentDefault(environment_name=None)
     app = create_mcp_app(
         settings=settings,
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
-        anthropic=AsyncAnthropic(api_key="placeholder"),
+        anthropic=client,
         billing_config=None,
     )
     hub = build_hub_app(
         platform="discord",
         runtime=McpRuntime(
             session_factory=sessionmaker,
-            client=AsyncAnthropic(api_key="placeholder"),
+            client=client,
             settings=settings,
-            deployment_default=DeploymentDefault(environment_name=None),
+            deployment_default=deployment,
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        desk=ChangeDesk(
+            sessionmaker,
+            settings=settings,
+            signer=IdentitySigner(generate_signing_key(), door_names=frozenset()),
+            decide=partial(
+                decide_personal,
+                sessionmaker,
+                settings=settings,
+                discord=DiscordAdmission(settings, sessionmaker),
+                client=client,
+                deployment=deployment,
+            ),
+        ),
     )
     return await app.state.mcp.local_provider.list_tools(), await hub.local_provider.list_tools()
 
