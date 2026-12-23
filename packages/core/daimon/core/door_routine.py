@@ -30,12 +30,12 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_comparison import (
+    installed_door_registration,
     installed_read_present,
     installed_write_present,
     ordinary_connections_clear,
     private_memory_access_permitted,
     private_session_matches,
-    recorded_door_registration,
     relay_scope_clear,
 )
 from daimon.core.door_decision import ReadRefused
@@ -321,7 +321,7 @@ async def decide_private_read(
             or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
             or mapping.seal_ids is None
             or not snapshot.uses_receiver_session_credentials
-            or (installed := recorded_door_registration(settings, snapshot, registration)) is None
+            or (installed := installed_door_registration(settings, snapshot, registration)) is None
         ):
             raise ReadRefused("access")
         facts = await session_door_facts(

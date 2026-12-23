@@ -128,7 +128,7 @@ from packages.adapters.mcp.tests import test_door_relay as relay
 from packages.adapters.mcp.tests.test_door_relay import wire as wire
 from packages.core.tests.discord_admission import DiscordAPI
 from packages.core.tests.test_agent_mcp_credentials import _SERVER_URL, _record_sign_in
-from packages.core.tests.test_door_decision import MESSAGE
+from packages.core.tests.test_door_decision import MESSAGE, skewed_declaration
 from packages.core.tests.test_session_preparation import (
     _admission,
     _deps,
@@ -1160,6 +1160,40 @@ async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world)
     again = await world.bind(deps=deps)
     assert again.reused and again.mapping_id == replacement.mapping_id
     assert len(world.creates) == 2
+
+
+async def test_an_already_offered_declaration_keeps_reading_in_the_existing_thread(world):
+    await world.start(management=True)
+    old = await world.bind()
+    changed = skewed_declaration(world.settings, "add-agent")
+    (registration,) = eligible_door_registrations(changed)
+    (slot,) = old.snapshot.declared_receivers
+    assert slot.digest != registration.digest
+    offer = (
+        registration.name,
+        registration.digest,
+        hash_mcp_servers(world.admission.agent.mcp_servers),
+    )
+    snapshot = old.snapshot.model_copy(
+        update={"receiver_offered": (*old.snapshot.receiver_offered, offer)}
+    )
+    async with world.sessions.begin() as db:
+        await record_snapshot(
+            db,
+            id=old.mapping_id,
+            snapshot=snapshot,
+            identity_fingerprint=fingerprint_identity(snapshot),
+            mutable_fingerprint=fingerprint_mutable(snapshot),
+        )
+    world.deps = replace(world.deps, settings=changed)
+    world.app = create_mcp_app(
+        settings=changed, sessionmaker=world.sessions, anthropic=world.deps.anthropic
+    )
+    prepared = await world.bind()
+    assert prepared.reused and prepared.mapping_id == old.mapping_id
+    assert prepared.snapshot.declared_receivers == (slot,)
+    await world.ask(prepared)
+    assert len(world.creates) == 1
 
 
 async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(world):

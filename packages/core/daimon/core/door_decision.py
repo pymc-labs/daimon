@@ -29,12 +29,12 @@ from daimon.core.db_transient import database_failure_fields, is_database_io_fai
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
     effective_session_matches,
+    installed_door_registration,
     installed_read_present,
     installed_write_present,
     memory_access_permitted,
     ordinary_connections_clear,
     read_document_for,
-    recorded_door_registration,
     relay_scope_clear,
     require_current_permission,
     same_installation,
@@ -486,7 +486,7 @@ async def decide_read(
             assert recorded is not None
             if not recorded.declared_receivers:
                 raise ReadRefused("incapable")
-            installed = recorded_door_registration(settings, recorded, registration)
+            installed = installed_door_registration(settings, recorded, registration)
             if installed is None:
                 raise ReadRefused("access")
             choice = replace(choice, registration=installed)

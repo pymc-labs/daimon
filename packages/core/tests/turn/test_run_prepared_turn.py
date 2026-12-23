@@ -6921,7 +6921,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
         "duplicate",
         "wrong-session",
         "wrong-vault",
-        "changed-slot",
+        "wrong-slot-address",
         "no-settings",
         "off",
         "guest",
@@ -7014,8 +7014,8 @@ async def test_turn_uses_executing_door(
     (registration,) = eligible_door_registrations(settings)
     installed = registration.for_session(str(settings.mcp.public_url))
     slot = _slot(installed)
-    if case == "changed-slot":
-        slot = slot.model_copy(update={"digest": "obsolete"})
+    if case == "wrong-slot-address":
+        slot = slot.model_copy(update={"local_url": "https://other.example/mcp"})
     agent = ma_agent(id=places.AGENT, name="reader", tenant_id=tenant.id)
     admission = with_invocation(
         _admission(account_id=account.id, agent=agent, env=ma_environment()),
@@ -7515,7 +7515,7 @@ async def test_turn_uses_executing_door(
         "unlisted",
         "operator-denied",
         "wrong-server",
-        "changed",
+        "new-declaration",
         "stop",
         "outside-own-chat",
         "draft",
@@ -7547,6 +7547,7 @@ async def test_private_receiver_provider_pause(
     from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 
     from .. import test_place_decision as places
+    from ..test_door_decision import skewed_declaration
     from .conftest import make_mcp_tool_use, make_requires_action
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -7589,7 +7590,7 @@ async def test_private_receiver_provider_pause(
         assert declaration is not None
         slot = DeclaredReceiver(
             name=registration.name,
-            digest="obsolete" if case == "changed" else registration.digest,
+            digest=registration.digest,
             local_url=registration.local_url,
             channel_scoped=False,
         )
@@ -7648,6 +7649,9 @@ async def test_private_receiver_provider_pause(
             seal_ids=frozenset(),
             place=SessionPlace("discord", thread, thread, False),
         )
+
+    if case == "new-declaration":
+        settings = skewed_declaration(settings, "add-agent")
 
     admission = with_invocation(
         _admission(account_id=account.id, agent=agent, env=ma_environment()),
@@ -7788,7 +7792,7 @@ async def test_private_receiver_provider_pause(
                 "Nothing changed. A person needs to request and confirm this in chat.",
             )
         ]
-    elif case in ("routine", "chat", "draft"):
+    elif case in ("routine", "chat", "draft", "new-declaration"):
         assert decisions == [("tu_read", "allow", None)]
     else:
         assert decisions == [("tu_read", "deny", refusal)]

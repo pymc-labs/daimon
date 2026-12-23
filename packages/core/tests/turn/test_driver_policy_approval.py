@@ -458,7 +458,7 @@ def _event(tool_use_id, message=None):
         ("blank-mention", _MENTION),
         ("missing-proof", _ACCESS),
         ("removed-read", _ACCESS),
-        ("changed-digest", _ACCESS),
+        ("changed-digest", None),
         ("url-alias", _ACCESS),
         ("wrong-scope", _ACCESS),
         ("unknown", _ACCESS),

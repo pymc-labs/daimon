@@ -96,17 +96,36 @@ def _known_seals(value: object) -> TypeGuard[tuple[str, ...]]:
     return all(_seal_id(item) for item in items) and len(set(items)) == len(items)
 
 
-def _slot_matches(
-    slot: DeclaredReceiver,
+def _installed_door_binding(
+    settings: Settings,
+    snapshot: SessionSnapshot,
     registration: DoorRegistration,
-    declaration: DoorServer,
-) -> bool:
-    return (
-        slot.digest == registration.digest
-        and slot.local_url == registration.local_url
-        and slot.channel_scoped is False
-        and declaration.channel_scoped is False
-    )
+) -> tuple[DoorRegistration, DeclaredReceiver] | None:
+    root = settings.mcp.public_url
+    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+        return None
+    registration = registration.for_session(str(root))
+    declaration = door_declaration(settings, registration)
+    if declaration is None or declaration.channel_scoped is not False:
+        return None
+    for slot in snapshot.receiver_bindings:
+        if (
+            slot.name == registration.name
+            and slot.local_url == registration.local_url
+            and slot.channel_scoped is False
+        ):
+            return registration, slot
+    return None
+
+
+def installed_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> DoorRegistration | None:
+    """Resolve the live declaration at the receiver address installed in this session."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    return binding[0] if binding is not None else None
 
 
 def recorded_door_registration(
@@ -114,18 +133,12 @@ def recorded_door_registration(
     snapshot: SessionSnapshot,
     registration: DoorRegistration,
 ) -> DoorRegistration | None:
-    """Resolve the live address from the exact receiver binding recorded at creation."""
-    root = settings.mcp.public_url
-    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+    """Match the recorded offer when deciding whether to keep or replace an installation."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    if binding is None:
         return None
-    registration = registration.for_session(str(root))
-    declaration = door_declaration(settings, registration)
-    if declaration is not None and any(
-        slot.name == registration.name and _slot_matches(slot, registration, declaration)
-        for slot in snapshot.receiver_bindings
-    ):
-        return registration
-    return None
+    installed, slot = binding
+    return installed if slot.digest == installed.digest else None
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:

@@ -177,16 +177,31 @@ for number in range(1, 16):
                 "uv",
                 "run",
                 "pytest",
-                {
-                    8: "apps/harness/tests/test_kill_uid.py::test_sparse_four_million_pid_namespace_and_wrap",
-                    10: "apps/harness/tests/test_checkpoints.py::test_degraded_fifo_warning_survives_destroyed_home",
-                    11: "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock",
-                    12: "apps/harness/tests/test_wedge_hardening.py::test_cancel_terminal_race_stress",
-                    13: "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock",
-                    15: "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock",
+                *{
+                    8: [
+                        "apps/harness/tests/test_kill_uid.py::test_sparse_four_million_pid_namespace_and_wrap"
+                    ],
+                    10: [
+                        "apps/harness/tests/test_checkpoints.py::test_degraded_fifo_warning_survives_destroyed_home"
+                    ],
+                    11: [
+                        "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock"
+                    ],
+                    12: [
+                        "apps/harness/tests/test_wedge_hardening.py::test_cancel_terminal_race_stress"
+                    ],
+                    13: [
+                        "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock"
+                    ],
+                    15: [
+                        "apps/harness/tests/test_wedge_hardening.py::test_never_dying_worker_escalates_without_request_lock"
+                    ],
                 }.get(
                     number,
-                    "apps/harness/tests/test_sequence_ratchet.py::test_sequence_ratchet_random_interleavings",
+                    [
+                        "apps/harness/tests/test_sequence_ratchet.py::test_sequence_ratchet_known_interleavings",
+                        "apps/harness/tests/test_sequence_ratchet.py::test_sequence_ratchet_random_interleavings",
+                    ],
                 ),
                 "-xq",
                 "--hypothesis-seed=7",

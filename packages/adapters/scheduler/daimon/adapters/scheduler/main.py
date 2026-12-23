@@ -52,6 +52,7 @@ from daimon.core.discord_membership import (
     send_discord_error_dm,
 )
 from daimon.core.dm_access import roles_by_membership, sender_admits
+from daimon.core.door_registration import door_declaration_digests
 from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.subject import routine_subject
@@ -1865,6 +1866,7 @@ async def run(
     # takes effect for the whole process (OB-1; this entrypoint owns the call site
     # since 61 is unexecuted).
     configure_logging(settings.log.level)
+    log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
         environment=settings.sentry.environment,

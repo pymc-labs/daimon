@@ -281,11 +281,15 @@ link to make the totals match.
 <!-- step start -->
 ### 15. Start for acceptance
 
-Apply the reviewed configuration with both registrations to the deployment.
-Start the new server and confirm that it is ready. Then start the services
-needed for interactive checks. Point incoming events at the new server where
-needed. Keep the scheduler stopped until the controlled run in step 16.
-Keep the outage in effect.
+Keep deploys paused and the outage in effect. Record the deployed images and
+save the configuration privately for rollback. With services stopped, apply
+both reviewed registrations and refresh worker settings. If interrupted,
+restore the saved configuration before retrying.
+
+Start the new server, check readiness, then start MCP. Recreate only the
+interactive workers on their recorded images. Skip the deploy refresh to keep
+the scheduler stopped. Match names and digests in the MCP and Discord
+`door.declaration` startup logs. Repoint incoming events as needed.
 
 When company data becomes available, the next eligible message in an open
 Discord thread or private chat replaces the session once. The first reply can
@@ -305,14 +309,15 @@ allowed room read and search, a refused room read, and a private read that a
 guest cannot make. Check one read each with OpenAI and Gemini, an approved
 room write, an unsent Gmail draft in a Claude DM and incoming events.
 
-Pause other enabled routines and record which ones to resume. Use the
-[`Run now` controls](routines.md#who-may-do-what) to make an owner's private
-routine and a room routine due, or schedule them for the test window. Start
-the scheduler and verify that both reads run and arrive at their destinations.
+Record and pause other enabled routines. Make an owner's private routine and a
+room routine due with [`Run now`](routines.md#who-may-do-what) or schedule both
+for the test window. Recreate the scheduler on its recorded image with the
+refreshed settings. Match its `door.declaration` log to MCP and Discord and
+verify that both reads arrive.
 
-Once the checks pass, remove the old registration and resume ordinary
-routines and workers. Confirm that workers make progress, then resume the
-deployment pipelines.
+After acceptance, stop the affected services, remove the old registration and
+refresh settings. Recreate workers on their recorded images and resume
+ordinary routines. Confirm worker progress before resuming deploys.
 
 <!-- step finish-reword -->
 ### 17. Finish the skipped routines
@@ -359,7 +364,9 @@ Use your provider's restore procedure for managed Postgres. The backup covers
 the whole database. Once ordinary work resumes, use a targeted recovery that
 preserves that work.
 
-Restore the old deployment settings and event routes, and return Spaces to
-its pre-switch setting. Start the services needed to reattach the saved OpenAI
-and Gemini connections and verify the old path. Then resume ordinary services
-and deployment pipelines.
+Restore saved deployment and worker settings while services are stopped.
+Restore event routes and the pre-switch Spaces setting. Restore MCP on its
+recorded image, then recreate the worker containers needed to reattach saved
+OpenAI and Gemini connections on their recorded images. Verify the old path,
+then recreate the remaining containers on their recorded images and resume
+deployment pipelines.
