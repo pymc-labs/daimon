@@ -9,7 +9,7 @@ The injected `now` keeps lifetimes deterministic in tests. Short-lived remote
 credentials are read back before provider exposure.
 
 Server-side verification lives in `daimon.adapters.mcp.auth.verifier`
-(FastMCP's `JWTVerifier`, which is authlib-backed). It owns tool authorization.
+(FastMCP's `JWTVerifier`, which is joserfc-backed). It owns tool authorization.
 
 Historical internal credentials have no production minter and are rejected by
 the verifier. Chat workers and CLI commands use registered mint functions.

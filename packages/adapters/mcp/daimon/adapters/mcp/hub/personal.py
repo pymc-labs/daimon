@@ -14,7 +14,6 @@ from uuid import UUID
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
-from authlib.jose.errors import JoseError
 from daimon.adapters.mcp.hub.claims import (
     decode_personal_claims,
     has_controls,
@@ -33,6 +32,7 @@ from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
 from daimon.core.stores.workspace_members import list_member_tenant_ids, list_synced
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import OAuthProxy
+from joserfc.errors import JoseError
 from key_value.aio.protocols import AsyncKeyValue
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError

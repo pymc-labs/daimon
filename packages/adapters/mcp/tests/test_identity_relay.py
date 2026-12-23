@@ -22,7 +22,6 @@ import jwt as pyjwt
 import pytest
 import structlog
 from anthropic import AsyncAnthropic
-from authlib.jose.rfc7519 import claims as authlib_claims
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -2526,7 +2525,6 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     monkeypatch.setattr(verifier_module, "datetime", Clock)
     monkeypatch.setattr(pyjwt.api_jwt, "datetime", Clock)
     fixed_seconds = SimpleNamespace(time=lambda: fixed_now.timestamp())
-    monkeypatch.setattr(authlib_claims, "time", fixed_seconds)
     monkeypatch.setattr(fastmcp_jwt, "time", fixed_seconds)
     person = await _person(committing_sessionmaker)
     key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
