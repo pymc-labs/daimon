@@ -2316,7 +2316,7 @@ async def run_prepared_turn_impl(
                     or write_owner is None
                     or pause_pin is None
                     or unattended
-                    or not is_public_managed_room
+                    or not (is_public_managed_room or private_pause_stamped)
                     or attempt_cancel.is_set()
                     or cancel.is_set()
                     or READ_BINDING_OWNER.get() is not current_execution_flags.get()
@@ -2689,7 +2689,7 @@ async def run_prepared_turn_impl(
                             )
                         if (
                             watcher is not None
-                            and expected_message_id is not None
+                            and (expected_message_id is not None or private_pause_stamped)
                             and lease is not None
                             and mapping_id is not None
                             and snapshot is not None
@@ -2707,6 +2707,7 @@ async def run_prepared_turn_impl(
                                 origin_id=origin_id,
                                 binding=stamped_binding,
                                 lease=lease,
+                                # A private message mentions nobody: its origin alone names it.
                                 message_id=expected_message_id,
                                 author_id=external_user_id,
                             )

@@ -514,6 +514,7 @@ async def decide_room_write(
     turn_ends_at: float,
     clock: Callable[[], datetime],
 ) -> ToolConfirmationResult:
+    from daimon.core import door_issue
     from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
@@ -521,7 +522,8 @@ async def decide_room_write(
     from daimon.core.stores.audience_facts import FACTS_WAIT_S
 
     if (
-        snapshot.receiver_vault_id is None
+        (pin.private and not door_issue.PRIVATE_WRITES_OPEN)
+        or snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
         or call.tool_name
         not in declared_door_choice(registration, declaration, private=pin.private).writes
@@ -729,11 +731,16 @@ async def read_pause_stamp(
     origin_id: uuid.UUID,
     binding: tuple[str, str, int],
     lease: Lease,
-    message_id: str,
+    message_id: str | None,
     author_id: str,
 ) -> ReadStamp | None:
-    """Capture the committed invocation without risking the ordinary execution grant."""
+    """Capture the committed invocation without risking the ordinary execution grant.
+
+    `message_id` is None only for a private chat, whose origin alone names its message."""
     from daimon.core.stores.turn_origins import read_stamp_in
+
+    if message_id is None and not lease.slot.thread.thread_id.startswith("dm:"):
+        return None
 
     try:
         async with sessions() as db:
@@ -745,7 +752,7 @@ async def read_pause_stamp(
     if (
         stamp is None
         or stamp.origin_id != origin_id
-        or stamp.message_id != message_id
+        or (message_id is not None and stamp.message_id != message_id)
         or stamp.author_id != author_id
         or (stamp.grant, stamp.holder, stamp.fence) != binding
     ):

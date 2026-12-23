@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
+from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import door_issue, door_send
@@ -55,6 +62,7 @@ from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_origin import turn_origin
+from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
 from daimon.testing.ma_sessions import session_turn_sse
@@ -831,3 +839,226 @@ async def test_a_private_card_is_refused_in_a_room(world):
     assert refused["result"] == "deny" and refused["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
     assert len(issued) == 1 and [row.tool for row in await _rows(world)] == ["revise"]
     assert (await _send(world, "share"))["isError"] and not _sent(world)
+
+
+class DiscordHTTP:
+    """Discord's REST API behind a real discord.py client. It keeps what a person would see."""
+
+    def __init__(self, monkeypatch):
+        self.client = discord.Client(intents=discord.Intents.none())
+        self.state = self.client._connection
+        self.client.loop = self.client.http.loop = self.state.loop = asyncio.get_running_loop()
+        self.state.user = discord.ClientUser(state=self.state, data=self._user(12, bot=True))
+        self.messages: dict[str, dict] = {}
+        self.enabled = asyncio.Event()
+        self.replies: list[dict] = []
+        self.client.http.request = self.request
+        monkeypatch.setattr("discord.webhook.async_.AsyncWebhookAdapter.request", self.callback)
+
+    @staticmethod
+    def _user(user_id, *, bot=False):
+        return {
+            "id": str(user_id),
+            "username": "daimon" if bot else "garden",
+            "discriminator": "0",
+            "global_name": None if bot else "Garden",
+            "avatar": None,
+            "bot": bot,
+        }
+
+    def member(self, user_id):
+        joined = "2026-01-01T00:00:00+00:00"
+        return {"user": self._user(user_id), "roles": [], "joined_at": joined, "flags": 0}
+
+    def _message(self, message_id, author, **changes):
+        return {
+            "id": str(message_id),
+            "channel_id": ROUTE,
+            "author": author,
+            "content": "",
+            "timestamp": "2026-12-23T00:00:00+00:00",
+            "edited_timestamp": None,
+            "tts": False,
+            "mention_everyone": False,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [],
+            "pinned": False,
+            "type": 0,
+            "components": [],
+        } | changes
+
+    async def request(self, route, *, json=None, form=None, files=None, **_):
+        if json is None and form:
+            json = globals()["json"].loads(form[0]["value"])
+        parts = route.url.split("/channels/")[-1].split("/")
+        assert parts[0] == ROUTE, f"left the private chat: {route.method} {route.url}"
+        if route.method == "POST" and parts[1:] == ["messages"]:
+            message_id = str(730000000000000500 + len(self.messages))
+            self.messages[message_id] = self._message(message_id, self._user(12, bot=True))
+        elif route.method == "PATCH":
+            message_id = parts[2]
+        else:
+            return None
+        self.messages[message_id] |= {k: v for k, v in (json or {}).items() if v is not None}
+        if self.button("approve"):
+            self.enabled.set()
+        return self.messages[message_id]
+
+    async def callback(self, route, session, *, payload=None, **_):
+        self.replies.append(payload)
+        return {"interaction": {"id": "1", "type": 3}}
+
+    def button(self, answer):
+        """The live button a person can press now, with its message."""
+        for message in self.messages.values():
+            for row in (
+                item for box in message["components"] for item in box.get("components", ())
+            ):
+                for control in row.get("components", ()):
+                    name = control["custom_id"]
+                    if name.startswith("room-write:") and name.endswith(f":{answer}"):
+                        return message, name
+        return None
+
+    def text(self, message):
+        return json.dumps(message["components"], ensure_ascii=False)
+
+    def says(self, content, message_id):
+        channel = discord.DMChannel(
+            me=self.state.user, state=self.state, data={"id": ROUTE, "type": 1, "recipients": []}
+        )
+        return discord.Message(
+            state=self.state,
+            channel=channel,
+            data=self._message(message_id, self._user(ASKER), content=content),
+        )
+
+    def press(self, answer, *, user=ASKER, **changes):
+        message, control = self.button(answer)
+        return discord.Interaction(
+            data={
+                "id": "730000000000000900",
+                "application_id": "12",
+                "type": 3,
+                "token": "token",
+                "version": 1,
+                "attachment_size_limit": 0,
+                "channel": {"id": ROUTE, "type": 1, "recipients": []},
+                "channel_id": ROUTE,
+                "user": self._user(user),
+                "message": message,
+                "data": {"custom_id": control, "component_type": 2},
+            }
+            | changes,
+            state=self.state,
+        )
+
+
+@pytest.fixture
+async def private_chat(world, monkeypatch) -> Callable:
+    """The Discord bot's private-chat entry over the world's sessions, provider and Discord."""
+    built = []
+
+    def build():
+        http = DiscordHTTP(monkeypatch)
+        bot = MagicMock()
+        bot.user = http.state.user
+        bot.draining = False
+        bot.working_mark = AsyncMock(return_value="👀")
+        bot.turn_model_marks = AsyncMock(return_value=())
+        bot.runtime = SimpleNamespace(
+            sessionmaker=world.sessions, settings=world.settings, turn_deps=world.deps
+        )
+        bot.turn_queue = TurnQueue(
+            platform="discord", global_cap=2, max_queued_per_tenant=2, max_queued=10, max_wait_s=1
+        )
+        bot._room_write_cards = RoomWriteApprovals()
+        bot._room_write_admission = world.discord.reader
+        bot.write_host = partial(DaimonBot.write_host, bot)
+        cog = DirectMessageCog(bot)
+        built.append(cog)
+        return http, bot, cog
+
+    yield build
+    for cog in built:
+        await cog.cog_unload()
+
+
+@pytest.mark.usefixtures("opened")
+@pytest.mark.parametrize("answer", ["approve", "deny"])
+@pytest.mark.parametrize("tool", WRITES)
+async def test_a_private_message_becomes_a_card_a_press_and_one_write(
+    world, private_chat, tool, answer
+):
+    await _start(world)
+    chat = await _open(world)
+    http, bot, cog = private_chat()
+    cards = bot._room_write_cards
+    results = []
+
+    async def send():
+        world.wire.replies.append(relay._json_reply(relay.RESULT))
+        results.append(await _send(world, tool))
+
+    world.while_running = send
+    world.own_connector_call = True
+    world.next_stream = _asks(tool)
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(cog.on_message(http.says("Save this change", 730000000000000091)))
+        ready = tasks.create_task(http.enabled.wait())
+        await asyncio.wait({turn, ready}, return_when=asyncio.FIRST_COMPLETED)
+        if not ready.done():
+            ready.cancel()
+            await turn
+            pytest.fail("the turn ended with no card")
+        (row,) = await _rows(world)
+        assert row.status == "pending" and row.evidence.source.thread_id == chat.scope_id
+        message, _ = http.button(answer)
+        assert "Save this change?" in http.text(message) and "First" in http.text(message)
+        for refused in (
+            http.press(answer, user=OTHER),
+            http.press(answer, guild_id=GUILD, member=http.member(ASKER)),
+            http.press(
+                answer,
+                channel_id="730000000000000099",
+                channel={"id": "730000000000000099", "type": 1},
+            ),
+        ):
+            before = len(http.replies)
+            assert await cards.handle_press(refused)
+            assert http.replies[before]["type"] == 4  # An answer only the presser sees.
+            assert (await _rows(world))[0].status == "pending"
+        assert not _sent(world)
+        assert await cards.handle_press(http.press(answer))
+        await turn
+        await asyncio.gather(*cards._refreshing.values())
+
+    (row,) = await _rows(world)
+    if answer == "deny":
+        assert row.status == "denied" and not results and not _sent(world)
+        assert _decisions(world)[-1]["result"] == "deny"
+    else:
+        assert row.status == "done" and results[0].get("isError") is not True
+        (verified,) = _sent(world)
+        assert verified.tool == tool and verified.arguments == ARGUMENTS
+        assert isinstance(verified.document.operation, CardWrite)
+        assert verified.document.place.kind == "private"
+        assert CARDS[tool]["done"] in http.text(http.messages[row.card.message_ids[-1]])
+    assert http.button("approve") is None and http.button("deny") is None
+
+
+async def test_the_private_chat_entry_shows_no_card_before_the_offer(
+    world, private_chat, offered, monkeypatch
+):
+    looked_up = AsyncMock(side_effect=ConnectionError("the vault is down"))
+    monkeypatch.setattr("daimon.core.mcp_vault.mounted_room_credential", looked_up)
+    await _start(world)
+    await _open(world)
+    http, _, cog = private_chat()
+    world.next_stream = _asks("share")
+    await cog.on_message(http.says("Save this change", 730000000000000091))
+    assert _decisions(world)[-1]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+    assert not http.enabled.is_set() and not await _rows(world) and not _sent(world)
+    looked_up.assert_not_awaited()
