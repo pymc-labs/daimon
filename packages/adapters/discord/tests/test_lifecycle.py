@@ -597,7 +597,7 @@ async def test_ceiling_render_supersedes_retained_terminal_replacement(
         cancel=asyncio.Event(),
         reseed_user_message=unused_reseed,
         recovery_lifecycle=unused_recovery,
-        deadline=datetime.now(UTC) + timedelta(seconds=30),
+        deadline=datetime.now(UTC) + timedelta(seconds=1),
     )
     assert result.state.error is not None and result.state.error.kind == "ceiling"
     # Before the turn holds the session's lease, its usage is another turn's to settle.
