@@ -59,7 +59,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, from a deploy file with the old settings off]": [
       0,
@@ -70,7 +71,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, not stamping]": [
       0,
@@ -81,19 +83,22 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-bearer, stamping the requester]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-bearer, stamping with a wake link]": [
       0,
       1,
       2,
       3,
+      6,
       9,
       6,
       10,
@@ -115,7 +120,8 @@
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, stamping the requester]": [
       0,
@@ -126,7 +132,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, from a deploy file with the old settings off]": [
       0,
@@ -137,7 +144,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, not stamping]": [
       0,
@@ -148,19 +156,22 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-bearer, stamping the requester]": [
       0,
       1,
       2,
-      21
+      21,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-bearer, stamping with a wake link]": [
       0,
       1,
       2,
       21,
+      6,
       9,
       6,
       10,
@@ -182,7 +193,8 @@
       0,
       1,
       2,
-      21
+      21,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, stamping the requester]": [
       0,
@@ -190,7 +202,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, from a deploy file with the old settings off]": [
       0,
@@ -198,7 +211,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, not stamping]": [
       0,
@@ -206,25 +220,29 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, stamping the requester]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, stamping with a wake link]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, not stamping]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-signed, stamping the requester]": [
       0,
@@ -271,7 +289,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-signed, from a deploy file with the old settings off]": [
       0,
@@ -282,7 +301,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-signed, not stamping]": [
       0,
@@ -293,25 +313,29 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, stamping the requester]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, stamping with a wake link]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, not stamping]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, stamping the requester]": [
       0,
@@ -322,7 +346,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, from a deploy file with the old settings off]": [
       0,
@@ -333,7 +358,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, not stamping]": [
       0,
@@ -344,25 +370,29 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, stamping the requester]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, stamping with a wake link]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, not stamping]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, stamping the requester]": [
       0,
@@ -384,7 +414,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, from a deploy file with the old settings off]": [
       0,
@@ -406,7 +437,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, not stamping]": [
       0,
@@ -428,25 +460,29 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, stamping the requester]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, stamping with a wake link]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, not stamping]": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-signed, stamping the requester]": [
       0,
@@ -533,6 +569,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-signed, from a deploy file with the old settings off]": [
@@ -542,6 +579,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-signed, not stamping]": [
@@ -550,21 +588,25 @@
       30,
       31,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, stamping the requester]": [
       0,
       1,
+      6,
       30
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, stamping with a wake link]": [
       0,
       1,
+      6,
       30
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, not stamping]": [
       0,
-      1
+      1,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-signed, stamping the requester]": [
       0,
@@ -674,6 +716,7 @@
       38,
       7,
       8,
+      6,
       33,
       34,
       5,
@@ -694,6 +737,7 @@
       38,
       7,
       8,
+      6,
       33,
       34,
       5,
@@ -713,11 +757,13 @@
       37,
       38,
       7,
-      8
+      8,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, stamping the requester]": [
       0,
       1,
+      6,
       33,
       34,
       5,
@@ -729,6 +775,7 @@
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, stamping with a wake link]": [
       0,
       1,
+      6,
       33,
       34,
       5,
@@ -739,7 +786,8 @@
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, not stamping]": [
       0,
-      1
+      1,
+      6
     ],
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-signed, stamping the requester]": [
       0,
@@ -821,6 +869,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "routine:channel routine:tools:signed:True:frozenset():ended": [
@@ -828,27 +877,32 @@
       1,
       30,
       31,
+      6,
       30
     ],
     "routine:channel routine:tools:signed:False:frozenset():ended": [
       0,
       1,
       30,
-      31
+      31,
+      6
     ],
     "routine:channel routine:tools:bearer:True:frozenset():ended": [
       0,
       1,
+      6,
       30
     ],
     "routine:channel routine:tools:bearer:True:frozenset({'send'}):ended": [
       0,
       1,
+      6,
       30
     ],
     "routine:channel routine:tools:bearer:False:frozenset():ended": [
       0,
-      1
+      1,
+      6
     ],
     "routine:DM routine:live": [
       0,
@@ -901,7 +955,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "wake:person's turn:tools:signed:True:frozenset():ended": [
       0,
@@ -909,7 +964,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "wake:person's turn:tools:signed:False:frozenset():ended": [
       0,
@@ -917,19 +973,22 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "wake:person's turn:tools:bearer:True:frozenset():ended": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "wake:person's turn:tools:bearer:True:frozenset({'send'}):ended": [
       0,
       1,
       2,
       3,
+      6,
       9,
       6,
       10,
@@ -951,7 +1010,8 @@
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "wake:timer:live": [
       0,
@@ -962,7 +1022,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "wake:timer:tools:signed:True:frozenset():ended": [
       0,
@@ -971,7 +1032,8 @@
       3,
       7,
       22,
-      23
+      23,
+      6
     ],
     "wake:timer:tools:signed:False:frozenset():ended": [
       0,
@@ -980,25 +1042,29 @@
       3,
       7,
       22,
-      23
+      23,
+      6
     ],
     "wake:timer:tools:bearer:True:frozenset():ended": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "wake:timer:tools:bearer:True:frozenset({'send'}):ended": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "wake:timer:tools:bearer:False:frozenset():ended": [
       0,
       1,
       2,
-      3
+      3,
+      6
     ],
     "wake:watch report in its owner's DM:live": [
       0,
@@ -1059,6 +1125,7 @@
       31,
       7,
       8,
+      6,
       39,
       30
     ],
@@ -1071,7 +1138,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:person's turn:beside an entry with the old settings on": [
       0,
@@ -1082,7 +1150,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:person's turn:beside a bearer server": [
       0,
@@ -1093,7 +1162,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:person's turn:beside both": [
       0,
@@ -1104,7 +1174,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:turn with no grant:alone": [
       0,
@@ -1115,7 +1186,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:turn with no grant:beside an entry with the old settings on": [
       0,
@@ -1126,7 +1198,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:turn with no grant:beside a bearer server": [
       0,
@@ -1137,7 +1210,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:turn with no grant:beside both": [
       0,
@@ -1148,7 +1222,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:helper's turn:alone": [
       0,
@@ -1156,7 +1231,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:helper's turn:beside an entry with the old settings on": [
       0,
@@ -1164,7 +1240,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:helper's turn:beside a bearer server": [
       0,
@@ -1172,7 +1249,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:helper's turn:beside both": [
       0,
@@ -1180,7 +1258,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "adjacent:helper's turn in a DM:alone": [
       0,
@@ -1215,7 +1294,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:timer:beside an entry with the old settings on": [
       0,
@@ -1226,7 +1306,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:timer:beside a bearer server": [
       0,
@@ -1237,7 +1318,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:timer:beside both": [
       0,
@@ -1248,7 +1330,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch firing in its own thread:alone": [
       0,
@@ -1259,7 +1342,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch firing in its own thread:beside an entry with the old settings on": [
       0,
@@ -1270,7 +1354,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch firing in its own thread:beside a bearer server": [
       0,
@@ -1281,7 +1366,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch firing in its own thread:beside both": [
       0,
@@ -1292,7 +1378,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch report in its new thread:alone": [
       0,
@@ -1314,7 +1401,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch report in its new thread:beside an entry with the old settings on": [
       0,
@@ -1336,7 +1424,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch report in its new thread:beside a bearer server": [
       0,
@@ -1358,7 +1447,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch report in its new thread:beside both": [
       0,
@@ -1380,7 +1470,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "adjacent:watch report in its owner's DM:alone": [
       0,
@@ -1469,6 +1560,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "adjacent:channel routine:beside an entry with the old settings on": [
@@ -1478,6 +1570,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "adjacent:channel routine:beside a bearer server": [
@@ -1487,6 +1580,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "adjacent:channel routine:beside both": [
@@ -1496,6 +1590,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "adjacent:DM routine:alone": [
@@ -1579,7 +1674,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "write:turn with no grant": [
       0,
@@ -1590,7 +1686,8 @@
       5,
       6,
       7,
-      8
+      8,
+      6
     ],
     "write:helper's turn": [
       0,
@@ -1598,7 +1695,8 @@
       2,
       3,
       7,
-      8
+      8,
+      6
     ],
     "write:helper's turn in a DM": [
       0,
@@ -1615,7 +1713,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "write:watch firing in its own thread": [
       0,
@@ -1626,7 +1725,8 @@
       22,
       23,
       7,
-      22
+      22,
+      6
     ],
     "write:watch report in its new thread": [
       0,
@@ -1648,7 +1748,8 @@
       29,
       13,
       7,
-      22
+      22,
+      6
     ],
     "write:watch report in its owner's DM": [
       0,
@@ -1677,6 +1778,7 @@
       31,
       7,
       8,
+      6,
       30
     ],
     "write:DM routine": [

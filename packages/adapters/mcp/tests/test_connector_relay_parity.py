@@ -37,6 +37,7 @@ from daimon.adapters.mcp.connector_relay import (
     RECONNECT_TEXT,
     REFUSED_TEXT,
     ConnectorRelay,
+    LoadHostedAgent,
     RelayTurn,
     relay_token,
     relay_turn,
@@ -46,6 +47,7 @@ from daimon.adapters.mcp.connector_relay import (
 from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
 from daimon.core import host_calls
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import (
@@ -81,7 +83,9 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connector_tokens as store
-from daimon.core.stores.domain import Role, TenantRow
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.domain import FeatureTarget, Role, TenantRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token, revoke_mcp_token
 from daimon.core.stores.turn_origins import create_origin
@@ -99,6 +103,7 @@ from daimon.core.turn.approvals import (
 )
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
@@ -246,7 +251,7 @@ class Rig:
         }
         return {**base, **changes}
 
-    def relay(self) -> ConnectorRelay:
+    def relay(self, *, load_hosted_agent: LoadHostedAgent | None = None) -> ConnectorRelay:
         async def load(turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
             self.loads.append((turn.tenant_id, turn.agent_id))
             return self.connectors
@@ -283,6 +288,7 @@ class Rig:
             post_card=post_card,
             open_session=self.upstream.open,
             signed_door=signed_door,
+            load_hosted_agent=load_hosted_agent,
         )
 
     async def send(
@@ -757,6 +763,91 @@ async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:
     body = (await rig.send("tools/list", claims=_harness(rig, **{HOLD_CLAIM: "h"}))).json()
     assert body["error"]["message"] == REFUSED_TEXT, f"a held turn is refused: {body}"
     assert rig.upstream.lists == 0, "the connector is never reached"
+
+
+@pytest.mark.parametrize(
+    ("mode", "room_fact", "private", "blocked_on"),
+    [
+        ("on", RoomFacts(False, False, team_by_mark=True), False, True),
+        ("on", RoomFacts(True, False), False, True),
+        ("on", None, False, True),
+        ("on", RoomFacts(False, False), False, False),
+        ("on", RoomFacts(False, False, team_by_mark=True), True, False),
+        ("shadow", RoomFacts(False, False, team_by_mark=True), False, False),
+        ("off", RoomFacts(False, False, team_by_mark=True), False, False),
+    ],
+)
+async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_room(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    mode: str,
+    room_fact: RoomFacts | None,
+    private: bool,
+    blocked_on: bool,
+) -> None:
+    rig = await _make_rig(committing_sessionmaker, attended=True, private=private)
+    key = "records"
+    rig.connectors[key] = Connector(key, "https://daimon.example.com/mcp-identity/records", "auto")
+    now = dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        await set_feature_value(
+            session, tenant_id=rig.tenant_id, target=FeatureTarget("workspace"),
+            key="audience_hold", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+        await publish_facts(
+            session, tenant_id=rig.tenant_id, now=now,
+            fresh_until=now + dt.timedelta(hours=1),
+            rooms={("channel-1" if room_fact else "another-room"): StoredRoom(room_fact or RoomFacts(False, False))},
+        )  # fmt: skip
+
+    relay = rig.relay()
+    for spaces in ("off", "on", "off"):
+        async with rig.sessions.begin() as session:
+            await set_feature_value(
+                session, tenant_id=rig.tenant_id, target=FeatureTarget("workspace"),
+                key="spaces", value=spaces, set_by=None, surface="cli",
+            )  # fmt: skip
+        blocked = blocked_on and spaces == "on"
+        response = await rig.send("tools/list", key=key, relay=relay)
+        assert bool(_result(response)["tools"]) is not blocked
+        if blocked:
+            refused = _result(await rig.send("tools/call", {"name": "read"}, key=key, relay=relay))
+            assert refused["isError"] and _text(refused) == REFUSED_TEXT
+            assert not rig.upstream.calls
+    _result(await rig.send("tools/list"))
+
+
+async def test_the_data_server_still_serves_a_hosted_turn_in_a_marked_team_room(rig: Rig) -> None:
+    from daimon.core.stores.turn_origins import bind_origin_session, get_session_origin
+
+    now = dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        for key in ("audience_hold", "spaces"):
+            await set_feature_value(
+                session, tenant_id=rig.tenant_id, target=FeatureTarget("workspace"),
+                key=key, value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+        await publish_facts(
+            session, tenant_id=rig.tenant_id, now=now, fresh_until=now + dt.timedelta(hours=1),
+            rooms={"channel-1": StoredRoom(RoomFacts(False, False, team_by_mark=True))},
+        )  # fmt: skip
+        origin = await get_session_origin(
+            session, tenant_id=rig.tenant_id, account_id=rig.account_id, platform="discord",
+            chat_session_id=rig.grant, now=now,
+        )  # fmt: skip
+        assert origin is not None
+        rig.grant = str(origin.id)
+        await bind_origin_session(session, origin_id=origin.id, chat_session_id=rig.grant)
+    rig.receivers = (_receiver("data"),)
+
+    async def load_hosted_agent(_turn: RelayTurn, _origin: object):
+        return rig.connectors, ma_agent(id=_MA_AGENT)
+
+    result = await rig.send(
+        "tools/list", claims=_signed_claims(rig), key="data",
+        relay=rig.relay(load_hosted_agent=load_hosted_agent),
+    )  # fmt: skip
+    assert _result(result) == {"signed": True}
+    assert len(rig.signed) == 1
 
 
 async def test_a_missing_token_asks_the_person_to_reconnect(rig: Rig) -> None:

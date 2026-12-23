@@ -633,25 +633,13 @@ async def run_turn_impl(
     fragments = True  # `origin_fragments` where the session is placed
     memory_on = False  # `repo_memory` where the session is placed
 
-    # Older MCP images reject the claim keys, so only a deployment with a server that reads
-    # them sends them: the routine and owner for a requester or signed server, its
-    # destination only for a signed one.
+    # The relay needs the fire's placement even when the upstream server uses bearer auth.
     relay_routine = (
         origin == "routine"
         and feature_settings is not None
-        and (
-            feature_settings.mcp_identity.names_requester
-            or feature_settings.mcp_identity.needs_signing_key
-        )
+        and bool(feature_settings.mcp_identity.ordinary_servers)
     )
-    relay_destination = (
-        routine_destination
-        if relay_routine
-        and routine_id is not None
-        and feature_settings is not None
-        and feature_settings.mcp_identity.needs_signing_key
-        else None
-    )
+    relay_destination = routine_destination if relay_routine and routine_id is not None else None
     # The fire this run belongs to, bound beside its destination: the relay signs the
     # routine's claims only while that fire runs (`routine_execution`).
     # A step's lane grant names which running step the lane's relay credential serves.
