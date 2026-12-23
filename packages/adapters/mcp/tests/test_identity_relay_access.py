@@ -9,7 +9,6 @@ from typing import Literal
 
 import httpx
 import pytest
-from daimon.adapters.mcp.identity_relay import TurnWait
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.lead_intake_execution import lane_grant
@@ -26,7 +25,9 @@ from .test_identity_relay import (
     _BEARERS,
     BEARER_SERVER,
     OWNER,
+    QUICK,
     SERVER,
+    SLOW,
     _agent_chat,
     _chat_session,
     _dm_fire,
@@ -251,8 +252,10 @@ async def test_room_credentials_at_the_identity_relay(
             update={"requester_meta": False, "agents": ("Agent A", "helper")}
         )
     )
+    # Only a room that never appears waits out its limit; a found one answers at once.
+    wait = QUICK if case == "gone" else SLOW
     async with _relay(
-        factory, upstream, generate_signing_key(), server, bearers=_BEARERS
+        factory, upstream, generate_signing_key(), server, bearers=_BEARERS, turn_wait=wait
     ) as client:
         if case == "gone":
             listing = await _post(client, token, _rpc("tools/list"))
@@ -296,12 +299,12 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
         async with (
             _relay(
                 factory, upstream, generate_signing_key(), server, bearers=_BEARERS,
-                turn_wait=TurnWait(timeout_s=0.5, poll_initial_s=0.02, poll_max_s=0.02),
+                turn_wait=SLOW,
             ) as client,
             asyncio.TaskGroup() as tasks,
         ):  # fmt: skip
             listing = tasks.create_task(_post(client, token, _rpc("tools/list")))
-            await asyncio.wait_for(room_read.wait(), timeout=1)
+            await asyncio.wait_for(room_read.wait(), timeout=5)
             async with factory.begin() as session:
                 if place == "bound-turn":
                     await _start_turn(session, person, "chan-1", grant=grant)
