@@ -159,14 +159,17 @@ _CHEAPEST_CLAUDE = {"cheapest claude", "cheap claude", "cheapest anthropic", "ch
 def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) -> ModelRef:
     """Resolve names, preserving ambiguity; never silently choose a different provider.
 
-    A retired model's name means the model that replaced it.
+    A retired model's name means the model that replaced it, unless `available` has one
+    by that name.
     """
     models = (
         tuple(entry.model for entry in agent_catalog()) if available is None else tuple(available)
     )
     key = _key(value)
     for retired, successor in RETIRED_MODELS.items():
-        if key in _aliases(ModelRef(provider=INLINE_REUSE.provider, id=retired)):
+        if key in _aliases(ModelRef(provider=INLINE_REUSE.provider, id=retired)) and not any(
+            set(key.split()) <= set(_key(model.id).split()) for model in models
+        ):
             key = _key(successor)
     if key in _CHEAPEST_CLAUDE:
         # Price, then generation: "cheapest Claude" must be the current Haiku,

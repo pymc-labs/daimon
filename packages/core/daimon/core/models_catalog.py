@@ -211,6 +211,13 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
     ]
 
 
+def _replaced(value: str) -> str:
+    """An id or `provider:id` as it is, or its successor's when the model was retired: a
+    menu or a page opened before then still names it."""
+    provider, sep, model_id = value.rpartition(":")
+    return f"{provider}{sep}{RETIRED_MODELS.get(model_id, model_id)}"
+
+
 def other_provider_value(value: str | None) -> str | None:
     """`provider:id` when `value` names a model of a provider other than Claude's: a catalog
     id or `provider:id`, or any `selfhosted:` id. None for a Claude model or an unknown name.
@@ -220,6 +227,7 @@ def other_provider_value(value: str | None) -> str | None:
     provider, sep, _ = value.partition(":")
     if sep and provider == SELFHOSTED:
         return value
+    value = _replaced(value)
     return next(
         (
             f"{e.model.provider}:{e.model.id}"
@@ -256,10 +264,8 @@ def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
         if keyed is None:
             raise AgentBackendRefused("model_not_selectable")
         return keyed
-    provider, sep, model_id = value.strip().partition(":")
+    provider, sep, model_id = _replaced(value.strip()).partition(":")
     if sep and provider in PROVIDERS:
-        # A menu posted before a model was retired still names it.
-        model_id = RETIRED_MODELS.get(model_id, model_id)
         ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)
         if ref is None:
             raise AgentBackendRefused("model_not_selectable")

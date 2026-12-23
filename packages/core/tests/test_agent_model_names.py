@@ -54,6 +54,14 @@ def test_every_opt_in_model_resolves_by_id_and_natural_name(model):
     assert model_name(ModelRef(provider="gemini", id=model)).startswith("Gemini 4 ")
 
 
+def test_a_retired_name_keeps_a_listed_model_of_that_name():
+    """A self-hosted harness may still serve it: never swap in another provider's model."""
+    served = ModelRef(provider="selfhosted", id="google/gemini-4-argon")
+    carbon = ModelRef(provider="gemini", id="gemini-4-carbon")
+    assert resolve_model("argon", available=[carbon, served]) == served
+    assert resolve_model("argon", available=[carbon]) == carbon
+
+
 def test_a_bare_generation_never_picks_one_of_the_opt_in_models():
     with pytest.raises(ValueError, match="could mean") as error:
         resolve_model("gemini 4")

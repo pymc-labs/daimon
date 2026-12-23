@@ -114,6 +114,7 @@ from mux.contracts.config import DEFAULT_BACKEND, ThreadMode
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Capability, Effort
 from mux.profiles import offered_models, open_models
+from mux.profiles.gemini import RETIRED_MODELS
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 log = structlog.get_logger()
@@ -1450,7 +1451,9 @@ async def _fork_agent_impl(
         named = await resolve_setup_agent(
             runtime, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
         )
-        if requested.id != await _runs_on_model(runtime, auth, named):
+        current = await _runs_on_model(runtime, auth, named)
+        # A retired model's name resolves to its replacement.
+        if requested.id != RETIRED_MODELS.get(current, current):
             from daimon.core.agent_model_names import model_name
 
             raise ToolError(

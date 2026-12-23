@@ -47,6 +47,9 @@ _AGENT = ma_agent(id="ag_1", name="daimon", model="claude-sonnet-5-5")
         ("Sonnet", "claude-sonnet-5-6"),
         (" opus ", "claude-opus-5-6"),
         ("fable", "claude-fable-5-2"),
+        ("Opus 5.5", "claude-opus-5-5"),
+        ("claude sonnet 5.5", "claude-sonnet-5-5"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
         ("default", None),
     ],
 )

@@ -34,6 +34,7 @@ from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
+from daimon.core.model_presets import OPUS_FAST
 from daimon.core.models_catalog import is_priced_claude_model
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import load_access_policy
@@ -158,11 +159,20 @@ def model_label(model_id: str) -> str:
 
 
 def resolve_choice(choice: str) -> str | None:
-    """The model id a choice names, None for the agent's default; refuses anything else."""
+    """The Claude model a choice names (a word, "opus 5.5" or an id), None for the agent's
+    default; refuses anything else."""
     word = choice.strip().lower()
     if word == "default":
         return None
-    model_id = THREAD_MODEL_CHOICES.get(word)
+    name = word.removeprefix("claude ")
+    model_id = THREAD_MODEL_CHOICES.get(word) or next(
+        (
+            id_
+            for id_, label in MODEL_DISPLAY_NAMES.items()
+            if id_ != OPUS_FAST and name in (id_, label.lower())
+        ),
+        None,
+    )
     if model_id is None or not is_priced_claude_model(model_id):
         offered = ", ".join((*THREAD_MODEL_CHOICES, "default"))
         raise ThreadModelRefused(

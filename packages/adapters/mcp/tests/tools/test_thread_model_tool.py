@@ -169,6 +169,29 @@ async def test_a_call_without_this_turns_origin_is_refused(
     assert await _stored(committing_sessionmaker, tenant.id, "T_THREAD") is None
 
 
+@pytest.mark.parametrize("said", ["opus 5.5", "claude-opus-5-5", "anthropic:claude-opus-5-5"])
+async def test_a_claude_model_without_its_own_word_is_kept_by_name_or_id(
+    said: str,
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The word means the latest Opus; the older one stays one request away."""
+    tenant = await make_tenant(db_session)
+    caller = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, caller, chat_session_id=_CHAT_SESSION
+    ) as origin:
+        result = await _set_thread_model_impl(
+            _runtime(committing_sessionmaker),
+            _auth(tenant.id, caller.id),
+            origin_context_id=str(origin.id),
+            model=said,
+        )
+    assert result.model == "claude-opus-5-5"
+    assert await _stored(committing_sessionmaker, tenant.id, "T_THREAD") == "claude-opus-5-5"
+
+
 async def test_a_model_this_deployment_does_not_offer_is_refused(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
