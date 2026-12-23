@@ -16,7 +16,6 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 
 import jwt as pyjwt
 import pytest
@@ -36,9 +35,6 @@ from daimon.core.mcp_auth import (
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.testing.legacy_mcp_tokens import mint_internal_mcp_token
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-if TYPE_CHECKING:
-    pass
 
 # Agent tokens are minted with a TTL, and the tests below mint them at a fixed
 # `now` so the claims are deterministic. That makes each token's exp a real

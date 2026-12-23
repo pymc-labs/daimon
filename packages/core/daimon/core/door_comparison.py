@@ -23,7 +23,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource imp
 )
 from daimon.core.access_policy import TenantAccessPolicy, with_public_thread_room
 from daimon.core.authz import AgentRef, build_agent_ref, build_subject, build_turn_place
-from daimon.core.config import DoorServer, Settings, SignedServerName
+from daimon.core.config import DoorServer, Settings
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_AGENT_CHAT,
     MA_METADATA_KEY_CHANNEL,
@@ -65,7 +65,6 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
-    ProofDigest,
     Role,
     ThreadSessionRow,
     TurnOriginRow,
@@ -77,7 +76,7 @@ from daimon.core.turn.admission import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import Document, History, LiveCaller, Placed, Read
-from pydantic import HttpUrl, TypeAdapter
+from pydantic import HttpUrl
 
 log = structlog.get_logger(__name__)
 
@@ -127,10 +126,6 @@ def recorded_door_registration(
     ):
         return registration
     return None
-
-
-_PROOF_DIGEST: TypeAdapter[str] = TypeAdapter(ProofDigest)
-_PROOF_SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:

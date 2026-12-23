@@ -94,7 +94,6 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 type ReadRefusalReason = Literal[
-    "credential",
     "invocation",
     "incapable",
     "uncategorized",

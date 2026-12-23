@@ -44,19 +44,13 @@ from daimon.core.mcp_auth import (
 )
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
-from daimon.core.stores import UnflushedReadState
 from daimon_door import JsonValue
-from pydantic import ValidationError
-from sqlalchemy.exc import (
-    MultipleResultsFound,
-)
 from starlette.responses import JSONResponse, Response
 
 __all__ = ["SessionRequest", "build_door_handler", "receiver_tool_error", "served_receiver"]
 
 log = structlog.get_logger(__name__)
 
-_CONTRADICTORY_DATA = (ValidationError, UnflushedReadState, MultipleResultsFound)
 _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
 #: JSON-RPC: invalid request, method not found, invalid params.
 _REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
@@ -67,8 +61,7 @@ _CALL_FAILED = "I couldn’t use this data server. Please try again."
 def _refuse(
     status: int, reason: str, server: str | None, *, response: Response | None = None
 ) -> Response:
-    write_log = log.info if reason == "no_bearer" else log.warning
-    write_log("mcp_identity.relay_refused", status=status, reason=reason, server=server)
+    log.warning("mcp_identity.relay_refused", status=status, reason=reason, server=server)
     return Response(status_code=status) if response is None else response
 
 
@@ -90,8 +83,6 @@ def _read_refusal(
     detail: str | None = None,
 ) -> Response:
     match reason:
-        case "credential":
-            return _refuse(401, reason, server)
         case "cancelled" | "expired" | "unavailable":
             message = (
                 "This run was stopped before reading company data."
