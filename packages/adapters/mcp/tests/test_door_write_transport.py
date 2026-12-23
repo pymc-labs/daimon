@@ -3923,25 +3923,24 @@ async def test_incomplete_or_conflicting_http_is_unconfirmed(
             gate=name == "surplus-later-record",
         )
         peer = world.rig.peers[0]
-        if name == "tls-split":
-            assert_success(result, error, (200, "application/json", False, b"{}"))
-            assert peer.records_sent == len(SPLIT_OVER_TLS)
+        if name in ("tls-split", "ragged"):
+            media = "application/json" if name == "tls-split" else ""
+            assert_success(result, error, (200, media, False, b"{}"))
+            assert peer.records_sent == len(wire_records)
+            if name == "ragged":  # Google's front end closes this way after every answer.
+                assert world.rig.read_ends == [ssl.SSLEOFError]
         else:
             assert type(error) is transport.WriteUnconfirmed, (result, world.rig.read_ends)
             assert result is None
             assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
             assert peer.records_sent == len(wire_records)
-            assert peer.shutdown_started.is_set() is (name != "ragged")
+            assert peer.shutdown_started.is_set()
             assert bytes(world.rig.received) == b"".join(wire_records)
-            if name == "ragged":
-                assert world.rig.read_ends == [ssl.SSLEOFError]
-                assert type(error.__context__) is ssl.SSLEOFError
-            else:
-                assert type(error.__context__) is ValueError
-                if name == "tls-short-body":
-                    assert world.rig.read_ends == [b""]
-                elif name == "surplus-later-record":
-                    assert world.rig.read_ends == []
+            assert type(error.__context__) is ValueError
+            if name == "tls-short-body":
+                assert world.rig.read_ends == [b""]
+            elif name == "surplus-later-record":
+                assert world.rig.read_ends == []
         assert world.rig.response_entries == 1
         assert owner.consumptions == 1
         assert world.rig.first_attempts == 1
@@ -4642,7 +4641,7 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     if name in ("no-answer", "no-reconnect"):
         reply = Reply(wire=())
     elif name == "ragged":
-        reply = Reply(close="ragged")
+        reply = Reply(wire=(BASE_WIRE[:-1],), close="ragged")
     elif name == "terminal-chunk":
         reply = Reply(wire=(wire(TE, body=b"2\r\n{}\r\n0\r\n"),))
     body = BODY

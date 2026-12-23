@@ -1467,6 +1467,38 @@ async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: 
     }
 
 
+async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: Rig) -> None:
+    from daimon.core.stores.turn_origins import bind_origin_session, get_session_origin
+
+    async with rig.sessions.begin() as session:
+        origin = await get_session_origin(
+            session,
+            tenant_id=rig.tenant_id,
+            account_id=rig.account_id,
+            platform="discord",
+            chat_session_id=rig.grant,
+            now=dt.datetime.now(dt.UTC),
+        )
+        assert origin is not None
+        await bind_origin_session(
+            session, origin_id=origin.id, chat_session_id=rig.grant, hosted_receivers=("data",)
+        )
+    claims = _signed_claims(rig)
+    relay = rig.relay()
+    assert _result(await rig.send("tools/list", claims=claims, key="data", relay=relay)) == {
+        "tools": []
+    }
+    call = await rig.send("tools/call", {"name": "read"}, claims=claims, key="data", relay=relay)
+    assert _result(call)["isError"] is True
+    assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+
+    assert _result(await rig.send("tools/list", claims=claims, relay=relay))["tools"]
+    assert rig.loads == [(rig.tenant_id, rig.agent_id)]
+    assert (
+        await rig.send("tools/list", claims=claims, key="other", relay=relay)
+    ).status_code == 404
+
+
 @pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])
 async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig, key: str) -> None:
     # Its recorded world answers every method; without one, all are refused.
