@@ -3,17 +3,28 @@
 Move one workspace from an old tool server to a signed receiver during an
 announced outage.
 
-Rehearse the entire switch, including rollback, on staging before switch day.
-Use the same release, tool list, names and permissions files. Keep application
-database query timeouts enabled for the rehearsal and for switch day.
+Rehearse the switch and rollback on staging with the same release and inputs.
+Set `DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS` to `true` for the rehearsal and
+`false` in production unless the production owner approves enabling it.
 
-This procedure starts with Spaces in Report only mode. Resolve existing Space settings before
-using it on a workspace where Spaces is already on.
+Before registering the receiver in production, deploy a release that includes
+the [signed receiver on the session connector route](https://github.com/pymc-labs/daimon/pull/2242).
+Use the same release requirement for rollback.
+
+After upgrading to [read-only shared memory in private chats](https://github.com/pymc-labs/daimon/pull/2251),
+the next message in an open Claude private chat with writable shared memory
+replaces its session once and carries over recent text.
+
+<!-- knowledge: web -->
+The same memory upgrade applies to web chats. Web chats receive no signed
+receiver tools.
+<!-- /knowledge -->
 
 ## Prepare the inputs
 
-Keep the files in a private directory. Set these shell variables before the
-outage.
+Run the commands from a private working directory. Mount it from the host or
+a persistent volume so it survives container restarts and removal. Set these
+variables in the command shell.
 
 | Variable | Value |
 | --- | --- |
@@ -27,28 +38,33 @@ outage.
 | `NAMES` | Reviewed names file in JSON |
 | `LINKS` | Final account-link export |
 
-Before the day, verify that the signed route serves owner-DM routines, human
-Discord DMs, Discord rooms and room routines, and OpenAI and Gemini agents.
-
-Existing Teams and Slack bots that use their own packs continue using those
-packs after the switch. Teams and Slack agents that attach the company data
-server return a clear refusal until their surfaces are enabled after the switch.
-
-<!-- knowledge: web -->
-Web agents that attach the company data server also return a clear refusal
-until the web surface is enabled after the switch.
-<!-- /knowledge -->
-
-Finish this preparation before shutting down the deployment.
+Discord gets the signed receiver tools. Teams and Slack keep their own packs
+and lose the old server's tools when its connection is removed.
 
 - Review every saved routine and watch that uses the old server. Settle the
   ones that depend on a personal account or have no owner.
+- Make sure every staff member belongs to a Space that lists the receiver.
+  Private Discord chats refuse company data reads for people without that
+  membership.
+- Routines on OpenAI or Gemini agents cannot read from the receiver. Review
+  those routines before the switch.
+- Supported room writes require a person's approval. Private chats allow
+  only Gmail drafts. Writes with private approval cards are unavailable, so
+  Drive sharing through Daimon stops when you switch. Update saved
+  instructions and name affected tools in the outage announcement.
+- Gmail drafts are available in live Claude Discord DMs. Declare
+  `google_mail_draft` as a write and allow it in policy. The person needs a
+  verified company address from step 14 and Google enabled in a member Space.
+  Configure Gmail delegation with `gmail.compose`.
+- Check the [Rooms with outside people](outside-people.md) setting. With the
+  setting Off or Report only, an answer may still be posted if the room opens
+  to outsiders during a read. Set it to On to apply the room's audience check
+  when Daimon posts.
 - Settle references to an old tool that became several new ones. Every saved
   instruction must still name the action it means.
-- During the staging rehearsal, run the preview in step 10 and settle every
-  line that is blocked, clashes or needs review. A saved rule or a switched-off
-  tool without a reviewed mapping stops the move. A switched-off tool explicitly
-  marked as gone can be removed.
+- Rehearse steps 8 and 10 in order. Settle every block, clash and item that needs review.
+  A saved rule or switched-off tool without a reviewed mapping stops the move.
+  A switched-off tool explicitly marked as gone can be removed.
 - Remove the old server from the deployment's default agent files. A default
   that still names it attaches it again at the next start.
 - Review the [receiver registration requirements](mcp-servers.md#prepare-and-check-a-signed-receiver)
@@ -64,10 +80,15 @@ server, run that guide's commands.
 ## Prepare both registrations and review access
 
 <!-- step registration -->
-### 1. Install and check the new registration
+### 1. Check the new registration
 
-Install the reviewed deployment configuration with both registrations. Keep
-the old registration through the move so the command can identify its address.
+Load the reviewed configuration with both registrations in the environment
+where you run the `daimon` commands. Steps 10 and 11 need both too, because the
+move reads the old server's address from its registration. The running
+deployment gets the receiver declaration in step 15.
+
+The receiver declaration must serve one workspace and list every agent that
+moves. Each listed name must match exactly one active agent in that workspace.
 
 ```bash
 daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"
@@ -87,7 +108,9 @@ Review the converted file, its servers and every setting carried over.
 <!-- step report-only -->
 ### 3. Collect Discord facts and review access
 
-Set Spaces to Report only and wait for a fresh Discord facts refresh.
+Record the current Spaces setting, then set it to Report only. Wait for fresh
+Discord facts before checking access. Step 8 refuses to stage permissions
+while Spaces is On.
 
 ```bash
 daimon features set spaces shadow --tenant "$TENANT"
@@ -111,22 +134,50 @@ Say when the outage starts and that running requests and jobs may be
 interrupted. If a write was interrupted, find out what happened before anyone
 sends it again.
 
+Tell people to send a fresh message with a typed @mention of the bot for
+company data in rooms. Reply pings, role mentions, buttons, edits and forum
+starter posts do not count. If a follow-up queued while the bot was busy,
+mention it again when it is free.
+
+Pause every deployment pipeline that could restart Daimon, the receiver or
+its sync jobs before the outage. Keep the pipelines paused through acceptance
+or undo.
+
+Save and detach the old server connections on OpenAI and Gemini agents before
+shutting down. Any such connection blocks the preview in step 10 and the move.
+
+<!-- knowledge: web -->
+In the agent editor, select the old data server and choose **Disconnect**.
+For a plain MCP server, choose **Remove server**, then review and apply the draft.
+<!-- /knowledge -->
+
 <!-- step stop -->
 ### 5. Stop the deployment
+
+For a container deployment, start a separate command container with the same
+image and settings, including database and provider access. Override its
+entrypoint with an idle command such as `sleep`. Mount the private working
+directory there and run the outage's `daimon` commands in that container.
 
 Stop all bots, APIs, relay processes, schedulers and background jobs, and the
 new server and its sync jobs. Keep the database running.
 
-The move in step 11 refuses to run while the database shows a bot or scheduler
-process, a running conversation or a long job. It cannot see an API, a relay or
-the new server, so check those yourself. After a hard stop, wait a few
-minutes for conversations and jobs to expire.
+The move and undo refuse while the database shows a process lock, an active
+conversation or a long job. Check services that hold no database lock
+yourself. After a hard stop, wait for conversation and job leases to expire.
 
 <!-- step backup -->
 ### 6. Take the final backup
 
-Follow the [backup procedure](operations.md#create-a-backup). Verify that it
-completed and record its location.
+For bundled Postgres, run
+`docker compose --profile backup run --rm backup backup "/backups/$STAMP"`
+with a fresh timestamp in `STAMP`. Verify the dump and checksum and record the
+backup path. [Local backup procedure](operations.md#create-a-backup).
+
+For managed Postgres, take an on-demand backup with your provider. On Cloud SQL,
+with `INSTANCE` set to the database instance, run
+`gcloud sql backups create --instance "$INSTANCE"`. Confirm success and record
+the backup ID. [Cloud SQL backup procedure](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/manage-standard-backups).
 
 <!-- step exports -->
 ### 7. Take the final exports
@@ -136,6 +187,11 @@ the path named by `LINKS`.
 
 <!-- step apply-policy -->
 ### 8. Store the reviewed permissions
+
+This step stores permissions without changing access while Spaces is in
+Report only. If Spaces is On, set it to Report only and repeat the access
+check in step 3 for a fresh `BASE`. If the check needs fresh Discord facts,
+restart Discord for the refresh, then repeat steps 5 through 7 before retrying.
 
 ```bash
 daimon spaces apply "$CONVERTED" --tenant "$TENANT" --base "$BASE" --stage-only --why "Scheduled server replacement" --approved-by "$APPROVER"
@@ -150,6 +206,9 @@ daimon features set spaces on --tenant "$TENANT"
 
 <!-- step preview -->
 ### 10. Review the agent move
+
+Run this preview after step 8. It reads stored permissions, even before
+Spaces is turned On.
 
 ```bash
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES" --dry-run
@@ -179,10 +238,10 @@ rule, and exits 1 when something needs a person.
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES"
 ```
 
-It saves the agents to a private file and prints the file's path. Copy the file
-somewhere safe and set `COPY` to its path. Then it saves all rules, changes
-each agent and checks for remaining planned edits. Continue on exit 0 with
-`Done` or `Nothing is left to move. Nothing was written.`
+The command saves the agents to a private file in the working directory. Keep
+each file it prints for undo and set `COPY` to its path. The command then saves
+the rules, changes each agent and checks for remaining edits. Continue on
+exit 0 with `Done` or `Nothing is left to move. Nothing was written.`
 
 If it stops, keep everything stopped and run it again. It finishes what is left
 and saves another file for those agents.
@@ -222,19 +281,38 @@ link to make the totals match.
 <!-- step start -->
 ### 15. Start for acceptance
 
-Confirm the new server is ready and both registrations are still present.
-Start the new server, then the services needed for acceptance. Point incoming
-events at the new server where needed. Keep ordinary routines paused and the
-outage in effect. Start only the workers needed for the acceptance checks.
+Apply the reviewed configuration with both registrations to the deployment.
+Start the new server and confirm that it is ready. Then start the services
+needed for interactive checks. Point incoming events at the new server where
+needed. Keep the scheduler stopped until the controlled run in step 16.
+Keep the outage in effect.
+
+When company data becomes available, the next eligible message in an open
+Discord thread or private chat replaces the session once. The first reply can
+take longer while Daimon carries over a summary and files, or recent text.
+Budget one extra billed turn per person and conversation when Daimon
+summarizes an answered session.
+
+On this and later deploys, if a restart interrupts an answer in a Discord
+thread with a recorded receiver session, Daimon shows a restart notice
+instead of recovering the answer. Retry in the same thread.
 
 <!-- step check -->
 ### 16. Check the working system
 
-Use three test accounts with different access to the same test data. Check an
-allowed read, a search, a refused read, an approved test write and one
-controlled scheduled run under its intended owner. Confirm that incoming events
-arrive. Once the checks pass, remove the old registration and resume ordinary
-routines and workers. Confirm that workers make progress.
+Use three test accounts with different access to the same data. Check an
+allowed room read and search, a refused room read, and a private read that a
+guest cannot make. Check one read each with OpenAI and Gemini, an approved
+room write, an unsent Gmail draft in a Claude DM and incoming events.
+
+Pause other enabled routines and record which ones to resume. Use the
+[`Run now` controls](routines.md#who-may-do-what) to make an owner's private
+routine and a room routine due, or schedule them for the test window. Start
+the scheduler and verify that both reads run and arrive at their destinations.
+
+Once the checks pass, remove the old registration and resume ordinary
+routines and workers. Confirm that workers make progress, then resume the
+deployment pipelines.
 
 <!-- step finish-reword -->
 ### 17. Finish the skipped routines
@@ -255,13 +333,14 @@ Retire it later, after acceptance and with a separate authorization.
 
 ## Undo the move
 
-Stop everything again and make sure both registrations are available. The
-command below restores agents. Run it once for each file that step 11 saved.
+Roll back to a release with the session connector route. Older releases can recover
+answers without the receiver's audience check. Removing the declaration blocks
+receiver calls from existing sessions and can interrupt a running Gemini turn.
 
-Restore the database backup from step 6 to recover permissions, rules,
-routines and links only before ordinary work resumes. Reconcile any completed
-external writes, including controlled acceptance writes, before recovering.
-Once ordinary work resumes, plan a targeted recovery that preserves it.
+Pause the deployment pipelines and stop the services in step 5. Reconcile any
+completed external writes, including acceptance writes. Use the command
+container to restore each agent's saved system prompt, server connections
+and tool list. Run the command once per file from step 11, newest first.
 
 <!-- step undo -->
 ```bash
@@ -269,4 +348,18 @@ daimon cutover swap-server --restore "$COPY"
 ```
 
 An agent that was edited after the move stays as it is, and the command names
-it and exits 1.
+it and exits 1. Resolve those agents before restarting.
+
+Then restore the backup from step 6 to recover Spaces permissions, tool rules,
+reworded routine prompts and approvals, and imported or pending account links.
+For local Postgres, restore into an empty database and repoint Daimon.
+[Database restore steps](operations.md#restore-a-database).
+
+Use your provider's restore procedure for managed Postgres. The backup covers
+the whole database. Once ordinary work resumes, use a targeted recovery that
+preserves that work.
+
+Restore the old deployment settings and event routes, and return Spaces to
+its pre-switch setting. Start the services needed to reattach the saved OpenAI
+and Gemini connections and verify the old path. Then resume ordinary services
+and deployment pipelines.
