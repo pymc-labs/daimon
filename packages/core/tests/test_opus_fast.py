@@ -1,6 +1,7 @@
 """Offline coverage for the selectable native fast preset and its tariff."""
 
 import pytest
+from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.core.agent_editing import unknown_model_refusal
 from daimon.core.constants import ALLOWED_MODEL_IDS
 from daimon.core.model_presets import (
@@ -15,6 +16,8 @@ from daimon.core.mux_compat import agent_spec
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity
 from daimon.core.specs import AgentSpec
+from daimon.core.thread_models import with_model_override
+from daimon.testing.ma_models import ma_agent
 from mux.drivers.anthropic.resources.agents import agent_payload
 from pydantic import TypeAdapter, ValidationError
 
@@ -82,6 +85,18 @@ def test_fast_is_refused_on_a_model_without_a_fast_price():
     assert refusal is not None and OPUS_FAST in refusal, "it would be billed at the slow rate"
     for allowed in (OPUS_FAST, {"id": OPUS, "speed": "fast"}, {"id": "claude-opus-5"}):
         assert unknown_model_refusal(allowed) is None, f"{allowed} has a price"
+
+
+@pytest.mark.parametrize(
+    ("picked", "effort", "runs"),
+    [(OPUS, None, OPUS), (OPUS, "high", OPUS), (None, "high", OPUS_FAST), (None, None, OPUS_FAST)],
+)
+def test_a_fast_agent_when_a_model_is_picked_then_only_an_effort_keeps_it_fast(
+    picked, effort, runs
+):
+    """The card and the session must agree, or a standard reply shows the fast price."""
+    fast = ma_agent(model=BetaManagedAgentsModelConfig(id=OPUS, speed="fast"))
+    assert model_choice_id(with_model_override(fast, picked, effort).model) == runs
 
 
 def test_a_misspelled_model_option_is_refused():

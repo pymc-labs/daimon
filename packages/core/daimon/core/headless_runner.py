@@ -95,6 +95,7 @@ from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import DeclaredReceiver, MaSkill
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
+from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import daimon_rule_tools_for, door_posture
 from daimon.core.turn.ceiling import (
@@ -750,7 +751,7 @@ async def run_turn_impl(
         create = functools.partial(
             create_session,
             anthropic,
-            agent=agent,
+            agent=with_model_override(agent, model_override),
             environment=environment,
             toolset=toolset,
             mcp_settings=mcp_settings,
