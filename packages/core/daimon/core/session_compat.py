@@ -229,16 +229,8 @@ def identity_change_reasons(
         ),
         (
             recorded.vault_id != desired.vault_id
-            or (
-                desired.chat_session_id is not None
-                and (
-                    recorded.chat_session_id is None
-                    or (
-                        recorded.door_mount is not None
-                        and recorded.door_mount.execution_vault_id is None
-                    )
-                )
-            ),
+            or recorded.door_mount is not None
+            or (desired.chat_session_id is not None and recorded.chat_session_id is None),
             "vault",
         ),
         # The vault id above is carried over, never re-derived, so only this

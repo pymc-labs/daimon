@@ -29,7 +29,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_seal import origin_stamp
-from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
+from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, DoorSlot, SessionSnapshot
 from daimon.core.signed_evidence import EvidenceCandidate, SignedEvidence, confirm_signed_evidence
 from daimon.core.stores.domain import Role, ThreadSessionRow, TurnOriginRow
 from daimon.core.turn.errors import AdmissionDenied
@@ -49,7 +49,6 @@ from daimon_door import (
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Lease, Slot
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
-from pydantic import ValidationError
 
 from .test_door_selection import ACCOUNT, NOW, REVISE, TENANT, _second_receiver, _settings
 from .test_mux_vault_call_sites import script
@@ -80,20 +79,21 @@ def settings():
     return _settings(additional=(_SIBLING, _ORDINARY_RELAY))
 
 
-def _slot(registration, *, sibling=False):
-    return DoorSlot(
+def _slot(registration):
+    return DeclaredReceiver(
         name=registration.name,
         digest=registration.digest,
         local_url=registration.local_url,
         channel_scoped=False,
-        credential_id="credential-2" if sibling else "credential-1",
-        first_jti=str(_SIBLING_JTI if sibling else _FIRST_JTI),
     )
 
 
 @pytest.fixture
 def choices(settings):
-    registrations = {item.name: item for item in eligible_door_registrations(settings)}
+    registrations = {
+        item.name: item.for_session(str(settings.mcp.public_url))
+        for item in eligible_door_registrations(settings)
+    }
     return (
         DoorChoice(registrations["reports"], ("summary",)),
         DoorChoice(registrations["totals"], ("breakdown",)),
@@ -118,10 +118,25 @@ def snapshot(choices):
         env_sha256=None,
         vault_id="ordinary",
         chat_session_id=_GRANT,
-        door_mount=DoorMount(
-            relay_vault_id="relay",
-            execution_vault_id="execution",
-            slots=(_slot(choices[0].registration),),
+        receiver_vault_id="relay",
+        has_declared_receiver=True,
+        declared_receivers=(_slot(choices[0].registration),),
+    )
+
+
+@pytest.fixture
+def historical_mount():
+    return DoorMount(
+        relay_vault_id="relay",
+        slots=(
+            DoorSlot(
+                name="reports",
+                digest="legacy",
+                local_url="https://host.example/mcp-identity/reports",
+                channel_scoped=False,
+                credential_id="old-credential",
+                first_jti=str(_FIRST_JTI),
+            ),
         ),
     )
 
@@ -279,102 +294,36 @@ def _server(name, url):
     return BetaManagedAgentsMCPServerURLDefinition(type="url", name=name, url=url)
 
 
-def test_installed_slot_requires_the_original_registration_and_token(
-    settings, snapshot, token, choices
-):
-    from daimon.core.door_comparison import installed_slot
-
-    mount = snapshot.door_mount
-    (slot,) = mount.slots
-    assert installed_slot(settings, token, snapshot) == slot
-    other = _slot(choices[1].registration, sibling=True)
-    for fields in ({"door_mount": None}, {"chat_session_id": None}, {"vault_id": None}):
-        assert installed_slot(settings, token, snapshot.model_copy(update=fields)) is None, fields
-
-    for fields in (
-        {"digest": "other"},
-        {"local_url": "https://host.example/mcp-identity/other"},
-        {"channel_scoped": True},
-        {"name": "unknown"},
-    ):
-        changed = slot.model_copy(update=fields)
-        altered = snapshot.model_copy(
-            update={"door_mount": mount.model_copy(update={"slots": (changed,)})}
-        )
-        assert installed_slot(settings, token, altered) is None, fields
-    sibling_only = snapshot.model_copy(
-        update={"door_mount": mount.model_copy(update={"slots": (other,)})}
-    )
-    assert installed_slot(settings, token, sibling_only) is None
-
-    for authority in (
-        replace(token.authority, relay=replace(token.authority.relay, agent_name="other")),
-        replace(
-            token.authority,
-            registration=replace(
-                token.authority.registration, upstream_url="https://other.example/mcp"
-            ),
-        ),
-    ):
-        assert installed_slot(settings, replace(token, authority=authority), snapshot) is None
-    assert installed_slot(settings, replace(token, jti=_SIBLING_JTI), snapshot) is None
-
-    invalid_mounts = [
-        mount.model_copy(
-            update={"slots": (slot, other.model_copy(update={field: getattr(slot, field)}))}
-        )
-        for field in ("name", "local_url", "credential_id", "first_jti")
-    ]
-    noncanonical = slot.model_copy(update={"first_jti": _FIRST_JTI.hex})
-    invalid_mounts.append(mount.model_copy(update={"slots": (noncanonical,)}))
-    for unvalidated in (
-        *(snapshot.model_copy(update={"door_mount": invalid}) for invalid in invalid_mounts),
-        snapshot.model_copy(update={"chat_session_id": "invalid"}),
-        snapshot.model_copy(update={"vault_id": "relay"}),
-        snapshot.model_copy(update={"vault_id": "execution"}),
-    ):
-        with pytest.raises(ValidationError):
-            SessionSnapshot.model_validate(
-                {name: getattr(unvalidated, name) for name in SessionSnapshot.model_fields}
-            )
-        assert installed_slot(settings, token, unvalidated) is None
-
-
 @pytest.mark.parametrize(
     ("vaults", "expected"),
     [
-        (["execution", "relay", "ordinary", "caller"], True),
-        (["ordinary", "caller", "relay", "execution"], True),
-        (["execution", "relay"], False),
-        (["execution", "ordinary"], False),
-        (["relay", "ordinary"], False),
-        (["execution", "relay", "ordinary", "ordinary"], False),
-        (["execution", "relay", "ordinary", ""], False),
-        (["execution", "relay", "ordinary", " caller"], False),
-        (["execution", "relay", "ordinary", 42], False),
-        (("execution", "relay", "ordinary"), False),
+        (["relay", "ordinary", "caller"], True),
+        (["ordinary", "caller", "relay"], True),
+        (["relay"], False),
+        (["ordinary"], False),
+        (["relay", "ordinary", "ordinary"], False),
+        (["relay", "ordinary", ""], False),
+        (["relay", "ordinary", " caller"], False),
+        (["relay", "ordinary", 42], False),
+        (("relay", "ordinary"), False),
     ],
 )
-def test_recorded_vaults_require_complete_distinct_membership(snapshot, vaults, expected):
+def test_recorded_vaults_require_complete_distinct_membership(
+    snapshot, historical_mount, vaults, expected
+):
     from daimon.core.door_comparison import recorded_vaults_present
 
     assert recorded_vaults_present(snapshot, vaults) is expected
-    no_execution = snapshot.model_copy(
-        update={"door_mount": snapshot.door_mount.model_copy(update={"execution_vault_id": None})}
-    )
-    assert recorded_vaults_present(no_execution, ["ordinary", "relay"]) is True
-    # A session with no mount needs its own vault only; a damaged mount never counts as none.
-    unmounted = snapshot.model_copy(update={"door_mount": None})
-    assert recorded_vaults_present(unmounted, ["ordinary"]) is True
-    assert recorded_vaults_present(unmounted, ["caller"]) is False
-    damaged = snapshot.door_mount.model_copy(update={"slots": ()})
-    assert (
-        recorded_vaults_present(snapshot.model_copy(update={"door_mount": damaged}), vaults)
-        is False
-    )
+    ordinary = snapshot.model_copy(update={"receiver_vault_id": None, "declared_receivers": ()})
+    assert recorded_vaults_present(ordinary, ["ordinary"])
+    assert not recorded_vaults_present(ordinary, ["caller"])
+    historical = snapshot.model_copy(update={"door_mount": historical_mount})
+    assert not recorded_vaults_present(historical, vaults)
 
 
-def test_same_installation_keeps_the_first_security_facts(mapping, snapshot, choices):
+def test_same_installation_keeps_the_first_security_facts(
+    mapping, snapshot, choices, historical_mount
+):
     from daimon.core.door_comparison import same_installation
 
     assert same_installation(mapping, mapping) is True
@@ -413,22 +362,25 @@ def test_same_installation_keeps_the_first_security_facts(mapping, snapshot, cho
             is False
         ), field
 
-    mount = snapshot.door_mount
-    sibling = _slot(choices[1].registration, sibling=True)
-    paired = mount.model_copy(update={"slots": (*mount.slots, sibling)})
-    first = mapping.model_copy(
-        update={"effective_config": snapshot.model_copy(update={"door_mount": paired})}
+    sibling = _slot(choices[1].registration)
+    paired = snapshot.model_copy(
+        update={"declared_receivers": (*snapshot.declared_receivers, sibling)}
     )
+    first = mapping.model_copy(update={"effective_config": paired})
     for change in (
-        {"relay_vault_id": "other"},
-        {"execution_vault_id": "other"},
-        {"slots": (*mount.slots, sibling.model_copy(update={"credential_id": "credential-3"}))},
-        {"slots": (*mount.slots, sibling.model_copy(update={"first_jti": str(UUID(int=22))}))},
+        {"receiver_vault_id": "other"},
+        {"receiver_only": True},
+        {
+            "declared_receivers": (
+                *snapshot.declared_receivers,
+                sibling.model_copy(update={"digest": "stale"}),
+            )
+        },
+        {"declared_receivers": snapshot.declared_receivers},
     ):
-        changed = snapshot.model_copy(update={"door_mount": paired.model_copy(update=change)})
-        assert (
-            same_installation(first, mapping.model_copy(update={"effective_config": changed}))
-            is False
+        changed = paired.model_copy(update=change)
+        assert not same_installation(
+            first, mapping.model_copy(update={"effective_config": changed})
         ), change
 
     for field in (
@@ -442,12 +394,19 @@ def test_same_installation_keeps_the_first_security_facts(mapping, snapshot, cho
         missing = mapping.model_copy(update={field: None})
         assert same_installation(missing, missing) is False, field
     unmounted = mapping.model_copy(
-        update={"effective_config": snapshot.model_copy(update={"door_mount": None})}
+        update={
+            "effective_config": snapshot.model_copy(
+                update={"declared_receivers": (), "receiver_vault_id": None}
+            )
+        }
     )
     assert same_installation(unmounted, unmounted) is True
     assert same_installation(mapping, unmounted) is same_installation(unmounted, mapping) is False
-    damaged = mount.model_copy(update={"slots": ()})
-    for fields in ({"door_mount": damaged}, {"memory_read_only": 0}, {"agent_version": True}):
+    for fields in (
+        {"door_mount": historical_mount},
+        {"memory_read_only": 0},
+        {"agent_version": True},
+    ):
         malformed = mapping.model_copy(
             update={"effective_config": snapshot.model_copy(update=fields)}
         )
@@ -686,8 +645,9 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
     )
 
     saved = ma_agent(name="reader", tenant_id=TENANT)
-    mount = snapshot.door_mount.model_copy(update={"slots": (_slot(registration),)})
-    recorded = snapshot.model_copy(update={"door_mount": mount})
+    registration = registration.for_session(str(settings.mcp.public_url))
+    session = _with_pairs(DoorChoice(registration, ("summary", "revise")))
+    recorded = snapshot.model_copy(update={"declared_receivers": (_slot(registration),)})
     assert door_comparison.relay_scope_clear(settings, recorded, saved, session)
     choice = DoorChoice(registration, ("summary",), ("revise",))
     connections = DoorConnections(frozenset(), frozenset())
@@ -709,7 +669,6 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
         assert not door_comparison.installed_read_present(
             malformed, declaration, registration, "summary"
         )
-        assert not door_comparison.relay_scope_clear(settings, recorded, saved, malformed)
 
 
 def test_ordinary_connections_leave_every_competing_entry_visible(choices):
@@ -755,167 +714,42 @@ def test_ordinary_connections_leave_every_competing_entry_visible(choices):
         assert (current.model_dump(), original.model_dump()) == before
 
 
-def test_relay_scope_clear_proves_each_effective_exclusion(settings, snapshot, choices):
-    from daimon.core.door_comparison import (
-        installed_read_present,
-        ordinary_connections_clear,
-        relay_scope_clear,
-    )
+def test_relay_scope_clear_checks_saved_and_effective_plain_relays(
+    settings, snapshot, choices, historical_mount
+):
+    from daimon.core.door_comparison import relay_scope_clear
 
-    target, sibling = choices
-    mount = snapshot.door_mount
-    sibling_slot = _slot(sibling.registration, sibling=True)
-    paired = snapshot.model_copy(
-        update={"door_mount": mount.model_copy(update={"slots": (*mount.slots, sibling_slot)})}
-    )
-    unmounted = snapshot.model_copy(update={"door_mount": None})
-    target_only = _with_pairs(target)
-    effective = _with_pairs(target, sibling)
+    effective = _with_pairs(*choices)
     saved = ma_agent(name="reader", tenant_id=TENANT)
-    servers, tools = effective.agent.mcp_servers, effective.agent.tools
-    scoped = _server("new-scoped", "https://host.example/mcp-identity/new-scoped")
+    servers = effective.agent.mcp_servers
     ordinary = _server("ordinary", "https://host.example/mcp-identity/ordinary")
     external = _server("external", "https://external.example/mcp")
-    alias = _server("alias", sibling.registration.local_url)
-    saved_with_scope = saved.model_copy(update={"mcp_servers": [scoped]})
-    effective_with_scope = _arrays(effective, mcp_servers=[*servers, scoped])
+    scoped = _server("new-scoped", "https://host.example/mcp-identity/new-scoped")
     scoped_ordinary_settings = _settings(
         additional=(_SIBLING, {**_ORDINARY_RELAY, "channel_scoped": True})
     )
-    (sibling_config,) = tools[1].configs
-
-    cases = [
-        (settings, snapshot, saved, target_only, True),
-        (settings, paired, saved, effective, True),
-        (settings, paired, saved, _arrays(effective, mcp_servers=servers[::-1]), True),
-        (settings, paired, saved_with_scope, effective, False),
-        (settings, paired, saved, effective_with_scope, False),
-        (settings, paired, saved, _arrays(effective, mcp_servers=[*servers, ordinary]), True),
+    historical = snapshot.model_copy(update={"door_mount": historical_mount})
+    cases = (
+        (settings, snapshot, saved, effective, True),
+        (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, ordinary]), True),
+        (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, external]), True),
+        (settings, snapshot, saved.model_copy(update={"mcp_servers": [scoped]}), effective, False),
+        (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, scoped]), False),
         (
             scoped_ordinary_settings,
-            paired,
+            snapshot,
             saved,
             _arrays(effective, mcp_servers=[*servers, ordinary]),
             False,
         ),
-        (
-            settings,
-            paired,
-            saved,
-            _arrays(
-                effective,
-                mcp_servers=[
-                    *servers,
-                    _server("unknown", "https://host.example/mcp-identity/unknown"),
-                ],
-            ),
-            False,
-        ),
-        (settings, paired, saved, _arrays(effective, mcp_servers=[*servers, external]), True),
-        (
-            settings,
-            paired,
-            saved.model_copy(update={"mcp_servers": servers, "tools": tools}),
-            effective,
-            False,
-        ),
-        (settings, paired, saved, _arrays(effective, tools=tools[:1]), False),
-        (settings, snapshot, saved, effective, False),
-        (settings, paired, saved, _arrays(effective, mcp_servers=[*servers, servers[1]]), False),
-        (settings, paired, saved, _arrays(effective, tools=[*tools, tools[1]]), False),
-        (settings, paired, saved, _arrays(effective, mcp_servers=[*servers, alias]), False),
-        (settings, paired, saved, target_only, True),
-        (
-            settings.model_copy(
-                update={"mcp": settings.mcp.model_copy(update={"public_url": None})}
-            ),
-            paired,
-            saved,
-            effective_with_scope,
-            False,
-        ),
-        (settings, unmounted, saved, effective, True),
-        (settings, unmounted, saved, effective_with_scope, False),
-        (settings, unmounted.model_copy(update={"agent_name": "other"}), saved, effective, False),
-        (
-            settings,
-            paired.model_copy(update={"door_mount": mount.model_copy(update={"slots": ()})}),
-            saved,
-            effective,
-            False,
-        ),
-        (settings, paired, saved.model_copy(update={"mcp_servers": None}), effective, False),
-        (settings, paired, saved, _arrays(effective, tools=None), False),
-    ]
-    for update in (
-        {"digest": "wrong"},
-        {"local_url": "https://other.example/mcp"},
-        {"channel_scoped": True},
-    ):
-        wrong = paired.model_copy(
-            update={
-                "door_mount": mount.model_copy(
-                    update={"slots": (*mount.slots, sibling_slot.model_copy(update=update))}
-                )
-            }
-        )
-        cases.append((settings, wrong, saved, effective, False))
-    for configs in (
-        [],
-        [sibling_config.model_copy(update={"name": "unknown"})],
-        [sibling_config.model_copy(update={"enabled": False})],
-        [sibling_config.model_copy(update={"permission_policy": {"type": "always_allow"}})],
-    ):
-        cases.append(
-            (
-                settings,
-                paired,
-                saved,
-                _arrays(
-                    effective, tools=[tools[0], tools[1].model_copy(update={"configs": configs})]
-                ),
-                False,
-            )
-        )
-    scoped_settings = _settings(additional=({**_SIBLING, "channel_scoped": True},))
-    scoped_sibling = next(
-        r for r in eligible_door_registrations(scoped_settings) if r.name == "totals"
+        (settings, historical, saved, effective, False),
+        (settings, snapshot, saved.model_copy(update={"mcp_servers": None}), effective, False),
+        (settings, snapshot, saved, _arrays(effective, tools=None), False),
     )
-    scoped_snapshot = paired.model_copy(
-        update={
-            "door_mount": mount.model_copy(
-                update={"slots": (*mount.slots, _slot(scoped_sibling, sibling=True))}
-            )
-        }
-    )
-    cases.append((scoped_settings, scoped_snapshot, saved, effective, False))
-
     for config, recorded, template, returned, expected in cases:
         before = (template.model_dump(warnings=False), returned.model_dump(warnings=False))
         assert relay_scope_clear(config, recorded, template, returned) is expected
         assert (template.model_dump(warnings=False), returned.model_dump(warnings=False)) == before
-
-    absent_target = _with_pairs(sibling)
-    assert relay_scope_clear(settings, paired, saved, absent_target) is True
-    assert (
-        installed_read_present(
-            absent_target,
-            door_declaration(settings, target.registration),
-            target.registration,
-            "summary",
-        )
-        is False
-    )
-    assert relay_scope_clear(settings, paired, saved, effective) is True
-    no_connections = DoorConnections(frozenset(), frozenset())
-    assert ordinary_connections_clear(effective, saved, target, "summary", no_connections) is True
-    overlapping = replace(target.registration, upstream_url=sibling.registration.local_url)
-    assert (
-        ordinary_connections_clear(
-            effective, saved, DoorChoice(overlapping, target.reads), "summary", no_connections
-        )
-        is False
-    )
 
 
 def test_unheld_installation_refuses_each_recorded_hold(snapshot, token):

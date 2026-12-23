@@ -15,8 +15,6 @@ _RECEIVER_ENTRIES = {
     "buffer_door_reply",
     "erasure_request",
     "exchange_erasure",
-    "mint_door_mcp_token",
-    "verify_door_mcp_token",
 }
 _KEY = "mcp_identity.signing_key"
 
@@ -64,7 +62,6 @@ def test_identity_source_inventory() -> None:
         _CLI: {(public, _KEY): 1, (public, "load_signing_key"): 1},
         _MCP: {("_validate_settings", _KEY): 1, ("create_mcp_app", factory): 1},
         "adapters/mcp/daimon/adapters/mcp/door_relay.py": {
-            ("_verify_discovery", "verify_door_mcp_token"): 1,
             ("build_door_handler.handle_door_request", "buffer_door_reply"): 1,
             ("build_door_handler.list_for_session", "buffer_door_reply"): 1,
         },
@@ -84,9 +81,6 @@ def test_identity_source_inventory() -> None:
             (factory, "load_signing_key"): 1,
             (factory, "IdentitySigner"): 1,
         },
-        f"{_CORE}/mcp_vault.py": {("prepare_door_slot_update", "mint_door_mcp_token"): 1},
-        f"{_CORE}/door_creation.py": {("install_session_doors", "mint_door_mcp_token"): 1},
-        f"{_CORE}/door_decision.py": {("decide_read", "verify_door_mcp_token"): 1},
         f"{_CORE}/erasure_fanout.py": {
             ("exchange_erasure", "erasure_request"): 1,
         },

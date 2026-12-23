@@ -349,19 +349,7 @@ class SessionSnapshot(BaseModel):
 
     @property
     def receiver_bindings(self) -> tuple[DeclaredReceiver, ...]:
-        if self.door_mount is not None:
-            return self.active_legacy_receiver_slots
         return self.declared_receivers
-
-    @property
-    def active_legacy_receiver_slots(self) -> tuple[DoorSlot, ...]:
-        if self.door_mount is None:
-            return ()
-        if self.legacy_receiver_names is None:
-            return self.door_mount.slots
-        return tuple(
-            slot for slot in self.door_mount.slots if slot.name in self.legacy_receiver_names
-        )
 
     @model_validator(mode="after")
     def _valid_door_mount(self) -> Self:

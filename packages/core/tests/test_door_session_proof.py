@@ -1,8 +1,4 @@
-"""A signed read proved by the session's ordinary credential and its running, stamped turn.
-
-The receiver's own token is the other proof. Both must give the same decision, so the tests
-imported below are the receiver token's own, run again with the ordinary credential.
-"""
+"""Read admission and tool listing through the ordinary session credential."""
 
 from __future__ import annotations
 
@@ -16,162 +12,36 @@ from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import listed_session_tools
-from daimon.core.mcp_auth import (
-    DoorTokenFacts,
-    IssuedDoorToken,
-    SessionCredential,
-    mint_chat_mcp_token,
-)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy import update
 
-from . import test_door_decision as receiver
 from .conftest import origin_clock as origin_clock
 from .test_door_decision import (
     AGENT_PATH,
-    SECRET,
     _at,
     _dispatch,
     _document_bytes,
     _refused,
 )
 from .test_door_decision import api as api
-from .test_signed_evidence import ASKER, GENERAL
+from .test_door_decision import read_setup as read_setup
+from .test_signed_evidence import GENERAL
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
-
-receiver_setup = receiver.read_setup
-
-test_live_discord_admin_requires_current_guild_permissions = (
-    receiver.test_live_discord_admin_requires_current_guild_permissions
-)
-test_live_discord_next_request_sees_changed_permissions = (
-    receiver.test_live_discord_next_request_sees_changed_permissions
-)
-test_live_discord_validates_the_actual_audience = (
-    receiver.test_live_discord_validates_the_actual_audience
-)
-test_read_compares_the_original_mapping_after_provider_retrieval = (
-    receiver.test_read_compares_the_original_mapping_after_provider_retrieval
-)
-test_read_dispatch_keeps_the_original_request = (
-    receiver.test_read_dispatch_keeps_the_original_request
-)
-test_read_rechecks_ordinary_connections_and_operator_permission = (
-    receiver.test_read_rechecks_ordinary_connections_and_operator_permission
-)
-test_read_requires_current_admission_seals_and_memory = (
-    receiver.test_read_requires_current_admission_seals_and_memory
-)
-test_read_translates_strict_evidence_refusals = (
-    receiver.test_read_translates_strict_evidence_refusals
-)
-test_read_uses_the_original_invocation_before_waiting = (
-    receiver.test_read_uses_the_original_invocation_before_waiting
-)
-
-
-@pytest.fixture
-async def read_setup(receiver_setup):
-    """The same session and turn, asking with its ordinary credential."""
-    setup = receiver_setup
-    setup.mounted = setup.issued
-    authority = setup.mounted.facts.authority
-    async with setup.sessions.begin() as db:
-        _, jti, expires_at = await mint_chat_mcp_token(
-            db,
-            account_id=authority.account_id,
-            agent_id=authority.agent_id,
-            secret=SECRET.encode(),
-            now=_at(1),
-            chat_session_id=authority.relay.grant,
-        )
-    credential = SessionCredential(
-        tenant_id=authority.tenant_id,
-        account_id=authority.account_id,
-        agent_id=authority.agent_id,
-        grant=authority.relay.grant,
-        hold=None,
-        jti=jti,
-        expires_at=expires_at,
-        asker_user_id=ASKER,
-    )
-    setup.issued = IssuedDoorToken(
-        DoorTokenFacts(authority, jti, expires_at, by_session=True), credential
-    )
-    setup.request["token"] = credential
-    return setup
 
 
 def _use(setup, **changes):
     setup.request["token"] = replace(setup.request["token"], **changes)
 
 
-async def _without_mount(setup):
-    """The session as it will be once the receiver joins its ordinary configuration."""
-    data = setup.snapshot.model_dump(mode="json")
-    data.pop("door_mount")
-    await setup.change_mapping(effective_config=data)
-    setup.effective["vault_ids"] = ["ordinary"]
-
-
-async def test_both_proofs_give_the_same_decision(api, read_setup):
+async def test_a_read_requires_the_recorded_vault(api, read_setup):
     setup = read_setup
-    by_token = await _dispatch_with(setup, api, setup.mounted.token)
-    by_session = await _dispatch(setup, api)
-    assert by_session.document_bytes == by_token.document_bytes == _document_bytes(setup)
-    for field in ("pin", "operation", "arguments_json", "history", "registration"):
-        assert getattr(by_session, field) == getattr(by_token, field), field
-    # One identity: person, agent, session row, grant, hold and seals.
-    assert by_session.facts.authority == by_token.facts.authority
-    assert by_session.facts.by_session and not by_token.facts.by_session
-
-
-async def _dispatch_with(setup, api, token):
-    setup.queue()
-    return await setup.read(api, token=token)
-
-
-async def test_a_session_without_a_mount_reads_with_its_ordinary_credential_only(api, read_setup):
-    setup = read_setup
-    await _without_mount(setup)
-    dispatch = await _dispatch(setup, api)
-    assert dispatch.document_bytes == _document_bytes(setup)
-
-    await _refused(setup, api, "incapable", token=setup.mounted.token)
+    assert (await _dispatch(setup, api)).document_bytes == _document_bytes(setup)
     setup.effective["vault_ids"] = ["other"]
     setup.queue()
     await _refused(setup, api, "changed")
-
-
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [
-        (case, reason)
-        for case, reason in (
-            receiver.test_read_requires_recorded_and_effective_managed_agents_installation
-        )
-        .pytestmark[0]
-        .args[1]
-        # These four are about the receiver's own token and slot; `native-agent` mints one.
-        if case not in {"unmounted", "other-slot", "first-token", "slot-digest", "native-agent"}
-    ],
-)
-async def test_the_live_session_is_checked_the_same_way(api, read_setup, case, reason):
-    check = receiver.test_read_requires_recorded_and_effective_managed_agents_installation
-    await check(api, read_setup, case, reason)
-
-
-@pytest.mark.parametrize("change", [{"name": "other"}, {"digest": "stale"}])
-async def test_a_mounted_session_still_needs_its_current_slot(api, read_setup, change):
-    setup = read_setup
-    data = setup.snapshot.model_dump(mode="json")
-    data["door_mount"]["slots"][0].update(change)
-    await setup.change_mapping(effective_config=data)
-    setup.queue()
-    await _refused(setup, api, "access")
 
 
 async def _stop(setup):
@@ -216,8 +86,8 @@ async def _hold_session(setup):
         ("unknown-tool", "access"),
     ],
 )
-@pytest.mark.parametrize("receiver_setup", [False], indirect=True, ids=["with-a-write"])
-async def test_both_proofs_refuse_before_the_provider(api, read_setup, case, reason):
+@pytest.mark.parametrize("read_setup", [False], indirect=True, ids=["with-a-write"])
+async def test_the_session_refuses_before_the_provider(api, read_setup, case, reason):
     setup = read_setup
     changes = {}
     if case == "no-stamp":
@@ -236,8 +106,7 @@ async def test_both_proofs_refuse_before_the_provider(api, read_setup, case, rea
         (declaration,) = setup.request["settings"].mcp_identity.doors
         (write,) = [name for name, kind in declaration.door.tools if kind == "write"]
         changes["tool_name"] = {"write": write, "unknown-tool": "unlisted"}[case]
-    for token in (setup.request["token"], setup.mounted.token):
-        await _refused(setup, api, reason, token=token, **changes)
+    await _refused(setup, api, reason, **changes)
     assert not setup.script.requests
     assert setup.discord.bot_reads == 0
 
@@ -387,7 +256,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     assert not setup.script.requests and setup.discord.bot_reads == 0
 
 
-@pytest.mark.parametrize("receiver_setup", [True], indirect=True)
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
 @pytest.mark.parametrize("case", ["room", "held", "routine", "observer", "denied", "old_session"])
 async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, case):
     from daimon.core.tool_safety import ToolSafetyPolicy

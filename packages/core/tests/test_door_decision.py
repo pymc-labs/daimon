@@ -26,11 +26,17 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.mcp_auth import CHAT_TOKEN_TTL, DoorAuthority, IssuedDoorToken, mint_door_mcp_token
+from daimon.core.mcp_auth import (
+    CHAT_TOKEN_TTL,
+    DoorAuthority,
+    DoorTokenFacts,
+    SessionCredential,
+    mint_chat_mcp_token,
+)
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.place_decision import History
 from daimon.core.session_seal import origin_stamp
-from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
+from daimon.core.session_snapshot import DeclaredReceiver, SessionSnapshot
 from daimon.core.stores import mux_state, turn_origins
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.discord_admission_kv import mark_material_change
@@ -172,10 +178,17 @@ async def test_read_database_diagnostic(api, error, expected):
 
 
 @dataclass
+class SessionReadCredential:
+    facts: DoorTokenFacts
+    token: str
+    credential: SessionCredential
+
+
+@dataclass
 class ReadSetup:
     room: CertifiedRoom
     clock: OriginClock
-    issued: IssuedDoorToken
+    issued: SessionReadCredential
     principal: PlatformPrincipalRow
     origin: TurnOriginRow
     mapping: ThreadSessionRow
@@ -287,7 +300,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
     )
     (registration,) = eligible_door_registrations(settings)
     grant = str(uuid4())
-    jti = uuid4()
+    address = registration.for_session(str(settings.mcp.public_url))
     snapshot = SessionSnapshot(
         ma_agent_id=AGENT,
         agent_name="reader",
@@ -306,18 +319,14 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
         mcp_servers_sha256="servers",
         env_sha256=None,
         token_issued_at_by_installation={1: 1},
-        door_mount=DoorMount(
-            relay_vault_id="receiver",
-            execution_vault_id="execution",
-            slots=(
-                DoorSlot(
-                    name="tools",
-                    digest=registration.digest,
-                    local_url=registration.local_url,
-                    channel_scoped=False,
-                    credential_id="credential-example",
-                    first_jti=str(jti),
-                ),
+        receiver_vault_id="receiver",
+        has_declared_receiver=True,
+        declared_receivers=(
+            DeclaredReceiver(
+                name=address.name,
+                digest=address.digest,
+                local_url=address.local_url,
+                channel_scoped=False,
             ),
         ),
     )
@@ -412,10 +421,9 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 direct_mention_user_id=ASKER,
                 mention_check=lambda: True,
             ) == (grant, "worker-1", 1)
-            issued = await mint_door_mcp_token(
+            issued = await _issue_read_credential(
                 db,
-                settings=settings,
-                authority=DoorAuthority(
+                DoorAuthority(
                     registration,
                     tenant.id,
                     account.id,
@@ -424,8 +432,6 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                     None,
                     frozenset(),
                 ),
-                jti=jti,
-                secret=SECRET.encode(),
                 now=_at(1),
             )
 
@@ -444,7 +450,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                     {
                         "type": "url",
                         "name": "tools",
-                        "url": "https://app.example/mcp-identity/tools",
+                        "url": address.local_url,
                     }
                 ],
                 tools=[
@@ -466,7 +472,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                     }
                 ],
             ),
-            vault_ids=["ordinary", "receiver", "execution"],
+            vault_ids=["ordinary", "receiver"],
             resources=[
                 {"type": "memory_store", "memory_store_id": "memory-example", "access": "read_only"}
             ],
@@ -507,7 +513,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                     settings=settings,
                     discord=discord.reader,
                     client=client,
-                    token=issued.token,
+                    token=issued.credential,
                     registration=registration,
                     tool_name="read",
                     arguments={"filter": {"active": True, "limit": 1}},
@@ -538,26 +544,44 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 event.remove(pool, "checkin", checked_in)
 
 
-async def _replace_first_token(setup, *, agent_id=AGENT, minted_at=None):
-    jti = uuid4()
+async def _issue_read_credential(db, authority, *, now):
+    token, jti, expiry = await mint_chat_mcp_token(
+        db,
+        account_id=authority.account_id,
+        agent_id=authority.agent_id,
+        secret=SECRET.encode(),
+        now=now,
+        chat_session_id=authority.relay.grant,
+        session_kind="room",
+    )
+    credential = SessionCredential(
+        tenant_id=authority.tenant_id,
+        account_id=authority.account_id,
+        agent_id=authority.agent_id,
+        grant=authority.relay.grant,
+        hold=authority.hold,
+        jti=jti,
+        expires_at=expiry,
+        asker_user_id=ASKER,
+        session_kind="room",
+    )
+    return SessionReadCredential(DoorTokenFacts(authority, jti, expiry), token, credential)
+
+
+async def _replace_read_credential(setup, *, agent_id=AGENT, minted_at=None):
     authority = replace(
         setup.issued.facts.authority,
         agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=agent_id),
     )
     async with setup.sessions.begin() as writer:
-        issued = await mint_door_mcp_token(
-            writer,
-            settings=setup.request["settings"],
-            authority=authority,
-            jti=jti,
-            secret=SECRET.encode(),
-            now=minted_at if minted_at is not None else _at(1),
+        issued = await _issue_read_credential(
+            writer, authority, now=minted_at if minted_at is not None else _at(1)
         )
     snapshot = setup.snapshot.model_dump(mode="json")
     snapshot["ma_agent_id"] = agent_id
-    snapshot["door_mount"]["slots"][0]["first_jti"] = str(jti)
     await setup.change_mapping(ma_agent_id=agent_id, effective_config=snapshot)
-    setup.request["token"] = issued.token
+    setup.issued = issued
+    setup.request["token"] = issued.credential
 
 
 async def _dispatch(setup, api):
@@ -796,8 +820,6 @@ async def test_read_distinguishes_initial_rejection_from_withdrawal(
     when,
 ):
     setup = read_setup
-    await _refused(setup, api, "credential", token="not a bearer")
-    assert not setup.script.requests
     if when == "during-confirmation":
         real_collect = api.signed_evidence_in
 
@@ -851,9 +873,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
     ("case", "reason"),
     [
         ("unmounted", "incapable"),
-        ("other-slot", "incapable"),
-        ("first-token", "access"),
-        ("slot-digest", "access"),
+        ("changed-declaration", "access"),
         ("missing-responder", "invalid"),
         ("blank-name", "invalid"),
         ("native-agent", "changed"),
@@ -881,24 +901,20 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     setup = read_setup
     session = copy.deepcopy(setup.effective)
-    if case in {"unmounted", "other-slot", "first-token", "slot-digest", "open", "stamped-opener"}:
+    if case in {"unmounted", "changed-declaration", "open", "stamped-opener"}:
         data = setup.snapshot.model_dump(mode="json")
         if case == "unmounted":
-            data.pop("door_mount")
+            data["declared_receivers"] = []
+            data["has_declared_receiver"] = False
+            data["receiver_vault_id"] = None
             data["vault_id"] = None
-            await setup.change_mapping(effective_config=data, seal_ids=None)
+            await setup.change_mapping(effective_config=data)
         elif case in {"open", "stamped-opener"}:
             await setup.change_mapping(origin_thread_id=None, public_thread=False)
             if case == "open":
                 session["metadata"].pop(MA_METADATA_KEY_THREAD)
         else:
-            data["door_mount"]["slots"][0].update(
-                {
-                    "other-slot": {"name": "other"},
-                    "first-token": {"first_jti": str(uuid4())},
-                    "slot-digest": {"digest": "stale"},
-                }[case]
-            )
+            data["declared_receivers"][0]["digest"] = "stale"
             await setup.change_mapping(effective_config=data)
     elif case == "missing-responder":
         await setup.change_origin(responder_ma_agent_id="")
@@ -907,7 +923,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
     elif case == "native-agent":
         agent_id = "sh_agent_example"
         await setup.change_origin(responder_ma_agent_id=agent_id)
-        await _replace_first_token(setup, agent_id=agent_id)
+        await _replace_read_credential(setup, agent_id=agent_id)
     elif case == "native-binding":
         async with setup.sessions.begin() as db:
             original_binding = await mux_state.get_binding(db, setup.lease.slot)
@@ -940,9 +956,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     before_provider = {
         "unmounted",
-        "other-slot",
-        "first-token",
-        "slot-digest",
+        "changed-declaration",
         "missing-responder",
         "blank-name",
         "native-agent",
@@ -997,7 +1011,7 @@ async def test_read_compares_the_original_mapping_after_provider_retrieval(
         await paused.wait()
         if change == "receiver-installation":
             data = setup.snapshot.model_dump(mode="json")
-            data["door_mount"]["slots"][0]["credential_id"] = "other-credential"
+            data["receiver_vault_id"] = "other-receiver-vault"
             await setup.change_mapping(effective_config=data)
         elif change == "role":
             await setup.change_origin(role=Role.ADMIN)
@@ -1652,7 +1666,7 @@ async def test_read_returns_only_the_remaining_authority(
 ):
     setup = read_setup
     if limit == "credential":
-        await _replace_first_token(setup, minted_at=_at(4) - CHAT_TOKEN_TTL)
+        await _replace_read_credential(setup, minted_at=_at(4) - CHAT_TOKEN_TTL)
         await setup.clock.set(_at(4) - timedelta(microseconds=1))
     elif limit == "origin":
         await setup.change_origin(expires_at=_at(14))

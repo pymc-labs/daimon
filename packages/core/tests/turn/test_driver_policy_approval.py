@@ -20,7 +20,6 @@ from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, C
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import DoorChoice, door_pair, door_pair_present
 from daimon.core.place_decision import Restriction
-from daimon.core.session_snapshot import DoorMount
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -430,14 +429,11 @@ def installed_reads():
         }
     )
     (registration,) = eligible_door_registrations(settings)
+    registration = registration.for_session(str(settings.mcp.public_url))
     choice = DoorChoice(registration, ("summary",))
     server, toolset = door_pair(choice)
     assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="summary")
     return settings, _slot(registration), choice
-
-
-def _mount(slot):
-    return DoorMount(relay_vault_id="vault-1", slots=(slot,))
 
 
 def _event(tool_use_id, message=None):
@@ -539,7 +535,7 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
         )
 
     posture = door_posture(
-        PolicyApproval(decide=ordinary, observe=observed.append), mount=_mount(slot), decide=decide
+        PolicyApproval(decide=ordinary, observe=observed.append), receivers=(slot,), decide=decide
     )
     final = await run_turn_on_leg(fake, tool_confirmation=posture)
     assert final.error is None
@@ -573,6 +569,7 @@ def test_pure_pause_will_not_approve_an_unseen_tool(installed_reads, enabled):
     door["door"] = {"tools": [["unknown", "read"]]}
     settings = _settings(reports=door)
     (registration,) = eligible_door_registrations(settings)
+    registration = registration.for_session(str(settings.mcp.public_url))
     assert registration != original.registration
     choice = DoorChoice(registration, ("unknown",))
     server, toolset = door_pair(choice)
@@ -632,7 +629,7 @@ async def test_generated_posture_preserves_ordinary_and_unseen_calls(
     final = await run_turn_on_leg(
         fake,
         tool_confirmation=door_posture(
-            PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated
+            PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated
         ),
     )
     assert final.error is None
@@ -676,7 +673,7 @@ async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads
 
     posture = door_posture(
         PolicyApproval(decide=decide_ordinary, observe=observed.append),
-        mount=_mount(slot),
+        receivers=(slot,),
         decide=generated,
     )
     async with asyncio.timeout(2):
@@ -715,7 +712,7 @@ async def test_replayed_generated_id_is_decided_only_once(installed_reads):
     async def ordinary(call):
         pytest.fail("an ordinary decider received the generated call")
 
-    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    posture = door_posture(PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated)
     final = await run_turn_on_leg(fake, tool_confirmation=posture)
     assert final.error is None
     assert decided == ["tu_read"]
@@ -734,7 +731,7 @@ async def test_generated_decider_failure_propagates_without_fallback(installed_r
     async def ordinary(call):
         pytest.fail("ordinary approval must not answer a failed generated decision")
 
-    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    posture = door_posture(PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated)
     with pytest.raises(RuntimeError, match="^evidence collection failed$"):
         await run_turn_on_leg(fake, tool_confirmation=posture)
     assert not any(event["result"] == "allow" for event in _confirmations(fake))
@@ -777,7 +774,7 @@ async def test_stop_during_generated_decision_retires_ordinary_approval(installe
 
     posture = door_posture(
         PolicyApproval(decide=ordinary, observe=observed.append),
-        mount=_mount(slot),
+        receivers=(slot,),
         decide=generated,
     )
     with _stamped_execution():

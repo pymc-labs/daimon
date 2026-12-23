@@ -829,15 +829,13 @@ def create_mcp_app(
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.discord_admission import DiscordAdmission
 
-                # Both decisions share one Discord reader. The middleware below serves the
-                # room handler; the personal one is reachable by no route.
+                # The session relay and personal tools share one Discord reader.
                 discord = DiscordAdmission(effective_settings, effective_sessionmaker)
-                app.state.signed_room = signed_room = build_door_handler(
+                signed_room = build_door_handler(
                     settings=effective_settings,
                     discord=discord,
                     signer=signer,
                     client=effective_anthropic,
-                    resolver=runtime.resolver_cache,
                     sessions=effective_sessionmaker,
                 )
                 app.state.decide_personal = partial(
@@ -855,7 +853,6 @@ def create_mcp_app(
                     Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
                 ),
                 doors={door.name: door for door in identity.doors},
-                signed_room=signed_room,
             )
     if github_router_client is not None:
         assert fernet is not None
