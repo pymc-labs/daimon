@@ -58,6 +58,8 @@ from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.session_snapshot import (
+    DoorMount,
+    DoorSlot,
     fingerprint_identity,
     fingerprint_mutable,
     hash_mcp_servers,
@@ -276,7 +278,6 @@ class World:
         declared=True,
         agents=("reader",),
         management=False,
-        legacy=True,
         reads=("read",),
         writes=(),
         other_servers=(),
@@ -285,16 +286,6 @@ class World:
         before_request=None,
         workspace=GUILD,
     ):
-        if legacy:
-            from daimon.core.turn import prepare
-
-            create = prepare.create_session
-
-            async def legacy_create(*args, **kwargs):
-                return await create(*args, **(kwargs | {"session_kind": None}))
-
-            self.monkeypatch.setattr(prepare, "create_session", legacy_create)
-
         declared_tools = [
             *((name, "read") for name in reads),
             *((name, "write") for name in writes),
@@ -439,25 +430,7 @@ class World:
 
     async def _discover(self):
         credential = self.shared_auth
-        if credential is None:
-            (credential,) = self.credentials
-        if self.shared_auth is not None:
-            self.wire.replies.append(relay._json_reply(self.catalogue or CATALOGUE))
-        else:
-            self.wire.replies.extend(
-                (
-                    relay._json_reply(
-                        b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",'
-                        b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}'
-                    ),
-                    web.Response(status=202),
-                    relay._json_reply(
-                        b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
-                        b'{"name":"unlisted","inputSchema":{"type":"object"}},'
-                        b'{"name":"read","inputSchema":{"type":"object"}}]}}'
-                    ),
-                )
-            )
+        self.wire.replies.append(relay._json_reply(self.catalogue or CATALOGUE))
         initialize = {
             "jsonrpc": "2.0",
             "id": 0,
@@ -486,8 +459,6 @@ class World:
 
     async def _read(self, *, expect_dispatch=True):
         credential = self.shared_auth
-        if credential is None:
-            (credential,) = self.credentials
         if expect_dispatch:
             self.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
         async with self.http() as http:
@@ -710,7 +681,7 @@ async def test_nothing_changes_without_a_declared_receiver(world):
     assert not hasattr(world.app.state, "decide_personal")
     async with world.http() as http:
         for method in ("GET", "POST", "DELETE"):
-            response = await http.request(method, relay.PATH)
+            response = await http.request(method, "/mcp-identity/tools")
             assert response.status_code == 404
     assert not world.wire.posts and world.discord.bot_reads == 0
 
@@ -731,14 +702,13 @@ async def test_a_session_without_the_receiver_is_created_as_before(world, case):
         assert refused["vault_ids"] == ["vlt_1", "vlt_0"]
         assert [event["stage"] for event in fallback] == ["create"]
         assert world.vaults.archived == ["vlt_1"]
-        (credential,) = world.credentials
         async with world.http() as http:
             response = await http.post(
-                credential["mcp_server_url"],
-                headers={"authorization": f"Bearer {credential['token']}"},
-                json=relay.LIST,
+                world.shared_auth["mcp_server_url"],
+                headers={"authorization": f"Bearer {world.shared_auth['token']}"},
+                json=relay.CALL,
             )
-        assert (response.status_code, response.content) == (401, b"")
+        assert response.status_code == 200 and response.json()["result"]["isError"]
     else:
         assert len(world.creates) == 1 and not fallback
         assert not world.credentials and list(world.vaults.names) == ["vlt_0"]
@@ -746,7 +716,7 @@ async def test_a_session_without_the_receiver_is_created_as_before(world, case):
 
 
 async def test_setup_room_does_not_get_a_receiver_or_read_stamp(world):
-    await world.start(management=True, legacy=False)
+    await world.start(management=True)
     admission = replace(
         world.admission,
         config=world.admission.config.model_copy(update={"thread_binding_kind": "setup"}),
@@ -758,7 +728,7 @@ async def test_setup_room_does_not_get_a_receiver_or_read_stamp(world):
 
 @pytest.mark.parametrize("in_flight", [False, True], ids=["idle", "active"])
 async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
-    await world.start(management=True, legacy=False, agents=("reader", "research"), dm=True)
+    await world.start(management=True, agents=("reader", "research"), dm=True)
     tenant_id = world.room.tenant_id
     original = world.admission.agent
     other = ma_agent(
@@ -871,7 +841,7 @@ async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
 
 @pytest.mark.parametrize("replaces", [False, True], ids=["first", "replacement"])
 async def test_a_mention_opens_a_session_that_can_read(world, replaces):
-    await world.start(management=True, legacy=False, writes=("google_mail_draft", "another_write"))
+    await world.start(management=True, writes=("google_mail_draft", "another_write"))
     catalogue = json.loads(CATALOGUE)
     catalogue["result"]["tools"].extend(
         {"name": name, "inputSchema": {"type": "object"}}
@@ -1011,9 +981,53 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert len(world.creates) == 1 and not world.credentials
 
 
+async def test_an_old_receiver_mount_is_replaced_once_and_the_next_read_works(world):
+    await world.start(management=True)
+    old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
+    (receiver,) = eligible_door_registrations(world.settings)
+    legacy = old.snapshot.model_copy(
+        update={
+            "has_declared_receiver": True,
+            "door_mount": DoorMount(
+                relay_vault_id="legacy-receiver-vault",
+                execution_vault_id="legacy-execution-vault",
+                slots=(
+                    DoorSlot(
+                        name=receiver.name,
+                        digest=receiver.digest,
+                        local_url=receiver.local_url,
+                        channel_scoped=False,
+                        credential_id="legacy-receiver-slot",
+                        first_jti=str(uuid4()),
+                    ),
+                ),
+            ),
+        }
+    )
+    async with world.sessions.begin() as db:
+        await record_snapshot(
+            db,
+            id=old.mapping_id,
+            snapshot=legacy,
+            identity_fingerprint=fingerprint_identity(legacy),
+            mutable_fingerprint=fingerprint_mutable(legacy),
+        )
+
+    replacement = await world.bind()
+    assert replacement.continuity.applied == ("vault",)
+    assert (await world.stored(replacement)).predecessor_id == old.mapping_id
+    assert replacement.snapshot.door_mount is None
+    assert replacement.snapshot.receiver_bindings
+    await world.ask(replacement)
+
+    again = await world.bind()
+    assert again.reused and again.mapping_id == replacement.mapping_id
+    assert len(world.creates) == 2
+
+
 @pytest.mark.parametrize("interrupt", [False, True], ids=["sign-in", "interrupted"])
 async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interrupt):
-    await world.start(management=True, legacy=False)
+    await world.start(management=True)
     admission = world.admission
     tenant_id = world.room.tenant_id
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT)
@@ -1104,7 +1118,7 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
 
 @pytest.mark.parametrize("place", ["guest", "outside-space", "unattended"])
 async def test_an_existing_thread_waits_for_an_eligible_turn(world, place):
-    await world.start(management=True, legacy=False, guest=place == "guest")
+    await world.start(management=True, guest=place == "guest")
     old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
     admission = world.admission
     if place == "outside-space":
@@ -1120,7 +1134,7 @@ async def test_an_existing_thread_waits_for_an_eligible_turn(world, place):
 
 
 async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world):
-    await world.start(management=True, legacy=False)
+    await world.start(management=True)
     first = await world.bind()
     no_declaration = await world.bind(deps=replace(world.deps, settings=world.undeclared))
     assert no_declaration.reused and no_declaration.mapping_id == first.mapping_id
@@ -1149,7 +1163,7 @@ async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world)
 
 
 async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(world):
-    await world.start(management=True, legacy=False)
+    await world.start(management=True)
     admission = world.admission
     agent = ma_agent(
         id=admission.agent.id,
@@ -1354,7 +1368,6 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         declared=case != "undeclared",
         agents=("other",) if case == "other-agent" else ("reader",),
         management=True,
-        legacy=False,
         before_request=provider,
         workspace="42" if case == "other-server" else GUILD,
         other_servers=(
@@ -1647,7 +1660,6 @@ INITIALIZE = {
 
 async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
     await world.start(
-        legacy=False,
         other_servers=(
             {
                 "name": "other",
@@ -1681,10 +1693,13 @@ async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
             "accept": "application/json, text/event-stream",
         }
         async with world.http(raise_app_exceptions=False) as http:
-            for path in ("/mcp", "/mcp/connectors/ordinary", relay.PATH):
+            for path in ("/mcp", "/mcp/connectors/ordinary"):
                 for body in (relay.LIST, relay.CALL):
                     response = await http.post(path, headers=headers, json=body)
                     assert response.status_code == 401
+            for body in (relay.LIST, relay.CALL):
+                response = await http.post("/mcp-identity/tools", headers=headers, json=body)
+                assert response.status_code == 503
             for path in ("/mcp/connectors/other", "/mcp/connectors/%74ools"):
                 listed = await http.post(path, headers=headers, json=relay.LIST)
                 assert (listed.status_code, listed.content) == (200, EMPTY)
@@ -1716,9 +1731,7 @@ async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
     ids=["tools-off", "receiver-only", "server-without-toolset"],
 )
 async def test_unchanged_chat_keeps_its_session(world, management, toolset_on, mounts_receiver):
-    await world.start(
-        legacy=False, management=management, agents=("reader",) if mounts_receiver else ("other",)
-    )
+    await world.start(management=management, agents=("reader",) if mounts_receiver else ("other",))
     agent = ma_agent(
         id=AGENT,
         name="reader",
@@ -1788,7 +1801,7 @@ async def _assert_approval_token(world, prepared):
 
 @pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
 async def test_an_existing_receiver_session_can_add_daimons_toolset(world, sealed):
-    await world.start(legacy=False)
+    await world.start()
     admission = world.admission
     if sealed:
         admission = replace(admission, source_sealed=True, origin_seal_ids=frozenset({GENERAL}))
@@ -1900,7 +1913,6 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     )
     await world.start(
         management=management,
-        legacy=False,
         reads=("read", *personal),
         writes=("google_mail_draft", "another_write") if declares_draft else (),
         dm=True,
@@ -2801,13 +2813,9 @@ async def _withhold_private_dm_reply(world, *, cancel):
         assert len(world.wire.calls) == sent
 
 
-@pytest.mark.parametrize(
-    ("existing", "legacy"),
-    [(False, False), (True, False), (True, True)],
-    ids=["fresh", "existing-shared", "existing-legacy"],
-)
-async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy):
-    await world.start(management=True, legacy=legacy)
+@pytest.mark.parametrize("existing", [False, True], ids=["fresh", "existing"])
+async def test_an_agents_connector_shadows_the_receiver(world, existing):
+    await world.start(management=True)
     prepared = await world.bind() if existing else None
     admission = world.admission
     agent = ma_agent(
@@ -2829,7 +2837,7 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
     )
     _register(world.transport.state, agent)
 
-    if prepared is not None and not legacy:
+    if prepared is not None:
         sent = len(world.wire.posts)
         await world.ask(prepared, refused=True)
         assert len(world.wire.posts) == sent
@@ -2863,15 +2871,9 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
         assert result.reused
         stored = await world.stored(result)
         assert not stored.effective_config.receiver_bindings
-        if legacy:
-            assert stored.effective_config.door_mount == prepared.snapshot.door_mount
-            assert stored.effective_config.legacy_receiver_names == ()
         resumed = await world.bind(replace(admission, agent=agent))
         assert resumed.reused and resumed.mapping_id == result.mapping_id
         await world.ask(resumed, own_connector=True)
-        if legacy:
-            # The provider stub discovers with one legacy credential per session.
-            world.credentials.clear()
         _register(world.transport.state, admission.agent)
         before = len(world.creates)
         restored = await world.bind()
@@ -2883,8 +2885,7 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
         assert len(world.creates) == before + 1
 
 
-async def test_the_relay_address_answers_as_the_mount_does(world):
-    """The key test: one person, agent and place, asked through both routes in one turn."""
+async def test_the_session_relay_lists_and_reads_with_projected_answers(world):
     await world.start(management=True, reads=("read", *sorted(PERSONAL_GOOGLE_TOOLS)))
     north = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
     await _set_spaces(
@@ -2939,7 +2940,7 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
     world.while_creating, world.while_running = list_while_creating, ask_the_relay
     with capture_logs() as logs:
         prepared = await world.bind()
-        await world.ask(prepared)  # It also reads through the mount, after the relay.
+        await world.ask(prepared)
 
     assert seen == {
         "creating": (200, LISTED),
@@ -2953,19 +2954,17 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
         "list": (200, LISTED),
         "call": (200, relay.PROJECTED),
     }
-    (by_session, _, first), (by_mount, _, second) = world.wire.calls[-2:]
-    assert by_session == by_mount, "the same arguments and byte-identical audience document"
-    assert first.document == second.document
+    sent_body, _, first = world.wire.calls[-1]
     person, (space,) = first.document.caller.person, first.document.place.spaces
     assert (person.email, person.email_how) == ("zq.reader.77@example.test", "imported")
     assert (space.name, space.standing, space.settings) == ("north", "member", north)
     # Neither the log, the model's side of the conversation nor the answer repeats the address.
     for elsewhere in (logs, world.creates, world.transport.state.sent_batches, seen):
         assert "zq.reader" not in repr(elsewhere)
-    assert list(by_session["params"]["_meta"]) == ["daimon/audience"]
+    assert list(sent_body["params"]["_meta"]) == ["daimon/audience"]
 
 
-async def test_the_relay_address_refuses_what_the_mount_refuses(world):
+async def test_the_session_relay_refuses_unbound_held_and_expired_credentials(world):
     """No refused request reaches the receiver, while the same turn may read."""
     await world.start(management=True)
     prepared = await world.bind()
@@ -2981,7 +2980,6 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
     revoked, jti = await world.mint(chat_session_id=grant)
     async with world.sessions.begin() as db:
         assert await revoke_mcp_token(db, jti=jti, now=now) is not None
-    (mount,) = world.credentials
     unlisted = relay.CALL | {"params": {"name": "unlisted", "arguments": {}}}
     seen = {}
 
@@ -3002,7 +3000,6 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
             ("expired handshake", INITIALIZE, expired),
             ("expired list", relay.LIST, expired),
             ("revoked", relay.CALL, revoked),
-            ("receiver token", relay.CALL, mount["token"]),
             ("undeclared tool", unlisted, None),
         ):
             if name == "held list":
@@ -3043,7 +3040,6 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
         "expired": (401, b""),
         "expired list": (200, EMPTY),
         "revoked": (401, b""),
-        "receiver token": (401, b""),
         "undeclared tool": tool_error(relay.GENERIC),
         "undeclared name": (
             200,
@@ -3117,7 +3113,6 @@ async def test_owner_dm_routine_uses_its_own_receiver(world, scenario):
     personal = sorted(PERSONAL_GOOGLE_TOOLS - {"google_mail_draft"})
     await world.start(
         management=True,
-        legacy=False,
         reads=("read", *personal),
         writes=("google_mail_draft", "another_write"),
         dm=True,

@@ -437,13 +437,20 @@ def _receiver_snapshot_fields() -> dict[str, object]:
 def test_door_mount_round_trips_as_creation_facts_only(door_slots: list[dict[str, object]]) -> None:
     mount = {"relay_vault_id": "vault-2", "slots": door_slots}
     ordinary = _receiver_snapshot_fields()
+    legacy_names = [door_slots[0]["name"]]
     snapshot = SessionSnapshot.model_validate(
-        {**ordinary, "door_mount": {**mount, "execution_vault_id": None}}
+        {
+            **ordinary,
+            "door_mount": {**mount, "execution_vault_id": None},
+            "legacy_receiver_names": legacy_names,
+        }
     )
     serialized = snapshot.model_dump_json()
-    assert json.loads(serialized) == {**ordinary, "door_mount": mount}, (
-        "retain exact creation facts"
-    )
+    assert json.loads(serialized) == {
+        **ordinary,
+        "door_mount": mount,
+        "legacy_receiver_names": legacy_names,
+    }
     restored = SessionSnapshot.model_validate_json(serialized)
     assert restored.door_mount is not None, "the reader must retain the mount"
     assert restored.door_mount.receiver_urls == (
@@ -454,6 +461,7 @@ def test_door_mount_round_trips_as_creation_facts_only(door_slots: list[dict[str
         restored.door_mount.relay_vault_id = "vault-4"
     with pytest.raises(ValidationError, match="frozen_instance"):
         restored.door_mount.slots[0].local_url = "https://example.org/item-c"
+    assert restored.receiver_bindings == ()
     unmounted = SessionSnapshot.model_validate(ordinary)
     assert fingerprint_identity(restored) == fingerprint_identity(unmounted), "same identity"
     assert fingerprint_mutable(restored) == fingerprint_mutable(unmounted), "same mutable state"

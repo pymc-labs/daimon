@@ -24,46 +24,37 @@ from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
-from daimon.adapters.mcp import door_relay, door_transport
+from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
-from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_auth import (
-    DoorAuthority,
     SessionCredential,
     bind_execution_session,
     mint_agent_mcp_token,
     mint_chat_mcp_token,
-    mint_door_mcp_token,
 )
-from daimon.core.mcp_identity import IdentitySigner, RelayBinding, generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.mux_backend import resource_scope
-from daimon.core.stores import UnflushedReadState, mux_state
-from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores import mux_state
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_execution_origin_id
-from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
-from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
-from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy import event, exc
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.applications import Starlette
-from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Mount, Route
+from starlette.routing import Route
 from structlog.testing import capture_logs
 
 from packages.core.tests.conftest import origin_clock as origin_clock
@@ -73,6 +64,7 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
+    _issue_read_credential,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
@@ -80,7 +72,7 @@ from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at,
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
-PATH = "/mcp-identity/tools"
+PATH = "/mcp/connectors/tools"
 PING = {"jsonrpc": "2.0", "id": 9, "method": "ping"}
 LIST = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 NOTIFICATION = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -123,6 +115,21 @@ UNCATEGORIZED = (
     b'"message":"I can only use this data server in a channel with a confirmed category. '
     b'Please mention me in an eligible channel."}}'
 )
+CALL_FAILED = "I couldn’t use this data server. Please try again."
+
+
+def _tool_error(message, request_id=9):
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+
+
 DISCOVERY_SECRET = "é" * 16
 
 
@@ -183,6 +190,7 @@ async def test_live_discord_room_factory(read_setup):
     setup = read_setup
     settings = setup.request["settings"]
     settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    settings.features["mcp_connector_relay"] = "on"
     shared = []
 
     async def also_personal(request):
@@ -197,7 +205,11 @@ async def test_live_discord_room_factory(read_setup):
     app = create_mcp_app(
         settings=settings, sessionmaker=setup.sessions, anthropic=setup.request["client"]
     )
-    headers = {"authorization": f"Bearer {setup.issued.token}"}
+    async with setup.sessions.begin() as writer:
+        issued = await _issue_read_credential(
+            writer, setup.issued.facts.authority, now=datetime.now(UTC)
+        )
+    headers = {"authorization": f"Bearer {issued.token}"}
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://app.example"
@@ -209,13 +221,19 @@ async def test_live_discord_room_factory(read_setup):
         settings.environment.name = "staging"
         setup.queue()
         response = await http.post(PATH, headers=headers, json=CALL)
-        assert (response.status_code, response.content) == (200, GENERIC)
+        assert (response.status_code, response.content) == (
+            200,
+            _tool_error(json.loads(GENERIC)["error"]["message"]),
+        )
         assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
 
         settings.environment.name = ""
         setup.queue()
         response = await http.post(PATH, headers=headers, json=CALL)
-    assert (response.status_code, response.content) == (200, GENERIC)
+    assert (response.status_code, response.content) == (
+        200,
+        _tool_error(json.loads(GENERIC)["error"]["message"]),
+    )
     assert await asyncio.gather(*shared) == ["bot_refused"]
     assert setup.discord.bot_reads == 1
     assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
@@ -231,15 +249,14 @@ class Entry:
         discord=None,
         provider=None,
         sessions=None,
-        token="rejected-bearer",
+        credential=None,
     ):
         self.settings = settings
         self.discord = discord
         self.signer = signer
         self.provider = provider
         self.sessions = sessions
-        self.token = token
-        self.resolver = new_resolver_cache()
+        self.credential = credential
         self.receives = []
 
     async def request(
@@ -247,11 +264,7 @@ class Entry:
         body=PING,
         *,
         path=PATH,
-        prefix="",
-        method="POST",
-        headers=None,
         content=None,
-        scope_changes=None,
         raise_app_exceptions=True,
         credential=None,
         **handler_options,
@@ -261,24 +274,19 @@ class Entry:
             discord=self.discord,
             signer=self.signer,
             client=self.provider,
-            resolver=self.resolver,
             sessions=self.sessions,
             **handler_options,
         )
-        inner = Starlette(
-            routes=[Route("/mcp-identity/{name:path}", handler, methods=["GET", "POST"])]
-        )
-        if credential is not None:
 
-            async def relayed(request):
-                served = door_relay.served_receiver(self.settings, "tools")
-                raw = await request.body()
-                return await handler(
-                    door_relay.SessionRequest(credential, *served, json.loads(raw), raw)
-                )
+        async def relayed(request):
+            served = door_relay.served_receiver(self.settings, "tools")
+            raw = await request.body()
+            session_request = door_relay.SessionRequest(
+                credential or self.credential, *served, json.loads(raw), raw
+            )
+            return await handler(session_request)
 
-            inner = Starlette(routes=[Route(path, relayed, methods=["POST"])])
-        mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
+        mounted = Starlette(routes=[Route(path, relayed, methods=["POST"])])
 
         async def app(scope, receive, send):
             async def counted():
@@ -286,31 +294,13 @@ class Entry:
                 self.receives.append(message)
                 return message
 
-            if scope_changes is None:
-                await mounted(scope, counted, send)
-            else:
-                request = Request(
-                    scope | {"path_params": {"name": "tools"}} | scope_changes, counted
-                )
-                response = await handler(request)
-                await response(scope, counted, send)
+            await mounted(scope, counted, send)
 
-        if headers is None:
-            headers = {
-                "authorization": f"Bearer {self.token}",
-                "x-private": "private-client-header",
-            }
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions),
             base_url="http://app.example",
         ) as client:
-            return await client.request(
-                method,
-                prefix + path,
-                headers=headers,
-                json=body if content is None else None,
-                content=content,
-            )
+            return await client.post(path, json=body if content is None else None, content=content)
 
 
 @pytest.fixture
@@ -379,7 +369,14 @@ async def wire(tmp_path):
     context, ca = _server_tls(tmp_path)
     signing_key = generate_signing_key()
     observed = SimpleNamespace(
-        ca=ca, posts=[], calls=[], signatures=[], replies=deque(), receiver=None, failures=[]
+        ca=ca,
+        posts=[],
+        calls=[],
+        signatures=[],
+        replies=deque(),
+        receiver=None,
+        failures=[],
+        signing_key=signing_key,
     )
 
     async def reply(request):
@@ -462,78 +459,31 @@ def _json_reply(body, *, headers=None):
 
 
 @pytest.fixture
-async def discovery(sessions, origin_clock, wire):
+async def discovery(sessions, wire):
     settings = _settings(wire.url, ca=wire.ca)
-    (registration,) = eligible_door_registrations(settings)
     (declaration,) = settings.mcp_identity.doors
-    script = ScriptedTransport()
 
-    async def respond(request):
-        assert request.method == "GET" and request.content == b""
-        assert request.headers["x-api-key"] == "test"
-        response = script.dispatch(request)
-        if state.on_lookup is not None:
-            await state.on_lookup()
-        return response
+    async def unexpected_provider(_request):
+        pytest.fail("the provider received a receiver tool list request")
 
-    async with origin_clock(_at(3)) as clock:
-        async with sessions.begin() as writer:
-            tenant = await make_tenant(writer, platform="discord", workspace_id="19")
-            account = await make_account(writer, tenant=tenant)
-            agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT)
-            issued = await mint_door_mcp_token(
-                writer,
-                settings=settings,
-                authority=DoorAuthority(
-                    registration,
-                    tenant.id,
-                    account.id,
-                    agent_id,
-                    RelayBinding("reader", session_key=uuid4(), grant=str(uuid4())),
-                    None,
-                    frozenset(),
-                ),
-                jti=uuid4(),
-                secret=DISCOVERY_SECRET.encode(),
-                now=_at(1),
-            )
-        saved = ma_agent(id=AGENT, tenant_id=tenant.id, name="reader", model="example")
-        async with build_async_anthropic(
-            transport=httpx.MockTransport(respond),
-            api_key="test",
-            base_url="https://provider.example",
-            max_retries=2,
-        ) as provider:
-            endpoint = Entry(
-                settings,
-                wire.signer_for(declaration),
-                provider=provider,
-                sessions=sessions,
-                token=issued.token,
-            )
-            payload = saved.model_dump(mode="json")
-
-            def queue(*, cold=False, status=200, **changes):
-                response = (
-                    list_response([payload | changes])
-                    if cold and status == 200
-                    else httpx.Response(status, json=payload | changes)
-                )
-                script.queue(ScriptedReply("GET", "/v1/agents" if cold else AGENT_PATH, response))
-
-            state = SimpleNamespace(
-                saved=saved,
-                on_lookup=None,
-                entry=endpoint,
-                issued=issued,
-                script=script,
-                queue=queue,
-                clock=clock,
-                tenant=tenant,
-                agent_id=agent_id,
-            )
-            yield state
-            script.assert_consumed()
+    async with sessions.begin() as writer:
+        tenant = await make_tenant(writer, platform="discord", workspace_id="19")
+        account = await make_account(writer, tenant=tenant)
+    async with build_async_anthropic(
+        transport=httpx.MockTransport(unexpected_provider),
+        api_key="test",
+        base_url="https://provider.example",
+        max_retries=2,
+    ) as provider:
+        yield SimpleNamespace(
+            entry=Entry(
+                settings, wire.signer_for(declaration), provider=provider, sessions=sessions
+            ),
+            account_id=account.id,
+            grant=str(uuid4()),
+            tenant=tenant,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT),
+        )
 
 
 @pytest.fixture
@@ -548,211 +498,20 @@ async def signed_call(read_setup, wire):
         settings.model_dump() | {"mcp_identity": {"servers": [declaration]}}
     )
     (registration,) = eligible_door_registrations(settings)
-    assert registration.local_url == "https://app.example/mcp-identity/tools"
-    async with setup.sessions.begin() as writer:
-        setup.issued = await mint_door_mcp_token(
-            writer,
-            settings=settings,
-            authority=replace(setup.issued.facts.authority, registration=registration),
-            jti=uuid4(),
-            secret=SECRET.encode(),
-            now=_at(1),
-        )
-    mount = setup.snapshot.door_mount
-    (slot,) = mount.slots
-    slot = slot.model_copy(
-        update={"digest": registration.digest, "first_jti": str(setup.issued.facts.jti)}
-    )
+    (slot,) = setup.snapshot.declared_receivers
     setup.snapshot = setup.snapshot.model_copy(
-        update={"door_mount": mount.model_copy(update={"slots": (slot,)})}
+        update={"declared_receivers": (slot.model_copy(update={"digest": registration.digest}),)}
     )
     await setup.change_mapping(effective_config=setup.snapshot.model_dump(mode="json"))
-    setup.request.update(settings=settings, registration=registration, token=setup.issued.token)
+    setup.request.update(settings=settings, registration=registration)
     return Entry(
         settings,
         wire.signer_for(declaration),
         discord=setup.discord.reader,
         provider=setup.request["client"],
         sessions=setup.sessions,
-        token=setup.issued.token,
+        credential=setup.issued.credential,
     )
-
-
-@pytest.mark.parametrize(
-    ("case", "server"),
-    [
-        ("missing-name", None),
-        ("unknown", None),
-        ("slash", None),
-        ("query", None),
-        ("encoded", None),
-        ("raw-path", None),
-        ("method", None),
-        ("ineligible", None),
-        ("scoped", None),
-        ("write-only", None),
-        ("missing-secret", "tools"),
-        ("short-secret", "tools"),
-        ("signer-name", "tools"),
-    ],
-)
-@pytest.mark.parametrize("prefix", ["", "/edge"])
-async def test_door_handler_refuses_unavailable_routes_before_receiving(
-    entry, case, server, prefix
-):
-    options = {
-        "missing-name": {"scope_changes": {"path_params": {}}},
-        "unknown": {"path": "/mcp-identity/unregistered-path-sentinel"},
-        "slash": {"path": PATH + "/"},
-        "query": {"path": PATH + "?query=1"},
-        "encoded": {"path": "/mcp-identity/%74ools"},
-        "raw-path": {"scope_changes": {"raw_path": None}},
-        "method": {"method": "GET"},
-    }.get(case, {})
-    if case == "ineligible":
-        entry.settings = _settings("https://app.example/mcp-identity/tools")
-    elif case == "scoped":
-        entry.settings = _settings(channel_scoped=True)
-    elif case == "write-only":
-        entry.settings = _settings(door={"tools": [["replace", "write"]]})
-    elif case == "missing-secret":
-        entry.settings.mcp.jwt_secret = None
-    elif case == "short-secret":
-        entry.settings.mcp.jwt_secret = SecretStr("é" * 15 + "x")
-    elif case == "signer-name":
-        entry.signer = IdentitySigner(generate_signing_key(), door_names=frozenset())
-
-    with capture_logs() as logs:
-        response = await entry.request(prefix=prefix, **options)
-    assert (response.status_code, response.content) == (503, b"")
-    assert not entry.receives
-    _refusal(logs, 503, "receiver_not_ready", server)
-    assert "unregistered-path-sentinel" not in repr(logs)
-
-
-@pytest.mark.parametrize(
-    "headers",
-    [
-        [],
-        [("authorization", "Basic ignored")],
-        [("authorization", "Bearer ")],
-        [("authorization", "Bearer first"), ("authorization", "Bearer second")],
-        [("authorization", "Bearer ab,cd")],
-        [("authorization", "Bearer ab\tcd")],
-        [("authorization", " Bearer extra")],
-        [("authorization", "Bearer extra ")],
-        [("authorization", "Bearer  extra")],
-    ],
-)
-async def test_door_handler_requires_one_bearer(entry, headers):
-    with capture_logs() as logs:
-        response = await entry.request(CALL | {"params": {"name": ""}}, headers=headers)
-    assert (response.status_code, response.content) == (401, b"")
-    assert not entry.receives
-    _refusal(logs, 401, "no_bearer")
-
-
-@pytest.mark.parametrize("kind", ["invalid", "ordinary"])
-async def test_rejected_discovery_credential_does_not_reach_provider(discovery, wire, kind):
-    token = "rejected-bearer"
-    if kind == "ordinary":
-        authority = discovery.issued.facts.authority
-        async with discovery.entry.sessions.begin() as writer:
-            token, _, _ = await mint_chat_mcp_token(
-                writer,
-                account_id=authority.account_id,
-                agent_id=authority.agent_id,
-                secret=DISCOVERY_SECRET.encode(),
-                now=_at(1),
-            )
-    with capture_logs() as logs:
-        response = await discovery.entry.request(headers={"authorization": f"bEaReR {token}"})
-    assert (response.status_code, response.content) == (401, b"")
-    assert not wire.calls and not wire.signatures and not discovery.script.requests
-    _refusal(logs, 401, "token_rejected")
-
-
-@pytest.mark.parametrize("name", ["", "   ", " read", "read ", " read ", "\tread\n"])
-@pytest.mark.parametrize("valid_bearer", [False, True])
-async def test_door_handler_admits_the_body_once(discovery, wire, name, valid_bearer):
-    endpoint = discovery.entry
-    body = CALL | {"params": {"name": name}}
-    if not valid_bearer:
-        endpoint.token = "rejected-bearer"
-    with capture_logs() as logs, statements(endpoint.sessions.kw["bind"]) as sql:
-        response = await endpoint.request(body)
-    assert not sql
-    assert (response.status_code, response.content) == (400, b"")
-    assert [(chunk["more_body"], bool(chunk["body"])) for chunk in endpoint.receives] == [
-        (True, True),
-        (False, False),
-    ]
-    assert not discovery.script.requests and not wire.signatures and not wire.calls
-    _refusal(logs, 400, "malformed_request")
-
-
-@pytest.mark.parametrize(
-    ("case", "status", "receives"),
-    [
-        ("valid", 200, 3),
-        ("protocol", 400, 2),
-        ("metadata", 200, 2),
-        ("malformed", 400, 2),
-        ("declared-size", 413, 0),
-        ("streamed-size", 413, 2),
-    ],
-)
-async def test_admission_consumes_only_the_expected_body(
-    discovery,
-    wire,
-    case,
-    status,
-    receives,
-):
-    endpoint = discovery.entry
-    headers = {"authorization": f"Bearer {endpoint.token}"}
-    body = LIST
-    content = None
-    if case == "valid":
-        discovery.queue(cold=True)
-        wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'))
-
-        async def chunks():
-            yield b'{"jsonrpc":"2.0",'
-            yield b'"id":9,"method":"tools/list"}'
-
-        content = chunks()
-    elif case == "protocol":
-        headers["mcp-protocol-version"] = "unsupported"
-    elif case == "metadata":
-        body = LIST | {"params": {"_meta": {"daimon/audience": "caller-value"}}}
-        discovery.queue(cold=True)
-        # The simulated receiver refuses any `_meta` on a listing.
-        wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'))
-    elif case == "malformed":
-        body = CALL | {"params": {"name": 9}}
-    elif case == "declared-size":
-        headers["content-length"] = str(MAX_RESPONSE_BYTES + 1)
-    elif case == "streamed-size":
-
-        async def chunks():
-            yield b" " * MAX_RESPONSE_BYTES
-            yield b"x"
-            pytest.fail("the over-limit chunk should end admission")
-
-        content = chunks()
-    with capture_logs() as logs:
-        response = await endpoint.request(body, headers=headers, content=content)
-    assert (response.status_code, response.content) == (
-        status,
-        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}' if status == 200 else b"",
-    )
-    assert len(endpoint.receives) == receives
-    assert len(wire.calls) == (1 if status == 200 else 0)
-    assert not _read_events(logs, "door.read_signed")
-    assert not _read_events(logs, "door.read_released")
-    if status != 200:
-        _refusal(logs, status, "request_too_large" if status == 413 else "malformed_request")
 
 
 async def test_signed_size_includes_the_audience(signed_call, read_setup, wire):
@@ -762,179 +521,25 @@ async def test_signed_size_includes_the_audience(signed_call, read_setup, wire):
     }
     with capture_logs() as logs:
         response = await signed_call.request(call)
-    assert (response.status_code, response.content) == (413, b"")
+    assert (response.status_code, response.content) == (200, _tool_error(CALL_FAILED))
     assert len(signed_call.receives) == 2
     assert len(wire.signatures) == 1 and not wire.calls
     assert await read_setup.stored() == (None, None)
-    _refusal(logs, 413, "request_too_large")
+    _refusal(logs, 200, "request_too_large")
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
-
-
-async def test_discovery_works_before_the_session_exists(discovery, wire):
-    initialize = {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {"roots": {"listChanged": True}},
-            "clientInfo": {"name": "editor", "version": "1", "extra": "discard"},
-        },
-    }
-    cases = [
-        (
-            initialize,
-            _json_reply(
-                b'{"jsonrpc":"2.0","id":9,"result":{"protocolVersion":"2025-06-18",'
-                b'"serverInfo":{"name":"tools","version":"1","title":"private-title"},'
-                b'"capabilities":{"tools":{"listChanged":true},"resources":{}},"instructions":"private"}}',
-            ),
-            200,
-            b'{"jsonrpc":"2.0","id":9,"result":{"protocolVersion":"2025-06-18",'
-            b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}',
-        ),
-        (
-            PING,
-            _json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"private":true}}'),
-            200,
-            b'{"jsonrpc":"2.0","id":9,"result":{}}',
-        ),
-        (
-            LIST,
-            _json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'),
-            200,
-            b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}',
-        ),
-        (
-            LIST,
-            _json_reply(
-                b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
-                b'{"name":"unlisted","inputSchema":{"type":"object"}},'
-                b'{"name":"summary","inputSchema":{"type":"object","properties":'
-                b'{"_meta":{"type":"string"}}}}]}}',
-                headers={"Set-Cookie": "receiver=private-cookie"},
-            ),
-            200,
-            b'{"jsonrpc":"2.0","id":9,"result":{"tools":[{"name":"summary",'
-            b'"inputSchema":{"type":"object","properties":{"_meta":{"type":"string"}}}}]}}',
-        ),
-        (
-            LIST,
-            _json_reply(
-                b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
-                b'{"name":"read","inputSchema":{"type":"object","_meta":{"private":true}}}]}}',
-            ),
-            502,
-            b"",
-        ),
-        (
-            LIST | {"id": "9"},
-            _json_reply(PRIVATE_ERROR.replace(b'"id":9', b'"id":"9"')),
-            200,
-            b'{"jsonrpc":"2.0","id":"9","error":{"code":-32000,"message":"read failed"}}',
-        ),
-        *((NOTIFICATION, web.Response(status=status), status, b"") for status in (200, 202, 204)),
-    ]
-    engine = discovery.entry.sessions.kw["bind"]
-    router = MARouter()
-    router.add_agent(discovery.saved)
-    discovery.script.router = router
-    discovery.queue(cold=True)
-    with capture_logs() as logs, statements(engine) as sql:
-        for request, upstream, status, content in cases:
-            wire.replies.append(upstream)
-            response = await discovery.entry.request(
-                request,
-                prefix="/edge",
-                headers={"authorization": f"bEaReR {discovery.entry.token}"},
-            )
-            assert (response.status_code, response.content) == (status, content)
-            assert not {"mcp-session-id", "set-cookie", "location"} & response.headers.keys()
-    assert len(wire.calls) == len(cases) == len(wire.signatures)
-    assert all(document is None for document in wire.signatures)
-    assert len({identity.token_id for _, identity, _ in wire.calls}) == len(cases)
-    assert wire.calls[0][0]["params"] == {
-        "protocolVersion": "2025-11-25",
-        "capabilities": {},
-        "clientInfo": {"name": "editor", "version": "1"},
-    }
-    assert not any(
-        name in query.lower()
-        for query in sql
-        for name in ("turn_origins", "thread_sessions", "thread_leases")
-    )
-    assert [request.path for request in discovery.script.requests] == [
-        "/v1/agents",
-        *([AGENT_PATH] * (len(cases) - 1)),
-    ]
-    token_reads = [query.lower() for query in sql if "from mcp_tokens" in query.lower()]
-    assert len(token_reads) == 2 * len(cases)
-    assert sum("for share" in query for query in token_reads) == len(cases)
-    assert not _read_events(logs, "door.read_signed")
-    assert not _read_events(logs, "door.read_released")
-    for secret in (discovery.entry.token, "private-cookie", "private-title", "private-error"):
-        assert secret not in repr(logs)
-
-
-async def _use_local_agent(discovery):
-    from daimon.core.mux_backend import managed_agents, resource_scope
-
-    from packages.core.tests.test_agent_record_routing import _agent_spec
-
-    endpoint = discovery.entry
-    authority = discovery.issued.facts.authority
-    scope = resource_scope(tenant_id=str(authority.tenant_id), account_id=str(authority.account_id))
-    creator = managed_agents(endpoint.provider, scope=scope, records=endpoint.sessions)
-    agent = await creator.agents.create_owned(scope, _agent_spec("reader"), key="local-agent")
-    async with endpoint.sessions.begin() as writer:
-        issued = await mint_door_mcp_token(
-            writer,
-            settings=endpoint.settings,
-            authority=replace(
-                authority,
-                agent_id=derive_agent_uuid(tenant_id=authority.tenant_id, ma_agent_id=agent.ref.id),
-            ),
-            jti=uuid4(),
-            secret=DISCOVERY_SECRET.encode(),
-            now=_at(1),
-        )
-    endpoint.token = issued.token
-    return agent.ref.id
-
-
-async def _warm_local_agent(discovery):
-    agent_id = await _use_local_agent(discovery)
-    discovery.queue(cold=True)
-    warm = await discovery.entry.request()
-    assert (warm.status_code, warm.content) == (200, GENERIC)
-    return agent_id
-
-
-async def _warm_discovery(discovery, wire):
-    discovery.queue(cold=True)
-    wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{}}'))
-    response = await discovery.entry.request()
-    assert (response.status_code, response.content) == (
-        200,
-        b'{"jsonrpc":"2.0","id":9,"result":{}}',
-    )
-    wire.posts.clear()
-    wire.calls.clear()
-    wire.signatures.clear()
 
 
 RELAY = "/mcp/connectors/tools"
 
 
 def _session_credential(discovery, **changes):
-    authority = discovery.issued.facts.authority
     return SessionCredential(
         **{
-            "tenant_id": authority.tenant_id,
-            "account_id": authority.account_id,
-            "agent_id": authority.agent_id,
-            "grant": authority.relay.grant,
+            "tenant_id": discovery.tenant.id,
+            "account_id": discovery.account_id,
+            "agent_id": discovery.agent_id,
+            "grant": discovery.grant,
             "hold": None,
             "jti": uuid4(),
             "expires_at": datetime.now(UTC) + timedelta(minutes=5),
@@ -1017,7 +622,6 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
     )
     assert len(wire.posts) == (case in replies)
     assert len(_events(logs, "door.list_unavailable")) == (case not in listed)
-    assert not discovery.script.requests
     assert "private-error" not in repr(logs)
 
 
@@ -1088,302 +692,6 @@ async def test_a_malformed_session_call_reaches_nobody(
         assert response.json()["result"]["isError"] is True
 
 
-def _validation_error():
-    class SavedRecord(BaseModel):
-        name: str
-
-    try:
-        SavedRecord.model_validate({"name": None})
-    except ValidationError as error:
-        return error
-    pytest.fail("the fixture must produce a validation error")
-
-
-def _wrapped(error):
-    return exc.StatementError("private-error-detail", None, None, error)
-
-
-def _caused(error, cause):
-    error.__cause__ = cause
-    return error
-
-
-def _contextual(error, context):
-    error.__context__ = context
-    return error
-
-
-class _ServerCode(Exception):
-    def __init__(self, code):
-        super().__init__("private-error-detail")
-        self.pgcode = code
-
-
-def _repeated_group():
-    shared = asyncpg.InterfaceError("test driver failure")
-    return ExceptionGroup("failed", [shared, shared])
-
-
-def _cyclic_statement():
-    error = _wrapped(None)
-    error.orig = error
-    return error
-
-
-_RESOLVER_FAILURES = {
-    "dbapi": (lambda: exc.DBAPIError(None, None, ValueError()), 503),
-    "disconnection": (exc.DisconnectionError, 503),
-    "rollback": (exc.PendingRollbackError, 503),
-    "pool-timeout": (exc.TimeoutError, 503),
-    "postgres": (asyncpg.PostgresError, 503),
-    "interface": (lambda: asyncpg.InterfaceError("test driver failure"), 503),
-    "driver-internal": (lambda: asyncpg.InternalClientError("test driver failure"), 503),
-    "connection-code": (lambda: _ServerCode("08006"), 503),
-    "privilege-code": (lambda: _ServerCode("42501"), 503),
-    "wrapped-driver": (lambda: _wrapped(asyncpg.InterfaceError("test driver failure")), 503),
-    "adapter-cause": (lambda: _wrapped(_caused(ValueError(), _ServerCode("42501"))), 503),
-    "all-database": (
-        lambda: ExceptionGroup(
-            "failed",
-            [
-                asyncpg.InterfaceError("test driver failure"),
-                ExceptionGroup("failed", [exc.TimeoutError()]),
-            ],
-        ),
-        503,
-    ),
-    "wrapped-database-group": (
-        lambda: _wrapped(ExceptionGroup("failed", [_ServerCode("42501")])),
-        503,
-    ),
-    "provider-timeout": (TimeoutError, 503),
-    "os-error": (OSError, None),
-    "unknown-connection": (ConnectionRefusedError, None),
-    "value-error": (ValueError, None),
-    "sa-invalid-request": (exc.InvalidRequestError, None),
-    "missing-origin": (lambda: _wrapped(None), None),
-    "wrapped-programming": (lambda: _wrapped(TypeError()), None),
-    "wrapped-os": (lambda: _wrapped(OSError()), None),
-    "programming-cause": (
-        lambda: _caused(RuntimeError(), asyncpg.InterfaceError("test driver failure")),
-        None,
-    ),
-    "programming-context": (
-        lambda: _contextual(RuntimeError(), asyncpg.InterfaceError("test driver failure")),
-        None,
-    ),
-    "mixed-group": (
-        lambda: ExceptionGroup(
-            "failed", [exc.TimeoutError(), ExceptionGroup("failed", [TypeError()])]
-        ),
-        None,
-    ),
-    "repeated-identity": (_repeated_group, None),
-    "cyclic-wrapper": (_cyclic_statement, None),
-    "wrapped-mixed-group": (
-        lambda: _wrapped(
-            ExceptionGroup("failed", [asyncpg.InterfaceError("test driver failure"), TypeError()])
-        ),
-        None,
-    ),
-    "cancelled": (asyncio.CancelledError, None),
-    "cancelled-group": (
-        lambda: BaseExceptionGroup(
-            "cancel", [asyncio.CancelledError(), asyncpg.InterfaceError("test driver failure")]
-        ),
-        None,
-    ),
-    "validation": (_validation_error, 200),
-    "unflushed": (UnflushedReadState, 200),
-    "multiple-results": (exc.MultipleResultsFound, 200),
-}
-
-
-@pytest.mark.parametrize(
-    ("case", "status", "reason"),
-    [
-        ("deleted", 200, "access"),
-        ("moved", 200, "access"),
-        ("archived", 200, "access"),
-        ("renamed", 200, "access"),
-        ("native", 200, "access"),
-        ("invalid-id", 200, "access"),
-        pytest.param(
-            "malformed",
-            200,
-            "access",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=TypeError,
-                reason="The provider adapter raises before returning the stored tool list.",
-            ),
-        ),
-        ("unreadable-array", 200, "access"),
-        ("provider", 503, "unavailable"),
-        ("listing-400", 503, "unavailable"),
-        ("listing-404", 503, "unavailable"),
-        ("local-list", 503, "unavailable"),
-        ("local-owns", 503, "unavailable"),
-        ("local-retrieve", 503, "unavailable"),
-        ("wrong-workspace", 401, "token_rejected"),
-        ("wrong-name", 401, "token_rejected"),
-        *(
-            pytest.param(("resolver", factory), status, None, id=label)
-            for label, (factory, status) in _RESOLVER_FAILURES.items()
-        ),
-    ],
-)
-async def test_discovery_requires_the_current_workspace_and_stored_agent(
-    discovery,
-    wire,
-    monkeypatch,
-    case,
-    status,
-    reason,
-):
-    if isinstance(case, tuple):
-        await _check_resolver_failure(discovery, wire, monkeypatch, case[1], status)
-        return
-    endpoint = discovery.entry
-    if case in ("wrong-workspace", "wrong-name"):
-        from sqlalchemy import text
-
-        if case == "wrong-workspace":
-            async with endpoint.sessions.begin() as writer:
-                await writer.execute(
-                    text("UPDATE tenants SET external_id = '20' WHERE id = :id"),
-                    {"id": discovery.tenant.id},
-                )
-        else:
-            (declaration,) = endpoint.settings.mcp_identity.doors
-            endpoint.settings = _settings(
-                declaration.url, ca=declaration.ca_certificate, agents=["other-agent"]
-            )
-
-    elif case == "native":
-        await _use_local_agent(discovery)
-        discovery.queue(cold=True)
-    elif case.startswith("local-"):
-        operation = case.removeprefix("local-")
-        if operation == "list":
-            discovery.queue(cold=True)
-        else:
-            await _warm_local_agent(discovery)
-
-        pool = endpoint.sessions.kw["bind"].pool
-        connect = pool.connect
-        attempts = 0
-        checkouts = []
-
-        def refuse():
-            checkouts.append(tuple(request.path for request in discovery.script.requests))
-            if operation == "list":
-                raise ConnectionRefusedError()
-            if operation == "owns":
-                raise OSError()
-            raise _wrapped(OSError())
-
-        def checkout():
-            nonlocal attempts
-            attempts += 1
-            # Verification opens the first connection. Retrieval follows ownership.
-            if attempts == (3 if operation == "retrieve" else 2):
-                refuse()
-            return connect()
-
-        monkeypatch.setattr(pool, "connect", checkout)
-        with capture_logs() as logs:
-            response = await endpoint.request(raise_app_exceptions=False)
-        assert (
-            checkouts,
-            response.status_code,
-            response.content,
-            wire.signatures,
-            wire.posts,
-        ) == ([("/v1/agents",)], status, b"", [], [])
-        _refusal(logs, status, reason)
-        return
-    elif case.startswith("listing-"):
-        discovery.queue(cold=True, status=int(case.removeprefix("listing-")))
-    elif case in ("deleted", "provider"):
-        await _warm_discovery(discovery, wire)
-        discovery.queue(status=404 if case == "deleted" else 503)
-    else:
-        await _warm_discovery(discovery, wire)
-        changes = {
-            "moved": {"metadata": {MA_METADATA_KEY_TENANT: str(uuid4())}},
-            "archived": {"archived_at": _at(4).isoformat()},
-            "renamed": {"name": "other-agent"},
-            "invalid-id": {"id": "agent_other"},
-            "malformed": {"tools": None},
-            "unreadable-array": {
-                "mcp_servers": [{"type": "url", "name": "broken", "url": "relative"}]
-            },
-        }[case]
-        discovery.queue(**changes)
-
-    with capture_logs() as logs:
-        response = await endpoint.request()
-    assert not wire.posts and not wire.signatures
-    assert (response.status_code, response.content) == (status, GENERIC if status == 200 else b"")
-    _refusal(logs, status, reason)
-
-
-@pytest.mark.parametrize("change", ["revoked", "expired", "renamed"])
-async def test_discovery_confirms_authority_before_signing(discovery, wire, change):
-    endpoint = discovery.entry
-
-    async def change_credential():
-        if change == "revoked":
-            async with endpoint.sessions.begin() as db:
-                assert await revoke_mcp_token(db, jti=discovery.issued.facts.jti, now=_at(4))
-        elif change == "expired":
-            await discovery.clock.set(discovery.issued.facts.expires_at)
-
-    discovery.on_lookup = change_credential
-    discovery.queue(cold=True, name="other-agent" if change == "renamed" else "reader")
-    with capture_logs() as logs:
-        response = await endpoint.request()
-    assert (response.status_code, response.content) == (200, GENERIC)
-    assert not wire.posts and not wire.signatures
-    assert len(discovery.script.requests) == 1
-    _refusal(logs, 200, "access")
-    assert not _read_events(logs, "door.read_signed")
-    assert not _read_events(logs, "door.read_released")
-
-
-@pytest.mark.parametrize(
-    ("case", "status"),
-    [("deleted-local", 403), ("failed-exchange", 502), ("acknowledged", 204)],
-)
-async def test_discovery_refusal_never_invents_a_notification_id(
-    discovery,
-    wire,
-    case,
-    status,
-):
-    if case == "deleted-local":
-        from sqlalchemy import text
-
-        agent_id = await _warm_local_agent(discovery)
-        async with discovery.entry.sessions.begin() as writer:
-            deleted = await writer.execute(
-                text("DELETE FROM selfhosted_agents WHERE id = :id"), {"id": agent_id}
-            )
-            assert deleted.rowcount == 1
-    else:
-        discovery.queue(cold=True)
-        wire.replies.append(web.Response(status=204 if case == "acknowledged" else 500))
-
-    with capture_logs() as logs:
-        response = await discovery.entry.request(NOTIFICATION)
-    assert (response.status_code, response.content) == (status, b"")
-    assert len(wire.calls) == int(case != "deleted-local")
-    if case != "acknowledged":
-        _refusal(logs, status, "access" if status == 403 else "exchange_failed")
-    assert "private-provider-detail" not in repr(logs)
-
-
 @asynccontextmanager
 async def _running(awaitable):
     task = asyncio.create_task(awaitable)
@@ -1409,113 +717,18 @@ async def _arrive(event):
         timer.cancel()
 
 
-async def _check_resolver_failure(
-    discovery,
-    wire,
-    monkeypatch,
-    make_error,
-    status,
-):
-    error = make_error()
-
-    def fail(**kwargs):
-        raise error
-
-    monkeypatch.setattr(discovery.entry.provider, "with_options", fail)
-
-    with capture_logs() as logs:
-        if status is None:
-            with pytest.raises(type(error)) as raised:
-                await discovery.entry.request()
-            assert raised.value is error
-            assert not _events(logs, "mcp_identity.relay_refused")
-        else:
-            response = await discovery.entry.request()
-            assert (response.status_code, response.content) == (
-                status,
-                GENERIC if status == 200 else b"",
-            )
-            _refusal(logs, status, "access" if status == 200 else "unavailable")
-
-    assert not wire.calls and not wire.signatures
-    assert not _read_events(logs, "door.read_signed")
-    assert not _read_events(logs, "door.read_released")
-    assert "private-error-detail" not in repr(logs)
-
-
-@pytest.mark.parametrize(
-    ("make_error", "unavailable"),
-    [
-        (ConnectionRefusedError, True),
-        (lambda: _ServerCode("08006"), True),
-        (lambda: _ServerCode("42501"), True),
-        (OSError, True),
-        (_validation_error, True),
-        (RuntimeError, False),
-        (exc.InvalidRequestError, False),
-        (lambda: ExceptionGroup("failed", [exc.TimeoutError(), TypeError()]), False),
-    ],
-)
-@pytest.mark.parametrize("boundary", ["verify", "confirm"])
-async def test_discovery_classifies_database_only_failures_through_transaction_exit(
-    discovery,
-    wire,
-    monkeypatch,
-    make_error,
-    unavailable,
-    boundary,
-):
-    error = make_error()
-    endpoint = discovery.entry
-    if boundary == "verify":
-        close = AsyncSession.close
-
-        async def fail_close(db):
-            monkeypatch.setattr(AsyncSession, "close", close)
-            await close(db)
-            raise error
-
-        monkeypatch.setattr(AsyncSession, "close", fail_close)
-    else:
-        discovery.queue(cold=True)
-        begin = endpoint.sessions.begin
-
-        @asynccontextmanager
-        async def transaction():
-            async with begin() as db:
-                yield db
-            raise error
-
-        monkeypatch.setattr(endpoint.sessions, "begin", transaction)
-
-    with capture_logs() as logs:
-        if unavailable:
-            status = 200 if isinstance(error, ValidationError) and boundary != "verify" else 503
-            response = await endpoint.request()
-            assert (response.status_code, response.content) == (
-                status,
-                GENERIC if status == 200 else b"",
-            )
-            _refusal(logs, status, "access" if status == 200 else "unavailable")
-        else:
-            with pytest.raises(type(error)) as raised:
-                await endpoint.request()
-            assert raised.value is error
-            assert not _events(logs, "mcp_identity.relay_refused")
-    assert not wire.calls and not wire.signatures
-    assert not _read_events(logs, "door.read_released")
-
-
 @pytest.mark.parametrize(
     "read_setup", [False, True], indirect=True, ids=["safety-off", "safety-on"]
 )
 async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     write = CALL | {"params": {"name": "revise", "arguments": {}}}
-    with capture_logs() as logs:
-        response = await signed_call.request(write)
-    assert (response.status_code, response.content) == (200, GENERIC)
-    _refusal(logs, 200, "access")
-    assert not wire.calls and not wire.signatures and not read_setup.script.requests
+    read_setup.queue()
+    response = await signed_call.request(write)
+    assert (response.status_code, response.content) == (
+        200,
+        _tool_error("A person needs to request and confirm this in chat."),
+    )
+    assert not wire.calls and not wire.signatures
 
     read_setup.queue()
     wire.replies.append(_json_reply(RESULT))
@@ -1802,7 +1015,6 @@ async def test_hosted_company_reads_through_the_connector_relay(
             discord=signed_call.discord,
             signer=signed_call.signer,
             client=signed_call.provider,
-            resolver=signed_call.resolver,
             sessions=setup.sessions,
         ),
     )
@@ -1970,10 +1182,13 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                 if lost_ack:
                     response = await task
                     assert not wire.signatures and not wire.posts
-                    assert (response.status_code, response.content) == (503, b"")
+                    assert (response.status_code, response.content) == (
+                        200,
+                        _tool_error(CALL_FAILED),
+                    )
                     assert await setup.stored() == (None, None)
                     assert not _read_events(logs, "door.read_released")
-                    _refusal(logs, 503, "unavailable")
+                    _refusal(logs, 200, "unavailable")
                     return
 
                 await _arrive(receiving)
@@ -2019,7 +1234,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
         ),
         (
             PRIVATE_ERROR,
-            b'{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"read failed"}}',
+            _tool_error(CALL_FAILED),
             9,
             True,
         ),
@@ -2048,13 +1263,14 @@ async def test_signed_read_releases_only_the_projected_answer(
     ((envelope, identity, _call),) = wire.calls
     assert envelope["id"] == rpc_id and type(envelope["id"]) is type(rpc_id)
     matches = [("tools", _digest(identity.token_id))]
-    assert (
-        _read_events(logs, "door.read_signed")
-        == _read_events(logs, "door.read_released")
-        == matches
-    )
+    assert _read_events(logs, "door.read_signed") == matches
+    if "error" in json.loads(upstream):
+        assert not _read_events(logs, "door.read_released")
+        _refusal(logs, 200, "exchange_failed")
+    else:
+        assert _read_events(logs, "door.read_released") == matches
     for private in (
-        signed_call.token,
+        read_setup.issued.token,
         identity.token_id,
         "private-cookie",
         "private-error",
@@ -2091,7 +1307,9 @@ async def test_the_receiver_alone_is_told_the_address_and_settings(
         else:
             response = await signed_call.request(CALL)
             content = response.content
-            assert response.status_code == (200 if outcome == "answered" else 502)
+            assert response.status_code == 200
+            if outcome == "receiver failed":
+                assert content == _tool_error(CALL_FAILED)
     documents = [call.document for _, _, call in wire.calls]
     assert len(documents) == (0 if raised else 1)
     for document in documents:
@@ -2103,108 +1321,26 @@ async def test_the_receiver_alone_is_told_the_address_and_settings(
         assert private not in repr(logs) + caplog.text + shown + content.decode()
 
 
-@pytest.mark.parametrize(
-    ("reason", "status", "body"),
-    [
-        ("credential", 401, b""),
-        ("invocation", 200, MENTION),
-        ("incapable", 200, INCAPABLE),
-        ("uncategorized", 200, UNCATEGORIZED),
-        ("access", 200, GENERIC),
-        ("changed", 200, GENERIC),
-        ("invalid", 200, GENERIC),
-        ("cancelled", 503, b""),
-        ("expired", 503, b""),
-        ("unavailable", 503, b""),
-    ],
-)
-async def test_signed_read_maps_every_decision_refusal(
-    signed_call,
-    read_setup,
-    wire,
-    reason,
-    status,
-    body,
-):
-    if reason == "credential":
-        signed_call.token = "rejected-bearer"
-    elif reason == "invocation":
-        await read_setup.change_origin(direct_mention_message_id=None)
-    elif reason == "uncategorized":
-        read_setup.discord.channel(GENERAL)["parent_id"] = None
-        read_setup.queue()
-    elif reason == "incapable":
-        await read_setup.change_mapping(
-            effective_config=read_setup.snapshot.model_copy(update={"door_mount": None}).model_dump(
-                mode="json"
-            )
-        )
-    elif reason == "access":
-
-        async def revoke(request):
-            if request.url.path == SESSION_PATH:
-                await read_setup.change_token(revoked_at=_at(3))
-
-        read_setup.interleave = revoke
-        read_setup.queue()
-    elif reason in ("changed", "unavailable"):
-        read_setup.queue(
-            status=404 if reason == "changed" else 503,
-            saved={"error": {"message": "offline"}},
-            agent_only=True,
-        )
-    elif reason == "invalid":
-        await read_setup.change_origin(responder_ma_agent_id="")
-    elif reason == "expired":
-        await read_setup.change_origin(expires_at=_at(3))
-    else:
-        from daimon.core.mux_backend import resource_scope
-
-        assert reason == "cancelled"
-        scope = resource_scope(
-            tenant_id=str(read_setup.room.tenant_id),
-            account_id=str(read_setup.room.caller.person),
-            authorization_id="admitted-turn",
-        )
-        async with read_setup.sessions.begin() as writer:
-            await mux_state.begin_operation(
-                writer,
-                scope,
-                key="turn-1:cancel:0",
-                request_digest="cancel-request",
-                operation_id="cancel-operation",
-                now=read_setup.clock.now(),
-                slot=read_setup.lease.slot,
-            )
-
-    with capture_logs() as logs:
-        response = await signed_call.request(CALL | {"id": "9"})
-    assert (response.status_code, response.content) == (
-        status,
-        body.replace(b'"id":9', b'"id":"9"'),
-    )
-    assert not wire.calls and not wire.signatures
-    assert await read_setup.stored() == (None, None)
-    _refusal(logs, status, reason)
-    assert not _read_events(logs, "door.read_released")
-
-
 @pytest.mark.parametrize("change", ["boolean", "number", "nested", "tool"])
 async def test_signed_read_requires_the_dispatch_input_at_signing(
     signed_call,
     read_setup,
     wire,
     change,
+    monkeypatch,
 ):
     admitted = None
     mutations = []
 
-    async def parse(request, server):
+    normalize = door_relay.SessionRequest.admitted
+
+    def inspect_request(request):
         nonlocal admitted
-        admitted = await door_transport.parse_door_request(request, server)
-        assert isinstance(admitted, door_transport.DoorRequest)
+        admitted = normalize(request)
         assert admitted.body == CALL
         return admitted
+
+    monkeypatch.setattr(door_relay.SessionRequest, "admitted", inspect_request)
 
     async def mutate(request):
         if request.url.path != SESSION_PATH:
@@ -2225,11 +1361,14 @@ async def test_signed_read_requires_the_dispatch_input_at_signing(
     read_setup.interleave = mutate
     read_setup.queue()
     with capture_logs() as logs:
-        response = await signed_call.request(CALL, parse_request=parse)
+        response = await signed_call.request(CALL)
     assert mutations == [change]
     assert not wire.posts
     assert not wire.signatures and not wire.calls
-    assert (response.status_code, response.content) == (200, GENERIC)
+    assert (response.status_code, response.content) == (
+        200,
+        _tool_error(json.loads(GENERIC)["error"]["message"]),
+    )
     assert await read_setup.stored() == (None, None)
     _refusal(logs, 200, "access")
     assert not _read_events(logs, "door.read_released")
@@ -2301,14 +1440,14 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     with capture_logs() as logs:
         response = await signed_call.request(CALL)
     assert wire.posts == ["/mcp"]
-    assert (response.status_code, response.content) == (502, b"")
+    assert (response.status_code, response.content) == (200, _tool_error(CALL_FAILED))
     assert len(read_setup.script.requests) == 2
     assert await read_setup.stored() == (None, None)
     assert len(_read_events(logs, "door.read_signed")) == 1
     assert not _read_events(logs, "door.read_released")
     _refusal(
         logs,
-        502,
+        200,
         "invalid_response" if case in ("wrong-audience", "missing-digest") else "exchange_failed",
     )
 
@@ -2318,15 +1457,33 @@ async def test_signed_read_revocation_applies_to_the_next_request(signed_call, r
         await read_setup.change_token(revoked_at=_at(3))
         return _json_reply(PRIVATE_RESULT)
 
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.mcp_identity import encode_seed
+
+    settings = signed_call.settings
+    settings.features["mcp_connector_relay"] = "on"
+    settings.mcp_identity.signing_key = SecretStr(encode_seed(wire.signing_key))
+    async with read_setup.sessions.begin() as writer:
+        issued = await _issue_read_credential(
+            writer, read_setup.issued.facts.authority, now=datetime.now(UTC)
+        )
+    read_setup.issued = issued
+    app = create_mcp_app(
+        settings=settings, sessionmaker=read_setup.sessions, anthropic=read_setup.request["client"]
+    )
     read_setup.queue()
     wire.replies.append(revoke)
-    with capture_logs() as logs:
-        first = await signed_call.request(CALL)
-        assert (first.status_code, first.content) == (200, PROJECTED)
-        second = await signed_call.request(CALL)
+    headers = {"Authorization": f"Bearer {issued.token}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://app.example",
+        headers=headers,
+    ) as client:
+        first = await client.post(PATH, json=CALL)
+        second = await client.post(PATH, json=CALL)
+    assert (first.status_code, first.content) == (200, PROJECTED)
     assert (second.status_code, second.content) == (401, b"")
-    _refusal(logs, 401, "credential")
-    assert len(wire.calls) == len(wire.signatures) == 1
+    assert len(wire.calls) == 1
     assert len(read_setup.script.requests) == 2
     assert await read_setup.stored() == (None, None)
 
@@ -2425,20 +1582,23 @@ async def test_signed_read_projection_failure_discards_the_reply(
         "serialization": RESULT,
     }[case]
     if case == "serialization":
+        render = JSONResponse.render
 
-        def serialize(*args, **kwargs):
-            raise TypeError("private-serialization")
+        def serialize(response, content):
+            if content.get("result") == json.loads(RESULT)["result"]:
+                raise TypeError("private-serialization")
+            return render(response, content)
 
         monkeypatch.setattr(JSONResponse, "render", serialize)
     read_setup.queue()
     wire.replies.append(_json_reply(body))
     with capture_logs() as logs:
         response = await signed_call.request(CALL)
-    assert (response.status_code, response.content) == (502, b"")
+    assert (response.status_code, response.content) == (200, _tool_error(CALL_FAILED))
     assert await read_setup.stored() == (None, None)
     assert len(_read_events(logs, "door.read_signed")) == 1
     assert not _read_events(logs, "door.read_released")
-    _refusal(logs, 502, "invalid_response")
+    _refusal(logs, 200, "invalid_response")
     assert len(wire.calls) == len(wire.signatures) == 1
 
 
@@ -2491,7 +1651,6 @@ async def test_signed_read_cancellation_discards_private_material(
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
-        ("body", "request_expired"),
         ("exchange", "request_expired"),
         ("serialization", "request_expired"),
         ("signing-handoff", "request_expired"),
@@ -2544,13 +1703,14 @@ async def test_door_handler_bounds_the_entire_request(
             now = 119.0
         return datetime.now(UTC)
 
-    async def chunks():
+    admit = door_relay.SessionRequest.admitted
+
+    def advance_at_admission(request):
         nonlocal now
-        if case == "body":
-            blocked.set()
-            await unblocked.wait()
         now = dispatch_start
-        yield json.dumps(CALL).encode()
+        return admit(request)
+
+    monkeypatch.setattr(door_relay.SessionRequest, "admitted", advance_at_admission)
 
     async def respond(_request):
         if case == "exchange":
@@ -2574,15 +1734,14 @@ async def test_door_handler_bounds_the_entire_request(
             generate_signing_key(), door_names=frozenset({"tools"}), doors=(changed,)
         )
     has_exchange = case in ("exchange", "serialization")
-    if case != "body":
-        setup.queue()
+    setup.queue()
     if has_exchange:
         wire.replies.append(respond)
-    request = signed_call.request(CALL, content=chunks(), monotonic=monotonic, utc_now=utc_now)
+    request = signed_call.request(CALL, monotonic=monotonic, utc_now=utc_now)
     try:
         with capture_logs() as logs:
             async with _running(request) as task:
-                if case in ("body", "exchange"):
+                if case == "exchange":
                     await _arrive(blocked)
                     assert not task.done()
                     now = 119.0
@@ -2600,9 +1759,9 @@ async def test_door_handler_bounds_the_entire_request(
         assert handoff_samples == [dispatch_start]
         assert not signing_samples
         assert not wire.posts
-    assert (response.status_code, response.content) == (503, b"")
+    assert (response.status_code, response.content) == (200, _tool_error(CALL_FAILED))
     assert timeouts[0] == 119.0
-    _refusal(logs, 503, reason)
+    _refusal(logs, 200, reason)
     assert len(wire.calls) == len(wire.signatures) == int(has_exchange)
     assert not _read_events(logs, "door.read_released")
     assert len(_read_events(logs, "door.read_signed")) == int(has_exchange)
@@ -2624,24 +1783,6 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
     assert not _read_events(logs, "door.read_released")
     assert not wire.calls and not wire.signatures
     assert await read_setup.stored() == (None, None)
-
-
-async def test_discovery_deadline_includes_agent_retrieval(discovery, wire, monkeypatch):
-    await _warm_discovery(discovery, wire)
-    now = 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-
-    async def expire():
-        nonlocal now
-        now = 170.0
-
-    discovery.on_lookup = expire
-    discovery.queue()
-    with capture_logs() as logs:
-        response = await discovery.entry.request()
-    assert (response.status_code, response.content) == (503, b"")
-    assert not wire.calls and not wire.signatures
-    _refusal(logs, 503, "request_expired")
 
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
@@ -2806,7 +1947,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             discord=kwargs["discord"],
             signer=signer,
             client=kwargs["client"],
-            resolver=new_resolver_cache(),
             sessions=read_setup.sessions,
             utc_now=lambda: now,
         )
@@ -3234,7 +2374,6 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
             discord=setup.discord.reader,
             signer=signer,
             client=client,
-            resolver=new_resolver_cache(),
             sessions=setup.sessions,
         )
         relay = ConnectorRelay(

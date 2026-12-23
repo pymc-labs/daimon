@@ -1264,6 +1264,38 @@ async def test_receiver_discovery_keeps_rejected_credential_responses(
         assert (response.status_code, response.content) == (401, b"")
 
 
+@pytest.mark.parametrize("case", ["valid", "malformed", "declared-size", "streamed-size"])
+async def test_receiver_request_body_is_bounded(discovery_app: Starlette, case: str) -> None:
+    received = []
+    headers = {}
+    chunks = [b'{"jsonrpc":"2.0",', b'"id":9,"method":"tools/list"}']
+    if case == "malformed":
+        chunks = [b'{"method":"tools/list","method":"tools/call"}']
+    elif case == "declared-size":
+        headers["Content-Length"] = str(MAX_BODY_BYTES + 1)
+    elif case == "streamed-size":
+        chunks = [b" " * MAX_BODY_BYTES, b"x"]
+
+    async def stream():
+        for chunk in chunks:
+            received.append(len(chunk))
+            yield chunk
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app),
+        base_url="https://daimon.example.com",
+    ) as client:
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, content=stream())
+
+    if case == "valid":
+        assert response.json() == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
+    elif case == "malformed":
+        assert response.json()["error"]["code"] == -32700
+    else:
+        assert (response.status_code, response.content) == (413, b"")
+    assert received == ([] if case == "declared-size" else list(map(len, chunks)))
+
+
 def _signed_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
     return rig.claims(
         external_id="guild-1",

@@ -18,7 +18,8 @@ from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     DoorRequest,
     buffer_door_reply,
-    parse_door_request,
+    canonical_post,
+    parse_door_body,
     public_door_answer,
 )
 from daimon.core.config import DoorServer
@@ -56,7 +57,7 @@ REGISTRATION = DoorServer.model_validate(
         "door": {"tools": [["summary", "read"], ["rewrite", "write"]]},
     }
 )
-PATH = "/mcp-identity/records"
+PATH = "/personal/records"
 CALL = b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"summary","arguments":{"count":7}}}'
 LIST = b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}'
 INIT_PARAMS = {
@@ -129,7 +130,11 @@ async def _mounted_sender(
     buffered = []
 
     async def receive(request: Request) -> Response:
-        admitted = await parse_door_request(request, REGISTRATION)
+        admitted = (
+            await parse_door_body(request)
+            if canonical_post(request, PATH)
+            else BufferedDoorReply(503)
+        )
         if isinstance(admitted, BufferedDoorReply):
             buffered.append(admitted)
             return Response(status_code=admitted.status)
@@ -153,7 +158,7 @@ async def _mounted_sender(
             return Response(status_code=reply.status)
         return JSONResponse(answer, status_code=reply.status)
 
-    inner = Starlette(routes=[Route("/mcp-identity/{name:path}", receive, methods=["GET", "POST"])])
+    inner = Starlette(routes=[Route("/personal/{name:path}", receive, methods=["GET", "POST"])])
     mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
 
     async def app(scope, receive, send):
@@ -281,8 +286,8 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
     [
         ("POST", PATH + "/", CALL, 503),
         ("POST", PATH + "?trace=1", CALL, 503),
-        ("POST", "/mcp-identity/%72ecords", CALL, 503),
-        ("POST", "/mcp-identity/other", CALL, 503),
+        ("POST", "/personal/%72ecords", CALL, 503),
+        ("POST", "/personal/other", CALL, 503),
         ("GET", PATH, CALL, 503),
         ("POST", PATH, b"\xff", 400),
         ("POST", PATH, b'{"jsonrpc":"2.0","method":"ping"}', 400),

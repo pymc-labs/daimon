@@ -117,7 +117,7 @@ def test_app_constructs_clients_for_ordinary_entries_only(
 
 @pytest.mark.parametrize(("mixed", "with_signer"), [(False, False), (True, True)])
 @pytest.mark.parametrize("prefix", ["", "/prefix", "/mcp-identity"])
-async def test_only_the_exact_reserved_post_reaches_the_reader(
+async def test_reserved_mount_always_refuses_without_reading(
     sessionmaker: async_sessionmaker[AsyncSession],
     mixed: bool,
     prefix: str,
@@ -183,13 +183,9 @@ async def test_only_the_exact_reserved_post_reaches_the_reader(
             assert not {"location", "retry-after", "www-authenticate"} & set(response.headers)
             return response.status_code, response.content, response.headers.get("allow")
 
-        # Without a stored bearer the reader refuses before it touches the body or the database.
-        assert await answer("POST", path, {}) == ((401, b"", None) if with_signer else closed)
-        for method in ("GET", "DELETE"):
-            expected = (405, b"", "POST") if with_signer else closed
-            assert await answer(method, path, stale) == expected, method
-        for method in ("HEAD", "OPTIONS", "PUT", "PATCH"):
-            assert await answer(method, path, stale) == closed, method
+        for method in ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH"):
+            for headers in ({}, stale, {"authorization": "Bearer session-credential"}):
+                assert await answer(method, path, headers) == closed, method
         for other in (path + "/", path + "?probe=1", path.replace("orchard", "%6Frchard")):
             for method in ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH"):
                 assert await answer(method, other, stale) == closed, (method, other)
@@ -212,8 +208,8 @@ async def test_an_ineligible_receiver_reads_nothing(
     ) as client:
         for method, expected in (
             ("POST", (503, None)),
-            ("GET", (405, "POST")),
-            ("DELETE", (405, "POST")),
+            ("GET", (503, None)),
+            ("DELETE", (503, None)),
         ):
             response = await client.request(
                 method, "/mcp-identity/orchard-ledger", headers={"authorization": "Bearer stale"}
@@ -443,10 +439,12 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
     from daimon.core import bundle_handle
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import RelayBinding
     from daimon.core.slack_file_token import verify_file_token
     from daimon.testing.factories import make_account, make_tenant
+
+    from packages.core.tests.test_mcp_auth import historical_receiver_credential
 
     settings = _settings(mixed=True)
     (registration,) = eligible_door_registrations(settings)
@@ -456,9 +454,8 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
         tenant = await make_tenant(db, platform="discord", workspace_id="1")
         account = await make_account(db, tenant=tenant)
         agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example")
-        issued = await mint_door_mcp_token(
+        token, _, _ = await historical_receiver_credential(
             db,
-            settings=settings,
             authority=DoorAuthority(
                 registration,
                 tenant.id,
@@ -468,7 +465,6 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                 None,
                 frozenset(),
             ),
-            jti=uuid4(),
             secret=secret,
             now=now,
         )
@@ -501,7 +497,7 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                 )
             ]
         )
-        authorization = {"authorization": f"Bearer {issued.token}"}
+        authorization = {"authorization": f"Bearer {token}"}
         for app in (mounted, standalone):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="https://app.example"
@@ -519,9 +515,9 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                     )
                     assert mcp.status_code == 401
 
-    file_ref = verify_file_token(issued.token, secret=secret.decode(), now=int(now.timestamp()))
+    file_ref = verify_file_token(token, secret=secret.decode(), now=int(now.timestamp()))
     handle = bundle_handle.verify(
-        secret.decode(), issued.token, tenant_id=tenant.id, agent_id=agent_id, now=now
+        secret.decode(), token, tenant_id=tenant.id, agent_id=agent_id, now=now
     )
     assert file_ref is None
     assert handle is None
@@ -553,8 +549,7 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE
     from daimon.core import bundle_handle
     from daimon.core.billing import BillingConfig
-    from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.mcp_auth import mint_personal_read_key, verify_door_mcp_token
+    from daimon.core.mcp_auth import mint_personal_read_key
     from daimon.core.slack_file_token import verify_file_token
     from daimon.core.stores.accounts import set_role
     from daimon.core.stores.domain import PersonalKeyOwner, Role
@@ -661,19 +656,6 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                 reserved = await client.post("/mcp-identity/orchard-ledger")
                 assert (reserved.status_code, reserved.content) == (503, b"")
 
-    (registration,) = eligible_door_registrations(settings)
-    async with sessionmaker() as db:
-        assert (
-            await verify_door_mcp_token(
-                db,
-                settings=settings,
-                registration=registration,
-                token=issued.token,
-                secret=secret.encode(),
-                now=now,
-            )
-            is None
-        )
     assert verify_file_token(issued.token, secret=secret, now=int(now.timestamp())) is None
     assert (
         bundle_handle.verify(

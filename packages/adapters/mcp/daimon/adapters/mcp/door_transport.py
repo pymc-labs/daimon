@@ -16,7 +16,7 @@ import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
 from daimon.core.door_selection import PRIVATE_DRAFT
-from daimon.core.mcp_identity import RELAY_PATH, IdentitySigner, ReservedAudience
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
 from daimon_door import Document, GateOff, JsonValue, LiveCaller, Placed, Read, strict_json
@@ -545,14 +545,6 @@ def door_bearer(request: Request) -> str | None:
     return token
 
 
-def canonical_door_path(request: Request, name: str) -> bool:
-    return canonical_path(request, f"{RELAY_PATH}/{name}")
-
-
-def canonical_door_post(request: Request, name: str) -> bool:
-    return canonical_post(request, f"{RELAY_PATH}/{name}")
-
-
 def canonical_post(request: Request, path: str) -> bool:
     return request.method == "POST" and canonical_path(request, path)
 
@@ -567,15 +559,6 @@ def canonical_path(request: Request, path: str) -> bool:
         and request.scope.get("raw_path") == actual.encode("utf-8")
         and not request.scope.get("query_string")
     )
-
-
-async def parse_door_request(
-    request: Request,
-    server: DoorServer,
-) -> DoorRequest | BufferedDoorReply:
-    if not canonical_door_post(request, server.name):
-        return BufferedDoorReply(503)
-    return await parse_door_body(request)
 
 
 def supported_door_protocol(protocol: str) -> bool:
