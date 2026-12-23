@@ -415,7 +415,7 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     task = await offered(cog, expired)
     pending = cog._pending[(999, 555)]
     pending.expires_at = 0
-    cog._bursts.wake((999, 555))
+    cog._bursts.wake(pending)
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()  # an expired pick answers nothing
     last = message(104)
@@ -859,7 +859,9 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         await view.choose(interaction(), str(tenants[0].id))
         await asyncio.wait_for(task, 5)
         msg.channel.send.assert_awaited_once()
-        assert msg.channel.send.await_args.args == (module._DISCOVERY_FAILURE_NOTICE,)
+        assert sent_text(msg.channel.send.await_args) == (
+            f"{module._DISCOVERY_FAILURE_NOTICE}\n\n{module._DROPPED_NOTICE}"
+        )
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None
         reply.assert_not_awaited()

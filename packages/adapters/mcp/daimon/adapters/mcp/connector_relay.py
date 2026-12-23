@@ -467,6 +467,9 @@ class ConnectorRelay:
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
+            write_call = (
+                method == "tools/call" and params.get("name") == PRIVATE_DRAFT
+            ) or self._calls_declared_write(key, message, claims)
             if (
                 turn is not None
                 and turn.platform == "discord"
@@ -484,7 +487,7 @@ class ConnectorRelay:
                 and asker.strip()
                 and self._signed_door is not None
                 and method in ("tools/list", "tools/call")
-                and not self._calls_declared_write(key, message, claims)
+                and not write_call
             ):
                 hosted = HostedCredential(
                     turn.tenant_id,
@@ -501,8 +504,8 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _reply(request_id, {"tools": []})
             message_text = (
-                REFUSE_WRITE_NEEDS_PERSON
-                if self._calls_declared_write(key, message, claims)
+                "I can read company data, but I can’t make changes or save Gmail drafts here."
+                if write_call
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
             return receiver_tool_error(request_id, message_text)

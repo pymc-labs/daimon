@@ -2785,16 +2785,24 @@ async def _helper_reach(
     return here, owned
 
 
+def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Subject:
+    """Cold chats and unattended turns check agent access with member privileges."""
+    return replace(subject, is_admin=False) if cold_dm or unattended else subject
+
+
 def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
     """The agent pin, then channel isolation; any denial refuses the turn."""
+    unattended = grant.act_for_creator or not grant.human_invocation
     if (
-        (grant.act_for_creator or not grant.human_invocation)
+        unattended
         and agent_invoker_roles(policy, grant.agent.names)
         and not holds_agent_roles(policy, grant.agent.names, grant.subject)
     ):
         # Unattended: only a freshly verified owner holding every required role.
         raise AdmissionDenied(reason="invoker_not_allowed")
-    subject = replace(grant.subject, is_admin=False) if grant.cold_dm else grant.subject
+    subject = grant.subject
+    if grant.is_dm:
+        subject = dm_agent_subject(subject, cold_dm=grant.cold_dm, unattended=unattended)
     if grant.cold_dm and not authorize(
         policy,
         subject=subject,

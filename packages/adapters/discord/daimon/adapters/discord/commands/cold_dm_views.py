@@ -56,9 +56,11 @@ class ServerSelector(_PrivateControl):
         choose: SelectServer,
         expire: Callable[[], None],
         placeholder: str = "Choose a server",
+        expired_text: str | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.placeholder = placeholder
+        self.expired_text = expired_text or "This selector expired. Send a new message."
         self.user_id = user_id
         self.route_id = route_id
         self.servers = list(servers)
@@ -86,9 +88,7 @@ class ServerSelector(_PrivateControl):
         self.expire()
         if self.message is not None:
             with suppress(discord.HTTPException):
-                await self.message.edit(
-                    content="This selector expired. Send a new message.", view=None
-                )
+                await self.message.edit(content=self.expired_text, view=None)
 
     def _render(self) -> None:
         self.clear_items()

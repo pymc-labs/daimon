@@ -407,7 +407,10 @@ def test_status_is_distinct_from_success() -> None:
         "claimed": Notice("Making the change…"),
         "done": Notice(_q("Record updated."), "at", 90),
         "failed": Notice("Couldn't save the change.", "Ask again to retry."),
-        "unconfirmed": Notice("I couldn't confirm whether the change was saved."),
+        "unconfirmed": Notice(
+            "I couldn't confirm whether the change was saved.",
+            "Check whether it was saved before asking again.",
+        ),
         "denied": Notice("Cancelled"),
         "expired": Notice("Expired", "Nothing changed. Ask again if you still want this."),
         "retired": Notice("", "This approval is no longer available."),

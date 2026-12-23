@@ -194,6 +194,42 @@ def test_selection_requires_explicit_current_registrations() -> None:
 
 
 @pytest.mark.parametrize(
+    ("agent_id", "saved_provider", "caller_provider", "allowed"),
+    [
+        ("dm_agent_reader", "openai", "openai", True),
+        ("dm_agent_reader", "gemini", "gemini", True),
+        ("dm_agent_reader", "openai", "anthropic", False),
+        ("dm_agent_reader", "anthropic", "gemini", False),
+        ("sh_agent_reader", "openai", "gemini", False),
+    ],
+)
+def test_receiver_record_kind_requires_the_callers_provider(
+    agent_id, saved_provider, caller_provider, allowed
+) -> None:
+    from daimon.core.door_selection import eligible_agent_doors, saved_agent_matches
+
+    saved = ma_agent(id=agent_id, tenant_id=TENANT, name="reader")
+    saved = saved.model_copy(
+        update={"model": saved.model.model_copy(update={"provider": saved_provider})}
+    )
+    for agent, expected in (
+        (saved, allowed),
+        (saved.model_copy(update={"archived_at": NOW}), False),
+    ):
+        assert bool(eligible_agent_doors(_settings(), agent, provider=caller_provider)) is expected
+        assert (
+            saved_agent_matches(
+                agent,
+                tenant_id=TENANT,
+                ma_agent_id=agent_id,
+                agent_name="reader",
+                provider=caller_provider,
+            )
+            is expected
+        )
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"entry": "handle"},

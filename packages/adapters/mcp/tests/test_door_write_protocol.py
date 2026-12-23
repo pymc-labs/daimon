@@ -39,6 +39,7 @@ CALL = b',"method":"tools/call","params":'
 PARAMS = b'{"name":"change"'
 OK = b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Added."}]}}'
 ERROR = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"refused"}}'
+REFUSAL = ERROR.replace(b"-32000", b"-32602")
 LOST = (WriteResolution.LOST, None)
 
 
@@ -365,7 +366,7 @@ def test_write_request_refuses_duplicate_members_before_preparation() -> None:
         _before_scalars(_call(raw))
 
 
-def test_write_request_refuses_supplied_signing_metadata_before_preparation() -> None:
+def test_write_request_drops_caller_metadata_and_refuses_other_extra_members() -> None:
     raw = b'{"rows":[{"_meta":{"x":1}}],"note":"daimon/arguments"}'
     assert _parse(_call(raw)).arguments.ordered == raw.decode()
     base = _call(b"{}")
@@ -379,7 +380,19 @@ def test_write_request_refuses_supplied_signing_metadata_before_preparation() ->
         for value in (b"null", b"{}", b"false", b'"example"'):
             member = b"," + key + b":" + value
             _before_scalars(base[:-1] + member + b"}")
-            _before_scalars(base[:-2] + member + b"}}")
+            with_meta = base[:-2] + member + b"}}"
+            if key in (b'"_meta"', rb'"\u005fmeta"'):
+                assert _parse(with_meta) == _parse(base)
+            else:
+                _before_scalars(with_meta)
+
+    for member in (
+        rb',"_meta":{},"\u005fmeta":{}',
+        rb',"_meta":{"a":1,"\u0061":2}',
+        b',"_meta":{"x":NaN}',
+        b',"_meta":{"x":}',
+    ):
+        _before_scalars(base[:-2] + member + b"}}")
 
 
 def test_write_request_applies_both_byte_bounds() -> None:
@@ -653,12 +666,14 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
 
 
 def test_write_answer_keeps_only_the_public_rpc_refusal_message() -> None:
-    assert _answer(ERROR) == _refused("refused")
+    assert _answer(ERROR) == LOST
+    for code in (-32600, -32601, -32602):
+        assert _answer(ERROR.replace(b"-32000", str(code).encode())) == _refused("refused")
 
-    error = {"code": -32000, "message": "refused", "data": {"x": 1}, "_meta": {"x": "private"}}
+    error = {"code": -32602, "message": "refused", "data": {"x": 1}, "_meta": {"x": "private"}}
     root = {"jsonrpc": "2.0", "id": 1, "error": error}
     assert _answer(_json(root)) == _refused("refused")
-    assert _answer(ERROR.replace(b"-32000", b"-0")) == _refused("refused")
+    assert _answer(ERROR.replace(b"-32000", b"-0")) == LOST
     for bad in (
         {"message": "refused"},
         {**error, "code": True},
@@ -675,7 +690,7 @@ def test_write_answer_keeps_only_the_public_rpc_refusal_message() -> None:
     digits = b"9" * 640
     for sign in (b"", b"-"):
         code = sign + digits
-        assert _answer(ERROR.replace(b"-32000", code)) == _refused("refused")
+        assert _answer(ERROR.replace(b"-32000", code)) == LOST
         over = ERROR.replace(b"-32000", code + b"9")
         _before_answer_json(over)
         _before_answer_json(b"data: " + over + b"\n\n", media=SSE)
@@ -748,7 +763,7 @@ def test_write_answer_bounds_the_complete_entity_before_interpretation() -> None
     assert _answer(event, media=SSE) == _answer(OK)
     assert _answer(b":" + event, media=SSE) == LOST
 
-    error = ERROR + b" " * (MAX_RESPONSE_BYTES - len(ERROR))
+    error = REFUSAL + b" " * (MAX_RESPONSE_BYTES - len(REFUSAL))
     assert _answer(error) == _refused("refused")
     assert _answer(error + b" ") == LOST
 
@@ -904,7 +919,8 @@ def test_write_answer_accepts_one_complete_event_stream_answer() -> None:
     assert _answer(b": before\n" + frame + b": after\n\n", media=SSE) == expected
     assert _answer(b"id: 7\nretry: 0\nevent: message\n" + frame, media=SSE) == expected
     assert _answer(b"data: " + OK + b"\nevent:message\n\n", media=SSE) == expected
-    assert _answer(b"data: " + ERROR + b"\n\n", media=SSE) == _refused("refused")
+    assert _answer(b"data: " + REFUSAL + b"\n\n", media=SSE) == _refused("refused")
+    assert _answer(b"data: " + ERROR + b"\n\n", media=SSE) == LOST
     marked = _result(write_result("Sent.", outcome="unconfirmed"))
     assert _answer(b"data: " + marked + b"\n\n", media=SSE) == LOST
 
@@ -997,6 +1013,12 @@ def test_write_answer_matches_every_frozen_receiver_outcome() -> None:
     counts = {"done": 0, "failed": 0, "unconfirmed": 0}
     for case in cases:
         resolution, result = _answer(case["body"].encode(), status=case["http_status"])
+        if case["case"] == "a JSON-RPC error":
+            # The frozen receiver fixture predates post-send error classification.
+            assert json.loads(case["body"])["error"]["code"] == -32000
+            assert (resolution, result) == LOST
+            counts["unconfirmed"] += 1
+            continue
         match case["card_moves_to"]:
             case "done":
                 assert resolution == Success("Added."), case["case"]
@@ -1015,7 +1037,7 @@ def test_write_answer_matches_every_frozen_receiver_outcome() -> None:
             case _:
                 pytest.fail("unrecognized receiver outcome")
         counts[case["card_moves_to"]] += 1
-    assert counts == {"done": 5, "failed": 4, "unconfirmed": 3}
+    assert counts == {"done": 5, "failed": 3, "unconfirmed": 4}
 
     answer = b'{"jsonrpc":"2.0","id":9,"result":{"content":[]}}'
     stream = b'data: {"jsonrpc":"2.0","id":9,"result":{"content":[]}}\n\n'

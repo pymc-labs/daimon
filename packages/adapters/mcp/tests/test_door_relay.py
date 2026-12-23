@@ -1544,14 +1544,21 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
-    signed_call, read_setup, wire, profile, case
+    signed_call, read_setup, wire, profile, case, monkeypatch
 ):
-    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
-    from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
-    from daimon.core.stores.domain import Role
+    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+    from daimon.core.mux_compat import create_owned_agent, retrieve_agent, source_agent_record
+    from daimon.core.stores.direct_messages import (
+        DirectMessageRow,
+        get_conversation_by_scope,
+        start_conversation,
+    )
+    from daimon.core.stores.domain import BackendAgent, Role
     from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
-    from mux.contracts.ids import ThreadRef
-    from mux.contracts.resources import ProviderBinding
+    from daimon.core.turn.admission import Admission
+    from daimon.core.turn.runtime_manifest import _hosted_receiver_names
+    from mux.contracts.ids import ModelRef, ThreadRef
+    from mux.contracts.resources import AgentSpec, ProviderBinding
     from mux.state.lease import Slot
 
     setup = read_setup
@@ -1560,6 +1567,66 @@ async def test_hosted_company_reads_through_the_connector_relay(
     agent_id = setup.issued.facts.authority.agent_id
     now = datetime.now(UTC)
     private = case in ("private", "withdrawn-private")
+    ma_agent_id = AGENT
+    owned = case in ("room", "private")
+    record_scope = resource_scope(
+        tenant_id=str(origin.tenant_id), account_id=str(origin.account_id)
+    )
+    if owned:
+        record = await create_owned_agent(
+            signed_call.provider,
+            AgentSpec(name="reader", model=ModelRef(provider=profile.provider, id="example")),
+            scope=record_scope,
+            records=setup.sessions,
+        )
+        ma_agent_id = record.id
+        assert ma_agent_id.startswith("dm_agent_")
+        agent_id = derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=ma_agent_id)
+        source = BackendAgent(
+            tenant_id=origin.tenant_id,
+            agent_id=agent_id,
+            name=record.name,
+            configuration_digest="test",
+            source=source_agent_record(record, record_scope),
+        )
+        preparation = SimpleNamespace(
+            platform="discord",
+            thread_id="dm:owner" if private else origin.thread_id,
+            tenant_id=origin.tenant_id,
+            deps=SimpleNamespace(settings=settings, sessionmaker=setup.sessions),
+            admission=Admission(
+                account_id=origin.account_id, agent=record, environment=None, config=None
+            ),
+        )
+        assert await _hosted_receiver_names(
+            preparation, source, provider=profile.provider, on_name_conflict=None
+        ) == ("tools",)
+        if not private:
+            await setup.change_origin(responder_ma_agent_id=ma_agent_id)
+
+    async def private_origin(db, message, *, routine=False):
+        return await create_origin(
+            db,
+            tenant_id=origin.tenant_id,
+            account_id=origin.account_id,
+            platform="discord",
+            parent_channel_id="510",
+            thread_id=slot.thread.thread_id,
+            responder_ma_agent_id=ma_agent_id,
+            responder_name="reader",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            now=_at(1),
+            expires_at=_at(90),
+            sender_foreign=False,
+            shared_channel=False,
+            own_dm_reach=True,
+            platform_channel_id="510",
+            platform_message_id=message,
+            attended=not routine,
+        )
+
     async with setup.sessions.begin() as db:
         if private:
             dm = f"dm:{uuid4()}"
@@ -1575,26 +1642,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 clock=setup.clock.read,
                 ttl=timedelta(seconds=90),
             )
-            origin = await create_origin(
-                db,
-                tenant_id=origin.tenant_id,
-                account_id=origin.account_id,
-                platform="discord",
-                parent_channel_id="510",
-                thread_id=dm,
-                responder_ma_agent_id=AGENT,
-                responder_name="reader",
-                configuration_target_ma_agent_id=None,
-                configuration_target_name=None,
-                role=Role.USER,
-                now=_at(1),
-                expires_at=_at(90),
-                sender_foreign=False,
-                shared_channel=False,
-                own_dm_reach=True,
-                platform_channel_id="510",
-                platform_message_id="511",
-            )
+            origin = await private_origin(db, "511")
             await start_conversation(
                 db,
                 conversation=DirectMessageRow(
@@ -1630,53 +1678,58 @@ async def test_hosted_company_reads_through_the_connector_relay(
             ),
             expected_generation=generation,
         )
-        routine = case == "routine"
-        stamp = await bind_origin_session(
-            db,
-            origin_id=origin.id,
-            chat_session_id=str(origin.id),
-            human_invocation=not routine,
-            attended=not routine,
-            lease=lease,
-            direct_mention_message_id=None if private else origin.platform_message_id,
-            direct_mention_user_id=None if private else ASKER,
-            mention_check=lambda: True,
-            private_user_id=ASKER if private else None,
-        )
-        if not routine:
-            assert stamp == (str(origin.id), lease.holder, lease.fence)
-        if case.startswith("withdrawn"):
-            assert stamp is not None
-            await revoke_origin_read_stamp(
-                db, origin_id=origin.id, expected_binding=stamp, hosted=True
-            )
-        token = await mint_agent_mcp_token(
-            db,
-            account_id=origin.account_id,
-            tenant_id=origin.tenant_id,
-            agent_id=agent_id,
-            label="offline provider turn",
-            secret=SECRET.encode(),
-            now=now,
-            ttl_days=0.005,
-            chat_execution=True,
-            surface="provider_turn",
-            hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
-            seal_ids=(GENERAL,) if case == "sealed" else (),
-        )
+
     scope = resource_scope(
         tenant_id=slot.tenant_id, account_id=slot.account_id, authorization_id="admitted-turn"
     )
-    with current_execution_origin_id.set(origin.id):
-        token = await bind_execution_session(
-            setup.sessions,
-            token=token,
-            secret=SECRET.encode(),
-            scope=scope,
-            agent_id=agent_id,
-            now=_at(3),
-            requester_account_id=origin.account_id if case == "shared" else None,
-        )
+
+    async def turn_token(origin, lease, *, routine=False):
+        async with setup.sessions.begin() as db:
+            stamp = await bind_origin_session(
+                db,
+                origin_id=origin.id,
+                chat_session_id=str(origin.id),
+                human_invocation=not routine,
+                attended=not routine,
+                lease=lease,
+                direct_mention_message_id=None if private else origin.platform_message_id,
+                direct_mention_user_id=None if private else ASKER,
+                mention_check=lambda: True,
+                private_user_id=ASKER if private else None,
+            )
+            if not routine:
+                assert stamp == (str(origin.id), lease.holder, lease.fence)
+            if case.startswith("withdrawn"):
+                assert stamp is not None
+                await revoke_origin_read_stamp(
+                    db, origin_id=origin.id, expected_binding=stamp, hosted=True
+                )
+            token = await mint_agent_mcp_token(
+                db,
+                account_id=origin.account_id,
+                tenant_id=origin.tenant_id,
+                agent_id=agent_id,
+                label="offline provider turn",
+                secret=SECRET.encode(),
+                now=now,
+                ttl_days=0.005,
+                chat_execution=True,
+                surface="provider_turn",
+                hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
+                seal_ids=(GENERAL,) if case == "sealed" else (),
+            )
+        with current_execution_origin_id.set(origin.id):
+            return await bind_execution_session(
+                setup.sessions,
+                token=token,
+                secret=SECRET.encode(),
+                scope=scope,
+                agent_id=agent_id,
+                now=_at(3),
+                requester_account_id=origin.account_id if case == "shared" else None,
+            )
+
+    token = await turn_token(origin, lease, routine=case == "routine")
 
     async def connectors(_turn, _origin):
         return {}
@@ -1690,6 +1743,11 @@ async def test_hosted_company_reads_through_the_connector_relay(
         loads += 1
         if case == "source-unavailable":
             return None
+        if owned:
+            assert _origin.responder_ma_agent_id == ma_agent_id
+            return {}, await retrieve_agent(
+                signed_call.provider, ma_agent_id, scope=record_scope, records=setup.sessions
+            )
         saved = setup.saved
         if case == "own-url":
             own_url = (
@@ -1720,6 +1778,14 @@ async def test_hosted_company_reads_through_the_connector_relay(
         await setup.change_origin(reach_read=True, serves_helpers=True)
         return _json_reply(RESULT)
 
+    stop_reads = []
+    read_cancel = mux_state.read_execution_cancel
+
+    async def track_stop(db, scope, key):
+        stop_reads.append(key)
+        return await read_cancel(db, scope, key)
+
+    monkeypatch.setattr(mux_state, "read_execution_cancel", track_stop)
     verifier = DaimonJWTVerifier(secret=SECRET.encode(), sessionmaker=setup.sessions)
     relay = ConnectorRelay(
         auth=verifier,
@@ -1786,24 +1852,77 @@ async def test_hosted_company_reads_through_the_connector_relay(
             if case in ("stopped", "source-unavailable") or case.startswith("withdrawn")
             else REFUSE_NO_ELIGIBLE_SPACE
         )
-        # The receiver declares `revise` as a write and no draft.
-        undeclared = REFUSE_NO_ELIGIBLE_SPACE if case == "stopped" else refusal
-        declared = refusal if case == "source-unavailable" else REFUSE_WRITE_NEEDS_PERSON
-        for tool, expected in (("google_mail_draft", undeclared), ("revise", declared)):
+        write_refusal = (
+            refusal
+            if case == "source-unavailable"
+            else "I can read company data, but I can’t make changes or save Gmail drafts here."
+        )
+        for tool in ("google_mail_draft", "revise"):
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
-            assert refused["content"][0]["text"] == expected
+            assert refused["content"][0]["text"] == write_refusal
+        stop_reads.clear()
         result = await send(CALL)
         if case in ("room", "private", "parallel"):
             assert result == json.loads(RESULT)["result"]
+            # Initial pin, pre-dispatch confirmation and buffered reply confirmation.
+            assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
         else:
             assert result["isError"] is True
             assert result["content"][0]["text"] == refusal
         if case == "stopped":
             assert await verifier.verify_token(token) is not None
+        if case == "private":
+            async with setup.sessions.begin() as db:
+                binding = await mux_state.read_execution_binding(db, slot, lock=False)
+                await mux_state.release_lease(db, lease)
+                routine_lease = await mux_state.acquire_lease(
+                    db,
+                    slot,
+                    holder="routine-worker",
+                    turn_id="private-routine",
+                    clock=setup.clock.read,
+                    ttl=timedelta(seconds=90),
+                )
+                routine_origin = await private_origin(db, None, routine=True)
+            token = await turn_token(routine_origin, routine_lease, routine=True)
+            assert (await send(LIST))["tools"] == []
+            assert (await send(CALL))["isError"] is True
+
+            async with setup.sessions.begin() as db:
+                assert await mux_state.read_execution_binding(db, slot, lock=False) == binding
+                await mux_state.release_lease(db, routine_lease)
+                lease = await mux_state.acquire_lease(
+                    db,
+                    slot,
+                    holder="private-worker",
+                    turn_id="private-follow-up",
+                    clock=setup.clock.read,
+                    ttl=timedelta(seconds=90),
+                )
+                origin = await private_origin(db, "512")
+                conversation = await get_conversation_by_scope(
+                    db,
+                    tenant_id=origin.tenant_id,
+                    account_id=origin.account_id,
+                    scope_id=slot.thread.thread_id,
+                )
+                assert conversation is not None
+                await start_conversation(
+                    db,
+                    conversation=conversation.model_copy(
+                        update={"recent_message_ids": [*conversation.recent_message_ids, "512"]}
+                    ),
+                )
+            token = await turn_token(origin, lease)
+            wire.replies.append(_json_reply(RESULT))
+            stop_reads.clear()
+            assert await send(CALL) == json.loads(RESULT)["result"]
+            assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
+
     if case == "source-unavailable":
         assert loads == 4, "a failed source read is never cached"
-    assert len(wire.calls) == (2 if eligible else 0)
+    assert len(wire.calls) == (2 if eligible else 0) + (1 if case == "private" else 0)
     assert not setup.script.requests
 
 
@@ -2530,6 +2649,9 @@ async def test_discovery_deadline_includes_agent_retrieval(discovery, wire, monk
     "case",
     [
         "success",
+        "progress_metadata",
+        "caller_audience_metadata",
+        "rpc_internal_error",
         "stop_before_send",
         "stamp_withdrawn",
         "stop_after_send",
@@ -2613,6 +2735,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                     audience=declaration.audience,
                 )["iat"]
             )
+            assert set(envelope["params"]["_meta"]) == {"daimon/audience", "daimon/arguments"}
             checked = receiver.call(identity, envelope["params"])
             calls.append(checked)
             received.set()
@@ -2621,6 +2744,8 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 reply = RESULT
                 if case == "receiver_refused":
                     reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "rpc_internal_error":
+                    reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                     + f"Content-Length: {len(reply)}\r\n\r\n".encode()
@@ -2691,10 +2816,16 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         if case == "held":
             credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
         number = b"1.00000000000000001" if case == "invalid_number" else b"1.0"
+        metadata = {
+            "progress_metadata": b',"_meta":{"progressToken":"request-progress"}',
+            "caller_audience_metadata": b',"_meta":{"daimon/audience":"caller-supplied"}',
+        }.get(case, b"")
         raw = (
             b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"revise","arguments":{"name":'
             + number
-            + b"}}}"
+            + b"}"
+            + metadata
+            + b"}}"
         )
         request = door_relay.SessionRequest(
             credential,
@@ -2824,7 +2955,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             assert call.signed_arguments == '{"name":1}'
             assert isinstance(call.document.operation, CardWrite)
             assert call.document.operation.id == str(row.id)
-            if case in {"lost_reply", "classification_error"}:
+            if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
                 assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
                 assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
             elif case == "receiver_refused":
@@ -2870,13 +3001,12 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.connector_relay import ConnectorRelay
-    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
     from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn import persistence, run
-    from daimon.core.turn.approvals import RoomWriteHost
+    from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.core.turn.state import ToolUseBlock, extract_final_response
     from daimon.core.turn_origin import current_origin_id, turn_origin
@@ -3265,7 +3395,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
         assert decisions[1]["deny_message"] == WRITE_ALREADY_DONE
         assert len(transport.sent) == 1
     if action == "deny":
-        assert decisions[0]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+        assert decisions[0]["deny_message"] == not_approved_message("tools/revise", expired=False)
     if action == "renew":
         assert results[0]["isError"]
         assert (

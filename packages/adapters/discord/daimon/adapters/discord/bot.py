@@ -193,6 +193,7 @@ from daimon.core.platform_words import words_for
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
 from daimon.core.selfhosted_models import open_side_calls
+from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
 from daimon.core.stores.discord_admission_kv import mark_material_change
@@ -841,6 +842,7 @@ class DaimonBot(commands.Bot):
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
         self._room_write_cards = RoomWriteApprovals()
+        self._room_write_recovery_started = False
         self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
@@ -1327,6 +1329,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
+        self._room_write_cards.stop_startup_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
         # Pending auto batches are unasked-for turns that have not started;
@@ -1393,6 +1396,7 @@ class DaimonBot(commands.Bot):
     async def setup_hook(self) -> None:
         """Arm orphan recovery and load command Cogs before on_ready syncs the tree."""
         self.start_orphan_recovery()
+        await self._start_room_write_card_recovery()
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
@@ -1946,6 +1950,44 @@ class DaimonBot(commands.Bot):
         if tenant_id is None:
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
+
+    async def _start_room_write_card_recovery(self) -> None:
+        lease = self.runtime.gateway_lease
+
+        def may_edit() -> bool:
+            return (
+                lease is not None
+                and lease.held
+                and not self.runtime.ownership_lost.is_set()
+                and not self.draining
+                and not self.is_closed()
+            )
+
+        if self._room_write_recovery_started or not may_edit():
+            return
+        self._room_write_recovery_started = True
+        # Snapshot the card locators before the gateway accepts a turn.
+        try:
+            async with asyncio.timeout(2), self.runtime.sessionmaker() as session:
+                rows = await write_proofs.recent_posted_cards(session)
+        except Exception as error:
+            log.warning("door.approval_startup_read_failed", error_type=type(error).__name__)
+            return
+        if rows:
+            self._spawn(
+                self._room_write_cards.reconcile_startup(
+                    [
+                        row
+                        for row in rows
+                        if row.evidence.source.guild_id.isdecimal()
+                        and self._allows_guild(int(row.evidence.source.guild_id))
+                    ],
+                    client=self,
+                    servers=self.runtime.settings.mcp_identity.doors,
+                    may_edit=may_edit,
+                    sessions=self.runtime.sessionmaker,
+                )
+            )
 
     def start_orphan_recovery(self) -> None:
         """Start the boot sweep before the gateway can deliver a turn.

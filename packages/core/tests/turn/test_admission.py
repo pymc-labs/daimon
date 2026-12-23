@@ -2302,6 +2302,99 @@ async def test_admit_with_an_unresolved_category(
 _PIN_DAIMON = TenantAccessPolicy(agent_channel_pins={"daimon": ("rx-chan",)})
 
 
+async def test_hub_admin_can_admit_a_pinned_gemini_agent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.agent_chat_turns import ChatCaller, _admit_as
+    from daimon.core.authz import Surface
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+    from daimon.core.stores import agent_backends
+    from daimon.core.turn import admission as admission_module
+
+    tenant = await _seed_admittable_tenant(
+        db_session,
+        policy=_PIN_DAIMON.model_copy(update={"enabled_backends": ("anthropic", "gemini")}),
+    )
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_1"),
+        local=1,
+        backend="gemini",
+        model="gemini-3.8-flash",
+        profile="gemini.inline_reuse",
+        digest="d" * 64,
+        previous_local=None,
+        agent_name="daimon",
+        preview_digest="p" * 64,
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        channel_backends=True,
+        agent_backends=True,
+    )
+    monkeypatch.setenv(DEFAULT_KEY_ENV["gemini"], "test-key")
+    # Provider preparation is outside this admission test.
+    monkeypatch.setattr(admission_module, "counterpart_pin", AsyncMock(return_value=None))
+    caller = ChatCaller(
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        external_user_id="admin",
+        surface=Surface.HUB,
+        role=Role.ADMIN,
+    )
+    admission = await _admit_as(deps, caller, "daimon", agent_id=None, channel_id="hub", now=_NOW)
+    assert admission.backend_revision is not None
+    assert admission.backend_revision.backend == "gemini"
+
+
+async def test_admin_in_an_agent_chat_can_ask_a_helper(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from daimon.core.agent_chat_turns import ChatCaller, _admit_as
+    from daimon.core.helpers import person_asked
+    from daimon.core.scope import HelperTarget
+    from daimon.core.turn.admission import HelperCall, admit_helper
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    router = _admittable_router(tenant)
+    router.add_agent(ma_agent(id="ag_2", name="helper", tenant_id=tenant.id))
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    caller = ChatCaller(
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        external_user_id="admin",
+        role=Role.ADMIN,
+        signed_in_person=True,
+    )
+    parent = await _admit_as(
+        deps, caller, "daimon", agent_id=None, channel_id="agent-chat", now=_NOW
+    )
+    assert parent.request is not None
+    request = replace(parent.request, signed_in_person=caller.signed_in_person)
+    assert person_asked(replace(parent, request=request))
+    call = HelperCall(
+        target=HelperTarget(ma_agent_id="ag_2", name="helper"),
+        thread_key="helper",
+        asked_by=parent.agent.id,
+    )
+    helper = await admit_helper(deps, request, call, now=_NOW)
+    assert helper.agent.id == "ag_2"
+    assert helper.grant is not None
+    assert helper.grant.subject.is_admin and not helper.grant.helper_here
+
+
 @pytest.mark.parametrize(
     ("channel_id", "thread_id", "is_dm", "role"),
     [
