@@ -103,6 +103,22 @@ def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) 
     assert tuple(rule.room_answer(reach, room) for room in rooms) == answers
 
 
+@pytest.mark.parametrize(
+    ("sign_in", "by_key", "signs"),
+    [
+        ("person", True, True),
+        ("signed", False, True),
+        ("signed", True, False),
+        ("key", False, False),
+    ],
+)
+def test_whose_sign_in_an_agent_chat_may_use(sign_in: SignIn, by_key: bool, signs: bool) -> None:
+    """An agent key is not proof of one person, so it names nobody to a signed server."""
+    place = CallPlace(SIGNER.tenant_id, "handle", "mcp", "personal", SIGNER.account_id, None, None)
+    turn = AgentTurn(place, AGENT, signer=SIGNER, by_key=by_key)
+    assert turn.signs_in(_reach(sign_in=sign_in).connection) == (SIGNER if signs else None)
+
+
 NORTH = OpenSpace("north", ("reports",))
 ROOM = CallPlace(
     uuid.uuid4(), "turn", "discord", "channel", uuid.uuid4(), "u1", "100", attended=True

@@ -167,7 +167,7 @@ class Connection:
             lines.append(f"  Knowledge: {', '.join(shown)}")
         parts = (tools, skills, knowledge)
         if any(isinstance(part, NeedsSignIn) for part in parts):
-            head += f": {await calls.how_to_sign_in(self.deps, self.caller, conn)}"
+            head += f": {await calls.how_to_sign_in(self.deps, self.caller, self.reach)}"
         elif why := dict.fromkeys(part.text for part in parts if isinstance(part, Refused)):
             head += f": {' '.join(why)}"
         elif not lines:

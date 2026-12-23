@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from daimon.adapters.mcp.tools._live_asker import live_asker
+from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.connections.model import Person
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import revision_now
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.domain import AccountRow
 from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.session_settle_state import SessionProvenance, record_agent_chat_driver
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.turn_hold import TurnHold
@@ -159,6 +164,48 @@ async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
 
     assert asking is not None and asking.turn.person is None, "nobody asks"
     assert asking.turn.signer == _person(turns, turns.ben, "u-ben"), "not the credential's account"
+
+
+@pytest.mark.parametrize("signed_in", [True, False], ids=["signed_in", "agent_key"])
+@pytest.mark.parametrize("room", [None, "C1"], ids=["own", "channel_key"])
+@pytest.mark.parametrize("provider", ["claude", "hosted"])
+async def test_an_agent_chat_uses_the_own_sign_in_of_whose_coding_tool_began_it(
+    turns: Turns, provider: str, room: str | None, signed_in: bool
+) -> None:
+    chat = uuid.uuid4()
+    async with turns.runtime.session_factory.begin() as session:
+        if provider == "claude":
+            await record_agent_chat_driver(
+                session, managed_session_id="sesn_1", signed_in=signed_in, send=True,
+                new_session=True, provenance=SessionProvenance("chat-1", room, turns.ana.id),
+            )  # fmt: skip
+        else:
+            await conversations.create(
+                session, conversation_id=chat, tenant_id=turns.tenant.id,
+                account_id=turns.ana.id, external_user_id="u-ana", agent_id=AGENT,
+                agent_name="Analyst", platform="discord", channel_id=room or f"ch:{chat}",
+                surface="hub", personal_memory=False, billing_exempt=None, agent_revision="1",
+                title=None, now=datetime.now(UTC),
+            )  # fmt: skip
+            sender = conversations.Sender(
+                platform="discord", external_user_id="u-ana", surface="hub",
+                signed_in_person=signed_in,
+            )  # fmt: skip
+            await session.execute(
+                text("UPDATE agent_chat_conversation SET sender = CAST(:sender AS jsonb)"),
+                {"sender": sender.model_dump_json()},
+            )
+    if provider == "hosted":
+        await turns.turn(thread_id=agent_chat_scope(chat), attended=False, chat_session_id="chat-1")
+
+    auth = turns.auth(chat_session_id="chat-1", is_chat_execution=True, token_kind="agent")
+    asking = await live_asker(turns.runtime, auth)
+
+    assert asking is not None and asking.turn.person is None, "no card can reach them there"
+    assert asking.turn.signer == _person(turns, turns.ana, "u-ana")
+    assert (asking.turn.place.room_id, asking.turn.by_key) == (room, not signed_in or bool(room))
+    bens = await live_asker(turns.runtime, replace(auth, account_id=turns.ben.id))
+    assert bens is not None and bens.turn.signer is None, "a chat is of one person"
 
 
 @pytest.mark.parametrize(

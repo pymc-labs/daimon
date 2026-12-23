@@ -490,7 +490,13 @@ async def test_a_given_own_sign_in_is_used_once_its_person_lets_the_agent(scene:
     place = replace(routine.turn.place, person=scene.colleague.account_id)
     routine = replace(routine, turn=replace(routine.turn, place=place, signer=scene.colleague))
     assert await used(scene.agent(scene.colleague)) == Refused(ask), "signed in, but no yes yet"
-    assert await used(routine) == Refused(ask)
+    ask_me = (
+        "Docs needs your own sign-in, which I can't get here. Ask me directly in a private chat."
+    )
+    assert await used(routine) == Refused(ask_me), "nobody is there to press"
+    task = scene.agent(scene.colleague)
+    task = replace(task, turn=replace(task.turn, own=False, signer=None))
+    assert await used(task) == Refused(ask_me), "another agent's task: a sign-in would not help"
 
     assert not await allow_agent(scene.deps, scene.colleague, scene.conn.id, "agent_other")
     link = await start_sign_in(

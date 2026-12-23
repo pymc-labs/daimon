@@ -39,7 +39,7 @@ from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
-from daimon.core.stores.connections import SignIn
+from daimon.core.stores.connections import ConnectionRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
@@ -125,7 +125,8 @@ class AgentTurn:
     `person` is who asks now; None in a routine or any run nobody attends. `own` is `own_turn`:
     only then does On count, so text another agent wrote never uses it. `signer` is the one
     person whose own sign-in a given connection may use, if they let this agent: who asks, also
-    where people from outside read, or a routine's or timer's owner."""
+    where people from outside read, a routine's or timer's owner, or whose coding tool began the
+    agent chat. `by_key`: an agent key did, which proves no one person to a signed server."""
 
     place: CallPlace
     agent_id: str
@@ -133,11 +134,12 @@ class AgentTurn:
     conversation: str = ""
     own: bool = False
     signer: Person | None = None
+    by_key: bool = False
 
     def __post_init__(self) -> None:
         place, signer = self.place, self.signer
         if signer is not None and (
-            place.entry not in ("turn", "routine")
+            not place.known
             or (place.tenant_id, place.person) != (signer.tenant_id, signer.account_id)
         ):
             raise ValueError("only whom the turn runs for signs in")
@@ -149,6 +151,12 @@ class AgentTurn:
             self.person.account_id,
         ):
             raise ValueError("only the person who asks in a running turn can be named")
+
+    def signs_in(self, conn: ConnectionRow) -> Person | None:
+        """Whose own sign-in to `conn` the agent may use, if they let it."""
+        if conn.sign_in not in _OWN_SIGN_IN or (self.by_key and conn.sign_in == "signed"):
+            return None
+        return self.signer
 
     @property
     def consent(self) -> ConsentKey | None:
@@ -202,6 +210,14 @@ async def routine_turn(session: AsyncSession, place: CallPlace, agent_id: str) -
     return AgentTurn(place, agent_id, signer=signer)
 
 
+async def agent_chat_turn(
+    session: AsyncSession, place: CallPlace, agent_id: str, *, by_key: bool
+) -> AgentTurn:
+    """A turn a person's own coding tool began: no card can reach them there, and it may use
+    their own sign-in. The caller has proven that the chat is theirs."""
+    return AgentTurn(place, agent_id, signer=await _member(session, place), by_key=by_key)
+
+
 async def _timer_s_owner(
     session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
 ) -> Person | None:
@@ -243,9 +259,7 @@ async def turn_of(
         pass
     elif not place.attended:
         owner = await _timer_s_owner(session, origin, place, now=now)
-    elif (
-        origin.human_invocation is True or await card_behind(session, origin, now=now) is not None
-    ):
+    elif origin.human_invocation is True or await card_behind(session, origin, now=now) is not None:
         member = await _member(session, place)
     person = member if place.held is None else None
     own = member is not None and await own_turn(session, origin, now=now)
@@ -459,7 +473,7 @@ async def _read(
             given=True,
             called=held_as.name,
             outside=held_as.outside,
-            signer=turn.signer if conn.sign_in in _OWN_SIGN_IN and conn.id in signs_in else None,
+            signer=turn.signs_in(conn) if conn.id in signs_in else None,
         )
         for conn, held_as in held
     }
@@ -568,6 +582,7 @@ __all__ = [
     "AgentUse",
     "Room",
     "Named",
+    "agent_chat_turn",
     "agent_use",
     "end_on_for_owner",
     "own_turn",

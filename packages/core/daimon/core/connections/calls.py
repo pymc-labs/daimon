@@ -186,6 +186,9 @@ READ_SKILL: Final = "read_skill"
 READ_KNOWLEDGE: Final = "read_knowledge"
 #: Why a sign-in was not started.
 NO_OWN_SIGN_IN: Final = "People do not sign in to this connection themselves. Use it as it is."
+ASK_ME: Final = (
+    "{name} needs your own sign-in, which I can't get here. Ask me directly in a private chat."
+)
 SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
 
 CallReason = Reason | Literal["failed"]
@@ -498,10 +501,15 @@ async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) 
         return conn is not None and await sign_in.end(session, person, conn)
 
 
-async def how_to_sign_in(deps: CallDeps, caller: Caller, conn: ConnectionRow) -> str:
+async def how_to_sign_in(deps: CallDeps, caller: Caller, reach: Reach) -> str:
     """What the caller reads where the sign-in is missing. A link signs in whoever opens it as
-    the person it was made for, so an agent never gets one: it asks for the button instead."""
+    the person it was made for, so an agent never gets one: it asks for the button instead, or,
+    where nobody's sign-in could be used or nobody is there to press, for a chat with itself."""
+    conn = reach.connection
     if isinstance(caller, ByAgent):
+        turn = caller.turn
+        if turn.person is None or (reach.given and turn.signs_in(conn) is None):
+            return ASK_ME.format(name=conn.name)
         return f"Sign in to {conn.name} first: call sign_in_to_connection. Then call again."
     link = await sign_in_link(deps, caller, conn)
     if link is None:
@@ -565,8 +573,9 @@ async def _used[T](
         done = await work(reach)
     except _Stop as stop:
         await _record(deps, caller, key, tool, stop.code, reach)
-        conn = stop.sign_in
-        return Refused(stop.text if conn is None else await how_to_sign_in(deps, caller, conn))
+        if stop.sign_in is None or reach is None:
+            return Refused(stop.text)
+        return Refused(await how_to_sign_in(deps, caller, reach))
     await _record(deps, caller, key, tool, "ran", reach)
     return done
 
