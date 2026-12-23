@@ -48,7 +48,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.defaults.owned import AgentNameTaken
+from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
@@ -954,12 +954,13 @@ async def create_agent(
     after commit so its work can use separate database connections. The
     new agent is archived if recording its owner or starting it fails.
     """
+    workspace_account_id = derive_guild_account_uuid(actor.tenant_id)
     async with agent_creation(
         deps.client,
         deps.session_factory,
         tenant_id=actor.tenant_id,
         name=spec.name,
-        scope=actor.scope(),
+        scope=owned_scope(actor.tenant_id, workspace_account_id),
         discard_error=lambda: AgentDiscardFailedError(spec.name),
         start=start,
     ) as (creation, records):
@@ -984,7 +985,7 @@ async def create_agent(
                 spec,
                 tenant_id=actor.tenant_id,
                 dry_run=False,
-                account_id=derive_guild_account_uuid(actor.tenant_id),
+                account_id=workspace_account_id,
                 public_url=deps.public_url,
                 # managed=True would make the next defaults apply archive it, as
                 # it is not in the seeded spec list.

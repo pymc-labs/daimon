@@ -34,14 +34,13 @@ from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_environments import sealed_pick_refusal
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
-from daimon.core.defaults.owned import AgentNameTaken
+from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
-from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
@@ -209,7 +208,8 @@ async def create_user_agent(
     with `AgentNameCollision(taken_message)`; so does another agent's reader
     variant name (`AgentNameReserved`). With a database, the check and create run
     under the name lock. The create refuses a name another agent took meanwhile.
-    `account_id` is the metadata stamp (the workspace account), not the owner.
+    `account_id` is the workspace account for the record write and cleanup.
+    `creator_account_id` names the owner.
     `managed=False`: a seeded-looking agent would be swept by the next defaults
     apply because it is not in the seeded spec list.
     """
@@ -218,7 +218,7 @@ async def create_user_agent(
         sessionmaker,
         tenant_id=tenant_id,
         name=spec.name,
-        scope=resource_scope(tenant_id=str(tenant_id)),
+        scope=owned_scope(tenant_id, account_id),
         discard_error=lambda: AgentDiscardFailedError(spec.name),
     ) as (creation, records):
         if await find_agents_by_daimon_tag(

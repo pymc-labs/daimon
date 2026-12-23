@@ -257,6 +257,73 @@ async def test_failed_first_backend_write_rolls_back_the_daimon_record(
         )
 
 
+@pytest.mark.parametrize("surface", ["setup", "edit"])
+async def test_keyless_create_archives_the_record_after_lost_commit_reply(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    actor = await _actor(db_session)
+    tenant = await get_tenant(db_session, actor.tenant_id)
+    workspace_account_id = derive_guild_account_uuid(tenant.id)
+    await make_account(db_session, tenant=tenant, id=workspace_account_id)
+    await db_session.commit()
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "sk-test")
+    deps = _deps(MARouter(), committing_sessionmaker)
+    deps.client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    spec = AgentSpec(name="draft", model="gpt-6-astra")
+    record = select(SelfHostedAgentRecord).where(
+        SelfHostedAgentRecord.tenant_id == tenant.id, SelfHostedAgentRecord.name == spec.name
+    )
+    real_lock = agent_lifecycle.agent_name_lock
+    lost = RuntimeError("commit reply lost")
+    committed_id: str | None = None
+
+    @asynccontextmanager
+    async def lose_first_commit_reply(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal committed_id
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as locked:
+            yield locked
+        if committed_id is None:
+            async with committing_sessionmaker() as reader:
+                stored = (await reader.scalars(record)).one()
+                assert stored.archived_at is None
+                committed_id = stored.id
+            raise lost
+
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lose_first_commit_reply)
+    with pytest.raises(RuntimeError, match="commit reply lost") as raised:
+        if surface == "setup":
+            await agent_lifecycle.create_blank_agent(
+                deps.client,
+                tenant_id=tenant.id,
+                name=spec.name,
+                system=None,
+                model="gpt-6-astra",
+                account_id=workspace_account_id,
+                public_url=None,
+                sessionmaker=committing_sessionmaker,
+                creator_account_id=actor.account_id,
+            )
+        else:
+            # An authorized edit can create for the workspace without claiming ownership.
+            await agent_editing.create_agent(
+                deps,
+                actor=dataclasses.replace(actor, account_id=uuid.uuid4()),
+                spec=spec,
+                owner=False,
+            )
+
+    assert raised.value is lost
+    async with committing_sessionmaker() as reader:
+        stored = (await reader.scalars(record)).one()
+        assert stored.id == committed_id
+        assert stored.archived_at is not None
+
+
 def test_with_builtin_turns_one_tool_on_and_keeps_the_rest() -> None:
     tools = agent_editing.with_builtin([_TOOLSET], "bash", True)
     assert agent_editing.builtin_enabled(tools, "bash") is True, "bash is turned on"
