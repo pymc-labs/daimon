@@ -28,7 +28,6 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
-from daimon.core._models import TurnOrigin
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
@@ -38,7 +37,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.testing.effect_recorder import database_metadata
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload, ma_environment
@@ -50,7 +49,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_stub_anthropic,
     list_response,
 )
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_tool_schema_snapshot import (
@@ -645,8 +644,8 @@ async def _server(
         now=now,
         chat_session_id=SESSION,
     )
-    await db_session.execute(
-        update(TurnOrigin).where(TurnOrigin.id == origin.id).values(human_invocation=True)
+    await bind_origin_session(
+        db_session, origin_id=origin.id, chat_session_id=SESSION, human_invocation=True
     )
     # The admin owns the private channel's agent, so isolation does not hide it: only the seal can refuse.
     await agent_owners.record_creator(

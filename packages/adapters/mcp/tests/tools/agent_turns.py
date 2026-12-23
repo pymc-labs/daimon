@@ -10,7 +10,6 @@ from typing import Any
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core._models import TurnOrigin
 from daimon.core.config import Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
@@ -21,7 +20,7 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy import update
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT = "agent_analyst"
@@ -83,12 +82,14 @@ class Turns:
             "platform_channel_id": None if dm else "T1",
             "platform_message_id": "m-1",
         }
-        # A real turn records this once its session is bound (`bind_origin_session`).
+        # A real turn records this once its session is bound.
         human = fields.pop("human_invocation", fields.get("attended", True))
         async with self.runtime.session_factory.begin() as session:
             made = await create_origin(session, **(given | fields))
+            # Not the store's own bind, which would end another live turn of the session.
             await session.execute(
-                update(TurnOrigin).where(TurnOrigin.id == made.id).values(human_invocation=human)
+                text("UPDATE turn_origins SET human_invocation = :human WHERE id = :id"),
+                {"human": human, "id": made.id},
             )
         return made.model_copy(update={"human_invocation": human})
 
