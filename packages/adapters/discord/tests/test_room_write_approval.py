@@ -45,7 +45,7 @@ from structlog.testing import capture_logs
 from packages.core.tests.factories.write_proofs import proof_evidence
 from packages.core.tests.turn.conftest import make_end_turn, make_status_idle
 from packages.core.tests.turn.test_driver_policy_approval import _confirmations, _script
-from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only
+from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only, settlement
 
 
 def _text(view):
@@ -1021,6 +1021,195 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         assert len(_text(view).encode("utf-16-le")) // 2 <= 3400
 
 
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True, ids=["room", "private"])
+@pytest.mark.parametrize(
+    ("order", "outcome"),
+    [
+        ("stop", "unknown"),
+        ("turn_end", "unknown"),
+        ("lost_answer", "unknown"),
+        ("sweep", "unknown"),
+        ("expired", "unknown"),
+        ("suppressed", "unknown"),
+        ("before_sweep", "unknown"),
+        ("lost_answer", "saved"),
+        ("lost_answer", "refused"),
+        ("other_change", "unknown"),
+        ("lookup_failed", "unknown"),
+        ("deleted", "unknown"),
+    ],
+)
+async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatch):
+    first = RunningCard(card_case)
+    issue = first.case.issue("second", seconds=9 if order == "expired" else 20)
+    if order in ("other_change", "lookup_failed"):
+        issue = replace(issue, arguments={"person": {"name": "item-b", "n": 2}})
+    created = -1 if order == "suppressed" else 1
+    row = (await first.case.commit(issue, seconds=created)).row
+    assert row is not None
+    approval = render_stored_approval(
+        row,
+        server=first.server,
+        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+    )
+    second = RunningCard((first.case, IssuedApproval(row, approval), first.server))
+    second.transport = first.transport
+    case = first.case
+
+    ticks = {}
+    changed = asyncio.Event()
+
+    async def poll():
+        tick = asyncio.get_running_loop().create_future()
+        ticks[asyncio.current_task()] = tick
+        changed.set()
+        await tick
+
+    async def refresh(cards):
+        watches = set(cards._refreshing.values())
+        for task in watches:
+            task.add_done_callback(lambda _: changed.set())
+
+        async def parked():
+            while not all(task.done() or task in ticks for task in watches):
+                changed.clear()
+                await changed.wait()
+
+        await parked()
+        for task in watches & ticks.keys():
+            ticks.pop(task).set_result(None)
+        await parked()
+
+    async def approve(card):
+        card.now = at(3)
+        card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
+        decision = await card.run()
+        assert decision.allow and decision.retire_unsent is not None
+        return decision.retire_unsent
+
+    second.cards = RoomWriteApprovals(wait_for_poll=poll, timeout_at=second.timeout_at)
+    restarted = RoomWriteApprovals(wait_for_poll=poll)
+    check = "Check whether it was saved before asking again."
+    unchanged = "Nothing changed.\n\nAsk again if you still want this."
+    handled = "Already handled.\n\nThis request was not sent again."
+    try:
+        async with asyncio.timeout(4):
+            await approve(first)
+            if order == "expired":
+
+                async def expire(_view):
+                    second.now = at(10)
+                    second.timer.reschedule(asyncio.get_running_loop().time())
+
+                second.transport.before_enable_ack = expire
+
+            if order == "suppressed":
+                retire_second = await approve(second)
+                suppressed = await case.claimed(seconds=4)
+                assert suppressed.id == row.id
+                await case.commit(
+                    settlement(suppressed, proofs.WriteResolution.SUPPRESSED), seconds=5
+                )
+            if order == "expired":
+                assert not (await second.run()).allow
+                assert (await second.stored()).status == "expired"
+                # Poll past expiry before a claim that started earlier becomes visible.
+                second.now = at(21)
+                await refresh(second.cards)
+                claimed = await case.claimed(seconds=19)
+                assert claimed.id == first.issued.row.id
+            else:
+                if order != "suppressed":
+                    retire_second = await approve(second)
+                claimed = await case.claimed(seconds=6)
+                assert claimed.id == first.issued.row.id
+                if order == "stop":
+                    second.stopped.set()
+                if order in ("lost_answer", "other_change", "lookup_failed", "deleted"):
+                    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=7)
+                if order in ("lookup_failed", "deleted"):
+                    read = proofs.observe_card_proof
+
+                    async def fail_for_unsent_card(db, *, proof, **kwargs):
+                        if proof == row.id:
+                            if order == "deleted":
+                                return None
+                            raise OSError("database unavailable")
+                        return await read(db, proof=proof, **kwargs)
+
+                    monkeypatch.setattr(proofs, "observe_card_proof", fail_for_unsent_card)
+                second.now = at(8)
+                await retire_second()
+
+            live_initial = _text(first.transport.visible[45])
+            first.now = at(37 if order in ("sweep", "before_sweep") else 22)
+            if order == "sweep":
+                assert await proofs.sweep(case.factory, clock=first.db_clock) == 0
+            elif order in ("stop", "turn_end", "expired", "suppressed"):
+                await case.commit(
+                    settlement(claimed, proofs.WriteResolution.LOST), clock=first.db_clock
+                )
+            second.now = first.now
+            await refresh(second.cards)
+            live_unresolved = _text(first.transport.visible[45])
+            author, original_views = SimpleNamespace(id=12), dict(first.transport.visible)
+            messages = {
+                message_id: SimpleNamespace(
+                    id=message_id,
+                    author=author,
+                    components=[discord.Container(view.to_components()[0], None)],
+                    edit=AsyncMock(),
+                )
+                for message_id, view in original_views.items()
+            }
+            channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=messages.__getitem__))
+            async with case.factory() as db:
+                candidates = await proofs.recent_posted_cards(db, clock=first.db_clock)
+            await restarted.reconcile_startup(
+                candidates,
+                client=SimpleNamespace(
+                    user=author, get_partial_messageable=lambda *_, **__: channel
+                ),
+                servers=(first.server,),
+                sessions=case.factory,
+                db_clock=first.db_clock,
+            )
+
+            def displayed(message_id):
+                edit = messages[message_id].edit.await_args
+                return _text(edit.kwargs["view"] if edit else original_views[message_id])
+
+            assert displayed(44).endswith(check)
+            if order == "deleted":
+                assert live_initial.endswith("Approved.\n\nThe change will start in a moment.")
+                messages[45].edit.assert_not_awaited()
+                return
+            expected = unchanged if order == "other_change" else check
+            assert live_unresolved.endswith(expected) and displayed(45).endswith(expected)
+            if order == "expired":
+                assert live_initial.endswith(unchanged.replace("\n\n", " "))
+            elif order != "other_change":
+                assert live_initial.endswith(check)
+            if outcome != "unknown":
+                resolution = (
+                    proofs.Success("saved")
+                    if outcome == "saved"
+                    else proofs.WriteResolution.REFUSED
+                )
+                await case.commit(settlement(claimed, resolution), seconds=23)
+                first.now = second.now = at(23)
+                await refresh(second.cards)
+                await refresh(restarted)
+                expected = handled if outcome == "saved" else unchanged
+                assert _text(first.transport.visible[45]).endswith(expected)
+                assert displayed(45).endswith(expected)
+    finally:
+        tasks = [*second.cards._refreshing.values(), *restarted._refreshing.values()]
+        second.cards.stop_refreshes()
+        restarted.stop_refreshes()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.parametrize("state", ["done", "unknown_retirement"])
 async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     _, issued, server = card_case
@@ -1169,7 +1358,6 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
                 ),
             ),
             servers=(card.server,),
-            may_edit=lambda: True,
             sessions=card.case.factory,
             db_clock=card.db_clock,
         )
@@ -1194,8 +1382,8 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
         assert (await card.stored()).status == "retired"
         assert "Nothing changed." in _text(held_message.edit.await_args.kwargs["view"])
     finally:
-        watches = list(restarted._startup_refreshes)
-        restarted.stop_startup_refreshes()
+        watches = list(restarted._refreshing.values())
+        restarted.stop_refreshes()
         await asyncio.gather(*watches, return_exceptions=True)
 
 
@@ -1221,8 +1409,6 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
 async def test_startup_closes_recent_cards_from_stored_message_ids(
     card_case, state, notice, status, monkeypatch
 ):
-    from packages.core.tests.write_proof_support import settlement
-
     card = RunningCard(card_case)
     await _start_card_lease(card, ttl=120)
     row, approval = card.issued.row, card.issued.approval
@@ -1297,8 +1483,8 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     card.now = at(40 if state in ("stale_claim", "expired_at_start") else 10)
     if state == "old_unconfirmed":
         card.now = at(93)  # The claim is 90 seconds old. The loss is only one second old.
-    read = AsyncMock(wraps=proofs.read_card_proof)
-    monkeypatch.setattr(proofs, "read_card_proof", read)
+    read = AsyncMock(wraps=proofs.observe_card_proof)
+    monkeypatch.setattr(proofs, "observe_card_proof", read)
     async with card.case.factory() as db:
         assert await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601))) == []
         candidates = await proofs.recent_posted_cards(db, clock=card.db_clock)
@@ -1322,7 +1508,6 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
             candidates,
             client=client,
             servers=(server,),
-            may_edit=lambda: True,
             sessions=card.case.factory,
             db_clock=card.db_clock,
         )
@@ -1336,7 +1521,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     fetch.assert_awaited_once_with(44)
     fetch.side_effect = None
     if state == "old_unconfirmed":
-        assert not restarted._startup_refreshes
+        assert not restarted._refreshing
     if state in ("approved_buttons", "claim_ages"):
         message.edit.assert_awaited_once()
         expected = "Approved." if state == "approved_buttons" else "Making the change…"
@@ -1364,35 +1549,39 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
                 card.now = row.expires_at
                 tick.set_result(None)
             elif state == "shutdown":
-                # Hold five reads open while a sixth startup watch reaches its poll.
+                # Stop startup and live watchers while their reads are blocked.
                 entered = []
-                first_five = asyncio.Event()
+                reads_blocked = asyncio.Event()
                 hold = asyncio.Event()
 
                 async def hold_read(_db, *, proof, **_kwargs):
                     entered.append(proof)
-                    if len(entered) == 5:
-                        first_five.set()
+                    if len(entered) == 6:
+                        reads_blocked.set()
                     await hold.wait()
 
                 read.side_effect = hold_read
                 approved = await card.stored()
-                for _ in range(5):
+                for startup in (True, True, True, True, True, False):
                     restarted._start_settlement_refresh(
-                        approved.model_copy(update={"id": uuid4()}),
+                        proofs.CardObservation(
+                            approved.model_copy(update={"id": uuid4()}),
+                            card.now,
+                            twin_watch_at=approved.expires_at,
+                        ),
                         sessions=card.case.factory,
                         show=AsyncMock(),
-                        observed_at_startup=card.now,
+                        startup=startup,
                         db_clock=card.db_clock,
                     )
-                other_ticks = [await ticks.get() for _ in range(5)]
+                other_ticks = [await ticks.get() for _ in range(6)]
                 for resume in (tick, *other_ticks):
                     resume.set_result(None)
-                await first_five.wait()
-                assert len(entered) == 5
-                watches = set(restarted._startup_refreshes)
-                assert len(watches) == 6
-                restarted.stop_startup_refreshes()
+                await reads_blocked.wait()
+                assert len(entered) == 6
+                watches = set(restarted._refreshing.values())
+                assert len(watches) == 7
+                restarted.stop_refreshes()
                 outcomes = await asyncio.gather(*watches, return_exceptions=True)
                 assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
             else:
@@ -1440,8 +1629,6 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
     card_case, db_committing_engine
 ):
-    from packages.core.tests.write_proof_support import settlement
-
     card = RunningCard(card_case)
     ticks = asyncio.Queue()
     pollers = set()
@@ -1563,7 +1750,6 @@ async def test_startup_closes_an_open_private_card(card_case):
         [await card.stored()],
         client=SimpleNamespace(user=message.author, get_partial_messageable=place),
         servers=(card.server,),
-        may_edit=lambda: True,
         sessions=card.case.factory,
         db_clock=card.db_clock,
     )

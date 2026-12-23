@@ -276,20 +276,22 @@ def _view(
 
 
 def _stored_notice(
-    row: WriteProofRow, server: DoorServer | None, *, after_restart: bool = False
+    row: WriteProofRow,
+    server: DoorServer | None,
+    *,
+    after_restart: bool = False,
+    observation: proofs.CardObservation | None = None,
 ) -> Notice:
-    never_sent = row.status == "retired" and row.claimed_at is None and row.unconfirmed_at is None
-    if never_sent or (
-        row.status == "failed"
-        and row.receipt is not None
-        and row.receipt.reason == proofs.WriteResolution.SUPPRESSED
-    ):
-        return Notice("Nothing changed.", "Ask again if you still want this.")
-    status = (
-        "unconfirmed"
-        if row.status == "retired" or (after_restart and row.status == "claimed")
-        else row.status
-    )
+    status = row.status
+    if proofs.unsent_card(row):
+        if observation is not None and observation.check_before_retry:
+            status = "unconfirmed"
+        elif observation is not None and observation.already_handled:
+            return Notice("Already handled.", "This request was not sent again.")
+        elif status != "expired":
+            return Notice("Nothing changed.", "Ask again if you still want this.")
+    elif status == "retired" or (after_restart and status == "claimed"):
+        status = "unconfirmed"
     words = (
         server.door.card_in(row.tool, private=row.evidence.source.private)
         if server is not None
@@ -406,14 +408,15 @@ class RoomWriteApprovals:
         timeout_at: Callable[[float], asyncio.Timeout] = asyncio.timeout_at,
         wait_for_poll: Callable[[], Awaitable[None]] = _wait_for_poll,
         wait_for_edit_retry: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        may_edit: Callable[[], bool] = lambda: True,
     ) -> None:
         self._timeout_at = timeout_at
         self._wait_for_poll = wait_for_poll
         self._wait_for_edit_retry = wait_for_edit_retry
+        self._may_edit = may_edit
         self._running: set[UUID] = set()
         self._waiters: dict[UUID, _Waiter] = {}
         self._refreshing: dict[UUID, asyncio.Task[None]] = {}
-        self._startup_refreshes: set[asyncio.Task[None]] = set()
         self._startup_reads = asyncio.Semaphore(5)
         self._posting: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
@@ -469,42 +472,55 @@ class RoomWriteApprovals:
         await self._queued_edit_with_retry(message, edit, "door.approval_page_cleanup_failed")
 
     async def _queued_edit_with_retry(
-        self, message: discord.Message, edit: Callable[[], Awaitable[None]], failed_event: str
+        self,
+        message: discord.Message,
+        edit: Callable[[], Awaitable[None]],
+        failed_event: str,
+        *,
+        watching: bool = False,
     ) -> None:
         # Keep retries ordered with other edits. Wait only for the first attempt.
-        first_attempt = asyncio.get_running_loop().create_future()
+        first_attempt = None if watching else asyncio.get_running_loop().create_future()
         task = queue_card_edit(
             self._retry_edit(edit, first_attempt=first_attempt),
             card_key=("discord", message.id),
             failure_errors=(discord.HTTPException, discord.RateLimited),
             failed_event=failed_event,
         )
-        await asyncio.wait(
-            {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
-        )
+        if first_attempt is None:
+            await task
+        else:
+            await asyncio.wait(
+                {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
+            )
 
     async def _show_notice(
         self,
         message: discord.Message,
         page: str,
         proof: UUID,
-        row: WriteProofRow | None,
+        result: WriteProofRow | proofs.CardObservation | None,
         server: DoorServer,
         *,
+        watching: bool = False,
         waiting: bool = False,
     ) -> None:
+        row, observation = (
+            (result.row, result) if isinstance(result, proofs.CardObservation) else (result, None)
+        )
         if waiting and row is not None and row.status == "approved":
             notice = WAITING_APPROVAL_NOTICE
         elif row is not None and row.status != "pending":
-            notice = _stored_notice(row, server)
+            notice = _stored_notice(row, server, observation=observation)
         else:
             notice = Notice(_ENDED)
         view = _view(page, notice=notice, proof=proof)
 
         async def edit() -> None:
-            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+            if self._may_edit():
+                await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
 
-        if row is not None and row.status in ("approved", "claimed"):
+        if not watching and row is not None and row.status in ("approved", "claimed"):
             await edit_card_within(
                 edit(),
                 card_key=("discord", message.id),
@@ -514,106 +530,129 @@ class RoomWriteApprovals:
             )
             return
 
-        await self._queued_edit_with_retry(message, edit, "door.approval_notice_edit_failed")
+        await self._queued_edit_with_retry(
+            message, edit, "door.approval_notice_edit_failed", watching=watching
+        )
 
     async def _observe_card(
-        self, sessions: Sessions, row: WriteProofRow, *, startup_clock: Clock | None = None
-    ) -> tuple[WriteProofRow, datetime] | None:
-        async with (
-            self._startup_reads if startup_clock is not None else nullcontext(),
-            sessions() as db,
-        ):
-            observed = await proofs.read_card_proof(
-                db,
-                tenant=row.tenant_id,
-                run=row.run_id,
-                proof=row.id,
-                clock=startup_clock or database_clock,
+        self,
+        sessions: Sessions,
+        row: WriteProofRow,
+        *,
+        clock: Clock,
+        startup: bool = False,
+        fallback: bool = False,
+    ) -> proofs.CardObservation | None:
+        try:
+            for recover in (startup, False):
+                async with (
+                    asyncio.timeout(_EDIT_BUDGET_S),
+                    self._startup_reads if startup else nullcontext(),
+                    sessions() as db,
+                ):
+                    observed = await proofs.observe_card_proof(
+                        db,
+                        tenant=row.tenant_id,
+                        run=row.run_id,
+                        proof=row.id,
+                        clock=clock,
+                        include_pending=not startup,
+                    )
+                    if observed is None or not recover:
+                        return observed
+                    row = observed.row
+                    if not await proofs.startup_approval_needs_recovery(
+                        db, row, now=observed.now, clock=clock
+                    ):
+                        return observed
+                # Re-read after the locked recovery. The relay may have claimed
+                # first, or the row may have been deleted.
+                row = (
+                    await _close_unanswered(sessions, row, recover_approved=True, clock=clock)
+                    or row
+                )
+                fallback = True
+        except Exception as error:
+            unsent = proofs.unsent_card(row)
+            if not fallback or not is_database_io_failure(error) or (startup and not unsent):
+                raise
+            log.info("door.approval_notice_read_failed", error_type=type(error).__name__)
+            return proofs.CardObservation(
+                row, row.claimed_at or row.finished_at or row.created_at, check_before_retry=unsent
             )
-            if observed is None or startup_clock is None:
-                return observed
-            current, now = observed
-            needs_recovery = await proofs.startup_approval_needs_recovery(
-                db, current, now=now, clock=startup_clock
-            )
-        if needs_recovery:
-            # Recheck under the store's locks. A relay that claimed first keeps its claim.
-            recovered = await _close_unanswered(
-                sessions, current, recover_approved=True, clock=startup_clock
-            )
-            return recovered or current, now
-        return observed
 
-    def stop_startup_refreshes(self) -> None:
-        """Cancel startup watches without waiting for a poll or Discord edit."""
-        for task in self._startup_refreshes:
+    def stop_refreshes(self) -> None:
+        self._may_edit = lambda: False
+        for task in self._refreshing.values():
             task.cancel()
 
     def _start_settlement_refresh(
         self,
-        row: WriteProofRow,
+        initial: proofs.CardObservation,
         *,
         sessions: Sessions,
-        show: Callable[[WriteProofRow], Awaitable[None]],
-        may_edit: Callable[[], bool] | None = None,
-        observed_at_startup: datetime | None = None,
+        show: Callable[[proofs.CardObservation], Awaitable[None]],
+        startup: bool = False,
         db_clock: Clock = database_clock,
     ) -> None:
-        watched = ("claimed", "unconfirmed")
-        startup = observed_at_startup is not None
-        if startup:
-            watched += ("approved",)
-        if row.status not in watched or row.id in self._refreshing:
-            return
-        if (
-            observed_at_startup is not None
-            and row.status == "unconfirmed"
-            and row.claimed_at is not None
-            and observed_at_startup >= row.claimed_at + timedelta(seconds=_SETTLEMENT_WATCH_S)
-        ):
+        row = initial.row
+        watch_window = timedelta(seconds=_SETTLEMENT_WATCH_S)
+
+        def watch_end(observed: proofs.CardObservation) -> datetime | None:
+            current = observed.row
+            anchors = [observed.twin_watch_at]
+            if current.status in ("claimed", "unconfirmed"):
+                anchors.append(current.claimed_at)
+            if startup and current.status == "approved":
+                anchors.append(current.expires_at)
+            latest = max((anchor for anchor in anchors if anchor is not None), default=None)
+            return latest + watch_window if latest is not None else None
+
+        end = watch_end(initial)
+        if end is None or end <= initial.now or row.id in self._refreshing or not self._may_edit():
             return
 
-        approval_wait = (
-            max(0.0, (row.expires_at - observed_at_startup).total_seconds())
-            if row.status == "approved" and observed_at_startup is not None
-            else 0.0
-        )
-
-        async def refresh() -> None:
+        async def refresh(watch_until: datetime) -> None:
             # Relay settlement and its recovery sweep can run in other processes.
-            last = row
-            notice_ready = observed_at_startup is None or _startup_notice_ready(
-                row, observed_at_startup
-            )
+            last = initial
+            notice_ready = not startup or _startup_notice_ready(row, initial.now)
             loop = asyncio.get_running_loop()
-            timer = self._timeout_at(loop.time() + approval_wait + _SETTLEMENT_WATCH_S)
+            timer = self._timeout_at(loop.time() + (watch_until - initial.now).total_seconds())
             async with timer:
-                while last.status in watched:
+                while True:
                     await self._wait_for_poll()
-                    if may_edit is not None and not may_edit():
+                    if not self._may_edit():
                         return
                     try:
                         observed = await self._observe_card(
-                            sessions, row, startup_clock=db_clock if startup else None
+                            sessions, row, clock=db_clock, startup=startup
                         )
                     except Exception as error:
                         if not is_database_io_failure(error):
                             raise
                         continue
-                    if observed is None:
+                    if observed is None or not self._may_edit():
                         return
-                    latest, now = observed
-                    if last.status == "approved" and latest.status in ("claimed", "unconfirmed"):
-                        timer.reschedule(loop.time() + _SETTLEMENT_WATCH_S)
+                    latest, now = observed.row, observed.now
                     ready = not startup or _startup_notice_ready(latest, now)
-                    if ready and (latest.status != last.status or not notice_ready):
-                        await show(latest)
+                    if ready and (
+                        not notice_ready
+                        or latest.status != last.row.status
+                        or observed.check_before_retry != last.check_before_retry
+                        or observed.already_handled != last.already_handled
+                    ):
+                        await show(observed)
                     notice_ready = ready
-                    last = latest
+                    last = observed
+                    next_end = watch_end(observed)
+                    if next_end is None or next_end <= now:
+                        return
+                    if next_end != watch_until:
+                        timer.reschedule(loop.time() + (next_end - now).total_seconds())
+                        watch_until = next_end
 
         def finished(task: asyncio.Task[None]) -> None:
             self._refreshing.pop(row.id, None)
-            self._startup_refreshes.discard(task)
             if (
                 not task.cancelled()
                 and (error := task.exception()) is not None
@@ -621,10 +660,8 @@ class RoomWriteApprovals:
             ):
                 log.warning("door.approval_notice_read_failed", error_type=type(error).__name__)
 
-        task = asyncio.create_task(refresh(), name="door.approval_notice")
+        task = asyncio.create_task(refresh(end), name="door.approval_notice")
         self._refreshing[row.id] = task
-        if startup:
-            self._startup_refreshes.add(task)
         task.add_done_callback(finished)
 
     async def reconcile_startup(
@@ -633,7 +670,6 @@ class RoomWriteApprovals:
         *,
         client: discord.Client,
         servers: Sequence[DoorServer],
-        may_edit: Callable[[], bool],
         sessions: Sessions,
         db_clock: Clock = database_clock,
     ) -> None:
@@ -642,7 +678,7 @@ class RoomWriteApprovals:
 
         async def close_card(candidate: WriteProofRow) -> None:
             user = client.user
-            if not may_edit() or user is None:
+            if not self._may_edit() or user is None:
                 return
             source = candidate.evidence.source
             try:
@@ -663,18 +699,23 @@ class RoomWriteApprovals:
             ):
                 return
 
-            observed = await self._observe_card(sessions, candidate, startup_clock=db_clock)
-            if observed is None or not may_edit():
+            observed = await self._observe_card(
+                sessions, candidate, clock=db_clock, startup=True, fallback=True
+            )
+            if observed is None or not self._may_edit():
                 return
-            row, now = observed
+            row, now = observed.row, observed.now
             # Request pages use single newlines. The displayed outcome follows a
             # blank line, including on cards posted before pagination labels.
             page = display.content.partition("\n\n")[0]
             current_text = display.content
             has_controls = len(container.children) > 1
 
-            async def show(latest: WriteProofRow, *, after_restart: bool = True) -> None:
+            async def show(
+                observation: proofs.CardObservation, *, after_restart: bool = True
+            ) -> None:
                 nonlocal current_text, has_controls
+                latest = observation.row
                 server, digest = registered.get(latest.server, (None, None))
                 if digest != latest.evidence.attachment.registration_digest:
                     server = None
@@ -690,7 +731,12 @@ class RoomWriteApprovals:
                 notice = (
                     Notice(_ENDED)
                     if latest.status == "pending"
-                    else _stored_notice(latest, server, after_restart=after_restart)
+                    else _stored_notice(
+                        latest,
+                        server,
+                        after_restart=after_restart,
+                        observation=observation,
+                    )
                 )
                 view = _view(page, notice=notice, proof=latest.id)
                 text = next(
@@ -703,7 +749,7 @@ class RoomWriteApprovals:
 
                 async def edit() -> None:
                     nonlocal current_text, has_controls
-                    if may_edit():
+                    if self._may_edit():
                         await message.edit(
                             view=view, allowed_mentions=discord.AllowedMentions.none()
                         )
@@ -714,19 +760,13 @@ class RoomWriteApprovals:
 
             notice_ready = _startup_notice_ready(row, now)
             if notice_ready or has_controls:
-                await show(row, after_restart=notice_ready)
-            if may_edit():
-                self._start_settlement_refresh(
-                    row,
-                    sessions=sessions,
-                    show=show,
-                    may_edit=may_edit,
-                    observed_at_startup=now,
-                    db_clock=db_clock,
-                )
+                await show(observed, after_restart=notice_ready)
+            self._start_settlement_refresh(
+                observed, sessions=sessions, show=show, startup=True, db_clock=db_clock
+            )
 
         for row in rows:
-            if not may_edit():
+            if not self._may_edit():
                 return
             await self._retry_edit(lambda row=row: close_card(row))
 
@@ -805,6 +845,44 @@ class RoomWriteApprovals:
         timer: asyncio.Timeout | None = None
         deadline: float | None = None
 
+        async def show_current(current_row: WriteProofRow | None, *, waiting: bool = False) -> None:
+            if message is None or posting_refused or not self._may_edit():
+                return
+
+            posted = message
+
+            async def show_settlement(observed: proofs.CardObservation) -> None:
+                await self._show_notice(
+                    posted,
+                    posted_page,
+                    row.id,
+                    observed,
+                    server,
+                    watching=True,
+                )
+
+            observation = None
+            if (
+                current_row is None
+                or proofs.unsent_card(current_row)
+                or current_row.status in ("claimed", "unconfirmed")
+            ):
+                observation = await self._observe_card(
+                    sessions, current_row or row, clock=db_clock, fallback=True
+                )
+                if observation is None:
+                    return
+            await self._show_notice(
+                message, posted_page, row.id, observation or current_row, server, waiting=waiting
+            )
+            if observation is not None:
+                self._start_settlement_refresh(
+                    observation,
+                    sessions=sessions,
+                    show=show_settlement,
+                    db_clock=db_clock,
+                )
+
         async def close_unsent() -> WriteProofRow | None:
             closed = None
             try:
@@ -812,13 +890,8 @@ class RoomWriteApprovals:
                     sessions, row, stop=stopped.is_set(), confirmation_failed=True, clock=db_clock
                 )
             finally:
-                if message is not None and not posting_refused:
-                    await self._show_notice(message, posted_page, row.id, closed, server)
+                await show_current(closed)
             return closed
-
-        async def show_settlement(latest: WriteProofRow) -> None:
-            if message is not None:
-                await self._show_notice(message, posted_page, row.id, latest, server)
 
         retired = False
         retirement_lock = asyncio.Lock()
@@ -830,8 +903,6 @@ class RoomWriteApprovals:
                     return
                 closed = await close_unsent()
                 retired = closed is not None
-                if closed is not None:
-                    self._start_settlement_refresh(closed, sessions=sessions, show=show_settlement)
 
         async def recheck_before_send() -> str | None:
             try:
@@ -846,7 +917,8 @@ class RoomWriteApprovals:
                 log.info("door.approval_card_interrupted", error_type=type(error).__name__)
             else:
                 if checked.row is not None and checked.row.status == "approved":
-                    await show_settlement(checked.row)
+                    if message is not None:
+                        await self._show_notice(message, posted_page, row.id, checked.row, server)
                     return None
             await retire_unsent()
             return REFUSE_WRITE_NEEDS_PERSON
@@ -997,17 +1069,10 @@ class RoomWriteApprovals:
                     confirmation_failed=press_started,
                     clock=db_clock,
                 )
-            if message is not None and not posting_refused:
-                await self._show_notice(
-                    message,
-                    posted_page,
-                    row.id,
-                    notice_row,
-                    server,
-                    waiting=allowed
-                    and hold_until is not None
-                    and other_tool_decisions_pending.get()(),
-                )
+            await show_current(
+                notice_row,
+                waiting=allowed and hold_until is not None and other_tool_decisions_pending.get()(),
+            )
             if allowed and stopped.is_set():
                 allowed = False
                 notice_row = await close_unsent()
