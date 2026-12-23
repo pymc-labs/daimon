@@ -651,10 +651,8 @@ def room_is_narrow(evidence: SignedEvidence) -> bool:
         evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
     )
     rule = policy.automatic_channel_rules.get(evidence.parent_id)
-    return (
-        evidence.room_claim == "narrow"
-        or (rule is not None and rule.readers == "inside")
-        or (rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing))
+    return (rule is not None and rule.readers == "inside") or (
+        rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing)
     )
 
 
@@ -765,6 +763,6 @@ def read_document_for(evidence: SignedEvidence) -> Document:
             evidence.policy_rev,
             spaces=(member_space(evidence.space_name, evidence.settings_json),),
             history=History(history.rooms, history.closed_threads, history.open_threads, "closed"),
-            all_readers_internal=True,
+            all_readers_internal=evidence.all_readers_internal,
         ),
     )

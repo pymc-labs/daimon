@@ -858,6 +858,40 @@ async def test_ask_capacity_uses_run_index_on_representative_history(
     assert any("Index Cond:" in line and "tenant_id" in line and "run_id" in line for line in plan)
 
 
+@pytest.mark.parametrize(
+    ("case_name", "outcome"),
+    [
+        ("next", proofs.Outcome.POST_READY),
+        ("wrong position", proofs.Outcome.DISABLE),
+        ("already posted", proofs.Outcome.DISABLE),
+        ("unknown", proofs.Outcome.DISABLE),
+        ("invalidated", proofs.Outcome.RETIRED),
+        ("expired", proofs.Outcome.EXPIRED),
+    ],
+)
+async def test_before_post_checks_authority_and_fragment_position(
+    case: Case, case_name: str, outcome: proofs.Outcome
+) -> None:
+    row = await case.issue_row()
+    complete = case_name == "already posted"
+    fragment = await case.commit(proofs.Post(row.id, 0, "part-one", complete, compare=compare))
+    authority = {
+        "unknown": only(proofs.Unavailable.UNKNOWN, {}),
+        "invalidated": only(LIVE, {row.id: proofs.Unavailable.INVALIDATED}),
+    }.get(case_name, compare)
+    result = await case.commit(
+        proofs.BeforePost(row.id, 0 if case_name == "wrong position" else 1, compare=authority),
+        seconds=21 if case_name == "expired" else 2,
+    )
+    assert result.outcome is outcome
+    assert result.row is not None and fragment.row is not None
+    assert result.row.card == fragment.row.card
+    assert result.row.status == {
+        "invalidated": "retired",
+        "expired": "expired",
+    }.get(case_name, "pending")
+
+
 async def test_post_failure_and_unknown_authority_cannot_enable(case: Case) -> None:
     row = await case.issue_row()
     unknown = only(proofs.Unavailable.UNKNOWN, {})

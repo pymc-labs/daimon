@@ -232,6 +232,8 @@ class Placed:
     reason: str
     standing: Literal["member", "guest"] | None = None
     all_readers_internal: bool = False
+    fits: bool = False
+    thread_confirmed: bool = False
     private_coverage: Unknown = Unknown.NOT_COLLECTED
     """Why a private answer would cover more (its history, what is elsewhere): not built yet."""
 
@@ -400,6 +402,8 @@ async def _decide_on(
         found.reason,
         standing=found.standing,
         all_readers_internal=found.all_readers_internal,
+        fits=found.fits,
+        thread_confirmed=found.thread_confirmed,
     )
 
 
@@ -455,10 +459,15 @@ async def calculate_place_in(
         },
     }
     call = caller.spaces_call(discord)
-    found, rules = spaces.decide_with_rules(facts, call)
+    ids = await space_ids(session, tenant_id=tenant_id)
+    names = {space_id: name for name, space_id in ids.named.items()}
+    stored_named_pins = {
+        room: names[space_id] for room, space_id in ids.pinned.items() if space_id in names
+    }
+    found, rules = spaces.decide_with_rules(facts, call, stored_named_pins=stored_named_pins)
     if rules is None or found.reason == spaces.UNREADABLE:
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
-    workspace = spaces_from(await space_ids(session, tenant_id=tenant_id), policy, on=True)
+    workspace = spaces_from(ids, policy, on=True)
     room = _effective_room(caller)
     place = Place(
         tenant_id,

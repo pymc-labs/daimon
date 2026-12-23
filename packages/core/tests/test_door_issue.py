@@ -46,8 +46,10 @@ from .test_signed_evidence import (
     GENERAL,
     GUILD,
     OTHER,
+    TEAM,
     THREAD,
     _at,
+    _set_spaces,
     _set_tool,
     _stored_change,
 )
@@ -210,6 +212,91 @@ async def test_issue_stores_the_exact_write_and_replays_without_a_card(read_setu
     assert isinstance(replay, IssuedApproval)
     assert replay.row == row and replay.approval is None
     assert await _rows(read_setup) == [row]
+
+
+_GUEST_ROLE = "710000000000000091"
+
+
+async def _place_write_room(setup, *, pinned: bool) -> None:
+    await _set_spaces(
+        setup.room,
+        {
+            "north": {
+                "member_roles": [TEAM],
+                "guest_roles": [_GUEST_ROLE] if pinned else [],
+                "rooms": [GENERAL] if pinned else [],
+                "mcp_servers": ["tools"],
+            }
+        },
+        team_room_ids=(GENERAL,) if pinned else (),
+    )
+
+
+async def _invite_write_guest(setup) -> None:
+    setup.discord.server.roles[int(_GUEST_ROLE)] = 0
+    setup.discord.member(OTHER)["roles"] = [_GUEST_ROLE]
+    setup.discord.channel(GENERAL)["permission_overwrites"].append(
+        {
+            "id": OTHER,
+            "type": 1,
+            "allow": str(DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY),
+            "deny": "0",
+        }
+    )
+    await mark_material_change(setup.sessions, setup.room.tenant_id)
+
+
+@pytest.mark.parametrize("case", ["staff", "post", "later page", "press"])
+async def test_card_pages_and_press_need_a_staff_room(read_setup, issuer, case):
+    from daimon.core.door_execution import ExecutionRefused
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.stores import write_proofs as proof
+
+    await _place_write_room(read_setup, pinned=case != "staff")
+    if case == "post":
+        await _invite_write_guest(read_setup)
+    read_setup.queue()
+    result = await issue_approval(read_setup.sessions, **issuer)
+    if case == "post":
+        assert isinstance(result, Refusal)
+        assert not await _rows(read_setup)
+        return
+    assert isinstance(result, IssuedApproval) and result.apply_live is not None
+    row_id = result.row.id
+    if case == "later page":
+        read_setup.queue()
+        fragment = await result.apply_live(
+            lambda compare: proof.Post(row_id, 0, "333", False, compare=compare)
+        )
+        assert fragment.outcome is proof.Outcome.FRAGMENT_RECORDED
+        await _invite_write_guest(read_setup)
+        read_setup.queue()
+        with pytest.raises(ExecutionRefused):
+            await result.apply_live(lambda compare: proof.BeforePost(row_id, 1, compare=compare))
+        (stored,) = await _rows(read_setup)
+        assert not stored.card.posted and stored.card.message_ids == ("333",)
+        return
+    for event, expected in (
+        (lambda compare: proof.Post(row_id, 0, "333", True, compare=compare), proof.Outcome.POSTED),
+        (lambda compare: proof.EnableAck(row_id, compare=compare), proof.Outcome.ENABLED),
+    ):
+        read_setup.queue()
+        assert (await result.apply_live(event)).outcome is expected
+
+    def press(compare):
+        return proof.Press(
+            row_id, ASKER, GUILD, THREAD, "333", True, proof.Answer.APPROVE, compare=compare
+        )
+
+    if case == "press":
+        await _invite_write_guest(read_setup)
+        read_setup.queue()
+        with pytest.raises(ExecutionRefused):
+            await result.apply_live(press)
+        assert (await _rows(read_setup))[0].status == "pending"
+        return
+    read_setup.queue()
+    assert (await result.apply_live(press)).outcome is proof.Outcome.ANSWERED
 
 
 @pytest.mark.parametrize("case", ["permission", "seals", "memory"])
@@ -732,6 +819,8 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     from daimon.core.stores import write_proofs
 
     issuer["call"].input["name"] = 1
+    if case in {"success", "guest"}:
+        await _place_write_room(read_setup, pinned=case == "guest")
     read_setup.queue()
     result = await issue_approval(read_setup.sessions, **issuer)
     assert isinstance(result, IssuedApproval)
@@ -765,16 +854,7 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     elif case == "denied":
         await _set_tool(read_setup.room, "tools/revise", "deny")
     elif case == "guest":
-        read_setup.discord.member(OTHER)["roles"] = []
-        read_setup.discord.channel(GENERAL)["permission_overwrites"].append(
-            {
-                "id": OTHER,
-                "type": 1,
-                "allow": str(DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY),
-                "deny": "0",
-            }
-        )
-        await mark_material_change(read_setup.sessions, read_setup.room.tenant_id)
+        await _invite_write_guest(read_setup)
     elif case == "permission":
         await _stored_change(read_setup.room, agent_rules={"reader": {"runs_in": []}})
     elif case == "seals":

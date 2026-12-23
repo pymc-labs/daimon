@@ -514,7 +514,7 @@ async def placed_doors(
         )
         writes = (
             _room_writes(request.caller, declared, declaration, policy, decision.restrictions)
-            if request.room_writes
+            if request.room_writes and decision.all_readers_internal is True
             else ()
         )
         # A receiver must already be available for reads before offering approvals.
@@ -681,7 +681,10 @@ async def listed_session_tools(
             Operation(room.ma_agent_id, registration.name, registration.local_url, listing=True),
             clock=clock,
         )
-        if door_space_allows(placement, registration.name):
+        if (
+            door_space_allows(placement, registration.name)
+            and placement.all_readers_internal is True
+        ):
             return reads + _room_writes(
                 caller,
                 declared_door_choice(registration, declaration).subset(slot.writes),
@@ -728,7 +731,8 @@ def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]
         isinstance(decision, Placed)
         and decision.classification == "space"
         and decision.standing == "member"
-        and decision.all_readers_internal is True
+        and decision.fits
+        and decision.thread_confirmed
         and len(decision.spaces) == 1
         and decision.spaces[0].name != spaces.WORKSPACE
         and server in decision.spaces[0].servers

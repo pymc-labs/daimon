@@ -27,6 +27,7 @@ from daimon.core.stores.mux_state import fixed_clock
 from daimon.testing.factories import make_platform_principal
 from sqlalchemy import event as sql_event
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from structlog.testing import capture_logs
 
 from packages.core.tests.factories.write_proofs import proof_evidence
 from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only
@@ -49,10 +50,13 @@ class DiscordTransport:
         self.parent_id = 33
         self.sent = []
         self.edits = []
+        self.visible = {}
+        self.reject_delete = False
         self.enabled = asyncio.Event()
         self.before_enable_ack = None
         self.before_send = None
         self.before_edit = None
+        self.before_delete = None
         self.message = SimpleNamespace(id=44, edit=self.edit)
 
     async def send(self, *, view, allowed_mentions):
@@ -61,7 +65,22 @@ class DiscordTransport:
         if self.before_send is not None:
             await self.before_send(view)
         self.sent.append(view)
-        self.message = SimpleNamespace(id=43 + len(self.sent), edit=self.edit)
+        message_id = 43 + len(self.sent)
+        self.visible[message_id] = view
+
+        async def edit(**kwargs):
+            result = await self.edit(**kwargs)
+            self.visible[message_id] = kwargs["view"]
+            return result
+
+        async def delete():
+            if self.before_delete is not None:
+                await self.before_delete(message_id)
+            if self.reject_delete:
+                raise discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
+            del self.visible[message_id]
+
+        self.message = SimpleNamespace(id=message_id, edit=edit, delete=delete)
         return self.message
 
     async def edit(self, *, view, allowed_mentions):
@@ -254,7 +273,11 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         second.response.defer.assert_awaited_once()
 
     assert (await card.stored()).status == state
-    assert [type(event) for event in card.events] == [proofs.Post, proofs.EnableAck, proofs.Press]
+    assert [type(event) for event in card.events] == [
+        proofs.Post,
+        proofs.EnableAck,
+        proofs.Press,
+    ]
     assert notice in _text(card.transport.edits[-1])
     assert not _buttons(card.transport.edits[-1])
     assert result.result().allow is (state == "approved")
@@ -331,6 +354,7 @@ async def test_last_fragment_gets_controls_and_waits_for_enable_ack(card_case):
     assert result.allow and result.on_card
     assert [type(event) for event in card.events] == [
         proofs.Post,
+        proofs.BeforePost,
         proofs.Post,
         proofs.EnableAck,
         proofs.Press,
@@ -696,7 +720,83 @@ async def test_second_send_failure_keeps_first_page(card_case):
         assert not (await card.run()).allow
     assert len(card.transport.sent) == 1
     assert _text(card.transport.edits[-1]).startswith(_text(card.transport.sent[0]))
-    assert "b" * 2500 not in _text(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize(
+    ("card_case", "position", "cleanup"),
+    [
+        ("multipart", 0, "delete"),
+        ("three_long", 2, "delete"),
+        ("three_long", 2, "edit"),
+        ("three_long", 2, "retry and isolate"),
+    ],
+    indirect=["card_case"],
+)
+@pytest.mark.parametrize("refusal", ["returned", "raised"])
+async def test_refused_page_removes_posted_details(card_case, position, cleanup, refusal):
+    from daimon.core.door_execution import ExecutionRefused
+
+    card = RunningCard(card_case)
+    card.transport.reject_delete = cleanup != "delete"
+    live = card.apply_live
+    event_type = proofs.BeforePost if position else proofs.Post
+    posted = position or 1
+    retried = asyncio.Event()
+    retry_delays = []
+
+    async def apply_live(build):
+        event = build(compare)
+        if isinstance(event, event_type) and event.position == position:
+            assert len(card.transport.visible) == posted
+            if refusal == "raised":
+                raise ExecutionRefused("changed")
+            card.invalidate_on = event_type
+        return await live(build)
+
+    async def before_send(_view):
+        assert len(card.transport.sent) < posted, "a page was shown after authority was lost"
+
+    if cleanup == "retry and isolate":
+
+        async def fail_one_delete(message_id):
+            if message_id == 44:
+                raise RuntimeError("unexpected failure")
+
+        async def retry_edit(_view):
+            if not retry_delays:
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), None)
+            retried.set()
+
+        async def wait_for_edit_retry(delay):
+            retry_delays.append(delay)
+
+        card.cards = RoomWriteApprovals(wait_for_edit_retry=wait_for_edit_retry)
+        card.transport.before_delete = fail_one_delete
+        card.transport.before_edit = retry_edit
+
+    card.apply_live = apply_live
+    card.transport.before_send = before_send
+    with capture_logs() as logs:
+        async with asyncio.timeout(4):
+            assert not (await card.run()).allow
+            if cleanup == "retry and isolate":
+                await retried.wait()
+    assert len(card.transport.sent) == posted
+    assert (await card.stored()).status == "retired"
+    if cleanup == "retry and isolate":
+        assert retry_delays == [0.25]
+        assert any(
+            entry["event"] == "door.approval_page_cleanup_failed" and entry["message_id"] == 44
+            for entry in logs
+        )
+        assert _text(card.transport.visible[45]) == "This request has ended. Ask again."
+    elif cleanup == "edit":
+        assert len(card.transport.visible) == posted
+        for view in card.transport.visible.values():
+            assert _text(view) == "This request has ended. Ask again."
+            assert not _buttons(view)
+    else:
+        assert not card.transport.visible
 
 
 @pytest.mark.parametrize(

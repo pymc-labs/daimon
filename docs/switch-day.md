@@ -22,9 +22,7 @@ receiver tools.
 
 ## Prepare the inputs
 
-Run the commands from a private working directory. Mount it from the host or
-a persistent volume so it survives container restarts and removal. Set these
-variables in the command shell.
+Use a private working directory on a persistent mount. Set these variables in the command shell.
 
 | Variable | Value |
 | --- | --- |
@@ -74,8 +72,7 @@ Stop on a failed command, incomplete list or unexpected change, except for the
 recorded rewording skips described below. Keep the outage in effect until you
 know the cause.
 
-The new server has its own operator guide. Where a step mentions the new
-server, run that guide's commands.
+Use the new server's operator guide for its commands.
 
 ## Prepare both registrations and review access
 
@@ -103,14 +100,14 @@ Require an exact match.
 daimon spaces convert "$POLICY" --server "$RECEIVER" --output "$CONVERTED"
 ```
 
-Review the converted file, its servers and every setting carried over.
+Review the converted file, including its servers and settings. Before switch day, agree on the
+file and which agent answers in each room pinned to both a Space and an agent.
 
 <!-- step report-only -->
 ### 3. Collect Discord facts and review access
 
-Record the current Spaces setting, then set it to Report only. Wait for fresh
-Discord facts before checking access. Step 8 refuses to stage permissions
-while Spaces is On.
+Record the Spaces setting, then set it to Report only. Wait for fresh Discord facts.
+Step 8 needs Report only.
 
 ```bash
 daimon features set spaces shadow --tenant "$TENANT"
@@ -121,27 +118,24 @@ daimon features set spaces shadow --tenant "$TENANT"
 daimon spaces check "$CONVERTED" --tenant "$TENANT" --full
 ```
 
-Review every gain and loss of access. Set `BASE` to the value the check prints.
-If the facts are incomplete, finish the refresh and run the check again before
-the outage.
+Review the access changes and look for **fits** under **Data server fit** for each room
+that should use it. Set `BASE` to the printed value. If facts are incomplete, refresh and rerun.
 
 ## Procedure
 
 <!-- step announce -->
 ### 4. Announce downtime
 
-Say when the outage starts and that running requests and jobs may be
-interrupted. If a write was interrupted, find out what happened before anyone
-sends it again.
+Tell people when the outage starts and which work it can interrupt. Check the outcome of
+any interrupted write before sending it again.
 
-Tell people to send a fresh message with a typed @mention of the bot for
-company data in rooms. Reply pings, role mentions, buttons, edits and forum
-starter posts do not count. If a follow-up queued while the bot was busy,
-mention it again when it is free.
+For room data, type a bot @mention in a fresh message. Reply pings, role mentions, buttons,
+edits and forum starters do not count. Repeat a queued mention when the bot is free.
+After moving a room into or out of a pinned Space, start new threads there.
 
-Pause every deployment pipeline that could restart Daimon, the receiver or
-its sync jobs before the outage. Keep the pipelines paused through acceptance
-or undo.
+Pause deploys through acceptance or rollback. Before stopping services, pause new work
+and let deliveries and approval cards finish. Record and remove each conflicting agent
+pin. Repeat the full check in step 3 until it is clean, then stop services and back up.
 
 Save and detach the old server connections on OpenAI and Gemini agents before
 shutting down. Any such connection blocks the preview in step 10 and the move.
@@ -360,12 +354,11 @@ reworded routine prompts and approvals, and imported or pending account links.
 For local Postgres, restore into an empty database and repoint Daimon.
 [Database restore steps](operations.md#restore-a-database).
 
-Use your provider's restore procedure for managed Postgres. The backup covers
-the whole database. Once ordinary work resumes, use a targeted recovery that
-preserves that work.
+For managed Postgres, follow your provider's restore procedure. Once work resumes, use
+targeted recovery to preserve changes made since the backup.
 
 Restore saved deployment and worker settings while services are stopped.
-Restore event routes and the pre-switch Spaces setting. Restore MCP on its
+Restore event routes and the Spaces setting. Restore recorded agent pins by hand. Restore MCP on its
 recorded image, then recreate the worker containers needed to reattach saved
 OpenAI and Gemini connections on their recorded images. Verify the old path,
 then recreate the remaining containers on their recorded images and resume

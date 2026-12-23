@@ -1086,7 +1086,7 @@ def test_memory_access_respects_room_facts_and_inherited_seals(confirmed_room, s
     for effective, claim, seals, expected in (
         (wide, "team", frozenset({GENERAL, THREAD, f"{GENERAL}:{THREAD}"}), True),
         (wide, "team", frozenset({_PARENT}), False),
-        (wide, "narrow", frozenset({GENERAL}), False),
+        (wide, "narrow", frozenset({GENERAL}), True),
         (
             attach_automatic_rules(
                 policy, {GENERAL: ChannelRule(readers="inside")}, unknown_narrow=False
@@ -1121,14 +1121,19 @@ def test_memory_access_respects_room_facts_and_inherited_seals(confirmed_room, s
         )
 
 
+@pytest.mark.parametrize("internal", [True, False])
 def test_read_document_for_uses_only_confirmed_public_evidence(
-    certified_room: CertifiedRoom, confirmed_room
+    certified_room: CertifiedRoom, confirmed_room, internal
 ):
     from daimon.core.door_comparison import read_document_for
 
     candidate, evidence = confirmed_room
     closed = "discord:700000000000000001:720000000000000099"
-    evidence = replace(evidence, history=replace(evidence.history, closed_threads=(closed,)))
+    evidence = replace(
+        evidence,
+        history=replace(evidence.history, closed_threads=(closed,)),
+        all_readers_internal=internal,
+    )
     expected = Document(
         "tools",
         LiveCaller(Person(str(certified_room.caller.person))),
@@ -1142,7 +1147,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
             history=History(
                 (f"discord:{GUILD}:{GENERAL}",), (closed,), (f"discord:{GUILD}:{THREAD}",), "closed"
             ),
-            all_readers_internal=True,
+            all_readers_internal=internal,
         ),
     )
     result = read_document_for(evidence)
@@ -1156,7 +1161,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
     assert result == expected
     assert read_document(encoded) == result
     assert document_text(read_document(encoded)) == encoded
-    assert result.place.all_readers_internal is True
+    assert result.place.all_readers_internal is internal
     assert (
         result.caller.person.email,
         result.caller.person.email_how,
