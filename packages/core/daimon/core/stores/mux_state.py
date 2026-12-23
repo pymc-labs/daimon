@@ -56,7 +56,7 @@ from daimon.core.stores import (
     read_persisted_columns,
     thread_models,
 )
-from daimon.core.stores.domain import AgentBackendRevision
+from daimon.core.stores.domain import AgentBackendRevision, TurnOriginRow
 from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope
@@ -465,6 +465,22 @@ async def _lease_state(
         return None
     active = Lease.model_validate(row.active) if row.active is not None else None
     return LeaseState(slot=slot, last_fence=row.last_fence, active=active)
+
+
+async def held_lease_channel(session: AsyncSession, *, origin: TurnOriginRow) -> str | None:
+    """The channel of the Discord slot whose lease this turn's stamp names."""
+    return (
+        await session.scalars(
+            select(ThreadLease.channel_id).where(
+                ThreadLease.tenant_id == origin.tenant_id,
+                ThreadLease.platform == "discord",
+                ThreadLease.thread_id == origin.thread_id,
+                ThreadLease.account_id == str(origin.account_id),
+                ThreadLease.active["holder"].as_string() == origin.lease_holder,
+                ThreadLease.last_fence == origin.lease_fence,
+            )
+        )
+    ).one_or_none()
 
 
 async def current_lease(

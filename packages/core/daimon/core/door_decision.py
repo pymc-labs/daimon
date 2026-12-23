@@ -1,4 +1,4 @@
-"""Decide whether a signed read may be dispatched or released."""
+"""Decide whether a signed read may be dispatched."""
 
 from __future__ import annotations
 
@@ -52,12 +52,6 @@ from daimon.core.door_execution import (
     locked_read,
 )
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_release import (
-    Released,
-    release_disposition,
-    release_for_read,
-    release_still_matches,
-)
 from daimon.core.door_selection import (
     PERSONAL_GOOGLE_TOOLS,
     DoorConnections,
@@ -88,7 +82,6 @@ from daimon.core.signed_evidence import (
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
-from daimon.core.stores.turn_origins import read_origin_release_in, record_door_release_in
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import Document, JsonValue, document_text, read_document, strict_json
 from mux.errors import ProviderError, ScopeViolation
@@ -134,7 +127,6 @@ class _Decision:
     arguments_json: bytes
     document_bytes: bytes
     history: History
-    released: Released
     deadline: float
     origin: TurnOriginRow
     mapping_json: str
@@ -206,10 +198,6 @@ class ReadDecision:
         return deepcopy(_issued[self].history)
 
     @property
-    def released(self) -> Released:
-        return deepcopy(_issued[self].released)
-
-    @property
     def execution(self) -> ExecutionFacts:
         return _issued[self].execution()
 
@@ -243,7 +231,7 @@ def _check_json(value: object) -> None:
     raise ValueError
 
 
-def _freeze_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue]]:
+def freeze_read_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue]]:
     try:
         if type(arguments) is not dict:
             raise ValueError
@@ -254,26 +242,6 @@ def _freeze_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue]]:
         return encoded, cast("dict[str, JsonValue]", strict_json(encoded.decode("utf-8")))
     except (ValueError, RecursionError):
         raise ReadRefused("invalid") from None
-
-
-async def _require_empty_release(db: AsyncSession, pin: ReadPin) -> None:
-    execution, stamp = pin.execution, pin.stamp
-    row = await read_origin_release_in(
-        db,
-        origin_id=execution.origin_id,
-        tenant_id=execution.tenant_id,
-        account_id=execution.account_id,
-        parent_channel_id=execution.parent_id,
-        thread_id=execution.thread_id,
-        message_id=stamp.message_id,
-        author_id=stamp.author_id,
-    )
-    try:
-        released = release_disposition(row)
-    except ValueError:
-        raise ReadRefused("invalid") from None
-    if released is not None:
-        raise ReadRefused("invocation")
 
 
 def _require_installation(
@@ -358,10 +326,8 @@ async def _read_snapshot(
     pin: ReadPin,
     original: ExecutionFacts,
     operation: Operation,
-    expected_viewers: frozenset[str] | None,
-    live: LiveGuild | None,
+    live: LiveGuild,
 ) -> tuple[EvidenceCandidate | EvidenceRefused, DoorConnections]:
-    await _require_empty_release(db, pin)
     if (
         not same_installation(original.mapping, current.mapping)
         or original.origin.role != current.origin.role
@@ -372,7 +338,6 @@ async def _read_snapshot(
         db,
         caller=caller,
         operation=operation,
-        expected_viewers=expected_viewers,
         live=live,
     )
     execution = pin.execution
@@ -383,38 +348,6 @@ async def _read_snapshot(
         account_id=execution.account_id,
     )
     return candidate, connections
-
-
-def _require_matching_release(
-    original: _Decision,
-    evidence: SignedEvidence,
-    registration: DoorRegistration,
-    operation: Operation,
-) -> None:
-    _, release = original.released
-    if len(release.receivers) != 1:
-        raise ReadRefused("invalid")
-    (receiver,) = release.receivers
-    if not release_still_matches(
-        original.released,
-        receiver=receiver,
-        evidence=evidence,
-        registration=registration,
-        operation=operation,
-    ):
-        raise ReadRefused("access")
-
-    bounded = replace(evidence, history=original.history)
-    try:
-        rebuilt = release_for_read(bounded, registration=registration, operation=operation)
-    except ValueError:
-        raise ReadRefused("invalid") from None
-    if rebuilt != original.released:
-        raise ReadRefused("invalid")
-
-    document_bytes = _document_bytes(bounded)
-    if document_bytes != original.document_bytes:
-        raise ReadRefused("access")
 
 
 def _document_bytes(evidence: SignedEvidence) -> bytes:
@@ -432,13 +365,13 @@ def _check_deadline(now: float, ready_by: float, deadline: float) -> None:
 
 
 @asynccontextmanager
-async def _database_io() -> AsyncIterator[None]:
+async def read_decision_io() -> AsyncIterator[None]:
     try:
         yield
     except ReadRefused:
         raise
     except ExecutionRefused as refusal:
-        raise ReadRefused(refusal.reason) from None
+        raise ReadRefused(refusal.reason, refusal.message) from None
     except AdmissionDenied:
         raise ReadRefused("access") from None
     except (UnflushedReadState, ValidationError, MultipleResultsFound):
@@ -451,7 +384,7 @@ async def _database_io() -> AsyncIterator[None]:
 
 
 @asynccontextmanager
-async def _readiness(ready_by: float) -> AsyncIterator[None]:
+async def read_readiness(ready_by: float) -> AsyncIterator[None]:
     timeout = asyncio.timeout_at(ready_by)
     try:
         async with timeout:
@@ -466,7 +399,7 @@ async def confirm_private_read_release(
     confirm: Callable[[float], Awaitable[float]], *, ready_by: float
 ) -> float:
     """Confirm a buffered private reply within its original signing window."""
-    async with _readiness(ready_by), _database_io():
+    async with read_readiness(ready_by), read_decision_io():
         return min(ready_by, await confirm(ready_by))
 
 
@@ -480,9 +413,8 @@ async def decide_read(
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
-    previous: ReadDecision | None = None,
 ) -> ReadDecision | PrivateReadDecision:
-    """Check current permission for a signed read, retaining its original obligation.
+    """Check current permission for a signed read.
 
     `token` is the receiver's own token, or the session's ordinary credential once verified.
     """
@@ -490,15 +422,13 @@ async def decide_read(
     ready_by = loop.time() + FACTS_WAIT_S
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
-    arguments_json, admitted_arguments = _freeze_arguments(arguments)
+    arguments_json, admitted_arguments = freeze_read_arguments(arguments)
     if isinstance(token, SessionCredential) and (
         token.routine_execution is not None or token.session_kind == "private"
     ):
         from daimon.core.door_routine import decide_private_read
 
-        if previous is not None:
-            raise ReadRefused("invalid")
-        async with _readiness(ready_by), _database_io():
+        async with read_readiness(ready_by), read_decision_io():
             return await decide_private_read(
                 sessions,
                 settings=settings,
@@ -513,33 +443,17 @@ async def decide_read(
             )
     if tool_name in PERSONAL_GOOGLE_TOOLS:
         raise ReadRefused("access", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
-    phase: Phase = "dispatch" if previous is None else "release"
-    prior = None
-    if previous is not None:
-        if type(cast("object", previous)) is not ReadDecision:
-            raise ReadRefused("invalid")
-        prior = _issued.get(previous)
-        if prior is None or prior.phase != "dispatch":
-            raise ReadRefused("invalid")
-        if (
-            registration != prior.facts.authority.registration
-            or tool_name != prior.operation.tool
-            or arguments_json != prior.arguments_json
-        ):
-            raise ReadRefused("access")
-
     secret = settings.mcp.jwt_secret
     if secret is None:
         raise ReadRefused("unavailable")
     verifier_secret = secret.get_secret_value().encode()
-    original_facts = prior.facts if prior is not None else None
-    identified = (prior.pin, prior.execution()) if prior is not None else None
-    expected_viewers = frozenset(prior.released[1].viewer_ids) if prior is not None else None
+    original_facts = None
+    identified = None
     operation = None
-    async with _readiness(ready_by):
+    async with read_readiness(ready_by):
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
-            async with _database_io(), read_only_snapshot(sessions) as db:
+            async with read_decision_io(), read_only_snapshot(sessions) as db:
                 if isinstance(token, SessionCredential):
                     if identified is None:
                         identified = await identify_read(db, facts=token)
@@ -567,7 +481,7 @@ async def decide_read(
                 if facts is None:
                     if isinstance(token, SessionCredential):
                         raise ReadRefused("access")
-                    if phase == "dispatch" and original_facts is None:
+                    if original_facts is None:
                         raise ReadRefused("credential")
                     raise ReadRefused("access")
                 if original_facts is None:
@@ -578,7 +492,6 @@ async def decide_read(
                 if identified is None:
                     identified = await identify_read(db, facts=original_facts)
                 pin, original = identified
-                await _require_empty_release(db, pin)
 
             execution = pin.execution
             if operation is None:
@@ -588,11 +501,6 @@ async def decide_read(
                     server_url=registration.local_url,
                     tool=tool_name,
                 )
-                if prior is not None:
-                    if operation != prior.operation:
-                        raise ReadRefused("access")
-                    operation = prior.operation
-
             declaration = door_declaration(settings, registration)
             if (
                 declaration is None
@@ -619,33 +527,30 @@ async def decide_read(
                 client, pin, declaration, installed, tool_name, original
             )
 
-            live: LiveGuild | None = None
-            if prior is None:
-                workspaces = declaration.workspaces
-                if workspaces is None or len(workspaces) != 1:
-                    raise ReadRefused("access")
-                (workspace,) = workspaces
-                platform, separator, guild_id = workspace.partition(":")
-                if platform != "discord" or not separator:
-                    raise ReadRefused("access")
-                observed = await discord.read_for_room(
-                    tenant_id=execution.tenant_id,
-                    guild_id=guild_id,
-                    parent_id=execution.parent_id,
-                    thread_id=execution.thread_id,
-                    ready_by=ready_by,
-                )
-                if isinstance(observed, str):
-                    raise ReadRefused("unavailable" if observed == "unavailable" else "access")
-                live = observed
+            workspaces = declaration.workspaces
+            if workspaces is None or len(workspaces) != 1:
+                raise ReadRefused("access")
+            (workspace,) = workspaces
+            platform, separator, guild_id = workspace.partition(":")
+            if platform != "discord" or not separator:
+                raise ReadRefused("access")
+            observed = await discord.read_for_room(
+                tenant_id=execution.tenant_id,
+                guild_id=guild_id,
+                parent_id=execution.parent_id,
+                thread_id=execution.thread_id,
+                ready_by=ready_by,
+            )
+            if isinstance(observed, str):
+                raise ReadRefused("unavailable" if observed == "unavailable" else "access")
 
             decision = None
             async with (
-                _database_io(),
+                read_decision_io(),
                 locked_read(
                     sessions,
                     pin=pin,
-                    phase=phase,
+                    phase="dispatch",
                     deadline=ready_by,
                     verified_hold=original_facts.authority.hold,
                     read_snapshot=partial(
@@ -653,8 +558,7 @@ async def decide_read(
                         pin=pin,
                         original=original,
                         operation=operation,
-                        expected_viewers=expected_viewers,
-                        live=live,
+                        live=observed,
                     ),
                 ) as (locked, (candidate, connections)),
             ):
@@ -728,37 +632,16 @@ async def decide_read(
                         origin_deadline,
                         lease_deadline,
                     )
-                    if prior is None:
-                        decision = _dispatch_record(
-                            pin,
-                            original,
-                            original_facts,
-                            operation,
-                            arguments_json,
-                            registration,
-                            evidence,
-                            deadline,
-                        )
-                    else:
-                        _require_matching_release(prior, evidence, registration, operation)
-                        decision = replace(prior, phase="release", deadline=deadline)
-
+                    decision = _dispatch_record(
+                        pin,
+                        original,
+                        original_facts,
+                        operation,
+                        arguments_json,
+                        evidence,
+                        deadline,
+                    )
                     _check_deadline(loop.time(), ready_by, decision.deadline)
-                    if prior is not None:
-                        revision, release = prior.released
-                        recorded = await record_door_release_in(
-                            locked.outer,
-                            tenant_id=execution.tenant_id,
-                            account_id=execution.account_id,
-                            parent_channel_id=execution.parent_id,
-                            thread_id=execution.thread_id,
-                            stamp=pin.stamp,
-                            release_revision=revision,
-                            release_evidence=release.model_dump(mode="json"),
-                        )
-                        if not recorded:
-                            raise ReadRefused("changed")
-                        _check_deadline(loop.time(), ready_by, decision.deadline)
 
             if decision is not None:
                 _check_deadline(loop.time(), ready_by, decision.deadline)
@@ -777,17 +660,12 @@ def _dispatch_record(
     facts: DoorTokenFacts,
     operation: Operation,
     arguments_json: bytes,
-    registration: DoorRegistration,
     evidence: SignedEvidence,
     deadline: float,
 ) -> _Decision:
     try:
-        released = release_for_read(evidence, registration=registration, operation=operation)
         mapping_json = original.mapping.model_dump_json()
-        if (
-            len(released[1].receivers) != 1
-            or ThreadSessionRow.model_validate_json(mapping_json) != original.mapping
-        ):
+        if ThreadSessionRow.model_validate_json(mapping_json) != original.mapping:
             raise ValueError
     except (TypeError, ValueError):
         raise ReadRefused("invalid") from None
@@ -800,7 +678,6 @@ def _dispatch_record(
         arguments_json=arguments_json,
         document_bytes=_document_bytes(evidence),
         history=deepcopy(evidence.history),
-        released=deepcopy(released),
         deadline=deadline,
         origin=deepcopy(original.origin),
         mapping_json=mapping_json,

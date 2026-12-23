@@ -12,6 +12,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import httpx
+import jwt
 import pytest
 from aiohttp import web
 from daimon.adapters.mcp import door_relay
@@ -44,6 +45,7 @@ from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
+from daimon.core.mcp_vault import mounted_room_credential
 from daimon.core.membership import Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.native_admins import AdminCaller
@@ -1753,6 +1755,33 @@ async def test_unchanged_chat_keeps_its_session(world, management, toolset_on, m
         assert not world.transport.updates and not world.ordinary
 
 
+async def _assert_approval_token(world, prepared):
+    """An approval names the token that the session's tool calls carry."""
+    admission, snapshot = prepared.admission, prepared.snapshot
+    (slot,) = snapshot.declared_receivers
+    mounted = await mounted_room_credential(
+        world.deps.anthropic,
+        vault_id=snapshot.receiver_vault_id,
+        tenant_id=world.room.tenant_id,
+        account_id=admission.account_id,
+        agent_id=derive_agent_uuid(tenant_id=world.room.tenant_id, ma_agent_id=admission.agent.id),
+        grant=snapshot.chat_session_id,
+        receiver=slot.name,
+        url=slot.local_url,
+        asker_user_id=ASKER,
+        sessions=world.sessions,
+        scope=resource_scope(
+            tenant_id=str(world.room.tenant_id),
+            account_id=str(admission.account_id),
+            authorization_id="approval-token",
+        ),
+        now=datetime.now(UTC),
+    )
+    assert mounted is not None and mounted.grant == snapshot.chat_session_id
+    carried = jwt.decode(world.shared_auth["token"], options={"verify_signature": False})
+    assert carried["jti"] == str(mounted.jti)
+
+
 @pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
 async def test_an_existing_receiver_session_can_add_daimons_toolset(world, sealed):
     await world.start(legacy=False)
@@ -1761,6 +1790,7 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
         admission = replace(admission, source_sealed=True, origin_seal_ids=frozenset({GENERAL}))
     prepared = await world.bind(admission)
     before = prepared.snapshot
+    await _assert_approval_token(world, prepared)
     scoped_token = world.shared_auth["token"]
     (alias,) = world.vaults.credentials[before.receiver_vault_id]
     agent = ma_agent(
@@ -1778,6 +1808,7 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
     assert after.chat_session_id == before.chat_session_id
     assert after.receiver_vault_id == before.receiver_vault_id
     assert after.declared_receivers == before.declared_receivers and not after.receiver_only
+    await _assert_approval_token(world, promoted)
     alias_path = f"/v1/vaults/{before.receiver_vault_id}/credentials/{alias['id']}"
     (alias_patch,) = [patch for path, patch in world.credential_patches if path == alias_path]
     assert {key for key, value in alias_patch.items() if value is None} == {"daimon_receiver_name"}
@@ -2819,6 +2850,18 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
         resumed = await world.bind(replace(admission, agent=agent))
         assert resumed.reused and resumed.mapping_id == result.mapping_id
         await world.ask(resumed, own_connector=True)
+        if legacy:
+            # The provider stub discovers with one legacy credential per session.
+            world.credentials.clear()
+        _register(world.transport.state, admission.agent)
+        before = len(world.creates)
+        restored = await world.bind()
+        assert not restored.reused and restored.mapping_id != resumed.mapping_id
+        assert restored.snapshot.receiver_bindings
+        await world.ask(restored)
+        again = await world.bind()
+        assert again.reused and again.mapping_id == restored.mapping_id
+        assert len(world.creates) == before + 1
 
 
 async def test_the_relay_address_answers_as_the_mount_does(world):
@@ -3252,7 +3295,7 @@ async def _routine_read_refusals(world):
         await update_routine_execution(
             db, **execution_key, expires_at=execution.expires_at, revision=None
         )
-    await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    await refused("access", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
     async with world.sessions.begin() as db:
         await update_routine_execution(
             db, **execution_key, expires_at=execution.expires_at, revision=execution.revision

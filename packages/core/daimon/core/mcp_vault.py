@@ -1255,7 +1255,7 @@ async def mounted_room_credential(
         metadata.get("daimon_chat_identity") != str(agent_id)
         or metadata.get("daimon_chat_session") != grant
         or metadata.get("daimon_session_kind") != "room"
-        or metadata.get(_SESSION_RECEIVER) != receiver
+        or metadata.get(_SESSION_RECEIVER, receiver) != receiver
         or HOLD_METADATA_KEY in metadata
         or execution_from_metadata(metadata) is not None
     ):
@@ -1266,6 +1266,8 @@ async def mounted_room_credential(
         return None
     async with sessions() as db:
         row = await get_mcp_token(db, jti=jti)
+    # Only a session without Daimon's own tools has a token limited to its receiver.
+    label = receiver_session_token_label if _SESSION_RECEIVER in metadata else chat_token_label
     if (
         row is None
         or row.revoked_at is not None
@@ -1274,7 +1276,7 @@ async def mounted_room_credential(
         or row.kind != "agent"
         or row.purpose != "internal"
         or row.surface is not None
-        or row.label != receiver_session_token_label(jti)
+        or row.label != label(jti)
         or (row.tenant_id, row.account_id, row.agent_id) != (tenant_id, account_id, str(agent_id))
     ):
         return None

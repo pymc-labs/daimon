@@ -249,7 +249,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.profile import SUPPORTED
 from mux.drivers.anthropic import SESSION_READS_NAMESPACE, SessionReads
 from mux.errors import ScopeViolation, UnsupportedCapability
-from mux.profiles import MANAGED_AGENTS, get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
@@ -2459,6 +2459,7 @@ async def run_prepared_turn_impl(
                 stamped_binding: tuple[str, str, int] | None = None
                 cleanup_started = False
                 watcher: asyncio.Task[None] | None = None
+                hosted_stamp = False
 
                 async def clear_binding(db: AsyncSession) -> None:
                     assert origin_id is not None
@@ -2481,6 +2482,7 @@ async def run_prepared_turn_impl(
                             db,
                             origin_id=origin_id,
                             expected_binding=stamped_binding,
+                            hosted=hosted_stamp,
                         )
 
                 async def finalize_stamped_binding(
@@ -2541,16 +2543,43 @@ async def run_prepared_turn_impl(
                             and prepared.session_ref.account_id == str(admission.account_id)
                         ):
                             grant = prepared.native_chat_session_id
+                        revision = admission.backend_revision
+                        hosted_stamp = (
+                            grant is None
+                            and prepared.hosted_receiver_mounted
+                            and mapping_id is None
+                            and session_id == prepared.ma_session_id
+                            and not unattended
+                            and revision is not None
+                            and revision.backend in DAIMON_RECORD_PROVIDERS
+                            and platform == "discord"
+                            and admission.shared_owner is None
+                            and admission.hold is None
+                            and not admission.origin_seal_ids
+                            and not admission.source_shared
+                            and not admission.relay_scoped
+                            and lease is not None
+                            and lease.slot.thread.thread_id == thread_id
+                            and lease.slot.account_id == str(admission.account_id)
+                        )
+                        if hosted_stamp:
+                            grant = str(origin_id)
                         human = admission.grant is not None and admission.grant.human_invocation
                         can_stamp_person = (
                             allow_read_stamp
                             and not unattended
-                            and mapping is not None
-                            and mapping.status == "live"
-                            and mapping.platform == "discord"
-                            and mapping.thread_id == thread_id
                             and lease is not None
-                            and lease.slot.thread.channel.channel_id == (mapping.channel_id or "")
+                            and (
+                                hosted_stamp
+                                or (
+                                    mapping is not None
+                                    and mapping.status == "live"
+                                    and mapping.platform == "discord"
+                                    and mapping.thread_id == thread_id
+                                    and lease.slot.thread.channel.channel_id
+                                    == (mapping.channel_id or "")
+                                )
+                            )
                             and not attempt_cancel.is_set()
                             and not cancel.is_set()
                             and admission.grant is not None

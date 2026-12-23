@@ -926,6 +926,17 @@ async def test_boot_recovery_edits_every_found_live_duplicate_after_recording_on
     assert edit.await_count == 2, (
         "every matching duplicate that still carries this Cancel key should be retired"
     )
+    for edited in edit.await_args_list:
+        assert edited.kwargs["content"] is None
+        text = [
+            child.content
+            for child in edited.kwargs["view"].walk_children()
+            if isinstance(child, discord.ui.TextDisplay)
+        ]
+        assert text == [
+            "### Daimon restarted before this request finished.\n"
+            "@mention Daimon with your request to try again.",
+        ]
     assert retired == [{"intent_id": _TURN_ID, "expected_message_id": "901"}], (
         "the row should be retired with the persisted response ID as its fence"
     )

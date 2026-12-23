@@ -30,7 +30,6 @@ from daimon.core.mcp_auth import (
     mint_personal_read_key,
 )
 from daimon.core.mcp_rpc import INITIALIZE_BODY, PROTOCOL_VERSION
-from daimon.core.signed_contents import ScanFacts
 from daimon.core.stores import mcp_tokens, mux_state
 from daimon.core.stores.agent_owners import set_owner
 from daimon.core.stores.discord_admission_kv import mark_material_change
@@ -38,8 +37,7 @@ from daimon.core.stores.domain import PersonalKeyOwner
 from daimon.core.stores.identity import personal_key_owner
 from daimon.core.stores.mux_erasure import lock_for_erasure, mark_erased
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.testing.ma_models import ma_agent
-from daimon_door import Document, document_text
+from daimon_door import Document
 from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
@@ -47,27 +45,25 @@ from starlette.responses import Response
 from structlog.testing import capture_logs
 
 from packages.core.tests import test_personal_access as private
+from packages.core.tests import test_signed_evidence as evidence_fixtures
 from packages.core.tests.discord_admission import (
     DiscordAPI,
     assert_live_queries,
     evidence_clock,
     scan_failures,
 )
-from packages.core.tests.stores import test_discord_signed_evidence as proof
-from packages.core.tests.stores.test_discord_signed_evidence import _at, _clock
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 from packages.core.tests.test_personal_access import pinned_identity as pinned_identity
 from packages.core.tests.test_personal_execution import _try_erasure_lock
 from packages.core.tests.test_signed_evidence import (
     ASKER,
-    CATEGORY,
     GENERAL,
     GUILD,
     OTHER,
     SMALL,
     THREAD,
-    Channel,
-    _ordinary,
+    _at,
+    _clock,
 )
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
@@ -75,7 +71,6 @@ from packages.core.tests.test_signed_evidence import sessions as sessions
 _SECRET = b"example-personal-decision-material-32-bytes"
 _MODULE = "daimon.adapters.mcp.personal_decision"
 _FAMILIES = ("key", "cli", "hub")
-_PHASES = ("dispatch", "release")
 
 
 def _api():
@@ -86,7 +81,7 @@ def _api():
 @pytest.fixture(autouse=True)
 def evidence_time(monkeypatch, db_committing_engine):
     now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=2)
-    monkeypatch.setattr(proof, "_NOW", now)
+    monkeypatch.setattr(evidence_fixtures, "_NOW", now)
     with evidence_clock(db_committing_engine.sync_engine, outer=5):
         yield
 
@@ -241,11 +236,7 @@ async def _refused(case, reason, **changes):
     return refused.value
 
 
-async def _previous(case, phase):
-    return await case.decide() if phase == "release" else None
-
-
-async def _at_barrier(case, patch, module, name, action, *, previous=None, before=False):
+async def _at_barrier(case, patch, module, name, action, *, before=False):
     reached = asyncio.Event()
     resume = asyncio.Event()
     original = getattr(module, name)
@@ -262,7 +253,7 @@ async def _at_barrier(case, patch, module, name, action, *, previous=None, befor
 
     patch.setattr(module, name, hold)
     async with asyncio.timeout(3):
-        owner = asyncio.create_task(case.decide(previous=previous))
+        owner = asyncio.create_task(case.decide())
         owner.add_done_callback(lambda _: reached.set())
         try:
             await reached.wait()
@@ -390,7 +381,6 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
         }
         await lock_for_erasure(writer, **values)
         await mark_erased(writer, **values)
-    await _refused(case, "changed", previous=first)
     await _refused(case, "membership")
 
 
@@ -409,11 +399,8 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
 )
 async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
     case = await build()
-    api = case.api
-    compare = Mock(wraps=api.personal_scope_covers)
     calculate = AsyncMock(wraps=personal_access.calculate_personal_evidence)
     confirm = AsyncMock(wraps=personal_access.observe_personal_confirmation)
-    monkeypatch.setattr(api, "personal_scope_covers", compare)
     monkeypatch.setattr(personal_access, "calculate_personal_evidence", calculate)
     monkeypatch.setattr(personal_access, "observe_personal_confirmation", confirm)
     request = _call() if method == "tools/call" else _discovery(method)
@@ -434,7 +421,6 @@ async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
     assert first.reads == ("summary",)
     assert (first.document is not None) is (method == "tools/call")
     assert calculate.await_count == confirm.await_count == 1
-    compare.assert_not_called()
     if method == "tools/call":
         if variant == "ordered":
             encoded = b'{"z":1,"a":{"z":"\xc3\xa9","a":true}}'
@@ -472,18 +458,6 @@ async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
         assert "params" not in first.admitted.body
     else:
         assert first.admitted == request
-
-    # Caller metadata is dropped, so it does not make the stored request a different one.
-    repeated = first.admitted
-    if method != "tools/list":  # A listing keeps whether it sent `params` at all.
-        repeated.body["params"] = repeated.body.get("params", {}) | {"_meta": {"progressToken": 2}}
-    release = await case.decide(admitted=repeated, previous=first)
-    assert isinstance(release, api.PersonalRelease)
-    assert release.original is first
-    assert calculate.await_count == confirm.await_count == 2
-    compare.assert_called_once()
-    assert len(case.seen) == 2
-    assert case.pool.checkedout() == 1
 
 
 @pytest.mark.parametrize("fault", ["write", "person", "absent", "deny", "ask", "effect"])
@@ -531,230 +505,6 @@ async def test_personal_tool_refusal(build, fault):
         assert error["message"] == "This tool needs approval. Ask in a Daimon chat."
     else:
         assert error["message"] == "You can't use this tool here."
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "key",
-        "member",
-        "agent",
-        "policy",
-        "attachment",
-        "room",
-        "thread",
-        "email",
-        "deny",
-        "destination",
-        "proof",
-        "web",
-    ],
-)
-async def test_personal_release_rechecks_identity_policy_records_and_history(
-    build,
-    monkeypatch,
-    change,
-):
-    case = await build()
-    room = case.room
-    raw = await private._readable_parents(room)
-    await room.republish(raw, _ordinary(raw))
-    case.discord.load(raw)
-    first = await case.decide()
-    assert private._history_key(SMALL) in first.scope.history.rooms
-    assert private._history_key(THREAD) in first.scope.history.open_threads
-    if change == "key":
-        await room.write(
-            "UPDATE mcp_tokens SET revoked_at=now() WHERE jti=:jti",
-            jti=case.key.facts.jti,
-        )
-    elif change == "member":
-        await room.write(
-            "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
-            user=ASKER,
-        )
-    elif change == "agent":
-        agent = ma_agent(id="agent-b", name="example-agent", tenant_id=room.tenant_id)
-        case.agents[:] = [agent]
-    elif change == "policy":
-        await private._set_spaces(
-            room,
-            {"north": private._member(), "other": private._member(attachments=())},
-        )
-    elif change == "attachment":
-        await private._set_spaces(room, {"north": private._member(attachments=())})
-    elif change == "room":
-        changed = replace(raw, channels=tuple(c for c in raw.channels if c.id != SMALL))
-        scan = ScanFacts({GENERAL: CATEGORY}, ())
-        await room.republish(changed, _ordinary(changed), scan_facts=scan)
-    elif change == "thread":
-        changed = replace(raw, channels=tuple(c for c in raw.channels if c.id != THREAD))
-        await room.republish(changed, _ordinary(changed))
-    elif change == "email":
-        await private._email(room, case.identity)
-    elif change == "deny":
-        await private._tool_rule(room, case.request, None, "tools/summary", "deny")
-    elif change == "destination":
-        receiver = _personal_receiver(
-            "tools",
-            "https://other.example/mcp",
-            workspace=f"discord:{GUILD}",
-        )
-        settings = _personal_registration_settings([receiver])
-        case.options["settings"].mcp_identity = settings.mcp_identity
-    elif change == "proof":
-        await room.publish(raw, _ordinary(raw))
-        monkeypatch.setattr(case.api, "FACTS_WAIT_POLL_S", 30.0)
-    else:
-        await room.write(
-            "UPDATE web_people SET status='suspended' WHERE id=:person",
-            person=case.key.facts.owner.person_id,
-        )
-    await _refused(case, "changed", previous=first)
-
-
-@pytest.mark.parametrize("family", ["cli", "hub"])
-async def test_personal_release_never_adopts_a_relinked_identity(build, family):
-    case = await build(family)
-    first = await case.decide()
-    await case.room.write(
-        "UPDATE platform_principals SET id=:new WHERE id=:old",
-        new=uuid4(),
-        old=case.identity.principal_id,
-    )
-    await _refused(case, "changed", previous=first)
-    assert len(case.seen) == 1, "a different principal must stop before provider access"
-
-
-async def test_personal_release_refuses_a_reparented_thread(build):
-    case = await build()
-    raw = await private._readable_parents(case.room)
-    await case.room.republish(raw, _ordinary(raw))
-    case.discord.load(raw)
-    first = await case.decide()
-    channels = tuple(replace(c, parent_id=SMALL) if c.id == THREAD else c for c in raw.channels)
-    changed = replace(raw, channels=channels)
-    await case.room.republish(changed, _ordinary(changed))
-    case.discord.load(changed)
-    await mark_material_change(case.room.sessions, case.room.tenant_id)
-    fresh = await case.decide()
-    assert first.scope.history == fresh.scope.history
-    assert first.scope.thread_parents != fresh.scope.thread_parents
-    await _refused(case, "changed", previous=first)
-
-
-async def test_personal_release_accepts_healthy_proof_renewal(build):
-    case = await build()
-    raw = await private._readable_parents(case.room)
-    await case.room.republish(raw, _ordinary(raw))
-    case.discord.load(raw)
-    first = await case.decide()
-    original = document_text(first.document)
-    first.document.place.spaces[0].settings["added"] = True
-    assert document_text(first.document) == original
-    first.admitted.body["params"]["arguments"]["filter"]["active"] = False
-    assert first.admitted.body["params"]["arguments"]["filter"]["active"] is True
-    more = replace(raw, channels=(*raw.channels, Channel("95", 0)))
-    await case.room.republish(more, _ordinary(more), confirmed=3)
-    case.discord.load(more)
-    await mark_material_change(case.room.sessions, case.room.tenant_id)
-    fresh = await case.decide()
-    assert private._history_key("95") in fresh.scope.history.rooms
-    assert private._history_key("95") not in first.scope.history.rooms
-    old = replace(first, deadline=0.0)
-    release = await case.decide(admitted=old.admitted, previous=old)
-    assert release.original is old
-    assert document_text(release.original.document) == original
-    assert release.deadline > asyncio.get_running_loop().time()
-
-
-async def test_personal_catalogue_never_grows_or_loses_a_read(build):
-    case = await build()
-    listing = _discovery("tools/list")
-    first = await case.decide(admitted=listing)
-    assert first.reads == ("summary",)
-    await private._tool_rule(case.room, case.request, None, "tools/summary", "deny")
-    empty = await case.decide(admitted=listing)
-    assert empty.reads == ()
-    await _refused(case, "changed", admitted=first.admitted, previous=first)
-    await case.room.write("DELETE FROM agent_tool_rules WHERE tenant_id=:tenant")
-    release = await case.decide(admitted=empty.admitted, previous=empty)
-    assert release.original is empty
-    assert release.original.reads == ()
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "bearer",
-        "expiry",
-        "resource",
-        "principal",
-        "workspace",
-        "user",
-        "arguments",
-        "order",
-        "nested-order",
-        "id",
-        "method",
-        "protocol",
-        "deadline",
-        "issuer",
-    ],
-)
-async def test_personal_release_binding(build, monkeypatch, change):
-    case = await build("hub")
-    if change == "method":
-        case.options["admitted"] = _discovery("tools/list")
-    elif change in ("order", "nested-order"):
-        case.options["admitted"].body["params"]["arguments"] = {"z": 1, "a": {"z": "é", "a": True}}
-    first = await case.decide()
-    hub = case.options["entrance"]
-    changes = {}
-    if change == "bearer":
-        changes["token"] = "another-synthetic-access"
-    elif change == "expiry":
-        hub.expiry += timedelta(seconds=1)
-    elif change == "resource":
-        changes["target"] = replace(first.binding.target, hub_url="https://other.example/mcp")
-    elif change in ("principal", "workspace", "user"):
-        authenticate = hub.authenticate
-
-        async def changed(resource, token):
-            login = await authenticate(resource, token)
-            if change == "principal":
-                return replace(login, principal_id=uuid4())
-            if change == "workspace":
-                return replace(login, tenant=replace(login.tenant, workspace_id="99"))
-            return replace(login, platform_user_id="99")
-
-        monkeypatch.setattr(hub, "authenticate", changed)
-    elif change == "arguments":
-        request = first.admitted
-        request.body["params"]["arguments"]["filter"]["active"] = 1
-        changes["admitted"] = request
-    elif change in ("order", "nested-order"):
-        request = deepcopy(case.options["admitted"])
-        arguments = request.body["params"]["arguments"]
-        target = arguments if change == "order" else arguments["a"]
-        target["z"] = target.pop("z")
-        changes["admitted"] = request
-    elif change == "id":
-        request = first.admitted
-        request.body["id"] = 9
-        changes["admitted"] = request
-    elif change == "method":
-        changes["admitted"] = _discovery("ping")
-    elif change == "protocol":
-        changes["admitted"] = replace(first.admitted, protocol="2025-03-26")
-    elif change == "issuer":
-        changes["entrance"] = Hub(case.room, case.identity)
-    else:
-        first = replace(first, credential_deadline=asyncio.get_running_loop().time())
-    await _refused(case, "changed", previous=first, **changes)
-    assert len(case.seen) == 1
-    if change in ("order", "nested-order"):
-        assert len(hub.calls) == 1
 
 
 @asynccontextmanager
@@ -1103,16 +853,19 @@ async def test_live_discord_personal_factory(
     assert discord.server.reads == {"guild": 2, "channels": 2, "threads": 2, "members": 1}
 
 
-@pytest.mark.parametrize("result", ["release", "relink", "budget"])
+@pytest.mark.parametrize("result", ["dispatch", "relink", "budget"])
 async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     case = await build("cli")
     api = case.api
     room = case.room
     first = await case.decide()
-    generation = await room.publish(room.raw, room.rows)
     polls = []
-    compare = Mock(wraps=api.personal_scope_covers)
-    monkeypatch.setattr(api, "personal_scope_covers", compare)
+    calculate = personal_access.calculate_personal_evidence
+
+    async def synchronize(*args, **kwargs):
+        if not polls:
+            return "synchronizing"
+        return await calculate(*args, **kwargs)
 
     async def settle(delay):
         assert case.pool.checkedout() == 1
@@ -1124,24 +877,21 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
                 new=uuid4(),
                 old=case.identity.principal_id,
             )
-        await room.certify(room.raw, room.rows, generation)
 
+    monkeypatch.setattr(personal_access, "calculate_personal_evidence", synchronize)
     monkeypatch.setattr(api, "sleep", settle)
     if result == "budget":
         monkeypatch.setattr(api, "FACTS_WAIT_POLL_S", 30.0)
-        await _refused(case, "changed", previous=first)
+        await _refused(case, "unavailable")
         assert polls == []
         assert case.seen == [("agent-a",)] * 2
-        compare.assert_not_called()
     elif result == "relink":
-        await _refused(case, "changed", previous=first)
+        await _refused(case, "membership")
         assert polls == [api.FACTS_WAIT_POLL_S]
         assert case.seen == [("agent-a",)] * 2
-        compare.assert_not_called()
     else:
-        decision = await case.decide(previous=first)
-        assert decision.original is first
-        compare.assert_called_once()
+        decision = await case.decide()
+        assert decision.document == first.document
         assert polls == [api.FACTS_WAIT_POLL_S]
         assert case.seen == [("agent-a",)] * 3
 
@@ -1468,11 +1218,9 @@ async def test_personal_credential_rejects_mismatched_owner(build, family, field
     assert case.pool.checkedout() == 1
 
 
-@pytest.mark.parametrize("phase", _PHASES)
-async def test_personal_confirmation_observes_competing_writer(build, monkeypatch, phase):
+async def test_personal_confirmation_observes_competing_writer(build, monkeypatch):
     case = await build()
     await private._email(case.room, case.identity)
-    previous = await _previous(case, phase)
     calls = []
 
     async def replace_email(owner):
@@ -1491,41 +1239,21 @@ async def test_personal_confirmation_observes_competing_writer(build, monkeypatc
             personal_access,
             "observe_personal_confirmation",
             replace_email,
-            previous=previous,
             before=True,
         )
     assert calls == ["committed"]
-    assert refused.value.reason == ("changed" if previous is not None else "unavailable")
+    assert refused.value.reason == "unavailable"
     assert case.pool.checkedout() == 1
 
 
 @pytest.mark.parametrize(
-    ("phase", "stage"),
-    [
-        (phase, stage)
-        for phase in _PHASES
-        for stage in (
-            "provider",
-            "key",
-            "cli",
-            "hub",
-            "identity",
-            "snapshot",
-            "confirmation",
-            "commit",
-            "sleep",
-        )
-        if stage != "sleep" or phase == "release"
-    ],
+    "stage",
+    ["provider", "key", "cli", "hub", "identity", "snapshot", "confirmation", "commit", "sleep"],
 )
-async def test_personal_cancellation(build, monkeypatch, phase, stage):
+async def test_personal_cancellation(build, monkeypatch, stage):
     family = stage if stage in _FAMILIES else "key"
     case = await build(family)
-    previous = await _previous(case, phase)
     api = case.api
-    generation = None
-    if stage == "sleep":
-        generation = await case.room.publish(case.room.raw, case.room.rows)
     sites = {
         "provider": (api, "list_agents_by_tenants"),
         "key": (mcp_tokens, "lock_personal_key"),
@@ -1546,31 +1274,32 @@ async def test_personal_cancellation(build, monkeypatch, phase, stage):
         cancelled.append(stage)
 
     with monkeypatch.context() as patch, pytest.raises(asyncio.CancelledError):
+        if stage == "sleep":
+            patch.setattr(
+                personal_access,
+                "calculate_personal_evidence",
+                AsyncMock(return_value="synchronizing"),
+            )
         await _at_barrier(
             case,
             patch,
             module,
             name,
             cancel,
-            previous=previous,
             before=stage == "sleep",
         )
     assert cancelled == [stage]
     assert case.pool.checkedout() == 1
-    assert len(case.seen) == (2 if previous is not None else 1)
-    if generation is not None:
-        await case.room.certify(case.room.raw, case.room.rows, generation)
+    assert len(case.seen) == 1
     assert isinstance(await case.decide(), api.PersonalDecision)
 
 
-@pytest.mark.parametrize("phase", _PHASES)
 @pytest.mark.parametrize(
     "fault",
     ["provider", "database", "commit", "defect", "identity", "inspect", "lock", "argument"],
 )
-async def test_personal_failed_observation(build, monkeypatch, phase, fault):
+async def test_personal_failed_observation(build, monkeypatch, fault):
     case = await build()
-    previous = await _previous(case, phase)
     api = case.api
     calls = []
     defects = ("argument", "inspect", "lock")
@@ -1608,14 +1337,13 @@ async def test_personal_failed_observation(build, monkeypatch, phase, fault):
             patch.setattr(api, "list_agents_by_tenants", failure)
         if fault in defects:
             with pytest.raises(ArgumentError) as caught:
-                await case.decide(previous=previous)
+                await case.decide()
             assert caught.value is bug
         elif fault == "defect":
             with pytest.raises(RuntimeError, match="unexpected defect"):
-                await case.decide(previous=previous)
+                await case.decide()
         else:
-            reason = "changed" if previous is not None else "unavailable"
-            await _refused(case, reason, previous=previous)
+            await _refused(case, "unavailable")
     assert calls == [fault]
     assert case.pool.checkedout() == 1
     assert isinstance(await case.decide(), api.PersonalDecision)
