@@ -69,9 +69,17 @@ def log_hosted_refusal(server: str, method: str, reason: str) -> None:
 
 
 def _refuse(
-    status: int, reason: str, server: str | None, *, response: Response | None = None
+    status: int,
+    reason: str,
+    server: str,
+    *,
+    response: Response | None = None,
+    hosted: bool = False,
 ) -> Response:
-    log.warning("mcp_identity.relay_refused", status=status, reason=reason, server=server)
+    if hosted:
+        log_hosted_refusal(server, "tools/call", reason)
+    else:
+        log.warning("mcp_identity.relay_refused", status=status, reason=reason, server=server)
     return Response(status_code=status) if response is None else response
 
 
@@ -91,6 +99,7 @@ def _read_refusal(
     server: str,
     *,
     detail: str | None = None,
+    hosted: bool = False,
 ) -> Response:
     match reason:
         case "cancelled" | "expired" | "unavailable":
@@ -117,9 +126,13 @@ def _read_refusal(
             assert_never(reason)
 
     if "id" not in admitted.body:
-        return _refuse(403, reason, server)
+        return _refuse(403, reason, server, hosted=hosted)
     return _refuse(
-        200, reason, server, response=receiver_tool_error(admitted.body["id"], detail or message)
+        200,
+        reason,
+        server,
+        response=receiver_tool_error(admitted.body["id"], detail or message),
+        hosted=hosted,
     )
 
 
@@ -271,17 +284,25 @@ def build_door_handler(
                     listed = cast("dict[str, list[dict[str, JsonValue]]]", answer["result"])
                     tools = [tool for tool in listed["tools"] if tool["name"] in reads]
         except Exception as error:
-            if isinstance(error, ReadRefused | ExecutionRefused):
-                refusal = error.reason
-            elif isinstance(error, TimeoutError):
-                refusal = "listing_timeout"
+            if hosted and isinstance(error, ReadRefused | ExecutionRefused):
+                log_hosted_refusal(declaration.name, "tools/list", error.reason)
+            elif hosted and refusal == "credential_expired":
+                log_hosted_refusal(declaration.name, "tools/list", refusal)
             else:
-                refusal = refusal or "listing_unavailable"
-            log.warning(
-                "door.list_unavailable", server=declaration.name, error_type=type(error).__name__
-            )
-        if hosted and not tools:
-            log_hosted_refusal(declaration.name, "tools/list", refusal or "no_matching_tools")
+                reason = (
+                    "listing_timeout"
+                    if isinstance(error, TimeoutError)
+                    else (refusal or "listing_unavailable")
+                )
+                log.warning(
+                    "door.list_unavailable",
+                    server=declaration.name,
+                    error_type=type(error).__name__,
+                    **({"reason": reason} if hosted else {}),
+                )
+        else:
+            if hosted and not tools:
+                log_hosted_refusal(declaration.name, "tools/list", refusal or "no_matching_tools")
         return JSONResponse(
             {"jsonrpc": "2.0", "id": request.body["id"], "result": {"tools": tools}}
         )
@@ -303,8 +324,6 @@ def build_door_handler(
             draft_exchange_started = True
 
         def refuse(status: int, reason: str) -> Response:
-            if hosted:
-                log_hosted_refusal(server, "tools/call", reason)
             if request.body["method"] == "tools/call":
                 return _refuse(
                     200,
@@ -314,15 +333,14 @@ def build_door_handler(
                         request.body["id"],
                         _DRAFT_UNCERTAIN if draft_exchange_started else _CALL_FAILED,
                     ),
+                    hosted=hosted,
                 )
-            return _refuse(status, reason, server)
+            return _refuse(status, reason, server, hosted=hosted)
 
         def refuse_read(
             reason: ReadRefusalReason, admitted: DoorRequest, *, detail: str | None = None
         ) -> Response:
-            if hosted:
-                log_hosted_refusal(server, "tools/call", reason)
-            return _read_refusal(reason, admitted, server, detail=detail)
+            return _read_refusal(reason, admitted, server, detail=detail, hosted=hosted)
 
         try:
             async with timeout:

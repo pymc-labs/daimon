@@ -1560,7 +1560,7 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     assert origin is not None
     expected_text = _HOSTED_UNAVAILABLE
     settlements: list[uuid.UUID] = []
-    events: list[object] = []
+    events: list[connector_relay.OpsEvent] = []
     errors: list[dict[str, Any]] = []
     refusals: list[tuple[str, str, str]] = []
 
@@ -1687,21 +1687,23 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     )
     assert _result(response) == expected
     assert response.json() == {"jsonrpc": "2.0", "id": 1, "result": expected}
-    expected_refusal = {
-        "origin-database-declared": "origin_lookup_unavailable",
-        "hosted-agent-times-out": "origin_lookup_timeout",
-        "hosted-agent-missing": "saved_agent_unavailable",
-        "relay-off-declared": "relay_disabled",
-    }.get(case)
-    if expected_refusal is not None:
-        assert refusals == [(key, method, expected_refusal)]
+    if case == "relay-off-declared":
+        assert refusals == [(key, method, "relay_disabled")]
         assert not errors and not events
         assert not rig.upstream.calls
         return
     assert not refusals
-    assert len(events) == 1
+    [operation] = events
     [error] = errors
     assert error["method"] == method
+    expected_reason = {
+        "origin-database-declared": "origin_lookup_unavailable",
+        "hosted-agent-times-out": "agent_lookup_timeout",
+        "hosted-agent-missing": "saved_agent_unavailable",
+    }.get(case)
+    if expected_reason is not None:
+        assert error["reason"] == operation.reason == expected_reason
+        assert operation.code == "connector.call_failed"
     if case.endswith("-times-out"):
         assert error["error_type"] == "TimeoutError"
     if case.endswith("-rpc-error") and case != "upstream-rpc-error":

@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -109,6 +109,7 @@ _OUTCOME_MAX: Final = 2000
 class _RelayProgress:
     failure_kind: str = "discovery"
     dispatched: bool = False
+    lookup: Literal["origin_lookup", "agent_lookup"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,7 +400,6 @@ class ConnectorRelay:
                         if method == "notifications/initialized":
                             answer = Response(status_code=202)
                     elif method == "tools/list":
-                        log_hosted_refusal(key, method, "verifier_unavailable")
                         answer = _reply(message["id"], {"tools": []})
                     elif method in ("initialize", "ping"):
                         answer = _handshake(message["id"], method, key)
@@ -442,16 +442,6 @@ class ConnectorRelay:
         message, raw_body = parsed
         method = str(message["method"])
         hosted_request = provider_turn and "id" in message
-        # A rejected bearer has no trusted surface, including when a provider
-        # reconnects with a revoked credential.
-        if (
-            declared
-            and access is None
-            and header.lower().startswith("bearer ")
-            and "id" in message
-            and method in ("tools/list", "tools/call")
-        ):
-            log_hosted_refusal(key, method, "credential_rejected")
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (
             hosted_request
@@ -491,6 +481,13 @@ class ConnectorRelay:
                     text = FAILED_TEXT
             if progress.dispatched:
                 text = UNKNOWN_RESULT_TEXT
+            if progress.lookup is not None:
+                if isinstance(error, TimeoutError):
+                    reason = f"{progress.lookup}_timeout"
+                elif is_database_io_failure(error):
+                    reason = f"{progress.lookup}_unavailable"
+                else:
+                    reason = f"{progress.lookup}_failed"
             log.error(
                 "connector_relay.hosted_failure",
                 server_key=key,
@@ -515,6 +512,8 @@ class ConnectorRelay:
                 reason = "invalid_response"
             else:
                 reason = f"http_{status}"
+            if progress.lookup == "agent_lookup" and status == 503:
+                reason = "saved_agent_unavailable"
             if progress.failure_kind == "no_token":
                 code, reason = "connector.reconnect_needed", "no_token"
             rpc_error = body.get("error")
@@ -599,40 +598,30 @@ class ConnectorRelay:
             return answer
         saved = None
         ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-        try:
-            async with asyncio.timeout_at(ready_by if provider_turn else None):
-                origin = (
-                    await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
-                    if turn is not None
-                    else None
-                )
-                connector = None
-                if isinstance(origin, HostedReceiverOriginRow) and key in (
-                    origin.hosted_receivers or ()
-                ):
-                    return Response(status_code=404)
-                if origin is not None and turn is not None:
-                    if hosted_receiver and self._load_hosted_agent is not None:
-                        loaded = await self._load_hosted_agent(turn, origin)
-                        if loaded is None:
-                            return _hosted_refusal(
-                                key, request_id, method, "saved_agent_unavailable"
-                            )
-                        connectors, saved = loaded
-                    else:
-                        connectors = await self._turn_connectors(turn, origin)
-                    connector = connectors.get(key)
-        except Exception as error:
-            if hosted_receiver and (
-                isinstance(error, TimeoutError) or is_database_io_failure(error)
+        async with asyncio.timeout_at(ready_by if provider_turn else None):
+            if hosted_receiver:
+                progress.lookup = "origin_lookup"
+            origin = (
+                await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
+                if turn is not None
+                else None
+            )
+            connector = None
+            if isinstance(origin, HostedReceiverOriginRow) and key in (
+                origin.hosted_receivers or ()
             ):
-                reason = (
-                    "origin_lookup_timeout"
-                    if isinstance(error, TimeoutError)
-                    else "origin_lookup_unavailable"
-                )
-                return _hosted_refusal(key, request_id, method, reason)
-            raise
+                return Response(status_code=404)
+            if origin is not None and turn is not None:
+                if hosted_receiver and self._load_hosted_agent is not None:
+                    progress.lookup = "agent_lookup"
+                    loaded = await self._load_hosted_agent(turn, origin)
+                    if loaded is None:
+                        return Response(status_code=503)
+                    connectors, saved = loaded
+                else:
+                    connectors = await self._turn_connectors(turn, origin)
+                connector = connectors.get(key)
+        progress.lookup = None
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
@@ -666,7 +655,6 @@ class ConnectorRelay:
                     ),
                     (isinstance(asker, str) and bool(asker.strip()), "asker_missing"),
                     (self._signed_door is not None, "signed_handler_unavailable"),
-                    (tools_rpc, "unsupported_method"),
                     (not write_call, "hosted_write"),
                 )
                 refusal = next((reason for passed, reason in checks if not passed), None)

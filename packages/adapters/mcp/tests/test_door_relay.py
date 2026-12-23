@@ -1121,7 +1121,11 @@ async def test_hosted_company_reads_through_the_connector_relay(
         with capture_logs() as logs:
             listed = await send(LIST)
         assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
-        refusals = [entry for entry in logs if entry["event"] == "door.hosted_request_refused"]
+        refusals = [
+            entry
+            for entry in logs
+            if entry["event"] in ("door.hosted_request_refused", "door.list_unavailable")
+        ]
         if case == "room":
             assert refusals == []
         elif case == "missing-mention":
@@ -1152,8 +1156,22 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert refused["isError"]
             assert refused["content"][0]["text"] == write_refusal
         stop_reads.clear()
-        result = await send(CALL)
+        with capture_logs() as logs:
+            result = await send(CALL)
         if case == "missing-mention":
+            assert [
+                entry
+                for entry in logs
+                if entry["event"] in ("door.hosted_request_refused", "mcp_identity.relay_refused")
+            ] == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/call",
+                    "reason": "invocation",
+                }
+            ]
             assert result == {
                 "isError": True,
                 "content": [

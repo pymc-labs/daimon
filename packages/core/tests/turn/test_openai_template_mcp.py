@@ -515,10 +515,16 @@ async def test_openai_live_receiver_discovery(template):
                     # before the turn: creation-time on the first, revoked on reuse.
                     with capture_logs() as logs:
                         observed.append((await send(before, "tools/list")).json()["result"])
-                    observed.extend(
-                        entry["reason"]
-                        for entry in logs
-                        if entry["event"] == "door.hosted_request_refused"
+                    observed.append(
+                        [
+                            entry
+                            for entry in logs
+                            if entry["event"]
+                            in (
+                                "door.hosted_request_refused",
+                                "mcp.token_rejected",
+                            )
+                        ]
                     )
 
                 wire.receiver_probe = probe
@@ -545,7 +551,17 @@ async def test_openai_live_receiver_discovery(template):
                     {"tools": [{"name": "read"}], "refusal": None},
                     {"content": [{"type": "text", "text": "read"}]},
                     {"tools": []},
-                    "credential_rejected" if index else "turn_unbound",
+                    [
+                        {"event": "mcp.token_rejected", "log_level": "warning", "reason": "revoked"}
+                        if index
+                        else {
+                            "event": "door.hosted_request_refused",
+                            "log_level": "info",
+                            "server": "reports",
+                            "method": "tools/list",
+                            "reason": "turn_unbound",
+                        }
+                    ],
                 ]
 
 
