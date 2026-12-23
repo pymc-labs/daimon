@@ -21,6 +21,9 @@ organisation a Teams deployment serves), Daimon stores:
 - **Shared conversation journal.** Daimon's own copy of conversations on its
   provider-neutral path, including stored messages and tool results, and the
   stored history of conversations with Gemini agents.
+- **Changes to company data from your own app.** What an agent prepared for you
+  to confirm: the exact values, the words you were shown, when you confirmed and
+  how it ended.
 - **Private chat context.** When an admin enables DM conversations, the
   selected workspace, an excerpt of the channel conversation and the 12 most
   recent private messages, up to 16,000 characters each. Both go to the agent
@@ -98,6 +101,8 @@ workspace retired.
 | Failure records | 30 days | [`DAIMON_OPS_EVENTS__RETENTION_DAYS`](docs/configuration.md#daimon_ops_events__retention_days) |
 | Deleted web threads | 30 days | [`DAIMON_RETENTION__DELETED_THREADS_DAYS`](docs/configuration.md#daimon_retention__deleted_threads_days) |
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |
+| Changes to company data confirmed in your own app: the values and the answer | 24 hours after the change ended | Fixed |
+| The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
 | File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
 | Feedback and support notes | 365 days | [`DAIMON_RETENTION__FEEDBACK_DAYS`](docs/configuration.md#daimon_retention__feedback_days) |

@@ -124,6 +124,7 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ),
     ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
     ("door_offers", "agent_id"): "lives 30 minutes; the new agent asks the server again",
+    ("company_data_changes", "agent_id"): "a change that waits is refused; ask again",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
