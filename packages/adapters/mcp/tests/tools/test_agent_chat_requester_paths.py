@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import re
 import uuid
 from collections.abc import Callable
@@ -182,6 +183,7 @@ _DRIVER_STATE = {
 _REPO = _MCP_ROOT.parents[4].parent
 
 
+@functools.cache
 def _source_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """Every function in the non-test Python of packages/ and apps/."""
     found: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
