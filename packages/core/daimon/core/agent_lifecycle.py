@@ -66,8 +66,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger()
 
-MayRemove = Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[bool]]
-
 
 class AgentDiscardFailedError(UserFacingError):
     """Cleanup could not confirm removal of the agent created by this request."""
@@ -87,7 +85,6 @@ async def discard_created(
     tenant_id: uuid.UUID,
     scope: Scope,
     name: str | None = None,
-    may_remove: MayRemove | None = None,
 ) -> bool:
     """Archive an agent this create made and couldn't finish; False when that failed too."""
     try:
@@ -99,8 +96,6 @@ async def discard_created(
                         agent_name_lock(records, tenant_id=tenant_id, name=name)
                     )
                     records = await agent_records_in_transaction(session)
-                if may_remove is not None and not await may_remove(records, ma_agent_id):
-                    return False
                 try:
                     await archive_agent(client, ma_agent_id, scope=scope, records=records)
                 except anthropic_errors.NotFoundError:
@@ -108,9 +103,10 @@ async def discard_created(
                 except ProviderError as exc:
                     if exc.category != "not_found":
                         raise  # A local record may already be gone after a rollback.
-    except Exception as exc:  # boundary: the caller reports the original failure either way
+    except Exception as exc:  # cleanup errors stay separate from the failure that triggered them
         _log.error(
             "create_agent.discard_failed",
+            agent_name=name,
             agent_id=ma_agent_id,
             error_type=type(exc).__name__,
             exc_info=True,
@@ -137,7 +133,6 @@ async def clean_up_failed_creation(
     name: str | None,
     scope: Scope,
     discard_error: Callable[[], Exception] | None = None,
-    may_remove: MayRemove | None = None,
 ) -> AsyncIterator[AgentCreation]:
     """Track a create through commit. Callers migrating their lock use `agent_creation`."""
     creation = AgentCreation(name=name)
@@ -152,9 +147,8 @@ async def clean_up_failed_creation(
                 tenant_id=tenant_id,
                 scope=scope,
                 name=creation.name,
-                may_remove=may_remove,
             )
-            if not removed and discard_error is not None:
+            if not removed and discard_error is not None and isinstance(exc, Exception):
                 raise discard_error() from exc
         raise
 
@@ -168,7 +162,6 @@ async def agent_creation(
     name: str,
     scope: Scope,
     discard_error: Callable[[], Exception],
-    may_remove: MayRemove | None = None,
     start: Callable[[str], Awaitable[object]] | None = None,
 ) -> AsyncIterator[tuple[AgentCreation, async_sessionmaker[AsyncSession] | None]]:
     """Create under the name lock, with record operations on its transaction.
@@ -176,8 +169,6 @@ async def agent_creation(
     Remember the provider ID as soon as the create returns it. The guard covers
     commit and essential follow-up. Follow-up runs after the transaction closes
     so it can read the committed agent and owner on its own connections.
-    `may_remove` checks whether a remembered agent can be archived during cleanup,
-    on the cleanup transaction when there is a database.
     """
     async with clean_up_failed_creation(
         client,
@@ -186,7 +177,6 @@ async def agent_creation(
         name=name,
         scope=scope,
         discard_error=discard_error,
-        may_remove=may_remove,
     ) as creation:
         async with contextlib.AsyncExitStack() as stack:
             records = None

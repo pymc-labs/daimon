@@ -64,39 +64,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 
-async def test_create_cleanup_can_keep_a_copy_still_in_use(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tenant_id = uuid.uuid4()
-    archive = AsyncMock()
-    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
-    error = agent_lifecycle.AgentDiscardFailedError("copy")
-
-    async def may_remove(records: async_sessionmaker[AsyncSession] | None, agent_id: str) -> bool:
-        assert agent_id == "ag_copy"
-        assert records is not None
-        async with records() as session:
-            assert await session.scalar(text("SELECT 1"))
-        return False
-
-    original = RuntimeError("commit result lost")
-    with pytest.raises(agent_lifecycle.AgentDiscardFailedError, match="archive copy") as raised:
-        async with agent_lifecycle.agent_creation(
-            build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}")),
-            db_session_factory,
-            tenant_id=tenant_id,
-            name="copy",
-            scope=resource_scope(tenant_id=str(tenant_id)),
-            discard_error=lambda: error,
-            may_remove=may_remove,
-        ) as (creation, _records):
-            creation.remember("ag_copy")
-            raise original
-
-    assert raised.value.__cause__ is original
-    archive.assert_not_awaited()
-
-
 async def test_fork_drops_every_server_backed_by_a_stored_token(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

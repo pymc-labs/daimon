@@ -48,6 +48,7 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 _ALLOW: dict[str, Any] = {"type": "always_allow"}
 _TOOLSET: Tool = {
@@ -138,9 +139,11 @@ async def test_failed_creation_discards_the_provider_record(
     if failure == "owner":
         monkeypatch.setattr(module, "record_agent_creator", AsyncMock(side_effect=original))
     start = AsyncMock(side_effect=original) if failure == "start" else None
-    expected = AgentDiscardFailedError if surface == "edit" else DaimonError
+    expected: type[BaseException] = type(original)
+    if cleanup_failure and isinstance(original, Exception):
+        expected = AgentDiscardFailedError if surface == "edit" else DaimonError
     try:
-        with pytest.raises(expected if cleanup_failure else type(original)) as raised:
+        with pytest.raises(expected) as raised:
             deps = _deps(router, committing_sessionmaker)
             spec = AgentSpec(name="new", model="claude-sonnet-4-6")
             if surface == "edit":
@@ -164,13 +167,57 @@ async def test_failed_creation_discards_the_provider_record(
     made_agent = failure not in ("name", "create")
     assert lock_count == (2 if made_agent else 1)
     assert raised.value is original or raised.value.__cause__ is original
-    if cleanup_failure:
+    if cleanup_failure and isinstance(original, Exception):
         assert "new" in str(raised.value)
     if not made_agent or cleanup_failure == "lock":
         archive.assert_not_awaited()
     else:
         archive.assert_awaited_once()
         assert archive.await_args.args[1] == made.id
+
+
+async def test_cancellation_during_start_survives_failed_archive(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = await _actor(db_session)
+    made = ma_agent(id="ag_new", name="new", tenant_id=actor.tenant_id)
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
+    router.add(
+        "POST", r"/v1/agents", lambda _r, _m: httpx.Response(200, json=made.model_dump(mode="json"))
+    )
+    archive = AsyncMock(side_effect=RuntimeError("archive failed"))
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    starting = asyncio.Event()
+    finish_start = asyncio.Event()
+
+    async def start(agent_id: str) -> None:
+        assert agent_id == made.id
+        starting.set()
+        await finish_start.wait()
+
+    with capture_logs() as logs:
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(
+                agent_editing.create_agent(
+                    _deps(router, committing_sessionmaker),
+                    actor=actor,
+                    spec=AgentSpec(name=made.name, model="claude-sonnet-4-6"),
+                    owner=True,
+                    start=start,
+                )
+            )
+            await starting.wait()
+            task.cancel()
+
+    assert task.cancelled()
+    archive.assert_awaited_once()
+    [failure] = [entry for entry in logs if entry["event"] == "create_agent.discard_failed"]
+    assert failure["log_level"] == "error"
+    assert failure["agent_name"] == made.name
+    assert failure["agent_id"] == made.id
 
 
 async def test_failed_first_backend_write_rolls_back_the_daimon_record(
