@@ -433,7 +433,7 @@ def _without_adjacent_repeats(messages: list[str], previous: str | None) -> list
     """``messages`` with each one dropped that repeats the one before it (or ``previous``)."""
     kept: list[str] = []
     for message in messages:
-        text = display_reply_links(message).strip()
+        text = message.strip()
         if not text or text != previous:
             kept.append(message)
         previous = text
@@ -1400,8 +1400,8 @@ class DiscordTurnLifecycle(OutputGate):
         if not self._post_pre_tool_text:
             return  # `_deliver_success` folds them into the answer
         async with self._sealed_lock:
-            for index, text in extract_sealed_responses(
-                state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS
+            for index, original in extract_sealed_responses(
+                state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS, display=False
             ):
                 if index in self._persisted_sealed_indices:
                     continue
@@ -1413,8 +1413,12 @@ class DiscordTurnLifecycle(OutputGate):
                     await self.audience_latch.check()
                 self._persisted_sealed_indices.add(index)
                 previous = self._last_sealed_text
-                self._last_sealed_text = text.strip()
-                if _pure_tool_markup(text) or text.strip() == previous:
+                self._last_sealed_text = original.strip()
+                if self._last_sealed_text == previous:
+                    log.warning("turn.sealed_response_suppressed", block_index=index)
+                    continue
+                text = display_reply_links(original)
+                if _pure_tool_markup(text):
                     log.warning("turn.sealed_response_suppressed", block_index=index)
                     continue
                 use_name_prefix = (

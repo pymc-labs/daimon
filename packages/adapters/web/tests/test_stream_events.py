@@ -78,6 +78,23 @@ async def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
     ]
 
 
+async def test_later_segment_shows_a_different_file_with_the_same_label() -> None:
+    stream = TurnStream(uuid.uuid4())
+    lifecycle = WebTurnLifecycle(stream, AsyncMock(), clock=lambda: 0.0)
+    jan = TextBlock(kind="text", text="Created [Report](/workspace/outputs/jan.pdf).")
+    feb = TextBlock(kind="text", text="Created [Report](/workspace/outputs/feb.pdf).")
+    await lifecycle.on_render(TurnState(content=[jan]))
+    lifecycle.next_segment()
+    await lifecycle.on_render(TurnState(content=[jan, _tool("complete"), feb]))
+    await stream.close()
+
+    events = [event async for _, event in stream.segment(0)]
+    assert [event for event in events if event["type"] in ("text", "delta")] == [
+        {"type": "delta", "text": "Created Report."},
+        {"type": "delta", "text": "Created Report."},
+    ]
+
+
 def test_only_new_or_changed_steps_are_sent() -> None:
     running = WebStep(id="a", label="A", status="running")
     done = running.model_copy(update={"status": "done", "ms": 10})

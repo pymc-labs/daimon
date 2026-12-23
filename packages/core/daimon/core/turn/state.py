@@ -241,7 +241,7 @@ def extract_final_response(content: list[ContentBlock], *, display: bool = False
 
 
 def extract_sealed_responses(
-    content: list[ContentBlock], *, min_chars: int
+    content: list[ContentBlock], *, min_chars: int, display: bool = True
 ) -> list[tuple[int, str]]:
     """Text blocks "sealed" by a later tool use and at least ``min_chars`` long.
 
@@ -252,6 +252,7 @@ def extract_sealed_responses(
     order; the index is a stable dedup key for callers that flush
     incrementally. Text after the last tool use is the final response and is
     never included — that's ``extract_final_response``'s job.
+    Pass ``display=False`` to compare the original text, including link targets.
     """
     last_tool_idx = _last_tool_index(content)
     sealed: list[tuple[int, str]] = []
@@ -261,5 +262,5 @@ def extract_sealed_responses(
         if index >= last_tool_idx:
             break
         if len(block.text) >= min_chars:
-            sealed.append((index, display_reply_links(block.text)))
+            sealed.append((index, display_reply_links(block.text) if display else block.text))
     return sealed

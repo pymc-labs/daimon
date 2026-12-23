@@ -3290,6 +3290,22 @@ async def test_repeated_and_markup_sealed_blocks_do_not_post():
     assert _posted(sends) == [answer]
 
 
+@pytest.mark.parametrize("sealed_count", [0, 1, 3])
+async def test_different_files_with_the_same_label_are_shown(sealed_count: int) -> None:
+    lc, sends, _ = _make_lifecycle()
+    label = "Report " + "x" * 500
+    state = TurnState()
+    for index, name in enumerate(("jan.pdf", "feb.pdf", "feb.pdf")):
+        state.content.append(TextBlock(kind="text", text=f"[{label}](/workspace/outputs/{name})\n"))
+        if index < sealed_count:
+            state.content.append(_tool_use_block(id=str(index), name="bash", input={}))
+            await lc.on_render(state)
+    await lc.on_terminal_success(state)
+    shown = "\n".join(_posted(sends))
+    assert shown.count(label) == 2
+    assert "/workspace/" not in shown
+
+
 @pytest.mark.parametrize("failure", [False, True])
 async def test_sealed_flood_caps_actual_messages_and_attaches_all_excess(failure):
     lc, sends, edits = _make_lifecycle()

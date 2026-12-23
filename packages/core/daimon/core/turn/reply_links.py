@@ -1,6 +1,7 @@
 """Show links to sandbox files as plain labels in chat answers."""
 
 import re
+from pathlib import PurePosixPath
 
 from daimon.core.sandbox_paths import CLAUDE, CLAUDE_SCRATCH, CLAUDE_UPLOADS, WORKSPACE
 
@@ -14,16 +15,21 @@ _CODE_OR_LINK = re.compile(
     # Consume runs of non-closing backticks whole, and stop at a blank line.
     r"|(?<!`)(?P<ticks>`{1,2})(?!`)(?:[^`\n]++|\n(?![ \t\r]*\n)|(?!(?P=ticks)(?!`))`++)*+"
     r"(?P=ticks)(?!`)"
-    rf"|!?\[(?P<label>[^\[\]\r\n]*)\]\((?P<angle><)?(?:{_FOLDERS})"
-    r"(?:/(?(angle)[^<>\r\n]*|[^\s()<>]*))?(?(angle)>)\)",
+    rf"|!?\[(?P<label>[^\[\]\r\n]*)\]\((?P<angle><)?(?P<path>(?:{_FOLDERS})"
+    r"(?:/(?(angle)[^<>\r\n]*|[^\s()<>]*))?)(?(angle)>)\)",
     re.MULTILINE | re.DOTALL,
 )
 
 
+def _display_match(match: re.Match[str]) -> str:
+    label = match["label"]
+    if label is None:
+        return match[0]
+    return label if label.strip() else PurePosixPath(match["path"].strip()).name
+
+
 def display_reply_links(text: str) -> str:
-    """Replace sandbox links while preserving inline code and fenced blocks."""
+    """Show sandbox links by label or filename and leave code untouched."""
     if "](/" not in text and "](</" not in text:
         return text
-    return _CODE_OR_LINK.sub(
-        lambda match: match[0] if match["label"] is None else match["label"], text
-    )
+    return _CODE_OR_LINK.sub(_display_match, text)

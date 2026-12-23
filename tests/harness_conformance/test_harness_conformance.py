@@ -188,7 +188,7 @@ def providers_file(path: Path, fake_url: str, style: str) -> None:
 
 async def expire_turn_deadline(client: HarnessClient, turn_id: str) -> None:
     response = await client.request("POST", f"/test/expire-deadline/{turn_id}")
-    response.raise_for_status()
+    assert response.status_code == 204, response.text
 
 
 @pytest.fixture(scope="module", params=LOOPS)
