@@ -1882,6 +1882,35 @@ async def test_dm_whose_source_is_sealed_later_is_quarantined(
     )
 
 
+async def test_quarantine_retires_a_sealed_scope_after_the_route_was_replaced(
+    db_session, db_session_factory
+):
+    tenant, deps, admission, *_ = await _setup(db_session, db_session_factory)
+    former = await _start(tenant, deps, admission)
+    assert await _reply(deps, former)
+    current = await _start(tenant, deps, admission, context="a different conversation")
+
+    # Delivery read the old route and its source policy before the replacement committed.
+    with pytest.raises(core_direct_messages.DirectMessageAccessRevoked) as refused:
+        await core_direct_messages._quarantine(deps, former)
+    assert refused.value.reason == "delivery_access_revoked", "only the closer sends a notice"
+    async with db_session_factory() as session:
+        active = await get_conversation(
+            session, platform=former.platform, route_key=former.route_key, external_user_id="42"
+        )
+        assert active is not None and active.scope_id == current.scope_id
+        assert (
+            await get_live_thread_session(
+                session,
+                tenant_id=tenant.id,
+                platform=former.platform,
+                thread_id=former.scope_id,
+                account_id=former.account_id,
+            )
+            is None
+        ), "the old provider session is retired even after the route moves"
+
+
 async def test_slack_dm_ends_when_a_copied_thread_is_sealed_on_its_own_later(
     db_session, db_session_factory
 ):

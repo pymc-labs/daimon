@@ -675,15 +675,15 @@ class _SavedFiles:
         self.deleted.append(ref.id)
 
 
-@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("revoked", [None, "recipient_revoked", "source_sealed"])
 async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
-    revoked: bool,
+    revoked: str | None,
 ) -> None:
     """A file-only message reaches the turn; a self-hosted turn's saved file is uploaded to
     the private chat through the shared sweep, unless access was revoked meanwhile."""
-    from daimon.core.direct_messages import DirectMessageAccessRevoked
+    from daimon.core.direct_messages import SEALED_SINCE_MESSAGE, DirectMessageAccessRevoked
     from daimon.core.output_runtime import ArtifactOutputRuntime
     from mux.contracts.ids import ResourceRef
 
@@ -706,7 +706,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs))
     monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     check = AsyncMock(
-        side_effect=DirectMessageAccessRevoked("recipient_revoked", message="x")
+        side_effect=DirectMessageAccessRevoked(revoked, message=SEALED_SINCE_MESSAGE)
         if revoked
         else None
     )
@@ -744,6 +744,16 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     assert "https://mcp.example/slack/file/" in sent["prefix"]
     assert await sent["reseed_prefix"]() == sent["prefix"]
     check.assert_awaited()
+    notices = [
+        call.kwargs["attachments"]
+        for call in client.chat_postMessage.await_args_list
+        if "attachments" in call.kwargs
+    ]
+    assert notices == (
+        [dm_module.notice_fields(SEALED_SINCE_MESSAGE)["attachments"]]
+        if revoked == "source_sealed"
+        else []
+    )
     if revoked:
         client.files_upload_v2.assert_not_awaited()
         assert saved.deleted == [], "a refused file stays saved"

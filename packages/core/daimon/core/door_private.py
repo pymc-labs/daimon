@@ -338,24 +338,3 @@ def private_read_document(scope: PrivateReadScope, operation: Read | GateOff = _
             private_coverage="checked" if isinstance(operation, Read) else None,
         ),
     )
-
-
-async def live_private_read_document(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    discord: DiscordAdmission,
-    proof: CallerProof | CallerRefused,
-    guild_id: str,
-    server: str,
-    ready_by: float,
-) -> Document | CallerRefused:
-    """Build the audience document for a live private read from fresh Discord facts."""
-    if isinstance(proof, CallerRefused):
-        return proof
-    if proof.caller_kind != "live" or proof.place != "private":
-        return _NO_SPACE
-
-    scope = await private_read_scope(
-        sessions, discord=discord, proof=proof, guild_id=guild_id, server=server, ready_by=ready_by
-    )
-    return scope if isinstance(scope, CallerRefused) else private_read_document(scope)

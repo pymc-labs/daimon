@@ -71,23 +71,6 @@ from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
 
-async def test_live_document_preserves_caller_refusal() -> None:
-    refusal = CallerRefused("unverified_private_chat", REFUSE_UNVERIFIED_PRIVATE_CHAT)
-    discord = AsyncMock(spec=DiscordAdmission)
-    assert (
-        await door_private.live_private_read_document(
-            AsyncMock(),
-            discord=discord,
-            proof=refusal,
-            guild_id=GUILD,
-            server="tools",
-            ready_by=0,
-        )
-        is refusal
-    )
-    discord.read.assert_not_awaited()
-
-
 def test_routine_private_document_keeps_its_wire_bytes(certified_room: CertifiedRoom) -> None:
     proof = classify_caller(ROUTINE_DM, tool_name="summary", now=NOW)
     assert isinstance(proof, CallerProof)
@@ -255,7 +238,7 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
         if state == "unavailable"
         else _guild(room, 0 if state == "expired" else ready_by, state)
     )
-    result = await door_private.live_private_read_document(
+    scope = await door_private.private_read_scope(
         room.sessions,
         discord=discord,
         proof=proof,
@@ -264,14 +247,14 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
         ready_by=ready_by,
     )
     if state in ("expired", "unavailable"):
-        assert result == CallerRefused(
+        assert scope == CallerRefused(
             "discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
         )
     elif state == "guest":
-        assert result == CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
+        assert scope == CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
     else:
-        assert not isinstance(result, CallerRefused)
-        wire = document_text(result)
+        assert not isinstance(scope, CallerRefused)
+        wire = document_text(door_private.private_read_document(scope))
         document = read_document(wire)
         assert document.server == "tools" and document.operation == Read()
         assert document.caller == LiveCaller(
