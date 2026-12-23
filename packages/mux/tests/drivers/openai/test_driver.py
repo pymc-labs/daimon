@@ -12,9 +12,10 @@ from mux.contracts.config import (
 )
 from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
-from mux.contracts.ids import ChannelRef, ModelRef, Revision
+from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, Revision
 from mux.contracts.ports import ManagedAgents, Steering
 from mux.contracts.resources import (
+    AgentFilter,
     AgentPatch,
     AgentSpec,
     EnvironmentSpec,
@@ -82,6 +83,15 @@ async def test_empty_input_is_invalid_request_before_provider_io(
     assert error.value.category == "invalid_request"
     assert error.value.native_code == "empty_input"
     assert not transport.calls
+
+
+@pytest.mark.asyncio
+async def test_agents_list_caps_the_provider_page_size(
+    driver: OpenAIDriver, transport: FakeTransport
+) -> None:
+    transport.responses["GET", "/agents"] = page()
+    await driver.agents.list(SCOPE, filters=AgentFilter(), page=PageRequest(limit=101))
+    assert transport.calls == [("GET", "/agents", None, {"limit": 100})]
 
 
 @pytest.mark.parametrize(
