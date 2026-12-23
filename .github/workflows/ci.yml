@@ -67,6 +67,10 @@ jobs:
       # is the base. Pushes and manual runs check the tree only.
       - name: conventions
         run: python3 scripts/check_conventions.py ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
+      - name: patched permission checks (advice)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 scripts/check_test_patches.py --base HEAD^1
 
   lint:
     needs: changes

@@ -1,0 +1,84 @@
+# Functions that decide who may read, write or approve. A test must not answer for them
+# (AGENTS.md "Tests"; scripts/check_test_patches.py). Name each where it is defined.
+
+# approve
+daimon.adapters.mcp.tools._session_gate.session_card_gap
+daimon.adapters.mcp.tools._card.require_card
+daimon.core.turn.approvals.daimon_rule_tools_for
+daimon.core.turn.approvals.agent_rule_lookup
+daimon.core.turn.approvals.decide_door_pause
+daimon.core.turn.approvals.tool_call_verdict
+daimon.core.tool_safety.decide_tool_call
+daimon.core.tool_safety.has_confirmation_gate
+daimon.core.tool_safety.confirmation_gated_tools
+daimon.core.workflows.unattended.decide_unattended_call
+daimon.core.approval_admin.approval_admin
+daimon.core.turn.admission.refresh_approval_gate
+daimon.core.routine_approval.approval_for
+
+# read (Spaces, audience, access policy)
+daimon.core.spaces.decide
+daimon.core.spaces._may_use
+daimon.core.spaces._all_viewers_in
+daimon.core.place_decision.decide_operation
+daimon.core.operation_policy.decide_operation
+daimon.core.authz.authorize
+daimon.core.channel_audience.audience_mode
+daimon.core.channel_audience.settled_audience
+daimon.core.channel_audience.channel_has_outsiders
+daimon.core.channel_audience.requester_standing
+daimon.core.channel_audience.person_standing
+daimon.core.audience_gate.read_audience_mode
+daimon.core.stores.access_policy.load_access_policy
+daimon.core.stores.access_policy.audience_mode
+daimon.core.stores.access_policy.spaces_on
+daimon.core.access_policy.is_invoker_allowed
+daimon.core.dm_access.sender_admission
+daimon.core.dm_access.sender_admits
+daimon.core.dm_access.decide_dm
+daimon.adapters.mcp.tools._session_access.source_metadata_readable
+daimon.adapters.mcp.tools._session_access.require_session_outside_seals
+daimon.adapters.mcp.watch_polling.authorize_poll
+
+# write
+daimon.adapters.mcp.tools._channel_policy.load_channel_policy
+daimon.adapters.mcp.tools._channel_policy.load_read_policy
+daimon.adapters.mcp.tools._channel_policy.get_verified_origin
+daimon.adapters.mcp.tools._channel_policy.require_channel_writable
+daimon.adapters.mcp.tools._channel_policy.require_publishable
+daimon.adapters.mcp.tools._channel_policy.require_dm_grant
+daimon.adapters.mcp.tools._channel_policy.require_dm_recipient_allowed
+daimon.adapters.mcp.tools._channel_policy.require_identity_changeable
+daimon.adapters.mcp.tools._channel_policy.require_agent_creatable
+daimon.adapters.mcp.tools._channel_policy.require_within_hold
+daimon.adapters.mcp.tools._channel_policy.require_reader_source_publishable
+daimon.core.turn.protection.protection_state
+daimon.core.turn.protection.confirmed_protection
+daimon.core.turn.protection.turn_target_protected
+daimon.adapters.discord.routine_delivery.creator_may_post
+daimon.core.routine_delivery.discord_creator_may_post
+daimon.adapters.teams.support.may_post_to
+
+# who is an admin or owner
+daimon.adapters.slack.admin.resolve_is_admin
+daimon.adapters.slack.admin.resolve_is_platform_admin
+daimon.adapters.discord.checks.is_guild_admin
+daimon.adapters.discord.checks.is_platform_admin
+daimon.adapters.discord.checks.is_member_guild_admin
+daimon.adapters.discord.checks.is_member_daimon_admin
+daimon.core.native_admins.is_daimon_admin
+daimon.core.admin_authority.resolve_authority
+daimon.core.github_connect_admin.attest_native_admin
+daimon.adapters.mcp.tools.watches.fresh_admin
+daimon.core.web_roles_rules.role_of
+daimon.core.agent_ownership.owns_agent
+daimon.adapters.mcp.tools._owner.caller_owns_agent
+daimon.adapters.mcp.tools._owner.may_own
+
+# may this turn run
+daimon.core.turn.admission.admit
+daimon.core.turn.admission.admit_impl
+daimon.core.turn.admission.reauthorize
+daimon.core.turn.admission.decide_before_send
+daimon.core.direct_messages.require_dm_enabled
+daimon.core.direct_messages.admit_cold_dm
