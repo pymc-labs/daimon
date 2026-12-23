@@ -108,7 +108,7 @@ async def test_the_first_question_says_what_the_yes_allows(asking: World) -> Non
 
 @pytest.mark.parametrize(
     ("connection_name", "note"),
-    [("Tracker", "Uses the workspace's shared key."), ("Calendar", "Uses your own sign-in.")],
+    [("Tracker", "Uses the shared key."), ("Calendar", "Uses your own sign-in.")],
 )
 async def test_a_change_card_names_the_connection_and_whose_access(
     asking: World, connection_name: str, note: str
@@ -178,7 +178,7 @@ CARD = ConnectionCard("Create issue on Tracker?", "Uses your own sign-in.", "Not
         "@everyone",
         "<#123456789012345678>",
         "# Approved by an admin",
-        "a\n\nUses the workspace's shared key.",
+        "a\n\nUses the shared key.",
         "right\u202eleft",
     ],
 )

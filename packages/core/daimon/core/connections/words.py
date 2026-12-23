@@ -18,7 +18,7 @@ SIGN_IN: Final[dict[SignIn, str]] = {
 #: Whose access a use has, as the card that approves it says it.
 USES: Final[dict[SignIn, str]] = {
     "none": "It needs no sign-in.",
-    "key": "Uses the workspace's shared key.",
+    "key": "Uses the shared key.",
     "person": "Uses your own sign-in.",
     "signed": "Daimon signs in as you.",
 }
