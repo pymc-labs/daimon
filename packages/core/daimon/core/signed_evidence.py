@@ -221,12 +221,6 @@ def _operation_field(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
-def _viewer_ids(value: object) -> bool:
-    return isinstance(value, frozenset) and all(
-        is_canonical_id(viewer) for viewer in cast("frozenset[object]", value)
-    )
-
-
 def _contents_digest(
     raw: RawFacts, rows: Sequence[StoredChannelFact], proof: StoredProof
 ) -> tuple[ScanFacts, bytes]:
@@ -624,7 +618,6 @@ async def signed_evidence_in(
     *,
     caller: CallPlace,
     operation: Operation,
-    expected_viewers: frozenset[str] | None = None,
     live: LiveGuild | None = None,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate a read's evidence. A rule that asks refuses it, as a denial does."""
@@ -632,7 +625,6 @@ async def signed_evidence_in(
         session,
         caller=caller,
         operation=operation,
-        expected_viewers=expected_viewers,
         live=live,
         refuse_ask=True,
     )
@@ -650,7 +642,6 @@ async def routine_room_evidence_in(
         session,
         caller=caller,
         operation=operation,
-        expected_viewers=None,
         live=live,
         refuse_ask=True,
         routine=True,
@@ -683,7 +674,6 @@ async def signed_write_evidence_in(
         session,
         caller=caller,
         operation=operation,
-        expected_viewers=None,
         live=live,
         refuse_ask=False,
     )
@@ -707,7 +697,6 @@ async def _room_evidence_in(
     *,
     caller: CallPlace,
     operation: Operation,
-    expected_viewers: frozenset[str] | None,
     live: LiveGuild | None,
     refuse_ask: bool,
     routine: Literal[False] = False,
@@ -720,7 +709,6 @@ async def _room_evidence_in(
     *,
     caller: CallPlace,
     operation: Operation,
-    expected_viewers: None,
     live: LiveGuild | None,
     refuse_ask: Literal[True],
     routine: Literal[True],
@@ -732,7 +720,6 @@ async def _room_evidence_in(
     *,
     caller: CallPlace,
     operation: Operation,
-    expected_viewers: frozenset[str] | None,
     live: LiveGuild | None,
     refuse_ask: bool,
     routine: bool = False,
@@ -781,8 +768,6 @@ async def _room_evidence_in(
         or not _operation_field(operation.server_url)
         or not _operation_field(tool)
     ):
-        return EvidenceRefused("invalid")
-    if expected_viewers is not None and not _viewer_ids(expected_viewers):
         return EvidenceRefused("invalid")
 
     evidence = await evidence_base_in(session, tenant_id=caller.tenant_id, live=live)
@@ -925,11 +910,6 @@ async def _room_evidence_in(
         if thread is None and internal_roles.isdisjoint(member.role_ids):
             return EvidenceRefused("not_internal")
         viewers.append(SignedViewer(member.id, member.role_ids))
-    if (
-        expected_viewers is not None
-        and frozenset(v.discord_id for v in viewers) != expected_viewers
-    ):
-        return EvidenceRefused("audience_changed")
 
     history = None
     if proof is not None and facts is not None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
 from typing import TypeGuard, cast
 from uuid import UUID
 
@@ -35,10 +34,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.door_document import member_space
 from daimon.core.door_execution import (
-    LEASE_MARGIN,
     ExecutionFacts,
-    ExecutionPin,
-    ExecutionRefused,
     PrivateReadPin,
 )
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
@@ -55,15 +51,12 @@ from daimon.core.door_selection import (
     installed_door_choice,
     saved_agent_matches,
 )
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts
-from daimon.core.mcp_identity import RelayBinding, parse_door_binding
-from daimon.core.mcp_server_url import valid_door_url
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
@@ -73,13 +66,10 @@ from daimon.core.session_snapshot import (
     DoorSlot,
     MaTool,
     SessionSnapshot,
-    canonical_json,
 )
-from daimon.core.signed_contents import is_canonical_id
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
     ProofDigest,
-    ProofExecution,
     Role,
     ThreadSessionRow,
     TurnOriginRow,
@@ -90,12 +80,8 @@ from daimon.core.turn.admission import (
     require_public_discord_permission,
 )
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn_hold import TurnHold
-from daimon_door import Document, History, LiveCaller, Placed, Read, digest
-from mux.contracts.ids import ChannelRef, ThreadRef
-from mux.profiles.anthropic import MANAGED_AGENTS
-from mux.state.lease import Acquisition, Lease, Slot, acquisition_key, lease_instant
-from pydantic import HttpUrl, JsonValue, TypeAdapter
+from daimon_door import Document, History, LiveCaller, Placed, Read
+from pydantic import HttpUrl, TypeAdapter
 
 log = structlog.get_logger(__name__)
 
@@ -193,398 +179,6 @@ def installed_slot(
 
 _PROOF_DIGEST: TypeAdapter[str] = TypeAdapter(ProofDigest)
 _PROOF_SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
-
-
-def _proof_type[T](value: object, kind: type[T]) -> T:
-    if not isinstance(value, kind):
-        raise ExecutionRefused("invalid")
-    return value
-
-
-def _proof_time(value: object) -> datetime:
-    try:
-        return lease_instant(value)
-    except ValueError:
-        raise ExecutionRefused("invalid") from None
-
-
-def _proof_text(value: object) -> TypeGuard[str]:
-    return _nonblank(value) and not any(
-        ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF for char in value
-    )
-
-
-def _proof_uuid_text(value: object) -> bool:
-    if not _proof_text(value):
-        return False
-    try:
-        return str(UUID(value)) == value
-    except ValueError:
-        return False
-
-
-def _proof_place_id(value: object) -> bool:
-    return _proof_text(value) and is_canonical_id(value)
-
-
-def _proof_acquisition(value: Acquisition) -> tuple[Slot, str, int, str, datetime]:
-    key = acquisition_key(value)
-    slot, holder, _, turn_id, _ = key
-    thread = _proof_type(slot.thread, ThreadRef)
-    channel = _proof_type(thread.channel, ChannelRef)
-    if not (
-        _proof_uuid_text(channel.tenant_id)
-        and _proof_uuid_text(slot.account_id)
-        and _proof_text(channel.platform)
-        and (channel.channel_id == "" or _proof_place_id(channel.channel_id))
-        and _proof_place_id(thread.thread_id)
-        and _proof_text(holder)
-        and _proof_text(turn_id)
-    ):
-        raise ExecutionRefused("invalid")
-    return key
-
-
-def _validate_proof_pin(pin: ExecutionPin) -> None:
-    for identifier in (pin.tenant_id, pin.account_id, pin.agent_id, pin.mapping_id, pin.origin_id):
-        _proof_type(identifier, UUID)
-    if (
-        not all(
-            _proof_text(value)
-            for value in (pin.agent_name, pin.ma_session_id, pin.ma_agent_id, pin.binding_id)
-        )
-        or not _proof_uuid_text(pin.grant)
-        or not all(
-            _proof_place_id(value) for value in (pin.message_id, pin.parent_id, pin.thread_id)
-        )
-        or pin.parent_id == pin.thread_id
-        or type(pin.generation) is not int
-        or pin.generation <= 0
-    ):
-        raise ExecutionRefused("invalid")
-
-
-def _validate_proof_origin(origin: TurnOriginRow) -> None:
-    for identifier in (origin.id, origin.tenant_id, origin.account_id):
-        _proof_type(identifier, UUID)
-    if (
-        not _proof_uuid_text(origin.chat_session_id)
-        or not all(
-            _proof_text(value)
-            for value in (
-                origin.platform,
-                origin.responder_name,
-                origin.responder_ma_agent_id,
-                origin.lease_holder,
-            )
-        )
-        or not all(
-            _proof_place_id(value)
-            for value in (
-                origin.parent_channel_id,
-                origin.thread_id,
-                origin.platform_message_id,
-                origin.direct_mention_message_id,
-            )
-        )
-        or origin.parent_channel_id == origin.thread_id
-        or type(origin.lease_fence) is not int
-        or origin.lease_fence <= 0
-        or not all(
-            type(value) is bool
-            for value in (
-                origin.attended,
-                origin.human_invocation,
-                origin.public_thread,
-                origin.sender_foreign,
-                origin.shared_channel,
-            )
-        )
-    ):
-        raise ExecutionRefused("invalid")
-
-
-def _validate_proof_mount(snapshot: SessionSnapshot) -> DoorMount:
-    mount = _proof_type(snapshot.door_mount, DoorMount)
-    if (
-        not all(
-            _proof_text(value)
-            for value in (
-                snapshot.agent_name,
-                snapshot.ma_agent_id,
-                snapshot.vault_id,
-                mount.relay_vault_id,
-            )
-        )
-        or not _proof_uuid_text(snapshot.chat_session_id)
-        or (mount.execution_vault_id is not None and not _proof_text(mount.execution_vault_id))
-        or (snapshot.mcp_hold is not None and not _proof_text(snapshot.mcp_hold))
-        or (snapshot.memory_scope is not None and not _proof_text(snapshot.memory_scope))
-        or type(mount.slots) is not tuple
-    ):
-        raise ExecutionRefused("invalid")
-    for candidate in mount.slots:
-        slot = _proof_type(candidate, DoorSlot)
-        if (
-            not all(
-                _proof_text(value)
-                for value in (slot.name, slot.digest, slot.local_url, slot.credential_id)
-            )
-            or type(slot.channel_scoped) is not bool
-            or not _proof_uuid_text(slot.first_jti)
-            or not valid_door_url(slot.local_url)
-        ):
-            raise ExecutionRefused("invalid")
-        _PROOF_DIGEST.validate_python(slot.digest, strict=True)
-    validated = _validated_mount(snapshot)
-    if validated is None:
-        raise ExecutionRefused("invalid")
-    return validated
-
-
-def _validate_proof_authority(authority: DoorAuthority) -> None:
-    relay = _proof_type(authority.relay, RelayBinding)
-    registration = _proof_type(authority.registration, DoorRegistration)
-    if authority.hold is not None:
-        _proof_type(authority.hold, TurnHold)
-    if (
-        not all(
-            isinstance(value, UUID)
-            for value in (
-                authority.tenant_id,
-                authority.account_id,
-                authority.agent_id,
-                relay.session_key,
-            )
-        )
-        or not _proof_text(relay.agent_name)
-        or not _proof_uuid_text(relay.grant)
-        or parse_door_binding(relay.claim()) != relay
-        or not all(
-            _proof_text(value)
-            for value in (
-                registration.name,
-                registration.digest,
-                registration.local_url,
-                registration.upstream_url,
-            )
-        )
-        or not all(
-            valid_door_url(url) for url in (registration.local_url, registration.upstream_url)
-        )
-        or type(authority.seal_ids) is not frozenset
-        or not all(_proof_text(value) and _seal_id(value) for value in authority.seal_ids)
-    ):
-        raise ExecutionRefused("invalid")
-    _PROOF_SERVER_NAME.validate_python(registration.name, strict=True)
-    _PROOF_DIGEST.validate_python(registration.digest, strict=True)
-
-
-def write_execution(
-    *,
-    settings: Settings,
-    execution: ExecutionFacts,
-    credential: DoorTokenFacts,
-    turn_deadline: datetime | None,
-) -> ProofExecution:
-    try:
-        _proof_type(settings, Settings)
-        _proof_type(execution, ExecutionFacts)
-        _proof_type(credential, DoorTokenFacts)
-        p = _proof_type(execution.pin, ExecutionPin)
-        mapping = _proof_type(execution.mapping, ThreadSessionRow)
-        origin = _proof_type(execution.origin, TurnOriginRow)
-        lease = _proof_type(execution.lease, Lease)
-        authority = _proof_type(credential.authority, DoorAuthority)
-        snapshot = _proof_type(mapping.effective_config, SessionSnapshot)
-        _proof_type(credential.jti, UUID)
-        _validate_proof_pin(p)
-        _validate_proof_origin(origin)
-        _validate_proof_authority(authority)
-        mount = _validate_proof_mount(snapshot)
-        pinned_key = _proof_acquisition(p)
-        active_key = _proof_acquisition(lease)
-        acquired = pinned_key[-1]
-        checked_at = _proof_time(execution.checked_at)
-        lease_expiry = _proof_time(lease.expires_at)
-        origin_expiry = _proof_time(origin.expires_at)
-        recovery = min(_proof_time(turn_deadline), _proof_time(credential.expires_at))
-        place = mapping.place
-        recorded_seals = mapping.seal_ids
-        if (
-            place is None
-            or not all(
-                isinstance(value, UUID)
-                for value in (mapping.id, mapping.tenant_id, mapping.account_id)
-            )
-            or not all(
-                _proof_text(value)
-                for value in (
-                    mapping.platform,
-                    mapping.status,
-                    mapping.ma_session_id,
-                    mapping.ma_agent_id,
-                    place.platform,
-                )
-            )
-            or not _proof_place_id(mapping.thread_id)
-            or (
-                mapping.channel_id is not None
-                and not (type(mapping.channel_id) is str and mapping.channel_id == "")
-                and not _proof_place_id(mapping.channel_id)
-            )
-            or not _proof_place_id(place.channel_id)
-            or (place.thread_id is not None and not _proof_place_id(place.thread_id))
-            or type(place.public_thread) is not bool
-            or not _known_seals(recorded_seals)
-            or not all(_proof_text(value) for value in recorded_seals)
-        ):
-            raise ExecutionRefused("invalid")
-    except (AttributeError, ValueError):
-        raise ExecutionRefused("invalid") from None
-
-    pinned_channel = p.slot.thread.channel
-    if (
-        (
-            pinned_channel.tenant_id,
-            p.slot.account_id,
-            pinned_channel.platform,
-            p.slot.thread.thread_id,
-        )
-        != (str(p.tenant_id), str(p.account_id), "discord", p.thread_id)
-        or pinned_key != active_key
-        or (
-            mapping.id,
-            mapping.tenant_id,
-            mapping.account_id,
-            mapping.platform,
-            mapping.thread_id,
-            mapping.ma_session_id,
-            mapping.ma_agent_id,
-        )
-        != (
-            p.mapping_id,
-            p.tenant_id,
-            p.account_id,
-            "discord",
-            p.thread_id,
-            p.ma_session_id,
-            p.ma_agent_id,
-        )
-        or mapping.status != "live"
-        or (mapping.channel_id or "") != pinned_channel.channel_id
-        or place.platform != "discord"
-        or place.channel_id != p.parent_id
-        or (
-            place.thread_id is not None
-            and (place.thread_id != p.thread_id or not place.public_thread)
-        )
-        or (snapshot.chat_session_id, snapshot.ma_agent_id, snapshot.agent_name)
-        != (p.grant, p.ma_agent_id, p.agent_name)
-        or derive_agent_uuid(tenant_id=p.tenant_id, ma_agent_id=p.ma_agent_id) != p.agent_id
-    ):
-        raise ExecutionRefused("changed")
-
-    if (
-        (
-            origin.id,
-            origin.tenant_id,
-            origin.account_id,
-            origin.platform,
-            origin.chat_session_id,
-            origin.parent_channel_id,
-            origin.thread_id,
-            origin.platform_message_id,
-            origin.direct_mention_message_id,
-            origin.responder_ma_agent_id,
-            origin.responder_name,
-            origin.lease_holder,
-            origin.lease_fence,
-        )
-        != (
-            p.origin_id,
-            p.tenant_id,
-            p.account_id,
-            "discord",
-            p.grant,
-            p.parent_id,
-            p.thread_id,
-            p.message_id,
-            p.message_id,
-            p.ma_agent_id,
-            p.agent_name,
-            p.holder,
-            p.fence,
-        )
-        or not (origin.attended and origin.human_invocation and origin.public_thread)
-        or (
-            authority.tenant_id,
-            authority.account_id,
-            authority.agent_id,
-            authority.relay.agent_name,
-            authority.relay.session_key,
-            authority.relay.grant,
-        )
-        != (p.tenant_id, p.account_id, p.agent_id, p.agent_name, p.mapping_id, p.grant)
-        or frozenset(recorded_seals) != authority.seal_ids
-        or not unheld_installation(authority, origin, snapshot)
-    ):
-        raise ExecutionRefused("changed")
-    slot = installed_slot(settings, credential, snapshot)
-    if slot is None:
-        raise ExecutionRefused("changed")
-
-    if (
-        recovery <= checked_at
-        or origin_expiry <= checked_at
-        or lease_expiry - checked_at <= LEASE_MARGIN
-    ):
-        raise ExecutionRefused("expired")
-
-    channel = p.slot.thread.channel
-    identity: list[JsonValue] = [
-        "write-attempt",
-        1,
-        str(p.tenant_id),
-        str(p.account_id),
-        str(p.agent_id),
-        p.agent_name,
-        str(p.origin_id),
-        p.message_id,
-        p.parent_id,
-        p.thread_id,
-        str(p.mapping_id),
-        p.ma_session_id,
-        p.ma_agent_id,
-        p.grant,
-        MANAGED_AGENTS.provider,
-        MANAGED_AGENTS.profile_id,
-        p.binding_id,
-        p.generation,
-        [
-            channel.tenant_id,
-            channel.platform,
-            channel.channel_id,
-            p.slot.thread.thread_id,
-            p.slot.account_id,
-        ],
-        p.holder,
-        p.fence,
-        p.turn_id,
-        acquired.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-        mount.relay_vault_id,
-        mount.execution_vault_id,
-        slot.credential_id,
-        str(credential.jti),
-    ]
-
-    return ProofExecution(
-        origin_id=str(p.origin_id),
-        mapping_id=str(p.mapping_id),
-        token_id=str(credential.jti),
-        recovery_deadline=recovery,
-        attempt_digest=digest(canonical_json(identity)),
-    )
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:

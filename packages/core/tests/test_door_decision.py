@@ -6,7 +6,6 @@ import asyncio
 import copy
 import dataclasses
 import errno
-import pickle
 import ssl
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -57,7 +56,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy import event, exc, select, update
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 from structlog.testing import capture_logs
 
@@ -586,34 +585,11 @@ def _document_bytes(setup, *, email="null", how="null", settings="{}"):
     ).encode()
 
 
-async def _expected_storage(setup):
-    from daimon.core.stores.access_policy import load_access_policy_and_revision
-
-    async with setup.sessions() as db:
-        _, policy = await load_access_policy_and_revision(db, tenant_id=setup.room.tenant_id)
-    return setup.room.revision, {
-        "v": 1,
-        "thread_type": 11,
-        "category_id": CATEGORY,
-        "viewer_ids": [ASKER, OTHER, OWNER],
-        "policy_digest": policy.digest,
-        "receivers": [
-            {
-                "name": "tools",
-                "registration_digest": setup.request["registration"].digest,
-                "space_name": "north",
-                "operation_agent": "agent_example",
-                "tool_key": "tools/read",
-                "rooms": [ROOM_KEY],
-                "open_threads": [THREAD_KEY],
-            }
-        ],
-    }
-
-
-async def test_read_dispatch_and_release_keep_the_original_request(api, read_setup):
+async def test_read_dispatch_keeps_the_original_request(api, read_setup):
     setup = read_setup
-    dispatch = await _dispatch(setup, api)
+    with statements(setup.engine) as sql:
+        dispatch = await _dispatch(setup, api)
+    assert not any("CAST(turn_origins.door_release_evidence" in query for query in sql)
     assert dispatch.phase == "dispatch"
     assert dispatch.operation == OPERATION
     assert dispatch.facts == setup.issued.facts
@@ -630,25 +606,7 @@ async def test_read_dispatch_and_release_keep_the_original_request(api, read_set
     assert dispatch.arguments_json == b'{"filter":{"active":true,"limit":1}}'
     assert dispatch.document_bytes == _document_bytes(setup)
     assert dispatch.history == History((ROOM_KEY,), (), (THREAD_KEY,))
-    expected = await _expected_storage(setup)
-    assert (dispatch.released[0], dispatch.released[1].model_dump(mode="json")) == expected
     assert await setup.stored() == (None, None)
-    setup.queue()
-    release = await setup.read(api, previous=dispatch)
-    assert release.phase == "release"
-    for field in (
-        "pin",
-        "facts",
-        "registration",
-        "operation",
-        "arguments_json",
-        "document_bytes",
-        "history",
-        "released",
-        "execution",
-    ):
-        assert getattr(release, field) == getattr(dispatch, field), field
-    assert await setup.stored() == expected
 
 
 NORTH = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
@@ -677,7 +635,7 @@ async def test_read_carries_only_its_spaces_settings_for_its_receiver(api, read_
     decided = _document_bytes(setup, **KNOWN, settings=NORTH_TEXT)
     assert dispatch.document_bytes == decided
     assert dispatch.document == read_document(decided.decode())
-    for shown in (dispatch, dispatch.document, dispatch.document.caller, dispatch.released):
+    for shown in (dispatch, dispatch.document, dispatch.document.caller):
         assert ADDRESS not in repr(shown)
         assert "f-1" not in repr(shown)
 
@@ -789,14 +747,12 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
     dispatch.execution.mapping.effective_config.token_issued_at_by_installation[2] = 2
     object.__setattr__(dispatch.registration, "name", "other")
     object.__setattr__(dispatch.pin.stamp, "author_id", OTHER)
-    object.__setattr__(dispatch.released[1].receivers[0], "rooms", ())
     assert dispatch.arguments == setup.request["arguments"]
     assert dispatch.document == read_document(_document_bytes(setup).decode())
     assert dispatch.execution.mapping.model_marks == ["item-a"]
     assert dispatch.execution.mapping.effective_config.token_issued_at_by_installation == {1: 1}
     assert dispatch.registration == setup.request["registration"]
     assert dispatch.pin.stamp.author_id == ASKER
-    assert dispatch.released[1].receivers[0].rooms == (ROOM_KEY,)
 
     with pytest.raises(TypeError):
         api.ReadDecision()
@@ -804,61 +760,6 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
         dataclasses.replace(dispatch, arguments_json=b"{}")
     with pytest.raises(AttributeError):
         object.__setattr__(dispatch, "history", History((), (), ()))
-
-    from daimon.core.stores.discord_raw_facts import Channel
-
-    from .test_signed_evidence import _ordinary
-
-    room = setup.room
-    raw = replace(room.raw, channels=(*room.raw.channels, Channel("92", 12, SMALL)))
-    await room.republish(raw, _ordinary(raw))
-    setup.discord.load(raw)
-    await mark_material_change(setup.sessions, room.tenant_id)
-    other = await _dispatch(setup, api)
-    assert other.document_bytes != dispatch.document_bytes
-    lookalike = SimpleNamespace(
-        **{
-            key: getattr(dispatch, key)
-            for key in (
-                "phase",
-                "pin",
-                "facts",
-                "operation",
-                "released",
-                "registration",
-                "arguments_json",
-                "deadline",
-                "execution",
-            )
-        },
-        history=other.history,
-        document_bytes=other.document_bytes,
-    )
-
-    class Impostor(api.ReadDecision):
-        def __hash__(self):
-            return hash(dispatch)
-
-        def __eq__(self, other):
-            return other is dispatch
-
-    requests = len(setup.script.requests)
-    with statements(setup.engine) as sql:
-        for previous in (
-            object.__new__(api.ReadDecision),
-            lookalike,
-            copy.copy(dispatch),
-            copy.deepcopy(dispatch),
-            pickle.loads(pickle.dumps(dispatch)),
-            object.__new__(Impostor),
-        ):
-            await _refused(setup, api, "invalid", previous=previous)
-    assert not sql
-    assert len(setup.script.requests) == requests
-    assert await setup.stored() == (None, None)
-    setup.queue()
-    release = await setup.read(api, previous=dispatch)
-    assert release.document_bytes == _document_bytes(setup)
 
 
 @pytest.mark.parametrize(
@@ -887,49 +788,7 @@ async def test_read_rejects_non_json_arguments(api, arguments):
     assert refused.value.reason == "invalid"
 
 
-@pytest.mark.parametrize(
-    ("change", "reason"),
-    [
-        ("registration", "access"),
-        ("tool", "access"),
-        ("value", "access"),
-        ("boolean", "access"),
-        ("float", "access"),
-        ("released", "invalid"),
-    ],
-)
-async def test_read_release_requires_the_dispatch_operation(api, read_setup, change, reason):
-    setup = read_setup
-    dispatch = await _dispatch(setup, api)
-    changes = {"previous": dispatch}
-    if change == "registration":
-        changes["registration"] = replace(setup.request["registration"], name="other")
-    elif change == "tool":
-        changes["tool_name"] = "summary"
-    elif change == "released":
-        setup.queue()
-        changes["previous"] = await setup.read(api, previous=dispatch)
-    else:
-        arguments = copy.deepcopy(setup.request["arguments"])
-        key, value = {"value": ("limit", 2), "boolean": ("active", 1), "float": ("limit", 1.0)}[
-            change
-        ]
-        arguments["filter"][key] = value
-        changes["arguments"] = arguments
-    if change == "boolean":
-        setup.queue()
-    with statements(setup.engine) as sql:
-        await _refused(setup, api, reason, **changes)
-    assert not sql
-    if change != "released":
-        assert await setup.stored() == (None, None)
-    if change == "boolean":
-        assert (await setup.read(api, previous=dispatch)).phase == "release"
-
-
-@pytest.mark.parametrize(
-    "when", ["during-confirmation", "before-release", "replacement", "renewal"]
-)
+@pytest.mark.parametrize("when", ["during-confirmation", "renewal"])
 async def test_read_distinguishes_initial_rejection_from_withdrawal(
     api,
     read_setup,
@@ -954,22 +813,6 @@ async def test_read_distinguishes_initial_rejection_from_withdrawal(
         await setup.change_token(renewal_root=uuid4())
         setup.queue()
         await _refused(setup, api, "access")
-    else:
-        dispatch = await _dispatch(setup, api)
-        if when == "replacement":
-            async with setup.sessions.begin() as writer:
-                other = await mint_door_mcp_token(
-                    writer,
-                    settings=setup.request["settings"],
-                    authority=setup.issued.facts.authority,
-                    jti=uuid4(),
-                    secret=SECRET.encode(),
-                    now=_at(1),
-                )
-            await _refused(setup, api, "access", previous=dispatch, token=other.token)
-        else:
-            await setup.change_token(revoked_at=_at(3))
-            await _refused(setup, api, "access", previous=dispatch)
     assert await setup.stored() == (None, None)
 
 
@@ -1002,37 +845,6 @@ async def test_read_uses_the_original_invocation_before_waiting(
     setup.queue()
     next_dispatch = await setup.read(api)
     assert next_dispatch.pin.stamp.message_id == successor_message
-
-
-@pytest.mark.parametrize("case", ["zero", "partial", "null", "damaged", "interleaved"])
-async def test_read_checks_disposition_before_provider_and_under_lock(api, read_setup, case):
-    from sqlalchemy import JSON
-
-    setup = read_setup
-    revision, evidence = await _expected_storage(setup)
-    assert await setup.stored() == (None, None)
-    if case == "interleaved":
-
-        async def record(request):
-            if request.url.path == SESSION_PATH:
-                assert not setup.checkouts
-                await setup.change_origin(
-                    door_release_revision=revision, door_release_evidence=evidence
-                )
-
-        setup.interleave = record
-        setup.queue()
-        await _refused(setup, api, "invocation")
-    else:
-        revision, evidence, reason = {
-            "zero": (0, evidence, "invocation"),
-            "partial": (revision, None, "invalid"),
-            "null": (revision, JSON.NULL, "invalid"),
-            "damaged": (revision, {"v": 2}, "invalid"),
-        }[case]
-        await setup.change_origin(door_release_revision=revision, door_release_evidence=evidence)
-        await _refused(setup, api, reason)
-        assert not setup.script.requests
 
 
 @pytest.mark.parametrize(
@@ -1158,12 +970,9 @@ async def test_read_refreshes_provider_records_outside_transactions(
         assert not setup.checkouts, request.url.path
 
     setup.interleave = inspect_checkout
-    dispatch = await _dispatch(setup, api)
     setup.queue(status=status, saved={"error": {"message": "offline"}}, agent_only=True)
-    await _refused(setup, api, reason, previous=dispatch)
+    await _refused(setup, api, reason)
     assert [(req.method, req.path, req.body) for req in setup.script.requests] == [
-        ("GET", AGENT_PATH, b""),
-        ("GET", SESSION_PATH, b""),
         ("GET", AGENT_PATH, b""),
     ]
     assert await setup.stored() == (None, None)
@@ -1312,34 +1121,20 @@ async def test_read_rechecks_ordinary_connections_and_operator_permission(api, r
             }
         )
     setup.queue(saved=saved)
-    await _refused(setup, api, "access", previous=dispatch, **changes)
+    await _refused(setup, api, "access", **changes)
     assert await setup.stored() == (None, None)
 
 
 @pytest.mark.parametrize("case", ["run", "admin", "seals", "memory"])
 async def test_read_requires_current_admission_seals_and_memory(api, read_setup, case):
-    from daimon.core.channel_visibility import DISCORD_ADMINISTRATOR
-
-    from .test_signed_evidence import TEAM, _ordinary, _stored_change
+    from .test_signed_evidence import _stored_change
 
     setup = read_setup
     room = setup.room
-    if case == "admin":
-        await setup.change_origin(role=Role.ADMIN)
-        admin = replace(
-            room.raw,
-            roles={
-                **room.raw.roles,
-                TEAM: room.raw.roles[TEAM] | DISCORD_ADMINISTRATOR,
-            },
-        )
-        await room.republish(admin, _ordinary(admin))
-        setup.discord.load(admin)
-        await _stored_change(room, invoker_user_ids=[OTHER])
-    dispatch = await _dispatch(setup, api)
     session = copy.deepcopy(setup.effective)
     if case == "admin":
-        await room.republish(room.raw, room.rows)
+        await setup.change_origin(role=Role.ADMIN)
+        await _stored_change(room, invoker_user_ids=[OTHER])
     elif case == "run":
         await _stored_change(room, agent_rules={"reader": {"runs_in": []}})
     elif case == "seals":
@@ -1347,10 +1142,7 @@ async def test_read_requires_current_admission_seals_and_memory(api, read_setup,
     else:
         session["resources"][0]["access"] = "read_write"
     setup.queue(session=session)
-    await _refused(setup, api, "access", previous=dispatch)
-    if case in {"run", "seals"}:
-        setup.queue(session=session)
-        await _refused(setup, api, "access")
+    await _refused(setup, api, "access")
     assert await setup.stored() == (None, None)
 
 
@@ -1423,6 +1215,7 @@ async def test_live_discord_without_certification(api, read_setup):
         dispatch = await _dispatch(setup, api)
     assert dispatch.document_bytes == _document_bytes(setup)
     assert dispatch.history == History((ROOM_KEY,), (), (THREAD_KEY,))
+    assert await setup.stored() == (None, None)
     server = f"/guilds/{GUILD}"
     structure = [server, f"{server}/channels", f"{server}/threads/active"]
     assert paths[0] == "/users/@me"
@@ -1802,9 +1595,11 @@ async def test_read_wait_preserves_the_original_budget_and_pin(
     api, read_setup, monkeypatch, denied
 ):
     setup = read_setup
-    room = setup.room
-    dispatch = await _dispatch(setup, api)
-    await room.publish(room.raw, room.rows)
+    identify = AsyncMock(wraps=api.identify_read)
+    monkeypatch.setattr(api, "identify_read", identify)
+    monkeypatch.setattr(
+        api, "signed_evidence_in", AsyncMock(return_value=api.EvidenceRefused("synchronizing"))
+    )
     loop = asyncio.get_running_loop()
     now = 100.0
     intervals = []
@@ -1832,227 +1627,29 @@ async def test_read_wait_preserves_the_original_budget_and_pin(
                 "tool_safety": settings.tool_safety.model_validate({"denied": ["tools/read"]}),
             }
         )
-        await _refused(setup, api, "access", previous=dispatch, settings=settings)
+        await _refused(setup, api, "access", settings=settings)
         assert not intervals
         assert now == 109.5
     else:
         setup.queue()
-        await _refused(setup, api, "unavailable", previous=dispatch)
+        await _refused(setup, api, "unavailable")
         assert intervals == [0.5]
         assert now == 119.5
-
-
-@pytest.mark.parametrize("case", ["grow", "lose-room", "close-thread", "inconsistent-original"])
-async def test_read_release_preserves_the_original_history_ceiling(
-    api,
-    read_setup,
-    monkeypatch,
-    case,
-):
-    from daimon.core.stores.discord_raw_facts import Channel
-
-    from .test_signed_evidence import _channel, _ordinary
-
-    setup = read_setup
-    room = setup.room
-    source_thread = "91"
-    hidden_thread = "92"
-    if case == "inconsistent-original":
-        build_release = api.release_for_read
-
-        def shorten_obligation(*args, **kwargs):
-            revision, release = build_release(*args, **kwargs)
-            (receiver,) = release.receivers
-            return revision, release.model_copy(
-                update={
-                    "receivers": (receiver.model_copy(update={"rooms": (), "open_threads": ()}),),
-                }
-            )
-
-        with monkeypatch.context() as patch:
-            patch.setattr(api, "release_for_read", shorten_obligation)
-            dispatch = await _dispatch(setup, api)
-        assert dispatch.history.rooms == (ROOM_KEY,)
-        assert dispatch.history.open_threads == (THREAD_KEY,)
-        (receiver,) = dispatch.released[1].receivers
-        assert receiver.rooms == receiver.open_threads == ()
-        setup.queue()
-        await _refused(setup, api, "invalid", previous=dispatch)
-    elif case == "grow":
-        raw = replace(room.raw, channels=(*room.raw.channels, Channel(hidden_thread, 12, SMALL)))
-        await room.republish(raw, _ordinary(raw))
-        setup.discord.load(raw)
-        dispatch = await _dispatch(setup, api)
-        assert dispatch.history.closed_threads == (f"discord:{GUILD}:{hidden_thread}",)
-        raw = _channel(room.raw, SMALL, overwrites=())
-        raw = replace(raw, channels=(*raw.channels, Channel(source_thread, 11, SMALL)))
-        await room.republish(raw, _ordinary(raw))
-        setup.queue()
-        release = await setup.read(api, previous=dispatch)
-        assert release.document_bytes == dispatch.document_bytes
-        assert release.history == dispatch.history
-        assert await setup.stored() == await _expected_storage(setup)
-        return
-    else:
-        raw = _channel(room.raw, SMALL, overwrites=())
-        raw = replace(raw, channels=(*raw.channels, Channel(source_thread, 11, SMALL)))
-        await room.republish(raw, _ordinary(raw))
-        setup.discord.load(raw)
-        dispatch = await _dispatch(setup, api)
-        assert f"discord:{GUILD}:{SMALL}" in dispatch.history.rooms
-        assert f"discord:{GUILD}:{source_thread}" in dispatch.history.open_threads
-        if case == "lose-room":
-            raw = _channel(raw, SMALL, overwrites=room.raw.channels[2].overwrites)
-            rows = _ordinary(raw)
-        else:
-            rows = _ordinary(raw)
-            del rows[source_thread]
-        await room.republish(raw, rows)
-        setup.queue()
-        await _refused(setup, api, "access", previous=dispatch)
-    assert await setup.stored() == (None, None)
-
-
-@pytest.mark.parametrize(
-    "case", ["viewers", "category", "space", "policy-revision", "policy-digest", "restriction"]
-)
-async def test_read_release_requires_the_same_audience_and_permissions(api, read_setup, case):
-    from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
-    from daimon.core.stores.discord_raw_facts import MEMBER, Channel, Overwrite
-
-    from .test_signed_evidence import (
-        SCAN_FACTS,
-        _channel,
-        _ordinary,
-        _policy,
-        _set_tool,
-        _stored_change,
-    )
-
-    setup = read_setup
-    room = setup.room
-    dispatch = await _dispatch(setup, api)
-    if case == "viewers":
-        raw = _channel(
-            room.raw, GENERAL, overwrites=(Overwrite(MEMBER, OTHER, 0, DISCORD_VIEW_CHANNEL),)
-        )
-        await room.republish(raw, _ordinary(raw))
-    elif case == "category":
-        category = "93"
-        raw = replace(room.raw, channels=(*room.raw.channels, Channel(category, 4)))
-        scan = replace(
-            SCAN_FACTS,
-            categories={GENERAL: category, SMALL: CATEGORY},
-        )
-        await room.republish(raw, _ordinary(raw), scan_facts=scan)
-    elif case == "space":
-        async with room.sessions.begin() as db:
-            await _policy(db, room.tenant_id, attached=())
-    elif case == "policy-revision":
-        async with room.sessions.begin() as writer:
-            await _policy(writer, room.tenant_id)
-    elif case == "policy-digest":
-        await _stored_change(room, invoker_admin_bypass=False)
-    else:
-        await _set_tool(room, "tools/read", "ask")
-    setup.queue()
-    await _refused(setup, api, "access", previous=dispatch)
-    assert await setup.stored() == (None, None)
-
-
-async def test_read_release_requires_identical_document_bytes(api, read_setup, monkeypatch):
-    from daimon_door import Space
-
-    setup = read_setup
-    dispatch = await _dispatch(setup, api)
-    build_document = api.read_document_for
-
-    def different_document(*args, **kwargs):
-        document = build_document(*args, **kwargs)
-        return replace(
-            document,
-            place=replace(
-                document.place,
-                spaces=(Space("north", "member", {"extra": True}),),
-            ),
-        )
-
-    monkeypatch.setattr(api, "read_document_for", different_document)
-    setup.queue()
-    await _refused(setup, api, "access", previous=dispatch)
-    assert await setup.stored() == (None, None)
+    identify.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [
-        ("before-cleanup-expiry", 118.999999),
-        ("at-cleanup-expiry", 119.0),
         ("readiness", 120.0),
         ("credential", 100.000001),
         ("origin", 111.0),
         ("lease", 109.0),
-        ("fresh-release", 169.0),
-        ("write-equality", 119.0),
-        ("commit-equality", 119.0),
     ],
 )
 async def test_read_returns_only_the_remaining_authority(
     api, read_setup, monkeypatch, limit, expected
 ):
-    if limit in {"before-cleanup-expiry", "at-cleanup-expiry"}:
-        await _release_at_cleanup(api, read_setup, monkeypatch, expected)
-    else:
-        await _read_at_limit(api, read_setup, monkeypatch, limit, expected)
-
-
-async def _release_at_cleanup(api, read_setup, monkeypatch, after_close):
-    setup = read_setup
-    dispatch = await _dispatch(setup, api)
-    expected = await _expected_storage(setup)
-    now = 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-    real_write = api.record_door_release_in
-    real_commit = AsyncSession.commit
-    real_close = AsyncConnection.close
-    release_outer = None
-    release_connection = None
-    committed = advanced = False
-
-    async def write(outer, **kwargs):
-        nonlocal release_outer, release_connection
-        release_outer = outer
-        release_connection = outer.bind
-        return await real_write(outer, **kwargs)
-
-    async def commit(outer):
-        nonlocal committed
-        await real_commit(outer)
-        if outer is release_outer:
-            committed = True
-
-    async def close_and_advance(conn):
-        nonlocal now, advanced
-        await real_close(conn)
-        if conn is release_connection and committed:
-            now = after_close
-            advanced = True
-
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    monkeypatch.setattr(AsyncSession, "commit", commit)
-    monkeypatch.setattr(AsyncConnection, "close", close_and_advance)
-    setup.queue()
-    if after_close == 119.0:
-        await _refused(setup, api, "expired", previous=dispatch)
-    else:
-        release = await setup.read(api, previous=dispatch)
-        assert release.deadline == 119.0
-    assert committed and advanced
-    assert now == after_close
-    assert await setup.stored() == expected
-
-
-async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
     setup = read_setup
     if limit == "credential":
         await _replace_first_token(setup, minted_at=_at(4) - CHAT_TOKEN_TTL)
@@ -2064,14 +1661,8 @@ async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
         async with setup.sessions.begin() as writer:
             await writer.execute(update(ThreadLease).values(active=lease.model_dump(mode="json")))
 
-    release_phase = limit in {"fresh-release", "write-equality", "commit-equality"}
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-    dispatch = await _dispatch(setup, api) if release_phase else None
-    outer = None
-    if limit == "fresh-release":
-        assert dispatch.deadline == 120.0
-        now = 150.0
     if limit == "readiness":
 
         async def take_one_second(request):
@@ -2080,211 +1671,11 @@ async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
                 now = 102.0
 
         setup.interleave = take_one_second
-    elif limit in {"write-equality", "commit-equality"}:
-        write = api.record_door_release_in
-        commit = AsyncSession.commit
-
-        async def write_and_advance(db, **kwargs):
-            nonlocal now, outer
-            outer = db
-            written = await write(db, **kwargs)
-            assert written is True
-            if limit == "write-equality":
-                now = 119.0
-            return written
-
-        async def commit_and_advance(db):
-            nonlocal now
-            await commit(db)
-            if db is outer and limit == "commit-equality":
-                now = 119.0
-
-        monkeypatch.setattr(api, "record_door_release_in", write_and_advance)
-        monkeypatch.setattr(AsyncSession, "commit", commit_and_advance)
 
     setup.queue()
-    if limit in {"write-equality", "commit-equality"}:
-        await _refused(setup, api, "expired", previous=dispatch)
-        assert now == expected
-        if limit == "write-equality":
-            assert await setup.stored() == (None, None)
-        else:
-            assert await setup.stored() == await _expected_storage(setup)
-    else:
-        authorized = await setup.read(api, previous=dispatch)
-        assert authorized.deadline == expected
+    assert (await setup.read(api)).deadline == expected
 
 
-async def test_read_release_has_one_winner(api, read_setup, monkeypatch):
-    from sqlalchemy.exc import DBAPIError
-
-    setup = read_setup
-    first = await _dispatch(setup, api)
-    second = await _dispatch(setup, api)
-    expected = await _expected_storage(setup)
-    real_write = api.record_door_release_in
-    written, second_get, commit_first = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def write(outer, **kwargs):
-        recorded = await real_write(outer, **kwargs)
-        assert recorded
-        written.set()
-        await commit_first.wait()
-        return recorded
-
-    async def observe_provider(request):
-        if request.url.path == SESSION_PATH and written.is_set():
-            second_get.set()
-
-    async def contend():
-        await written.wait()
-
-        async def probe():
-            await second_get.wait()
-            try:
-                async with setup.sessions() as db:
-                    with pytest.raises(DBAPIError) as blocked:
-                        async with db.begin_nested():
-                            await db.execute(
-                                select(TurnOrigin.id)
-                                .where(TurnOrigin.id == setup.origin.id)
-                                .with_for_update(nowait=True)
-                            )
-                    assert blocked.value.orig.sqlstate == "55P03"
-            finally:
-                commit_first.set()
-
-        async with asyncio.TaskGroup() as group:
-            group.create_task(probe())
-            await _refused(setup, api, "invocation", previous=second)
-
-    setup.interleave = observe_provider
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    setup.queue()
-    setup.queue()
-    async with asyncio.TaskGroup() as group:
-        group.create_task(contend())
-        release = await setup.read(api, previous=first)
-    assert release.phase == "release"
-    assert await setup.stored() == expected
-
-
-async def test_read_release_refuses_a_lost_conditional_write(api, read_setup, monkeypatch):
-    from daimon.core._models import Tenant
-
-    setup = read_setup
-    dispatch = await _dispatch(setup, api)
-    calls = []
-
-    async def lose(outer, **kwargs):
-        calls.append(kwargs["stamp"])
-        await outer.execute(
-            update(Tenant)
-            .where(Tenant.id == setup.room.tenant_id)
-            .values(last_reconcile_error="failed write")
-        )
-        return False
-
-    monkeypatch.setattr(api, "record_door_release_in", lose)
-    setup.queue()
-    await _refused(setup, api, "changed", previous=dispatch)
-    assert calls == [dispatch.pin.stamp]
-    assert await setup.stored() == (None, None)
-    async with setup.sessions() as db:
-        assert (
-            await db.scalar(
-                select(Tenant.last_reconcile_error).where(Tenant.id == setup.room.tenant_id)
-            )
-            is None
-        )
-
-
-@pytest.mark.parametrize(
-    "case", ["acknowledgement", "before-stop", "after-stop", "failed-stop-read"]
-)
-async def test_read_release_requires_acknowledged_commit_and_cancellation_clearance(
-    api,
-    read_setup,
-    monkeypatch,
-    case,
-):
-    from daimon.core._models import MuxOperation
-    from daimon.core.mux_backend import resource_scope
-    from sqlalchemy.exc import OperationalError
-
-    setup = read_setup
-    dispatch = await _dispatch(setup, api)
-    expected = await _expected_storage(setup)
-    real_writer = api.record_door_release_in
-    real_commit = AsyncSession.commit
-    real_cancel = mux_state.read_execution_cancel
-    outer = None
-    committed = False
-    writes = 0
-
-    async def cancel(scope, key):
-        async with setup.sessions.begin() as db:
-            operation = await mux_state.begin_operation(
-                db,
-                scope,
-                key=key,
-                request_digest="item-a",
-                operation_id="item-b",
-                now=setup.clock.now(),
-                slot=setup.lease.slot,
-            )
-            record = operation.record.model_dump(mode="json")
-            record["operation"]["status"] = "failed"
-            await db.execute(
-                update(MuxOperation)
-                .where(MuxOperation.key == key)
-                .values(record=record, status="failed")
-            )
-
-    async def write(db, **kwargs):
-        nonlocal outer, writes
-        outer = db
-        writes += 1
-        return await real_writer(db, **kwargs)
-
-    async def commit(db):
-        nonlocal committed
-        await real_commit(db)
-        if db is outer:
-            committed = True
-            if case == "acknowledgement":
-                raise OperationalError("commit", {}, RuntimeError("offline"))
-            if case == "before-stop":
-                scope = resource_scope(
-                    tenant_id=str(setup.room.tenant_id),
-                    account_id=str(setup.room.caller.person),
-                )
-                await cancel(scope, "turn-1:cancel:0")
-
-    async def read_cancel(db, scope, key):
-        if db is outer and committed and case == "failed-stop-read":
-            raise OperationalError("read", {}, RuntimeError("offline"))
-        found = await real_cancel(db, scope, key)
-        if db is outer and committed and case == "after-stop":
-            assert found == "missing"
-            await cancel(scope, key)
-        return found
-
-    monkeypatch.setattr(api, "record_door_release_in", write)
-    monkeypatch.setattr(AsyncSession, "commit", commit)
-    monkeypatch.setattr(mux_state, "read_execution_cancel", read_cancel)
-    setup.queue()
-    if case == "after-stop":
-        assert (await setup.read(api, previous=dispatch)).phase == "release"
-    else:
-        await _refused(
-            setup, api, "cancelled" if case == "before-stop" else "unavailable", previous=dispatch
-        )
-    assert committed and writes == 1
-    assert await setup.stored() == expected
-
-
-@pytest.mark.parametrize("phase", ["dispatch", "release"])
 @pytest.mark.parametrize(
     ("failure_type", "propagate"),
     [
@@ -2345,12 +1736,10 @@ async def test_read_checkout_failure(
     db_preflight,
     db_schema,
     monkeypatch,
-    phase,
     failure_type,
     propagate,
 ):
     setup = read_setup
-    previous = await _dispatch(setup, api) if phase == "release" else None
     requests = list(setup.script.requests)
     failure = failure_type("injected checkout failure")
     attempts = 0
@@ -2365,8 +1754,6 @@ async def test_read_checkout_failure(
     async def unexpected_poll(interval):
         pytest.fail(f"database failure must not poll for {interval}")
 
-    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
-    monkeypatch.setattr(api, "record_door_release_in", writer)
     monkeypatch.setattr(api, "sleep", unexpected_poll)
 
     engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
@@ -2380,11 +1767,11 @@ async def test_read_checkout_failure(
             with statements(engine) as sql:
                 if propagate:
                     with pytest.raises(type(failure)) as caught:
-                        await api.decide_read(sessions, **setup.request, previous=previous)
+                        await api.decide_read(sessions, **setup.request)
                     assert caught.value is failure
                 else:
                     with pytest.raises(api.ReadRefused) as refused:
-                        await api.decide_read(sessions, **setup.request, previous=previous)
+                        await api.decide_read(sessions, **setup.request)
                     assert refused.value.reason == "unavailable"
                     assert str(refused.value) == "unavailable"
             assert not sql
@@ -2393,7 +1780,6 @@ async def test_read_checkout_failure(
 
     assert attempts == 1
     assert setup.script.requests == requests
-    writer.assert_not_called()
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
 
@@ -2405,7 +1791,6 @@ async def test_read_checkout_failure(
         "door_connections",
         "confirm_door_token_in",
         "confirm_signed_evidence",
-        "record_door_release_in",
     ],
 )
 @pytest.mark.parametrize(
@@ -2417,7 +1802,6 @@ async def test_read_refuses_database_failure_under_lock(
     api, read_setup, monkeypatch, boundary, failure_type
 ):
     setup = read_setup
-    dispatch = await _dispatch(setup, api)
     requests = len(setup.script.requests)
     error = failure_type("synthetic-private-input")
     failure = AsyncMock(side_effect=error)
@@ -2431,7 +1815,7 @@ async def test_read_refuses_database_failure_under_lock(
         patch.setattr(api, boundary, failure)
         patch.setattr(api, "sleep", unexpected_poll)
         with capture_logs() as logs:
-            await _refused(setup, api, "unavailable", previous=dispatch)
+            await _refused(setup, api, "unavailable")
 
     failure.assert_awaited_once()
     assert [entry for entry in logs if entry["event"] == "door_decision.database_unavailable"] == [
@@ -2447,13 +1831,10 @@ async def test_read_refuses_database_failure_under_lock(
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("phase", ["dispatch", "release"])
 @pytest.mark.parametrize("site", ["roles", "spaces"])
-async def test_read_refuses_certificate_failure(api, read_setup, monkeypatch, phase, site):
+async def test_read_refuses_certificate_failure(api, read_setup, monkeypatch, site):
     setup = read_setup
-    previous = await _dispatch(setup, api) if phase == "release" else None
     requests = len(setup.script.requests)
-    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
 
     async def no_wait(delay):
         pytest.fail(f"unexpected poll: {delay}")
@@ -2462,10 +1843,9 @@ async def test_read_refuses_certificate_failure(api, read_setup, monkeypatch, ph
     with monkeypatch.context() as patch:
         patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
         patch.setattr(api, "sleep", no_wait)
-        patch.setattr(api, "record_door_release_in", writer)
         _, assert_injected = inject_certificate_failure(patch, site, setup.room.tenant_id)
         with capture_logs() as logs:
-            await _refused(setup, api, "unavailable", previous=previous)
+            await _refused(setup, api, "unavailable")
         assert_injected()
 
     assert [entry for entry in logs if entry["event"] == "door_decision.database_unavailable"] == [
@@ -2478,23 +1858,19 @@ async def test_read_refuses_certificate_failure(api, read_setup, monkeypatch, ph
     assert "/private/ca.pem" not in repr(logs)
     assert "192.0.2.1" not in repr(logs)
     assert len(setup.script.requests) == requests + 2
-    writer.assert_not_called()
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("phase", ["dispatch", "release"])
 @pytest.mark.parametrize("lock", ["policy", "origin"])
-async def test_read_lock_query_timeout_is_terminal(api, read_setup, monkeypatch, phase, lock):
+async def test_read_lock_query_timeout_is_terminal(api, read_setup, monkeypatch, lock):
     from daimon.core import session_fence_retry
 
     setup = read_setup
-    previous = await _dispatch(setup, api) if phase == "release" else None
     requests = len(setup.script.requests)
     execute = AsyncSession.execute
     attempts = []
     failure = TimeoutError("driver command timeout")
-    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
 
     async def fail_query(db, statement, params=None, *args, **kwargs):
         key = params.get("key") if isinstance(params, dict) else None
@@ -2521,7 +1897,6 @@ async def test_read_lock_query_timeout_is_terminal(api, read_setup, monkeypatch,
     with monkeypatch.context() as patch:
         patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
         patch.setattr(AsyncSession, "execute", fail_query)
-        patch.setattr(api, "record_door_release_in", writer)
         patch.setattr(api, "sleep", no_wait)
         patch.setattr(
             session_fence_retry,
@@ -2532,16 +1907,15 @@ async def test_read_lock_query_timeout_is_terminal(api, read_setup, monkeypatch,
                 sleep=no_wait,
             ),
         )
-        await _refused(setup, api, "unavailable", previous=previous)
+        await _refused(setup, api, "unavailable")
 
     assert attempts == (["policy"] if lock == "policy" else ["policy", "origin"])
     assert len(setup.script.requests) == requests + 2
-    writer.assert_not_called()
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("boundary", ["provider", "evidence", "credential", "write"])
+@pytest.mark.parametrize("boundary", ["provider", "evidence", "credential"])
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "failure"])
 async def test_read_propagates_failure_and_task_cancellation(
     api,
@@ -2551,7 +1925,6 @@ async def test_read_propagates_failure_and_task_cancellation(
     cancel,
 ):
     setup = read_setup
-    dispatch = await _dispatch(setup, api)
     entered = asyncio.Event()
     error = RuntimeError("injected programming failure")
 
@@ -2564,18 +1937,17 @@ async def test_read_propagates_failure_and_task_cancellation(
     if boundary == "provider":
         monkeypatch.setattr(api, "retrieve_agent", interrupt)
     else:
+        setup.queue()
         monkeypatch.setattr(
             api,
             {
                 "evidence": "signed_evidence_in",
                 "credential": "confirm_door_token_in",
-                "write": "record_door_release_in",
             }[boundary],
             interrupt,
         )
-        setup.queue()
     if cancel:
-        task = asyncio.create_task(setup.read(api, previous=dispatch))
+        task = asyncio.create_task(setup.read(api))
         reached = asyncio.create_task(entered.wait())
         try:
             await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
@@ -2589,7 +1961,7 @@ async def test_read_propagates_failure_and_task_cancellation(
             reached.cancel()
     else:
         with pytest.raises(RuntimeError) as failure:
-            await setup.read(api, previous=dispatch)
+            await setup.read(api)
         assert failure.value is error
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
