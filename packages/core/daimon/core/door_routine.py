@@ -55,6 +55,7 @@ from daimon.core.door_private import (
     private_document_person,
     private_read_document,
     private_read_scope,
+    require_live_private_reader,
     require_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
@@ -459,9 +460,9 @@ async def decide_private_read(
             if person != scope.person:
                 message = REFUSE_UNVERIFIED_COMPANY_EMAIL if personal_google else unverified
                 raise ReadRefused("changed", message)
-            cold_dm = conversation.is_cold
             agent_name = current.responder_name
         else:
+            conversation = None
             current_routine = await _dm_routine(db, credential, claim)
             current_proof, routine_expires_at = await _private_proof(
                 db,
@@ -473,7 +474,6 @@ async def decide_private_read(
                 now=now,
             )
             expires_at = min(expires_at, routine_expires_at)
-            cold_dm = True
             agent_name = current_routine.agent_name
         if proof != current_proof or (
             claim is None
@@ -484,13 +484,19 @@ async def decide_private_read(
         deadline = min(deadline, sampled_at + (expires_at - now).total_seconds())
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
-        require_private_reader(
-            policy,
-            scope=scope,
-            origin=current,
-            agent=build_agent_ref(saved.name, saved.metadata, agent_name),
-            cold_dm=cold_dm,
-        )
+        agent = build_agent_ref(saved.name, saved.metadata, agent_name)
+        if conversation is not None:
+            await require_live_private_reader(
+                db,
+                settings,
+                policy,
+                scope=scope,
+                origin=current,
+                agent=agent,
+                conversation=conversation,
+            )
+        else:
+            require_private_reader(policy, scope=scope, origin=current, agent=agent, cold_dm=True)
         if not private_memory_access_permitted(provider_session, pin, mapping, current):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
         if draft_operation is not None:

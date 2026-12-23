@@ -49,7 +49,7 @@ _UNUSED = ("pending", "approved")
 CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
 _RECENT_CARD_AGE = timedelta(hours=1)
-_RECENT_CARD_LIMIT = 50
+_RECENT_CARD_LIMIT = 1000
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -1044,11 +1044,16 @@ async def read_card_proof(
 
 
 async def recent_posted_cards(
-    session: AsyncSession, *, clock: Clock = database_clock
+    session: AsyncSession,
+    *,
+    guild_ids: Sequence[str] | None = None,
+    clock: Clock = database_clock,
 ) -> list[WriteProofRow]:
-    """Snapshot recent approval locators before a new Discord gateway accepts turns."""
-    now = await clock(session)
-    rows = await session.scalars(
+    """Read up to 1000 recent approval locators for the gateway's workspaces."""
+    if guild_ids is not None and not guild_ids:
+        return []
+    now = func.statement_timestamp() if clock is database_clock else await clock(session)
+    query = (
         select(WriteProof)
         .where(
             WriteProof.created_at.between(now - _RECENT_CARD_AGE, now),
@@ -1057,6 +1062,11 @@ async def recent_posted_cards(
         .order_by(WriteProof.created_at.desc(), WriteProof.id)
         .limit(_RECENT_CARD_LIMIT)
     )
+    if guild_ids is not None:
+        query = query.where(WriteProof.evidence["source"]["guild_id"].astext.in_(guild_ids))
+    rows = (await session.scalars(query)).all()
+    if len(rows) == _RECENT_CARD_LIMIT:
+        _log.warning("door.approval_startup_card_limit", count=len(rows))
     return [WriteProofRow.model_validate(row) for row in rows]
 
 

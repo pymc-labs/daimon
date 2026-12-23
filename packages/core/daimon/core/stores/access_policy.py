@@ -317,12 +317,18 @@ def _with_default_backends(
     return policy.model_copy(update={"enabled_backends": default})
 
 
-async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
+async def load_access_policy(
+    session: AsyncSession, *, tenant_id: uuid.UUID, report_shadow: bool = True
+) -> TenantAccessPolicy:
     """The tenant's stored policy, with the computed narrow-room rules when the server's
     audience mode is `on`. Writers save without them: they are never dumped.
+    Protected transactions can skip the shadow report, which uses a savepoint.
     """
     return await _with_automatic_rules(
-        session, tenant_id, await _load_stored_policy(session, tenant_id=tenant_id)
+        session,
+        tenant_id,
+        await _load_stored_policy(session, tenant_id=tenant_id),
+        report_shadow=report_shadow,
     )
 
 
@@ -404,7 +410,11 @@ _Held = tuple[object, dict[uuid.UUID, _Automatic | None]]
 
 
 async def _with_automatic_rules(
-    session: AsyncSession, tenant_id: uuid.UUID, policy: TenantAccessPolicy
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    policy: TenantAccessPolicy,
+    *,
+    report_shadow: bool,
 ) -> TenantAccessPolicy:
     """Attach the computed rules, if the mode is `on`. Off costs one mode read, and a
     transaction reads each server once: a later load in it reuses the answer."""
@@ -419,7 +429,7 @@ async def _with_automatic_rules(
         session.info[_CACHE_KEY] = held
     cache = held[1]
     if tenant_id not in cache:
-        cache[tenant_id] = await _automatic_rules(session, tenant_id)
+        cache[tenant_id] = await _automatic_rules(session, tenant_id, report_shadow=report_shadow)
     automatic = cache[tenant_id]
     if automatic is None:
         return policy
@@ -433,7 +443,9 @@ async def _with_automatic_rules(
     )
 
 
-async def _automatic_rules(session: AsyncSession, tenant_id: uuid.UUID) -> _Automatic | None:
+async def _automatic_rules(
+    session: AsyncSession, tenant_id: uuid.UUID, *, report_shadow: bool
+) -> _Automatic | None:
     # The mode first: it is the only read a server with the hold off pays for.
     mode = await audience_mode(session, tenant_id)
     if mode == "off":
@@ -443,7 +455,7 @@ async def _automatic_rules(session: AsyncSession, tenant_id: uuid.UUID) -> _Auto
         return None
     if mode == "shadow":
         # Compute and log, at most once a minute for each server; enforce nothing.
-        if _shadow_due(tenant_id):
+        if report_shadow and _shadow_due(tenant_id):
             # Shadow enforces nothing: a failed facts read is logged, never a refusal.
             try:
                 async with session.begin_nested():
