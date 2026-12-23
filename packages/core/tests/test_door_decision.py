@@ -1685,6 +1685,7 @@ INVALID_SKEW_FIELDS = {
     "requester_meta": {"requester_meta": True},
     "wake_tools": {"wake_tools": ["read"], "requester_meta": True},
     "agent_chat_requester": {"agent_chat_requester": True, "requester_meta": True},
+    "direct_calls": {"direct_calls": True},
 }
 READ_COMPATIBLE_FIELDS = {
     "ca_certificate",
