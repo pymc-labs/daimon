@@ -158,6 +158,7 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.door_registration import door_declaration_digests
 from daimon.core.errors import BootstrapError
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.simulator import ModelSimulator
@@ -360,6 +361,9 @@ def create_mcp_app(
         integrations=[StarletteIntegration()],
     )
     _validate_settings(effective_settings, skip_auth=auth is not None)
+    log.info(
+        "door.declaration", receivers=door_declaration_digests(effective_settings.mcp_identity)
+    )
     signer = identity_signer(effective_settings.mcp_identity)
     configure_environment_label(
         name=effective_settings.environment.name, label=effective_settings.environment.label
