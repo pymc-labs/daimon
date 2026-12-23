@@ -1,7 +1,8 @@
 - **Connections: share an outside server with a team (Discord, off by default).**
   A connection is an outside server that carries tools, skills and knowledge. Anyone
   adds one in chat or on the web app's Integrations page and tries it alone; in
-  chat, a shared-key connection leads straight to its private key form. An admin approves
+  chat, a shared-key connection leads straight to its private key form; in the web
+  app's chat, Daimon links the connection's page for the key and sign-in. An admin approves
   each share with named people, a Space or everyone, on a card in chat or in the web
   app, and the first one approves the tools its card names. People add Daimon to their
   coding tool once, with one address shown in chat and on the Connections tab, and use
@@ -11,7 +12,7 @@
   (`agent_connections`) says whether it uses people's connections: On, Ask first or
   Blocked. An agent uses them for the person it answers, and each change waits for that
   person's press on a card. Daimon records
-  who used which tool and when, never what was sent. Turn it on with
+  who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
   ([Connections](docs/connections.md)). An operator opens a signed server to
   connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential

@@ -165,9 +165,9 @@ OpenAI and Gemini memory shows as needing setup.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved
   call runs once. An unattended reply runs only what its rules allow. An agent's
-  `ask` and channel tool rules use the same card, and a built-in tool a channel
-  or thread switches off leaves the reply. Turn the card off with the
-  `host_call_gate` feature; OpenAI and Gemini then refuse an `ask` rule's call.
+  `ask` and channel tool rules, and its [connections'](connections.md) first
+  question and changes, use the same card, and a built-in tool a channel or thread switches off
+  leaves the reply. Turn the card off with the `host_call_gate` feature; OpenAI and Gemini then refuse those calls.
   Self-hosted still asks.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).

@@ -81,7 +81,7 @@ Removing a connection deletes it with the agents it was given to, its shares, re
 
 The person who added a connection, or an admin, gives it to an agent they may change. Giving saves one record: the agent keeps no copy of the connection's address or key. A connection where each person signs in, or one signed by Daimon, cannot be given, and neither can any connection to an agent without Daimon's tools.
 
-To take a connection from an agent, take it from the agent. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
+The person who gave a connection, or an admin, takes it back in the connection's panel or in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
 
 ## Choose how an agent uses connections
 
@@ -89,9 +89,13 @@ The setting `agent_connections` says whether an agent may use the connections of
 
 - **Ask first** (default): the agent asks that person once in each conversation. The answer lasts 24 hours.
 - **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
-- **On**: the agent does not ask. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. People who can push to a repository the agent reads can still influence it.
+- **On**: the agent does not ask. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. Daimon admins can still change such an agent. People who can push to a repository the agent reads can still influence it.
 
-In a conversation the agent looks things up with the access of the person it answers. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
+<!-- knowledge: web -->
+In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
+<!-- /knowledge -->
+
+In a conversation the agent looks things up with the access of the person it answers. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. Company data is already in the agent's conversation as tools, so its list only says so. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
 
 In a room, the agent uses and names only connections that everyone there has. Connections for one person work in a private chat with it. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
 
@@ -113,7 +117,9 @@ claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
 In the web app, the **Use from a coding tool** button on the Connections tab shows the address and the Claude Code command, each with a copy button.
 <!-- /knowledge -->
 
-The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. `find_tools` searches their tools. `use_tool` runs a tool an admin reviewed as a read, or one the server marks as a read while only you reach the connection. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
+The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace, with the company data its sign-in may read. Changes to that data are made in chat with an agent.
+
+`find_tools` searches their tools. `use_tool` runs a tool an admin reviewed as a read, or one the server marks as a read while only you reach the connection. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
 
 ## Sign in to a connection
 
@@ -121,9 +127,13 @@ Some connections ask each person to sign in with their own account. The first us
 
 In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
 
+<!-- knowledge: web -->
+In the web app's chat there is no button. Daimon names the connection's page, with a link, and the person presses Sign in or sets the shared key there.
+<!-- /knowledge -->
+
 ## See who used what
 
-Daimon records each use of a connection: the person, the connection and tool, the time, and whether it ran. It never records what was sent or what came back. Admins read the record in chat.
+Daimon records each use of a connection: the person, the agent that used it for them, the connection and tool, the time, and whether it ran. A use by an agent shows as the agent for the person, or the agent alone where nobody asked. An agent that is gone shows as Deleted agent. It never records what was sent or what came back. Admins read the record in chat.
 
 <!-- knowledge: web -->
 In the web app, each connection shows its latest calls.
