@@ -1,0 +1,1 @@
+- **The agent knows how an approval card ended.** When you cancel a change or nobody answers in time, the agent says so. It used to say that a person must confirm the change in chat, as if no card had appeared.
