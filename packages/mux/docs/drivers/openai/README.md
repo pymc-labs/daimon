@@ -48,8 +48,8 @@ key in the documented `Idempotency-Key` HTTP header; no JSON key field is sent.
 HTTP 202 means queued acceptance, with no invented input IDs, processed receipt or
 root outcome. A POST connection failure returns `outcome_unknown`; the port never
 retries it. SDK exceptions and malformed native records become `ProviderError`,
-without carrying SDK objects or upstream exception messages. Caller page-limit and
-empty-input validation errors use `invalid_request` rather than `upstream`.
+without carrying SDK objects or upstream exception messages. The driver caps
+requested page sizes at 100. Empty input fails with `invalid_request`.
 
 ## Explicit session controls
 

@@ -37,6 +37,8 @@ class Turn:
     # Runs while the model works, before its events land: the person's turn is live, as it is
     # when the agent calls Daimon's tools (Managed Agents only).
     during: Callable[[], Awaitable[None]] | None = None
+    # Files the agent publishes for delivery to chat (OpenAI only).
+    output_files: tuple[tuple[str, bytes], ...] = ()
 
 
 @dataclass

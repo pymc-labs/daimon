@@ -38,7 +38,7 @@ class _HTTP(IngressHTTP):
 
     async def get_member(self, guild_id: int, member_id: int) -> dict[str, Any]:
         return {
-            "user": _user(member_id),
+            "user": _user(member_id, bot=member_id == BOT),
             "roles": [],
             "joined_at": "2026-11-01T00:00:00+00:00",
             "deaf": False,
@@ -143,9 +143,11 @@ class Discord:
         await self.bot._async_setup_hook()  # pyright: ignore[reportPrivateUsage]
         state = self.bot._connection  # pyright: ignore[reportPrivateUsage]
         state.user = discord.ClientUser(state=state, data=cast("UserPayload", _user(BOT, bot=True)))
+        # Discord always includes the bot's own member in the gateway guild payload.
+        data = {**_guild(), "members": [await self.http.get_member(GUILD, BOT)]}
         guild = discord.Guild(
             state=state,
-            data=cast("GuildPayload", _guild()),
+            data=cast("GuildPayload", data),
         )
         channel = discord.TextChannel(
             state=state,
