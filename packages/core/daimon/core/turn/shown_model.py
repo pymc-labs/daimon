@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from daimon.core.agent_model_names import model_name
 from daimon.core.constants import MODEL_DISPLAY_NAMES
+from daimon.core.model_presets import model_choice_id
 from daimon.core.thread_models import model_label
 from daimon.core.turn.notices import provider_name
 from mux.contracts.ids import PROVIDERS, ModelRef, Provider
@@ -49,11 +50,10 @@ def shown_model(admission: Admission) -> ShownModel:
     provider = (
         get_profile(revision.profile).provider if revision is not None else MANAGED_AGENTS.provider
     )
+    authored = admission.agent.model
     model = revision.model if revision is not None else None
+    if provider == MANAGED_AGENTS.provider and model in (None, authored.id):
+        model = model_choice_id(authored)  # the fast preset has its own name and price
     if model is None:
-        model = (
-            admission.agent.model.id
-            if provider == MANAGED_AGENTS.provider
-            else fixed_default_model(provider)
-        ) or admission.agent.model.id
+        model = fixed_default_model(provider) or authored.id
     return ShownModel(model, card_label(model), provider, provider_name(provider))

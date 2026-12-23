@@ -50,7 +50,6 @@ from daimon.core.defaults.sweep import (
 )
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features.deployment import absent_skills
-from daimon.core.model_presets import model_choice_id
 from daimon.core.specs import AgentSpec, EnvironmentSpec
 from daimon.core.stores.agent_rename import list_tenants_with_selfhosted_agent
 from daimon.core.stores.channel_skills import list_channel_skill_ids
@@ -319,8 +318,7 @@ async def _reconcile_core(
     # Pre-flight: verify MA accepts every unique agent model before any writes.
     # Catches MA whitelist drift. Skip in dry-run — dry-run must be 100% read-only.
     if run_preflight and not dry_run and agent_specs:
-        unique_models = {model_choice_id(spec.model) for spec in agent_specs}
-        rejections = await check_models_accepted(client, unique_models)
+        rejections = await check_models_accepted(client, [spec.model for spec in agent_specs])
         failed = {m: err for m, err in rejections.items() if err is not None}
         if failed:
             raise DefaultsError(

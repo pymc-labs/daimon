@@ -388,6 +388,7 @@
         "type": "object"
       },
       "ModelConfig": {
+        "additionalProperties": false,
         "properties": {
           "effort": {
             "anyOf": [

@@ -788,8 +788,9 @@ def as_prepared_replacement(
 ) -> PreparedReplacement:
     """Turn one outcome into the successor's create-time and first-turn inputs.
 
-    Pure. `destination_model_id` is the model the SUCCESSOR will freeze, and
-    it decides which channel the framing can use — not the old session's.
+    Pure. `destination_model_id` is the model the SUCCESSOR will freeze, as
+    `model_choice_id` names it, and it decides which channel the framing can
+    use — not the old session's.
     """
     extra_resources: tuple[BetaManagedAgentsFileResourceParams, ...] = ()
     transfer_file_id: str | None = None
@@ -863,7 +864,7 @@ def _checkpoint_reason(
 
     if destination_agent_name != from_agent_name:
         return CHECKPOINT_REASON_HANDOFF
-    if destination_model_id != old_snapshot.model_id:
+    if destination_model_id != old_snapshot.pricing_id:
         return CHECKPOINT_REASON_MODEL_CHANGE
     return CHECKPOINT_REASON_CONFIGURATION_CHANGE
 

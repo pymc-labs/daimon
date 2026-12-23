@@ -531,7 +531,7 @@ async def _run_replacement(
                 old_snapshot=recorded,
                 transfer_id=preparation.id,
                 deadline=deadline,
-                destination_model_id=admission.agent.model.id,
+                destination_model_id=model_choice_id(admission.agent.model),
                 destination_agent_name=admission.agent.name,
                 requested_work=None,
                 unsaved_work=row.pending_unsaved_work,
