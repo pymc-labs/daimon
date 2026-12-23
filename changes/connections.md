@@ -7,7 +7,9 @@
   coding tool once, with one address shown in chat and on the Connections tab, and use
   every connection they reach there. Each connection has a sign-in kind, a changes
   setting (reads only, ask first, allowed), and tools and skills that wait for an
-  admin's review. An agent can be given one, and shared the same way. Daimon records
+  admin's review. An agent can be given one, and shared the same way. A setting per agent
+  (`agent_connections`) says whether it uses people's connections: On, Ask first or
+  Blocked. Daimon records
   who used which tool and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
   ([Connections](docs/connections.md)). An operator opens a signed server to

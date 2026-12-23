@@ -5,7 +5,8 @@ through it); `connection_shares` says who reaches a connection or an agent, and 
 admin's approval; `connection_tools` (one row per wording of a tool) and `connection_skills`
 hold what a server lists, each with a digest so a changed one goes back to waiting;
 `connection_agents` records the agents a connection was given to; `connection_requests` holds
-the decisions admins are asked for.
+the decisions admins are asked for; `connection_consents` records that a person let an agent
+use their connections in one conversation.
 The credential form gains the `connection_key` and `connection_sign_in` kinds. Contract only for
 the replaced check on `credential_requests.kind`: it accepts every kind the release still
 running writes.
@@ -257,6 +258,27 @@ def upgrade() -> None:
     )
     op.create_index("ix_connection_requests_state", "connection_requests", ["tenant_id", "state"])
 
+    tenant_column, tenant_key = _tenant("connection_consents")
+    op.create_table(
+        "connection_consents",
+        tenant_column,
+        sa.Column("account_id", _UUID, nullable=False),
+        sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("platform", sa.Text(), nullable=False),
+        sa.Column("thread_id", sa.Text(), nullable=False),
+        _now("allowed_at"),
+        sa.PrimaryKeyConstraint(
+            "tenant_id",
+            "account_id",
+            "agent_id",
+            "platform",
+            "thread_id",
+            name="pk_connection_consents",
+        ),
+        tenant_key,
+        _account("connection_consents", "account_id", "CASCADE"),
+    )
+
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
@@ -273,6 +295,7 @@ def downgrade() -> None:
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
         f"CHECK (kind IN ({_KINDS}))"
     )
+    op.drop_table("connection_consents")
     op.drop_table("connection_requests")
     op.drop_table("connection_agents")
     op.drop_table("connection_skills")

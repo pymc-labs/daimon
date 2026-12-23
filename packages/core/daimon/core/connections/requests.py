@@ -47,6 +47,7 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_re
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
+from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import load_access_policy
@@ -852,3 +853,6 @@ async def _forget(session: AsyncSession, tenant_id: uuid.UUID, account_ids: set[
     for account_id in account_ids:
         await store.delete_shares_for_account(session, account_id=account_id, tenant_id=tenant_id)
         await queue.erase_for_account(session, account_id=account_id, tenant_id=tenant_id)
+        await connection_consents.delete_for_account(
+            session, account_id=account_id, tenant_id=tenant_id
+        )

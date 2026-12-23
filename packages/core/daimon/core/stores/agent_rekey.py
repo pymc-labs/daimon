@@ -126,6 +126,7 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
+    ("connection_consents", "agent_id"): "people are asked again after a move",
     ("connection_agents", "agent_id"): "an agent that holds a connection is not converted",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",

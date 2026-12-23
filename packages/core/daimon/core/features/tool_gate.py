@@ -9,8 +9,12 @@ from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 
+ALSO_GATED: Final[dict[str, str]] = {"agent_connections": "connections"}
+"""A second feature on all of another's tools: Off for either takes them. Refusals and
+`server_gate_key` name the first feature; `second_gate` finds the other."""
+
 GATED_KEYS: Final[tuple[str, ...]] = (
-    *CAPABILITY_KEYS, "repo_memory", "web_awareness", "self_knowledge",
+    *CAPABILITY_KEYS, *ALSO_GATED, "repo_memory", "web_awareness", "self_knowledge",
 )  # fmt: skip
 
 WEB_APP_TOOLS: Final[frozenset[str]] = frozenset(
@@ -60,6 +64,7 @@ _TOOLS: Final[dict[str, frozenset[str]]] = {
     "self_knowledge": SELF_KNOWLEDGE_TOOLS,
 }
 _FEATURE_OF: Final[dict[str, str]] = {tool: key for key, tools in _TOOLS.items() for tool in tools}
+_TOOLS.update({second: _TOOLS[first] for second, first in ALSO_GATED.items()})
 
 
 def hides_tools(found: ResolvedFeature) -> bool:
@@ -91,3 +96,8 @@ def gated_tools(keys: Iterable[str]) -> frozenset[str]:
 def server_gate_key(tool: str) -> str | None:
     """The feature whose Off makes the server refuse `tool`; None when nothing gates it."""
     return None if tool in STOP_TOOLS else _FEATURE_OF.get(tool)
+
+
+def second_gate(key: str) -> str | None:
+    """The feature that must be on besides `key` for `key`'s tools (`ALSO_GATED`)."""
+    return next((second for second, first in ALSO_GATED.items() if first == key), None)

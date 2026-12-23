@@ -127,6 +127,7 @@ _NARROWED: dict[str, str] = {
     "compute_approval": "an operator's choice for the team or one agent; a channel or thread cannot loosen it",
     "secret_sharing": "a workspace or agent choice: a share has no channel or thread",
     "connections": "a workspace choice: a connection belongs to the team, not to an agent, channel or thread",
+    "agent_connections": "whether one agent uses connections, so the agent's own choice",
     "bot_access_wait": "a workspace choice, read by background work with no agent or thread",
     "long_jobs_max_usd": "checked when a job starts, from its workspace and agent",
     "long_jobs_max_deadline": "checked when a job starts, from its workspace and agent",

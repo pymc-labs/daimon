@@ -43,6 +43,7 @@ from daimon.core.features.tool_gate import (
     MERGED_TOOL_FEATURES,
     gated_tools,
     hides_tools,
+    second_gate,
     server_gate_key,
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
@@ -347,7 +348,8 @@ async def _refusal_for(
         return absent_refusal(tool), UNSET_REASON
     if not server_setup_met(FEATURES[key], runtime.settings):
         return _unset_refusal(tool, key), UNSET_REASON
-    keys = (key, "artifacts") if watch else (key,)
+    second = second_gate(key)
+    keys = (key, *(["artifacts"] if watch else ()), *([second] if second else ()))
     try:
         places = await caller_places(runtime, auth, origin_context_id)
         found = [
@@ -359,6 +361,8 @@ async def _refusal_for(
         return _UNREADABLE, DENIAL_REASON
     if any(hides_tools(place.get(key)) for place in found):
         return _refusal(tool, key), DENIAL_REASON
+    if second and any(hides_tools(place.get(second)) for place in found):
+        return _refusal(tool, second), DENIAL_REASON
     if watch and any(hides_tools(place.get("artifacts")) for place in found):
         return absent_refusal(tool), DENIAL_REASON
     return None

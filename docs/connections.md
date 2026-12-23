@@ -89,6 +89,16 @@ To remove a connection from an agent, take the connection from it. Disconnecting
 
 An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection. An agent that holds a connection cannot be [moved to OpenAI or Gemini](providers.md#convert-an-agent-in-either-direction). Take the connection from the agent first.
 
+## Choose how an agent uses connections
+
+The setting `agent_connections` says whether an agent may use the connections of the person it answers:
+
+- **Ask first** (default): the agent asks that person once in each conversation. The answer lasts 24 hours.
+- **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
+- **On**: the agent does not ask. Only a server admin sets it, and it counts only while server admins alone can change the agent. Otherwise the agent asks first.
+
+An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
+
 ## Share an agent
 
 A person who may change an agent shares it with named people, a Space or everyone. An admin approves each share. Each person it is shared with reaches the agent from their coding tool.

@@ -167,6 +167,9 @@ class FeatureSpec:
     """An On needs proof only a sign-in flow has (the GitHub connect page): chat, tools, the web
     app, the settings panel and an agent's spec refuse it, and only the operator CLI may set it.
     Off and clearing stay open to anyone who may change it."""
+    server_admin_on: bool = False
+    """Only a server admin, read when the change is made, or the operator turns it On. Whoever
+    may change it otherwise, an agent's owner included, chooses among the other values."""
     zero_unlimited: bool = False
     """A limit whose deployment 0 means no limit, as its legacy variable did: when settings
     combine, 0 is the loosest value, never the smallest."""
@@ -1403,6 +1406,22 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DISCORD,
         authority=_ADMIN,
         page="connections.md#turn-connections-on",
+    ),
+    FeatureSpec(
+        key="agent_connections",
+        name="Connections for this agent",
+        category="capabilities",
+        effect="capability",
+        values={"on": "On", "ask": "Ask first", "off": "Blocked"},
+        default="ask",
+        tiers=("agent",),
+        binds="session_mutable",
+        doc="On counts only for admins' agents.",
+        platforms=_DISCORD,
+        depends_on=("connections",),
+        authority=_ADMIN,
+        server_admin_on=True,
+        page="connections.md#choose-how-an-agent-uses-connections",
     ),
     FeatureSpec(
         key="bot_access_wait",

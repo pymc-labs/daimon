@@ -17,6 +17,7 @@ TABLES = {
     "connection_skills",
     "connection_agents",
     "connection_requests",
+    "connection_consents",
 }
 
 

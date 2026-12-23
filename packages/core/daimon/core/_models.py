@@ -8914,6 +8914,31 @@ class ConnectionRequest(Base):
     created_at: Mapped[TsNow]
 
 
+class ConnectionConsent(Base):
+    """A person let an agent use their connections in one conversation, at `allowed_at`.
+    `agent_id` is the Managed Agents id; `thread_id` is the turn's session thread. The person's
+    erasure deletes it."""
+
+    __tablename__ = "connection_consents"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "tenant_id",
+            "account_id",
+            "agent_id",
+            "platform",
+            "thread_id",
+            name="pk_connection_consents",
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    agent_id: Mapped[str]
+    platform: Mapped[str]
+    thread_id: Mapped[str]
+    allowed_at: Mapped[TsNow]
+
+
 class WorkspaceMoveMap(Base):
     """One resource copied to another Anthropic workspace, old ID to new.
 

@@ -534,6 +534,22 @@ async def test_a_session_with_two_running_turns_is_refused_when_either_place_has
     assert OFF not in other, f"a feature that is On in both places was refused: {other!r}"
 
 
+async def test_connection_tools_need_both_features_in_a_running_session(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claim 10: a session from before the block is refused at its next call, every tool."""
+    tenant_id, auth = await _two_running_origins(sessionmaker, ("chan-a", "chan-a"))
+    await _set(sessionmaker, tenant_id, "connections", "on")
+    tools = sorted(CAPABILITY_TOOLS["connections"])
+    agent = FeatureTarget("agent", agent_id="agent_gate")
+    for value, runs in (("ask", True), ("off", False), ("on", True)):
+        await _set(sessionmaker, tenant_id, "agent_connections", value, agent)
+        said = {tool: await _gate(sessionmaker, auth, tool) for tool in tools}
+        assert all((text == "ran") is runs for text in said.values()), f"{value}: {said}"
+    await _set(sessionmaker, tenant_id, "connections", "off")
+    assert all([OFF in await _gate(sessionmaker, auth, tool) for tool in tools]), "On is no way in"
+
+
 async def test_a_session_with_two_turns_in_one_place_reads_that_place(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

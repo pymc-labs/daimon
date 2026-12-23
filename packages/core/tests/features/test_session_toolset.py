@@ -273,6 +273,16 @@ def test_a_capability_off_turns_exactly_its_tools_off(key: str) -> None:
     ), "each tool is off in the session"
 
 
+def test_a_blocked_agent_loses_every_connection_tool() -> None:
+    """Claim 10: `agent_connections` takes the same tools as `connections`, whatever they are."""
+    tools = CAPABILITY_TOOLS["connections"]
+    blocked = agent_toolset(_snapshot(agent_connections="off"), _agent())
+    assert tools and blocked.hidden_daimon_tools == tools
+    for value in ("on", "ask"):
+        allowed = agent_toolset(_snapshot(agent_connections=value), _agent())
+        assert not tools & allowed.hidden_daimon_tools, f"{value} keeps them"
+
+
 def test_compute_off_keeps_the_stop_tools_and_long_jobs_off_hides_its_own() -> None:
     """A deliberate difference: a running sandbox session stays stoppable from chat with
     compute Off, while the long job tools all go with their feature."""

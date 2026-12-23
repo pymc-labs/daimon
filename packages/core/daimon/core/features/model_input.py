@@ -11,19 +11,20 @@ from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.capability_tools import CAPABILITY_KEYS
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
-from daimon.core.features.tool_gate import gated_tools, hides_tools
+from daimon.core.features.tool_gate import ALSO_GATED, gated_tools, hides_tools
 
 TOOL_KEYS: Final[tuple[str, ...]] = tuple(f"tool.{tool}" for tool in BUILTIN_TOOLS)
 SESSION_KEYS: Final[tuple[str, ...]] = (
     *TOOL_KEYS,
     "agent_env_file",
     *CAPABILITY_KEYS,
+    *ALSO_GATED,
 )
 _TURN_HIDING: Final[tuple[str, ...]] = ("repo_memory", "web_awareness", "self_knowledge")
 TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING)
 """What `SessionToolset.of` reads: `repo_memory`, `web_awareness` and `self_knowledge` also
 hide their tools, while they bind per turn."""
-HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *_TURN_HIDING)
+HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *ALSO_GATED, *_TURN_HIDING)
 """What `hidden_daimon_tools` reads; no backend narrows any of them."""
 TURN_KEYS: Final[tuple[str, ...]] = ("web_awareness", "self_knowledge")
 PER_TURN_KEYS: Final[tuple[str, ...]] = (
@@ -189,7 +190,7 @@ class SessionToolset:
             self_knowledge=knows is None or not hides_tools(knows),
             off_capabilities=frozenset(
                 key
-                for key in CAPABILITY_KEYS
+                for key in (*CAPABILITY_KEYS, *ALSO_GATED)
                 if (cap := features.features.get(key)) is not None and hides_tools(cap)
             ),
         )

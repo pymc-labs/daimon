@@ -354,5 +354,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connection_skills",
         "connection_agents",
         "connection_requests",
+        "connection_consents",
     ):
         assert await _count(db_session, table) == 0, f"{table} goes with the workspace"
