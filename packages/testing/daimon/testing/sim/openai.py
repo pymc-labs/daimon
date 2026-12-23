@@ -134,6 +134,8 @@ class EventsSend(TypedDict):
 # What the API fills into a tool it echoes back (#1148).
 _WEB_SEARCH = {"mode": "live", "context_size": "medium", "allowed_domains": None, "location": None}
 _MCP: dict[str, Json] = {
+    "allowed_tools": None,
+    "required": False,
     "credential_id": None,
     "request_metadata": {},
     "connection_origin": "service",

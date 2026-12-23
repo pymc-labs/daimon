@@ -134,10 +134,14 @@ class Wire:
                 tools[0].update(
                     mode="live", context_size="medium", allowed_domains=None, location=None
                 )
-                tools[-1].update(
-                    credential_id=None, request_metadata={}, connection_origin="service"
-                )
-                tools[-1]["transport"] = {**object_json(tools[-1]["transport"]), "headers": {}}
+                for tool in tools:
+                    if tool["type"] == "mcp":
+                        tool.setdefault("allowed_tools", None)
+                        tool.setdefault("required", False)
+                        tool.update(
+                            credential_id=None, request_metadata={}, connection_origin="service"
+                        )
+                        tool["transport"] = {**object_json(tool["transport"]), "headers": {}}
                 self.agent["tools"] = list(tools)
             return httpx.Response(200, json=self.agent)
         if request.url.path == "/v1/agents/a":
@@ -1056,6 +1060,7 @@ def _shared(names: tuple[str, ...] = ("drive", "notion")) -> tuple[MCPConnection
 
 async def test_shared_credential_servers_bind_one_vault_credential_per_destination() -> None:
     wire = Wire()
+    wire.echo_defaults = True
     resolved: list[str] = []
     puts: list[Object] = []
 

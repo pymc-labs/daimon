@@ -280,9 +280,10 @@ def _decode_shared(value: str, tools: Sequence[Object]) -> tuple[MCPConnection, 
         found = native.get(name)
         if found is None:
             raise ValueError("MCP credential destination or policy changed")
-        policy = {"allowed_tools": found["allowed_tools"]} if "allowed_tools" in found else {}
+        # The API echoes an unset `allowed_tools` as null and an unset `required` as false.
+        allowed = found.get("allowed_tools")
+        policy: Object = {} if allowed is None else {"allowed_tools": allowed}
         if found.get("required"):
-            # The API echoes an unset `required` as false; keep it only when set.
             policy["required"] = True
         connections.append(
             MCPConnection(
