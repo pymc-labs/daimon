@@ -1206,6 +1206,11 @@ UNSERVED_REACH_CASES = {
     "allow-elsewhere-unserved-room",
 }
 
+GONE_OFF_NOTE = (
+    "agent agent-one room all source/erase_note=deny/chat. "
+    "The switched-off setting does not carry over. Remove notes by hand. "
+    "Switch off by name any tool on the new server that does the same job."
+)
 
 PREVIEWS = {
     "clean": (0, TOTAL_ONE),
@@ -1219,6 +1224,9 @@ PREVIEWS = {
     "allow": (0, "destination/post_note would save allow/chat"),
     "gone-off": (0, "toolset source/erase_note False always_ask"),
     "gone-off-carried": (0, "destination/look_note would save deny/chat"),
+    "gone-off-default-off": (1, "It could use none of the reads of destination"),
+    "gone-off-all-off-by-name": (1, "It could use none of the reads of destination"),
+    "gone-on-other-server": (0, "toolset archive/erase_note True always_allow"),
     "off-elsewhere": (1, _dropped("deny", "other rooms in Space north")),
     "off-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "deny-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
@@ -1519,6 +1527,16 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         for name in bindings
         if case != "pair" or name != "archive"
     ]
+    if case == "gone-off-default-off":
+        tools = [
+            _toolset("source", default=False, erase_note=False),
+            _toolset("archive", default=False),
+        ]
+    if case == "gone-on-other-server":
+        tools = [_toolset("source", erase_note=False), _toolset("archive", erase_note=True)]
+    if case == "gone-off-all-off-by-name":
+        every = {tool: False for tool, _ in DECLARATIONS.tools}
+        tools = [_toolset("source", erase_note=False, **every)]
     if case == "duplicate":
         tools.append(_preview_tool("source", ""))
     prompt = {"prompt": "erase_note", "undeclared": "move_note"}.get(case, "send_note")
@@ -2441,9 +2459,23 @@ async def test_swap_preview(
         assert "toolset source default False always_allow" in result.stdout
         assert last == "Would move 1 + already saved 0 + left 5 = 6 source rows"
     if case == "gone-off":
+        assert result.stdout.splitlines().count(GONE_OFF_NOTE) == 1
         assert last == TOTAL_ONE
     if case == "gone-off-carried":
+        assert "The switched-off setting does not carry over." not in result.stdout
         assert last == TOTAL_TWO
+    if case == "gone-off-default-off":
+        assert "The switched-off setting does not carry over." not in result.stdout
+        for tool, _ in DECLARATIONS.tools:
+            assert f"destination/{tool} would save deny/chat" in result.stdout
+        assert last == "Would move 11 + already saved 0 + left 0 = 11 source rows"
+    if case == "gone-on-other-server":
+        assert result.stdout.splitlines().count(GONE_OFF_NOTE) == 1, "off by name wins"
+        assert last == TOTAL_ONE
+    if case == "gone-off-all-off-by-name":
+        assert "The switched-off setting does not carry over." not in result.stdout
+        for tool, _ in DECLARATIONS.tools:
+            assert f"destination/{tool} would save deny/chat" in result.stdout
     if case == "override":
         assert "-> destination/post_note would save deny/chat" in result.stdout
         assert last == TOTAL_TWO
@@ -2855,6 +2887,7 @@ CARRIED: dict[str, tuple[tuple[dict[str, object], ...], tuple[Saved, ...], tuple
         (Saved("destination/post_note", "deny", DESTINATION, revision=3),),
     ),
     "switched-off": ((_toolset("source", look_note=False),), (), OFF[:1]),
+    "gone-off": ((_toolset("source", erase_note=False),), (), ()),
     "switched-off-over-allow": (
         (_toolset("source", send_note=False),),
         (Saved("source/send_note", "allow"),),
@@ -2907,6 +2940,10 @@ async def test_apply_keeps_each_allowance_and_restriction(swap: Swap, case: str)
     code, output = await swap.apply()
 
     assert code == 0, output
+    if case == "gone-off":
+        assert "The plan:" in output
+        assert output.splitlines().count(GONE_OFF_NOTE) == 1
+        assert "Would move 0 + already saved 0 + left 0 = 0 source rows" in output
     assert sorted(await swap.rules(), key=repr) == sorted(expected, key=repr)
     assert swap.servers("agent-one") == {}
 

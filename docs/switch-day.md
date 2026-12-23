@@ -238,15 +238,15 @@ daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES" --
 Repeat `--from` for each old server. Review the fresh-thread preview.
 Exit 1 requires review.
 
-- Allowances and restrictions become ordinary saved rules for the receiver.
-  When two old tools become one, the stricter rule wins.
+- Allowances and restrictions become saved rules for the receiver.
+  When two old tools merge, the stricter rule wins.
 - A tool switched off on the agent becomes a `deny` rule. When the old
   connection was off by default, every listed tool that was not switched on
-  gets one. A merged tool stays on if an old connection explicitly switched on
-  one of its old names and none switched one off by name. Review each tool
-  added to the receiver's list because it starts on.
-- The preview checks whether a saved restriction or switched-off tool would lose
-  effect in any place the agent can run.
+  gets one. A merged tool stays on if any old name was explicitly on and none
+  was off by name. Review tools new on the receiver: they start on.
+  If a setting does not carry over, switch off its replacements by name.
+- The preview flags a saved restriction or switched-off tool that would lose
+  effect anywhere the agent can run.
 - A read with a saved `ask` rule is refused by the receiver, which has no
   approval step for reads. Clear that rule first if people need the read.
 - This command moves Claude agents. OpenAI and Gemini agents can use receivers

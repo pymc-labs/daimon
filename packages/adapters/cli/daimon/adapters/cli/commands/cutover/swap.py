@@ -322,14 +322,16 @@ async def _switched_off(
     addresses: dict[str, tuple[str, ...]],
     door: DoorServer,
     names: Table,
-) -> SwitchedOff:
-    """Each tool an old toolset keeps from its agent, as the deny that keeps it there.
+) -> tuple[SwitchedOff, tuple[str, ...]]:
+    """The denies that carry toolset settings over, and notes for skipped settings.
 
     The receiver's own toolset is written for each session, so what the old one switched off
     has to become a rule. A per-tool `always_ask` or `always_allow` holds nothing back: the
     host sets both itself for every session.
     """
     found: list[tuple[StoredAgentToolRule, Name]] = []
+    notes: list[str] = []
+    destination_tools = tuple(tool for tool, _ in door.door.tools)
     for agent in agents:
         old = {
             server.name: server.url
@@ -355,23 +357,25 @@ async def _switched_off(
             if switch
         }
         all_off = all(default is False for _, default, _ in toolsets)
+        denied: set[str | None] = set()
+        skipped: list[StoredAgentToolRule] = []
         for name, default, switches in toolsets:
-            off = [
-                (
-                    tool,
-                    Name(names.off_to[tool])
-                    if tool in names.off_to
-                    else successor_for(f"{name}/{tool}", names),
-                )
-                for tool, switch in switches.items()
-                if switch is False and (tool not in names.gone or tool in names.off_to)
-            ]
+            off: list[tuple[str, Name | None]] = []
+            for tool, switch in switches.items():
+                if switch is not False:
+                    continue
+                if tool in names.off_to:
+                    off.append((tool, Name(names.off_to[tool])))
+                elif tool in names.gone:
+                    off.append((tool, None))
+                else:
+                    off.append((tool, successor_for(f"{name}/{tool}", names)))
             if default is False:
                 # A tool that no old server switches on is off. One switched on under any of its
                 # old names stays on, unless another of them is switched off by name above.
                 off.extend(
                     (tool, Name(tool) if all_off else Name(None, _UNSAID))
-                    for tool, _ in door.door.tools
+                    for tool in destination_tools
                     if tool not in on
                 )
             for tool, successor in off:
@@ -389,8 +393,23 @@ async def _switched_off(
                     set_by="toolset",
                     set_at=agent.updated_at,
                 )
-                found.append((row, successor))
-    return tuple(found)
+                if successor is None:
+                    skipped.append(row)
+                else:
+                    found.append((row, successor))
+                    denied.add(successor.new)
+        if denied.issuperset(destination_tools):
+            continue
+        for row in skipped:
+            detail = names.gone[row.tool_key.partition("/")[2]]
+            if not detail.endswith((".", "!", "?")):
+                detail += "."
+            notes.append(
+                f"{_place(row)} {_setting(row)}. "
+                f"The switched-off setting does not carry over. {detail} "
+                "Switch off by name any tool on the new server that does the same job."
+            )
+    return tuple(found), tuple(notes)
 
 
 @dataclass(frozen=True)
@@ -430,6 +449,7 @@ class SwapPlan:
     registration_issues: tuple[str, ...]
     operator_lines: tuple[str, ...]
     moves: tuple[ResolvedMove, ...]
+    switched_off_notes: tuple[str, ...]
     stops: tuple[str, ...]
     """Agents that would be held back less, or could not use the receiver at all."""
     review: bool
@@ -715,6 +735,7 @@ def render_plan(plan: SwapPlan, *, dry_run: bool = True) -> tuple[list[str], int
         row = item.source
         detail = " ".join(filter(None, (item.reason, item.successor.say)))
         lines.append(f"{_place(row)} {_setting(row)} left ({item.status}) {detail}".rstrip())
+    lines.extend(plan.switched_off_notes)
     lines.extend(plan.stops)
     lines.extend(plan.registration_issues)
     for agent in plan.agents:
@@ -771,7 +792,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             names=names,
         )
         inventory = replace(inventory, hosted=hosted)
-        switched_off = await _switched_off(
+        switched_off, switched_off_notes = await _switched_off(
             session,
             tenant_id=tenant.id,
             agents=agents,
@@ -870,6 +891,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             registration_issues=registration_issues,
             operator_lines=tuple(operator_lines),
             moves=moves,
+            switched_off_notes=switched_off_notes,
             stops=(*reach.looser, *unserved),
             review=review,
         )
