@@ -214,6 +214,7 @@ class SessionSnapshot(BaseModel):
             "receiver_vault_id",
             "receiver_only",
             "uses_receiver_session_credentials",
+            "receiver_tools_after_refresh",
             "receiver_offered",
             "unavailable_repos",
             "unavailable_notice_pending",
@@ -295,7 +296,11 @@ class SessionSnapshot(BaseModel):
     receiver_vault_id: _DoorText | None = None
     receiver_only: StrictBool = False
     uses_receiver_session_credentials: StrictBool = False
-    # Attempt history keyed by name, declaration digest and the agent's declared servers.
+    # Tool names sent by the last in-place refresh. The provider may still
+    # show the earlier toolsets until its next turn begins.
+    receiver_tools_after_refresh: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Offers and confirmations keyed by receiver, declaration digest and a
+    # marker for the agent's servers and tool (or tool group on older sessions).
     receiver_offered: tuple[tuple[str, str, str], ...] = ()
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's

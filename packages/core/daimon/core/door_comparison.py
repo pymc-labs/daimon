@@ -62,6 +62,8 @@ from daimon.core.session_snapshot import (
     DeclaredReceiver,
     MaTool,
     SessionSnapshot,
+    hash_mcp_servers,
+    hash_tools,
 )
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
@@ -365,12 +367,13 @@ def private_session_matches(
     )
 
 
-def _installed_choice(
+def installed_session_door_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
     registration: DoorRegistration,
-    tool_name: str,
+    tool_name: str | None = None,
 ) -> DoorChoice | None:
+    """Read the tools the provider session still holds under this declaration."""
     try:
         servers, tools = _effective_arrays(session)
     except ValueError:
@@ -380,13 +383,45 @@ def _installed_choice(
     )
 
 
+def session_tools_match_snapshot(
+    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
+) -> bool:
+    """Check that the provider shows the tool arrays last sent to it."""
+    try:
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return False
+    names = {slot.name for slot in snapshot.receiver_bindings}
+    if snapshot.receiver_tools_after_refresh:
+        receiver_tools = {
+            tool.mcp_server_name: tuple(sorted(config.name for config in tool.configs))
+            for tool in tools
+            if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name in names
+        }
+        if receiver_tools != snapshot.receiver_tools_after_refresh:
+            return False
+    return (
+        hash_mcp_servers([server for server in servers if server.name not in names])
+        == snapshot.mcp_servers_sha256
+        and hash_tools(
+            [
+                tool
+                for tool in tools
+                if not isinstance(tool, BetaManagedAgentsMCPToolset)
+                or tool.mcp_server_name not in names
+            ]
+        )
+        == snapshot.tools_sha256
+    )
+
+
 def installed_read_present(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
     registration: DoorRegistration,
     tool_name: str,
 ) -> bool:
-    choice = _installed_choice(session, declaration, registration, tool_name)
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
     return choice is not None and tool_name in choice.reads
 
 
@@ -396,7 +431,7 @@ def installed_write_present(
     registration: DoorRegistration,
     tool_name: str,
 ) -> bool:
-    choice = _installed_choice(session, declaration, registration, tool_name)
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
     return choice is not None and tool_name in choice.writes
 
 
@@ -529,19 +564,29 @@ def installed_door_pairs(
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     on_name_conflict: Callable[[str], None] | None = None,
-) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
+) -> tuple[
+    tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...],
+    set[str],
+]:
     """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
 
-    Keep the installed tools still permitted by the live declaration. A server the
-    agent has under that name or address takes its place.
+    Keep the installed tools still permitted by the live declaration and report
+    which kept receivers lost tools. An ordinary server with the same name or
+    address takes the receiver's place.
     """
     if snapshot.door_mount is not None or not snapshot.receiver_bindings:
-        return ()
+        return (), set()
     try:
         live_servers, live_tools = _effective_arrays(session)
     except ValueError:
-        return ()
+        return (), set()
     kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
+    trimmed: set[str] = set()
+    installed_counts = {
+        tool.mcp_server_name: len(tool.configs)
+        for tool in live_tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset)
+    }
     for candidate in eligible_door_registrations(settings):
         registration = installed_door_registration(settings, snapshot, candidate)
         if registration is None:
@@ -561,10 +606,12 @@ def installed_door_pairs(
             on_name_conflict=on_name_conflict,
         ):
             kept.append(door_pair(choice))
+            if len(choice.names) < installed_counts[registration.name]:
+                trimmed.add(registration.name)
     recorded_names = {slot.name for slot in snapshot.receiver_bindings}
     if dropped := sorted(recorded_names - {server.name for server, _ in kept}):
         log.info("session.door_dropped", receivers=dropped)
-    return tuple(kept)
+    return tuple(kept), trimmed
 
 
 def seals_match(

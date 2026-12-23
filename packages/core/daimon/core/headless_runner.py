@@ -1068,12 +1068,14 @@ async def run_turn_impl(
                 call: ToolCall, slot: DeclaredReceiver
             ) -> ToolConfirmationResult:
                 # This opens only the installed read. The relay decides whether it may dispatch.
-                registration = registrations[slot.name]
+                registration = registrations.get(slot.name)
                 return installed_read_pause(
                     call,
                     slot,
                     registration,
-                    door_declaration(feature_settings, registration),
+                    door_declaration(feature_settings, registration)
+                    if registration is not None
+                    else None,
                     agent_name=session.agent.name,
                     servers=session.agent.mcp_servers,
                     tools=session.agent.tools,

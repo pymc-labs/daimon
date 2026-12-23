@@ -137,6 +137,50 @@ def test_receiver_offers_round_trip_without_changing_fingerprints() -> None:
     assert fingerprint_mutable(new) == fingerprint_mutable(old)
 
 
+def test_receiver_offered_keeps_only_current_markers_in_all_supported_formats() -> None:
+    from daimon.core.receiver_offer_history import record_receiver_offers
+    from daimon_door import digest
+
+    agent = _agent()
+    snapshot = _desired_snapshot(
+        agent=agent,
+        hidden_mcp_server_names=frozenset(),
+        env_sha256=None,
+        memory_store_id=None,
+        vault_id=None,
+    )
+    key = ("reports", "first-digest")
+    current_hash = hash_mcp_servers(agent.mcp_servers)
+    stale_hash = hash_mcp_servers(
+        [
+            BetaManagedAgentsMCPServerURLDefinition(
+                name="old", type="url", url="https://old.example/mcp"
+            )
+        ]
+    )
+
+    def markers(servers_hash: str) -> tuple[tuple[str, str, str], ...]:
+        return (
+            (*key, servers_hash),
+            (*key, f"writes:{servers_hash}"),
+            (*key, digest(f"{servers_hash}\ngoogle_mail_draft")),
+            (*key, f"{servers_hash}:summary"),
+        )
+
+    current = markers(current_hash)
+    other_declaration = ("reports", "other-digest", f"{current_hash}:summary")
+    invalidated = ("reports", "trimmed-digest", f"{current_hash}:summary")
+    snapshot = snapshot.model_copy(
+        update={
+            "receiver_offered": (*markers(stale_hash), other_declaration, invalidated, *current[:2])
+        }
+    )
+    result = record_receiver_offers(
+        snapshot, agent=agent, markers=current, invalidated={invalidated[:2]}
+    )
+    assert result.receiver_offered == (other_declaration, *current)
+
+
 def test_fingerprints_are_identical_when_the_same_configuration_is_rebuilt() -> None:
     first = _desired_snapshot(
         _agent(),

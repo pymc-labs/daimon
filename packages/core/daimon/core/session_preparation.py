@@ -56,6 +56,7 @@ from daimon.core.mcp_hold import hold_key
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.mux_compat import legacy_call
+from daimon.core.receiver_offer_history import record_receiver_offers
 from daimon.core.relay_scope import relay_memory_is_on
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
@@ -145,7 +146,13 @@ from daimon.core.turn.errors import (
     SessionBusyError,
 )
 from daimon.core.turn.posture import UsageRecorder
-from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn, ReceiverOffer
+from daimon.core.turn.prepare import (
+    ContinuityOutcome,
+    FreshSession,
+    PreparedTurn,
+    ReceiverOffer,
+    ReceiverOffers,
+)
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -1130,22 +1137,25 @@ async def _prepare_session_for_turn_locked(
                 forced_app_installation_ids=forced_installations,
             )
 
-        receiver_replacement = False
-        if (
-            receiver_offer is not None
+        offers = (
+            await receiver_offer(admission, recorded, row.ma_session_id)
+            if receiver_offer is not None
             and not isinstance(decision, ReplaceSession)
             and recorded is not None
-            and await receiver_offer(admission, recorded, row.ma_session_id)
-        ):
-            receiver_replacement = True
+            else ReceiverOffers()
+        )
+        receiver_replacement = bool(offers.pending)
+        if receiver_replacement:
             reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons
             decision = ReplaceSession(reasons=tuple(dict.fromkeys((*reasons, "mcp_servers"))))
 
         async def on_current(
             continuity: ContinuityOutcome,
             model_id: str,
-            snapshot: SessionSnapshot | None = recorded,
+            snapshot: SessionSnapshot | None = None,
         ) -> PreparedTurn:
+            if snapshot is None:
+                snapshot = recorded
             pending = () if snapshot is None else snapshot.unavailable_notice_pending
             if snapshot is not None and pending:
                 continuity = _with_unavailable_notice(continuity, pending)
@@ -1319,6 +1329,11 @@ async def _prepare_session_for_turn_locked(
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 
         assert recorded is not None, "an in-place path always has a recorded snapshot"
+        before = recorded
+        confirmed = offers.confirmed
+        if confirmed or isinstance(decision, ReuseAsIs):
+            recorded = record_receiver_offers(before, agent=admission.agent, markers=confirmed)
+        history_changed = recorded is not before
         applying: tuple[UpdateOp, ...] = decision.ops if isinstance(decision, UpdateInPlace) else ()
         if not any(isinstance(op, RemirrorVaultCredentials) for op in applying):
             # Every reused session has re-mirrored the caller's vault on every
@@ -1368,6 +1383,13 @@ async def _prepare_session_for_turn_locked(
             # The mirror can await Anthropic and MCP. The advisory lock has
             # finished its decision; do not keep a pooled connection checked
             # out for that network round trip on every compatible turn.
+            if history_changed:
+                await update_mutable_fingerprint(
+                    db,
+                    id=row.id,
+                    snapshot=recorded,
+                    mutable_fingerprint=fingerprint_mutable(recorded),
+                )
             await db.commit()
             try:
                 await run_ops()
@@ -1438,7 +1460,7 @@ async def _prepare_session_for_turn_locked(
         pending: tuple[ChangeReason, ...] = tuple(
             reason for reason in decision.reasons if reason not in result.applied
         )
-        if applied:
+        if applied or history_changed:
             await _persist_refresh(
                 deps.sessionmaker,
                 id=row.id,
