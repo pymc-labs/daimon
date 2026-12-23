@@ -272,8 +272,11 @@ _SENSITIVE_WORDS: Final[tuple[str, ...]] = ("token", "secret", "password")
 
 
 def card_words(value: object, *, limit: int) -> str:
-    """A value a person or a model wrote, as one short plain line where nothing in it works."""
-    text = _inert(_one_line(value, limit=limit))
+    """A value a person or a model wrote, as one short plain line where nothing in it works and
+    a character nobody would see is written out."""
+    line = _BREAKS.sub(" ", str(value)).strip(" ")
+    shown = (_code(ch) if _hidden(line, at) else ch for at, ch in enumerate(line))
+    text = _inert(_short("".join(shown), limit=limit))
     # A leading mark (`#`, `>`, `-`) would start a heading, a quote or a list.
     return text if not text or text[0].isalnum() else f"\u200b{text}"
 
@@ -286,7 +289,11 @@ def _inert(text: str) -> str:
 def exact_json(value: object, *, indent: int | None = 2) -> str:
     """`value` as JSON a person can check: a character they could not see is written out."""
     text = json.dumps(value, indent=indent, ensure_ascii=False, default=str)
-    return "".join(ch if ch == "\n" or is_plain(ch) else json.dumps(ch)[1:-1] for ch in text)
+    return "".join(ch if ch == "\n" or is_plain(ch) else _code(ch) for ch in text)
+
+
+def _code(char: str) -> str:
+    return json.dumps(char)[1:-1]
 
 
 def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
@@ -300,11 +307,9 @@ def _change_lines(arguments: Mapping[str, object]) -> tuple[str, ...]:
             cut = True
             continue
         label = key.replace("_", " ")
-        cut = cut or len(str(value)) > _CHANGE_LINE_WIDTH
-        lines.append(
-            f"{card_words(label[:1].upper() + label[1:], limit=40)}: "
-            f"{card_words(value, limit=_CHANGE_LINE_WIDTH)}"
-        )
+        shown = card_words(value, limit=_CHANGE_LINE_WIDTH)
+        cut = cut or shown != card_words(value, limit=CHANGE_VALUES_LIMIT)
+        lines.append(f"{card_words(label[:1].upper() + label[1:], limit=40)}: {shown}")
     return (*lines, *(("See Details for the rest.",) if cut else ()))
 
 
@@ -317,17 +322,37 @@ def is_control_or_format(char: str) -> bool:
     return unicodedata.category(char) in {"Cc", "Cf"}
 
 
-def _plain(text: str) -> str:
-    """`text` without control, invisible (such as direction override) or line-break characters."""
-    return "".join(
-        ch
-        for ch in text
-        if not is_control_or_format(ch) and unicodedata.category(ch) not in {"Zl", "Zp"}
+#: What draws nothing and is no control, format or space character: the rest of Unicode's
+#: default-ignorable ones, and letters that are blank.
+_BLANK: Final[re.Pattern[str]] = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
+#: A run of these is one space on a card's line.
+_BREAKS: Final[re.Pattern[str]] = re.compile("[ \t\n\r\v\f\x85\u2028\u2029]+")
+#: Asks for the emoji form of the symbol before it.
+_EMOJI_FORM: Final = "\ufe0f"
+
+
+def _hidden(text: str, at: int) -> bool:
+    """Whether nobody would see the character at `at`, or would take it for a plain space."""
+    char = text[at]
+    if char == _EMOJI_FORM and at and unicodedata.category(text[at - 1])[0] == "S":
+        return _hidden(text, at - 1)
+    return (
+        is_control_or_format(char)
+        or (char != " " and unicodedata.category(char)[0] == "Z")
+        or _BLANK.match(char) is not None
     )
 
 
+def _plain(text: str) -> str:
+    """`text` without the characters nobody would see (such as a direction override)."""
+    return "".join(ch for at, ch in enumerate(text) if not _hidden(text, at))
+
+
 def is_plain(text: str) -> bool:
-    """Whether `text` holds no control, invisible or line-break characters."""
+    """Whether every character of `text` can be seen, or is a plain space."""
     return _plain(text) == text
 
 

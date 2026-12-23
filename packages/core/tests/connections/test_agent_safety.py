@@ -12,7 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.core._models import TurnOrigin
 from daimon.core.authz import Subject
-from daimon.core.confirmation import ConfirmationPrompt, ConnectionCard, prompt_for_tool_call
+from daimon.core.confirmation import (
+    ConfirmationPrompt,
+    ConnectionCard,
+    card_words,
+    prompt_for_tool_call,
+)
 from daimon.core.connections import agent_safety, agent_use
 from daimon.core.connections.agent_safety import (
     connection_card,
@@ -200,6 +205,23 @@ def test_a_value_the_model_sends_is_plain_text(value: str) -> None:
     assert body[0].isalnum() or body[0] == ZERO, "and it starts no heading, list or quote"
     exact = prompt.detail_lines[-1].removeprefix("Values: ").replace(ZERO, "")
     assert json.loads(exact) == {"body": value}, "Details holds the exact values"
+
+
+@pytest.mark.parametrize(
+    "char",
+    ["\u034f", "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u00ad", "\u200d", "\ufe00",
+     "\ufe0f", "\U000e0041", "\U000e0100", "\u00a0", "\u2003", "\u202f", "\u3000"],
+)  # fmt: skip
+def test_a_character_nobody_sees_is_written_out(char: str) -> None:
+    """In a change's values and in a name: two that differ never look the same."""
+    code = json.dumps(char)[1:-1]
+    prompt = _prompt(_change(body=f"a{char}b"), CARD)
+    assert prompt.consequence is not None and f"Body: a{code}b" in prompt.consequence
+    assert f'"a{code}b"' in prompt.detail_lines[-1], "Details holds it the same way"
+    assert not any(char in line for line in (prompt.consequence, *prompt.detail_lines))
+    assert card_words(f"\u2764\ufe0f Notes{char}", limit=80).endswith(
+        f"\u2764\ufe0f Notes{code}"
+    ), "only a heart's own emoji form stays"
 
 
 def test_what_a_change_card_leaves_out_is_said_and_is_in_details() -> None:
