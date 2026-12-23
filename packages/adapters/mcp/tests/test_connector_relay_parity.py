@@ -301,7 +301,9 @@ class Rig:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
         ) as client:
-            body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+            body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+            if method != "notifications/initialized":
+                body["id"] = 1
             return await client.request(
                 verb,
                 f"/connectors/{key}",
@@ -1193,6 +1195,7 @@ def discovery_app() -> Starlette:
     [
         (_KEY, "POST", "tools/list", 200),
         (_KEY, "POST", "initialize", 200),
+        (_KEY, "POST", "ping", 200),
         (_KEY, "POST", "notifications/initialized", 202),
         (_KEY, "POST", "tools/call", 500),
         (_KEY, "POST", "oversize", 500),
@@ -1239,6 +1242,8 @@ async def test_receiver_discovery_during_verifier_failure(
         assert response.json()["id"] == 9
         if method == "tools/list":
             assert _result(response) == {"tools": []}
+        elif method == "ping":
+            assert _result(response) == {}
         else:
             assert _result(response)["capabilities"] == {"tools": {}}
 
@@ -1403,10 +1408,21 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
 
 
 @pytest.mark.parametrize(
-    "failure", ["unbound", "missing-origin", "removed", "database", "relay-off"]
+    ("failure", "key"),
+    [
+        ("unbound", "removed"),
+        ("missing-origin", "removed"),
+        ("removed", "removed"),
+        ("database", "removed"),
+        ("relay-off", "removed"),
+        ("relay-off", "data"),
+    ],
 )
-async def test_verified_provider_turn_keeps_its_mcp_session(rig: Rig, monkeypatch, failure: str):
+async def test_verified_provider_turn_keeps_its_mcp_session(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, failure: str, key: str
+):
     claims = _signed_claims(rig)
+    rig.receivers = (_receiver("data"),)
     if failure == "unbound":
         claims["chat_session_id"] = None
     elif failure == "missing-origin":
@@ -1421,17 +1437,30 @@ async def test_verified_provider_turn_keeps_its_mcp_session(rig: Rig, monkeypatc
         rig.features = {"mcp_connector_relay": "off"}
 
     relay = rig.relay()
-    assert _result(await rig.send("tools/list", claims=claims, key="removed", relay=relay)) == {
+    initialized = await rig.send("initialize", claims=claims, key=key, relay=relay)
+    assert _result(initialized)["serverInfo"]["name"] == key
+    assert initialized.json()["id"] == 1
+    assert _result(await rig.send("ping", claims=claims, key=key, relay=relay)) == {}
+    notified = await rig.send("notifications/initialized", claims=claims, key=key, relay=relay)
+    assert (notified.status_code, notified.content) == (202, b"")
+    assert _result(await rig.send("tools/list", claims=claims, key=key, relay=relay)) == {
         "tools": []
     }
-    call = await rig.send("tools/call", {"name": "read"}, claims=claims, key="removed", relay=relay)
+    call = await rig.send("tools/call", {"name": "read"}, claims=claims, key=key, relay=relay)
     assert _result(call) == {
         "isError": True,
         "content": [{"type": "text", "text": "I couldn’t use this data server. Please try again."}],
     }
-    for method in ("tools/list", "tools/call"):
-        denied = await rig.send(method, key="removed", relay=relay, valid_credential=False)
-        assert denied.status_code == 401
+    if key == "removed":
+        for method in (
+            "initialize",
+            "ping",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call",
+        ):
+            denied = await rig.send(method, key=key, relay=relay, valid_credential=False)
+            assert denied.status_code == 401
     assert not rig.signed and not rig.upstream.raw_requests and not rig.posted
 
 
@@ -1467,50 +1496,23 @@ async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: 
     }
 
 
-async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: Rig) -> None:
-    from daimon.core.stores.turn_origins import bind_origin_session, get_session_origin
-
-    async with rig.sessions.begin() as session:
-        origin = await get_session_origin(
-            session,
-            tenant_id=rig.tenant_id,
-            account_id=rig.account_id,
-            platform="discord",
-            chat_session_id=rig.grant,
-            now=dt.datetime.now(dt.UTC),
-        )
-        assert origin is not None
-        await bind_origin_session(
-            session, origin_id=origin.id, chat_session_id=rig.grant, hosted_receivers=("data",)
-        )
-    claims = _signed_claims(rig)
-    relay = rig.relay()
-    assert _result(await rig.send("tools/list", claims=claims, key="data", relay=relay)) == {
-        "tools": []
-    }
-    call = await rig.send("tools/call", {"name": "read"}, claims=claims, key="data", relay=relay)
-    assert _result(call)["isError"] is True
-    assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
-
-    assert _result(await rig.send("tools/list", claims=claims, relay=relay))["tools"]
-    assert rig.loads == [(rig.tenant_id, rig.agent_id)]
-    assert (
-        await rig.send("tools/list", claims=claims, key="other", relay=relay)
-    ).status_code == 404
-
-
-@pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])
+@pytest.mark.parametrize(
+    "key", [_KEY, "data", "removed"], ids=["own-connector", "receiver-only", "undeclared"]
+)
 async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig, key: str) -> None:
     # Its recorded world answers every method; without one, all are refused.
     rig.receivers = (_receiver(), _receiver("data"))
     claims = _signed_claims(rig, tenant_id=str(EVAL_TENANT_ID), no_confirmation_surface=True)
     for method, params in (
         ("initialize", {}),
+        ("ping", {}),
         ("tools/list", {}),
         ("tools/call", {"name": "read"}),
     ):
         answer = await rig.send(method, params, claims=claims, key=key)
         assert answer.status_code == 403, method
+    notified = await rig.send("notifications/initialized", claims=claims, key=key)
+    assert (notified.status_code, notified.content) == (202, b"")
     assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
 
 

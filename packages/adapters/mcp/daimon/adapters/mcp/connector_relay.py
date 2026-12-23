@@ -42,7 +42,7 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
-from daimon.core.evals.eval_tenant import is_eval_tenant
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
@@ -358,15 +358,15 @@ class ConnectorRelay:
                     if isinstance(parsed, Response):
                         raise
                     message, _ = parsed
-                    method = message["method"]
+                    method = str(message["method"])
                     answer: Response | None = None
                     if "id" not in message:
                         if method == "notifications/initialized":
                             answer = Response(status_code=202)
                     elif method == "tools/list":
                         answer = _reply(message["id"], {"tools": []})
-                    elif method == "initialize":
-                        answer = _handshake(message["id"], "initialize", key)
+                    elif method in ("initialize", "ping"):
+                        answer = _handshake(message["id"], method, key)
                     if answer is None:
                         raise
                     log.warning(
@@ -407,6 +407,14 @@ class ConnectorRelay:
         message, raw_body = parsed
         method = str(message["method"])
         request_id = message.get("id")
+        # Provider reconnects can negotiate MCP without accessing the turn or its tools.
+        if provider_turn and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID:
+            if method == "notifications/initialized":
+                return Response(status_code=202)
+            if method in ("initialize", "ping") and "id" in message:
+                answer = _handshake(request_id, method, key)
+                assert answer is not None
+                return answer
         provider_rpc = provider_turn and "id" in message and method in ("tools/list", "tools/call")
         if relay_off or (unbound and provider_turn and not hosted_receiver):
             if provider_rpc:
