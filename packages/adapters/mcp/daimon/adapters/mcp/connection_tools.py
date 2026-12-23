@@ -56,7 +56,7 @@ _FOUND_AT_MOST: Final = 10
 
 
 class Source(Protocol):
-    """One server in the list. `Connection` is the only kind; company data can be another."""
+    """One server in the list: a `Connection`, or a company data server (`Company`)."""
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -86,6 +86,20 @@ class Source(Protocol):
     async def read_knowledge(self, uri: str) -> str: ...
 
 
+class Company(Protocol):
+    """The company data servers where the caller is. Their own rules decide who may know of
+    one, once per request, so none is among `Found.sources` until it is asked for."""
+
+    async def shown(self, found: Found) -> Found:
+        """`found` with the servers the caller may read now, for a list or a search."""
+        ...
+
+    def named(self, handle: str) -> Source | None:
+        """The server with that handle, undecided: each use of it is decided by itself, and
+        answers `Found.missing` to a caller who may read nothing there."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class Found:
     """What the caller may use here. `missing` answers a name that is not among `sources`, the
@@ -96,6 +110,11 @@ class Found:
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
+    company: Company | None = None
+
+    async def listed(self) -> Found:
+        """This, with the company data the caller may read."""
+        return self if self.company is None else await self.company.shown(self)
 
 
 Look = Callable[[Context], Awaitable[Found]]
@@ -190,6 +209,9 @@ def _pick(found: Found, named: str) -> Source:
     wanted = named.strip().casefold()
     match [s for s in found.sources if wanted in (name.casefold() for name in s.names)]:
         case []:
+            # Last, so an answer never tells that company data has a connection's name too.
+            if found.company is not None and (company := found.company.named(named)):
+                return company
             raise ToolError(found.missing)
         case [one]:
             return one
@@ -236,7 +258,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections that can be used here: their tools (and which change things),
         skills, knowledge and server instructions, and where a sign-in is needed first."""
-        found = await look(ctx)
+        found = await (await look(ctx)).listed()
         if not found.sources:
             return "\n\n".join(filter(None, [found.empty, *found.notes]))
         parts: list[str] = []
@@ -253,7 +275,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
         """Search the tools of your connections by what you want to do. Each match shows its
         connection, its name and what it takes. Run one that reads with use_tool, and any other
         with make_change."""
-        found = await look(ctx)
+        found = await (await look(ctx)).listed()
         listed = await asyncio.gather(*(s.tools() for s in found.sources))
         entries = [(s, t) for s, tools in zip(found.sources, listed, strict=True) for t in tools]
         index = _BM25Index()
@@ -313,6 +335,7 @@ __all__ = [
     "HUB_NOTE",
     "NONE",
     "READS",
+    "Company",
     "Connection",
     "Found",
     "Look",
