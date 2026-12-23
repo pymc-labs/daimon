@@ -92,6 +92,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_test_patches.py", "repo"),
         ("scripts/never_patch.txt", "repo"),
         ("scripts/ci/tests_ran.py", "repo"),
+        ("scripts/ci/tests_changed.py", "repo"),
         ("newfile", "all"),
     ],
 )
@@ -235,6 +236,7 @@ def test_jobs_match_ci_yml() -> None:
     selected = {
         "changes",
         "conventions",
+        "tests-changed",
         "journeys-offline",
         "tests-ran",
         "docker-publish-candidate",

@@ -72,6 +72,55 @@ jobs:
         continue-on-error: true
         run: python3 scripts/check_test_patches.py --base HEAD^1
 
+  # What a pull request does to the tests that were there before it: tests removed, checks
+  # dropped, sentences no test names any more. A report on the run's summary page; it is in no
+  # other job's `needs` and is not a required check. The old tests run only when a row has one.
+  tests-changed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18-alpine
+        env:
+          POSTGRES_USER: daimon
+          POSTGRES_PASSWORD: daimon
+          POSTGRES_DB: daimon
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U daimon"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon
+      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
+      ROWS: ${{ github.workspace }}/../tests-changed.json
+      # The runner has four cores; the default, two, is for a developer's machine.
+      TESTS_CHANGED_WORKERS: "4"
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+      - name: list what the change does to existing tests
+        id: list
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/ci/tests_changed.py list --rows "$ROWS"
+      - if: steps.list.outputs.old-tests == 'true'
+        uses: ./.github/actions/setup-daimon
+        with:
+          database: "true"
+      - name: run the old version of those tests
+        if: steps.list.outputs.old-tests == 'true'
+        timeout-minutes: 8
+        run: uv run python scripts/ci/tests_changed.py run --rows "$ROWS"
+      - name: show the table
+        if: always() && steps.list.outcome == 'success'
+        run: python3 scripts/ci/tests_changed.py show --rows "$ROWS"
+
   lint:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'lint')
