@@ -831,6 +831,7 @@ def create_mcp_app(
             if signer is not None:
                 from daimon.adapters.mcp.company_data_changes import ChangeDesk
                 from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.file_access import FileDesk
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.discord_admission import DiscordAdmission
 
@@ -862,8 +863,21 @@ def create_mcp_app(
                     decide=app.state.decide_personal,
                 )
                 app.state.change_desk = desk
+                files = FileDesk(
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    signer=signer,
+                    decide=app.state.decide_personal,
+                    changes=desk,
+                )
+                app.state.file_desk = files
                 register_agent_company_data_tools(
-                    mcp, runtime, decide=app.state.decide_personal, signer=signer, desk=desk
+                    mcp,
+                    runtime,
+                    decide=app.state.decide_personal,
+                    signer=signer,
+                    desk=desk,
+                    files=files,
                 )
             app.add_middleware(
                 DoorRefusalMiddleware,
@@ -1053,6 +1067,7 @@ def create_mcp_app(
         billing_config=effective_billing_config,
         fernet=fernet,
         desk=getattr(app.state, "change_desk", None),
+        files=getattr(app.state, "file_desk", None),
     )
 
     # GitHub App clone-auth: App-clone boots with only app_id +

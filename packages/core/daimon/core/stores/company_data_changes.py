@@ -26,7 +26,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 type Kind = Literal["everyday", "sensitive", "file"]
-"""`file`: a request to open one file for edits. Nothing makes one yet."""
+"""`file`: a request to open one file, which `stores.file_grants` keeps once the person says yes."""
 type Result = Literal[
     "changed", "unchanged", "needs_input", "partial", "refused", "not_sent", "unknown"
 ]
@@ -157,7 +157,7 @@ async def set_switch(session: AsyncSession, *, enabled: bool) -> Switch:
     return Switch(row.enabled, row.generation)
 
 
-async def _hold_person(session: AsyncSession, platform_user_id: str) -> None:
+async def hold_person(session: AsyncSession, platform_user_id: str) -> None:
     """One person's changes, in every workspace, are counted one at a time."""
     key = func.hashtextextended(literal(f"company-data-changes:{platform_user_id}"), 0)
     await session.execute(select(func.pg_advisory_xact_lock(key)))
@@ -202,7 +202,7 @@ async def earlier_same(
 ) -> Change | None:
     """The newest same change of the last day whose answer decides what a repeat may do: it
     waits in this conversation, runs, or changed (or may have changed) something."""
-    await _hold_person(session, change.platform_user_id)
+    await hold_person(session, change.platform_user_id)
     for row in await _changes(
         session,
         CompanyDataChange.platform_user_id == change.platform_user_id,
@@ -227,7 +227,7 @@ async def store(session: AsyncSession, change: Prepared) -> Change:
     switch = await read_switch(session)
     if not switch.enabled:
         raise SwitchedOff
-    await _hold_person(session, change.platform_user_id)
+    await hold_person(session, change.platform_user_id)
     mine = CompanyDataChange.platform_user_id == change.platform_user_id
     await session.execute(
         update(CompanyDataChange)
@@ -286,7 +286,7 @@ async def claim(session: AsyncSession, change: Change) -> uuid.UUID | None:
     """Take the one confirmation. None when another call has it, it expired, or it is void."""
     if not (await read_switch(session)).enabled:
         raise SwitchedOff
-    await _hold_person(session, change.platform_user_id)
+    await hold_person(session, change.platform_user_id)
     # A second press reads how the first one ended, also when that one used up the hour.
     if not await _changes(session, CompanyDataChange.id == change.id, _state == "waiting"):
         return None
@@ -347,6 +347,38 @@ async def settle(
         data=data,
         finished_at=_now(),
     )
+
+
+async def drop_waiting(
+    session: AsyncSession,
+    *,
+    accounts: Sequence[uuid.UUID],
+    platform_user_id: str,
+    kind: Kind,
+    same: Prepared | None = None,
+) -> int:
+    """End what waits of one kind, a yes that has not taken effect yet included: all of it, or
+    the same request made again (`same`). Answers with how many there were."""
+    await hold_person(session, platform_user_id)
+    names = ("match_hash", "conversation", "agent_id", "server") if same else ()
+    where = [getattr(CompanyDataChange, name) == getattr(same, name) for name in names]
+    said = "Another request replaced this." if same else "You stopped this."
+    dropped = await session.execute(
+        update(CompanyDataChange)
+        .where(
+            CompanyDataChange.account_id.in_(accounts),
+            CompanyDataChange.platform_user_id == platform_user_id,
+            CompanyDataChange.kind == kind,
+            or_(
+                _state == "waiting",
+                and_(_state == "running", CompanyDataChange.dispatch_started_at.is_(None)),
+            ),
+            *where,
+        )
+        .values(status="refused", result=said, finished_at=_now())
+        .execution_options(synchronize_session=False)
+    )
+    return cast(CursorResult[Any], dropped).rowcount
 
 
 async def _moved(

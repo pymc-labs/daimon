@@ -21,6 +21,7 @@ import httpx
 import structlog
 from cryptography.fernet import MultiFernet
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
@@ -90,9 +91,11 @@ def build_hub_app(
     auth: AuthProvider,
     billing_config: BillingConfig | None,
     desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> FastMCP:
     if platform != "discord":
         desk = None
+        files = None
     mcp = FastMCP(
         name=f"daimon-{platform}",
         auth=auth,
@@ -105,7 +108,7 @@ def build_hub_app(
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
-    register_hub_tools(mcp, runtime, billing_config=billing_config, desk=desk)
+    register_hub_tools(mcp, runtime, billing_config=billing_config, desk=desk, files=files)
     return mcp
 
 
@@ -178,6 +181,7 @@ def mount_hub_apps(
     billing_config: BillingConfig | None,
     fernet: MultiFernet | None,
     desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> list[str]:
     """Mount configured hub apps on ``app``. Returns the platforms mounted."""
     hub = settings.hub
@@ -217,6 +221,7 @@ def mount_hub_apps(
             auth=provider,
             billing_config=billing_config,
             desk=desk,
+            files=files,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):

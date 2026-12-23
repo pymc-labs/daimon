@@ -314,16 +314,29 @@ def _reply(chat: Setup, start: datetime, end: datetime, *, idle: bool = True) ->
     ]
 
 
-async def test_a_waiting_change_without_a_confirm_tool_is_left_out(on: Setup) -> None:
+@pytest.mark.parametrize("file_confirmation", [True, False], ids=["configured", "unavailable"])
+async def test_a_waiting_file_needs_its_confirmation_tool(
+    on: Setup, file_confirmation: bool
+) -> None:
+    if not file_confirmation:
+        on.hub = on.make_hub(desk=on.app.state.change_desk)
     started = datetime.now(UTC)
     await prepare(on)
     await sql(on, "UPDATE company_data_changes SET kind = 'file'")
     _reply(on, started, datetime.now(UTC))
     reply = await on.ask_hub("await_turn", daimon_id=str(on.agent), handle=SESSION)
     assert not reply.get("isError"), reply
-    assert reply["structuredContent"]["messages"] == ["Done."]
-    assert "changes" not in reply["structuredContent"]
-    assert (await rows(on))[0].kind == "file"
+    result = reply["structuredContent"]
+    assert result["messages"] == ["Done."]
+    (file,) = await rows(on)
+    assert file.kind == "file"
+    if file_confirmation:
+        assert result["changes"] == [
+            {"tool": "allow_document_edits", "change": file.change, "request": file.code}
+        ]
+        assert file.change in reply["content"][-1]["text"]
+    else:
+        assert "changes" not in result
 
 
 async def test_the_person_s_app_gets_what_waits_with_the_answer(on: Setup) -> None:

@@ -42,6 +42,7 @@ from pathlib import Path
 from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.personal_decision import decide_personal
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -211,6 +212,17 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         anthropic=client,
         billing_config=None,
     )
+    signer = IdentitySigner(generate_signing_key(), door_names=frozenset())
+    decide = partial(
+        decide_personal,
+        sessionmaker,
+        settings=settings,
+        discord=DiscordAdmission(settings, sessionmaker),
+        client=client,
+        deployment=deployment,
+    )
+    desk = ChangeDesk(sessionmaker, settings=settings, signer=signer, decide=decide)
+    files = FileDesk(sessionmaker, settings=settings, signer=signer, decide=decide, changes=desk)
     hub = build_hub_app(
         platform="discord",
         runtime=McpRuntime(
@@ -221,19 +233,8 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
-        desk=ChangeDesk(
-            sessionmaker,
-            settings=settings,
-            signer=IdentitySigner(generate_signing_key(), door_names=frozenset()),
-            decide=partial(
-                decide_personal,
-                sessionmaker,
-                settings=settings,
-                discord=DiscordAdmission(settings, sessionmaker),
-                client=client,
-                deployment=deployment,
-            ),
-        ),
+        desk=desk,
+        files=files,
     )
     return await app.state.mcp.local_provider.list_tools(), await hub.local_provider.list_tools()
 

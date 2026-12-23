@@ -711,7 +711,7 @@ _DESCRIPTIVE_METADATA = frozenset(
 (`daimon_isolated` decides which mounts it gets), so a change to it counts."""
 
 
-def _session_setup(agent: BetaManagedAgentsAgent) -> str:
+def session_setup(agent: BetaManagedAgentsAgent) -> str:
     """What an agent definition gives a session: all of it but its name, description
     and descriptive metadata (`_DESCRIPTIVE_METADATA`)."""
     multiagent = getattr(agent, "multiagent", None)
@@ -739,7 +739,7 @@ async def _refuse_a_changed_agent(
     """Refuse a message to a session started on an agent version since edited.
 
     The edit counts when it changed the agent's model, prompt, skills, MCP
-    servers, tools or session-shaping metadata (`_session_setup`), read from
+    servers, tools or session-shaping metadata (`session_setup`), read from
     the version the session started on and the current one.
 
     The comparison is of the agent's own definition, not of what each
@@ -768,7 +768,7 @@ async def _refuse_a_changed_agent(
         scope=scope,
         records=runtime.session_factory,
     )
-    if _session_setup(started) != _session_setup(agent):
+    if session_setup(started) != session_setup(agent):
         log.info(
             "agent_chat.agent_changed_refused",
             session_id=session.id,

@@ -1,13 +1,17 @@
-"""Send one admitted personal read to its signed receiver."""
+"""Send one admitted personal request to its signed receiver."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
 from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     buffer_door_reply,
+    edit_never_ran,
+    edit_outcome,
+    file_facts,
 )
 from daimon.adapters.mcp.personal_decision import PersonalDecision, Reason
 from daimon.adapters.mcp.personal_protocol import public_personal_answer
@@ -33,13 +37,17 @@ async def exchange_personal(
     signer: IdentitySigner,
     transport: httpx.AsyncBaseTransport | None = None,
     changes: bool = False,
+    edit: str | None = None,
+    signing_at: datetime | None = None,
+    on_write_exchange: Callable[[], None] | None = None,
 ) -> BufferedDoorReply:
-    """Sign the admitted request and return only its public answer."""
+    """Sign the admitted request and return only its public answer. `edit` is the exact text of an
+    edit; its outcome, and what the server says of a file, come back beside the answer."""
     admitted = decision.admitted
     if admitted.body["method"] == "tools/call":
         params = admitted.body["params"]
         assert isinstance(params, dict)
-        if params["name"] not in decision.reads:
+        if edit is None and params["name"] not in decision.reads:
             return BufferedDoorReply(403)
     server = decision.server
     assert server.workspaces is not None
@@ -49,14 +57,22 @@ async def exchange_personal(
         server,
         signer,
         workspace,
-        datetime.now(UTC),
+        signing_at if signing_at is not None else datetime.now(UTC),
         decision.document,
         transport=transport,
         sign_by=decision.deadline,
         app_changes=decision.changes if changes else (),
+        signed_arguments=edit,
+        on_write_exchange=on_write_exchange,
+        origin="app",
     )
-    if reply.status not in (200, 202, 204):
-        return BufferedDoorReply(reply.status)
+    if edit is not None and (not reply.call_id_digest or reply.audience != decision.audience):
+        return BufferedDoorReply(502, edit="uncertain")
+    # Read before the public answer is made, which drops every hidden field.
+    facts = file_facts(reply)
+    ended = None if edit is None else edit_outcome(reply, sent=True)
+    if reply.status not in (200, 202, 204) or (edit is not None and edit_never_ran(reply)):
+        return BufferedDoorReply(reply.status, edit=ended)
     try:
         answer = public_personal_answer(
             admitted,
@@ -66,5 +82,5 @@ async def exchange_personal(
             permitted_changes=decision.changes if changes else (),
         )
     except (ValueError, RecursionError):
-        return BufferedDoorReply(502)
-    return BufferedDoorReply(reply.status, answer)
+        return BufferedDoorReply(502, edit="uncertain" if edit is not None else None)
+    return BufferedDoorReply(reply.status, answer, file=facts, edit=ended)

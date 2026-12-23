@@ -68,6 +68,9 @@ class BufferedDoorReply:
     call_id_digest: str | None = None
     audience: str | None = field(default=None, repr=False)
     catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
+    file: FileFacts | None = field(default=None, repr=False)
+    """For Daimon alone: what the server says of the file beside its answer."""
+    edit: Literal["confirmed", "failed", "uncertain"] | None = None
 
 
 @dataclass(frozen=True)

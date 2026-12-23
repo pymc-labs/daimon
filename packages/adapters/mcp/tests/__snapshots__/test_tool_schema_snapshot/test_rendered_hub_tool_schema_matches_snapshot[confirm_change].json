@@ -1,6 +1,8 @@
 {
   "description": [
-    "Make one everyday change to company data (Notion, Toggl, Dub) that a Daimon prepared.",
+    "Make one everyday change to company data (Notion, Toggl, Dub), or to the person's",
+    "Google Calendar, Google Tasks or Google files (a new file or a copy), that a Daimon",
+    "prepared.",
     "",
     "Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a",
     "change the person confirmed."

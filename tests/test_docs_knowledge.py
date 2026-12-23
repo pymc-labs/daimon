@@ -116,7 +116,13 @@ def test_every_feature_names_a_real_page_and_anchor() -> None:
 
 def test_mcp_catalogue_documents_personal_change_tools() -> None:
     catalogue = _text("mcp-tools.md")
-    for tool in ("confirm_change", "confirm_sensitive_change", "check_change"):
+    for tool in (
+        "confirm_change",
+        "confirm_sensitive_change",
+        "check_change",
+        "allow_document_edits",
+        "stop_document_edits",
+    ):
         assert f"| `{tool}` |" in catalogue
     assert "use `request`" in " ".join(catalogue.split())
 

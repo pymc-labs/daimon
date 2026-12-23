@@ -53,6 +53,7 @@ log = structlog.get_logger(__name__)
 CONFIRM_TOOLS: Final[dict[Kind, str]] = {
     "everyday": "confirm_change",
     "sensitive": "confirm_sensitive_change",
+    "file": "allow_document_edits",
 }
 NOTHING: Final = "Nothing changed."
 OFF: Final = f"{NOTHING} Changes from your own app are switched off. Ask in a Daimon chat."
@@ -221,7 +222,7 @@ class ChangeDesk:
         except (ArithmeticError, LookupError, RecursionError, TypeError, ValueError):
             raise ChangeRefused(f"{NOTHING} These values can't be shown exactly.") from None
         change_id = uuid.uuid4()
-        workspace = await self._workspace(driver)
+        workspace = await self.workspace(driver)
         kept: list[Change] = []
 
         async def keep(db: AsyncSession, decision: PersonalDecision) -> None:
@@ -303,7 +304,7 @@ class ChangeDesk:
         await self._admit(driver, token, target, tool, arguments, change_id, exact, keep)
         return kept[0]
 
-    async def _workspace(self, driver: AgentChatDriver) -> str | None:
+    async def workspace(self, driver: AgentChatDriver) -> str | None:
         """The workspace's name, when this person has more than one."""
         tenants = {
             t.id: t for t in await list_tenants_by_platform(self._sessions, platform="discord")

@@ -13,6 +13,7 @@ from daimon.core._models import FileGrant, FileGrantAttempt
 from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import purge_account
 from daimon.core.stores import file_grants as grants
+from daimon.core.stores.company_data_changes import set_switch
 from daimon.core.stores.file_grants import Attempt, Conversation, Permission
 from daimon.core.stores.mux_state import database_clock
 from daimon.testing.factories import make_account
@@ -150,20 +151,22 @@ async def test_an_app_permission_ends_with_the_switch_and_the_agents_setup(
     db_session: AsyncSession,
 ) -> None:
     where = await _place(db_session, "app")
-    first = await grants.open_from_app(db_session, where, FACTS, **APP)
+    switch = await set_switch(db_session, enabled=True)
+    app = APP | {"generation": switch.generation}
+    first = await grants.open_from_app(db_session, where, FACTS, **app)
     for now, answer in (
         ({"generation": None}, "off"),
-        ({"generation": 4}, "off"),
+        ({"generation": switch.generation + 1}, "off"),
         ({"setup": "setup-2"}, "changed"),
     ):
-        assert await grants.usable(db_session, where, **EDIT, **(APP | now)) == answer
-    second = await grants.open_from_app(db_session, where, FACTS, **APP)
-    assert await grants.usable(db_session, where, **EDIT, **APP) == second, "the newest counts"
-    stale = await grants.begin_attempt(db_session, where, **EDIT, **APP, expected=first.id)
+        assert await grants.usable(db_session, where, **EDIT, **(app | now)) == answer
+    second = await grants.open_from_app(db_session, where, FACTS, **app)
+    assert await grants.usable(db_session, where, **EDIT, **app) == second, "the newest counts"
+    stale = await grants.begin_attempt(db_session, where, **EDIT, **app, expected=first.id)
     assert stale == "over", "an edit checked under the first one isn't made under the second"
     stopped = await grants.stop_app(db_session, accounts=[where.account_id], user="900")
     assert stopped == ["Q4 plan"]
-    assert await grants.usable(db_session, where, **EDIT, **APP) == "over"
+    assert await grants.usable(db_session, where, **EDIT, **app) == "over"
 
 
 async def test_the_hundredth_edit_still_runs_and_ends_the_permission(

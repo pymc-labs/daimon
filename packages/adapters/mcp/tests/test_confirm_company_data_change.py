@@ -197,10 +197,15 @@ async def test_what_is_not_exactly_the_person_s_change_sends_nothing(
 
 
 @pytest.mark.parametrize("tool", ["confirm_change", "confirm_sensitive_change"])
-async def test_a_file_change_refuses_app_confirmation(on: Setup, wire: Wire, tool: str) -> None:
+async def test_a_file_change_needs_its_own_confirmation_tool(
+    on: Setup, wire: Wire, tool: str
+) -> None:
     await prepare(on)
     await sql(on, "UPDATE company_data_changes SET kind = 'file'")
-    assert await confirm(on, tool=tool) == (True, changes.CHAT)
+    assert await confirm(on, tool=tool) == (
+        True,
+        "Nothing changed. This change needs allow_document_edits.",
+    )
     assert wire.sent == [] and (await rows(on))[0].status == "waiting"
 
 
@@ -397,7 +402,7 @@ async def test_the_tools_carry_the_labels_apps_ask_by(on: Setup) -> None:
     app = on.hub.http_app(path="/mcp", stateless_http=True, json_response=True)
     listed: Any = await mcp_session(app, token="fresh", method="tools/list", params={}, path="/mcp")
     tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
-    for name in ("confirm_change", "confirm_sensitive_change"):
+    for name in ("confirm_change", "confirm_sensitive_change", "allow_document_edits"):
         assert tools[name]["annotations"] == {
             "readOnlyHint": False,
             "destructiveHint": True,
@@ -406,4 +411,14 @@ async def test_the_tools_carry_the_labels_apps_ask_by(on: Setup) -> None:
         }
         assert tools[name]["_meta"]["anthropic/requiresUserInteraction"] is True
         assert sorted(tools[name]["inputSchema"]["required"]) == ["change", "request"]
+    for name in ("confirm_change", "confirm_sensitive_change"):
+        assert "Google Calendar" in tools[name]["description"]
+    for name in ("confirm_change", "check_change"):
+        assert "Google files" in " ".join(tools[name]["description"].split())
     assert tools["check_change"]["annotations"]["readOnlyHint"] is True
+    assert tools["stop_document_edits"]["annotations"] == {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }, "an app need not ask before a stop"

@@ -62,8 +62,10 @@ from daimon.core.stores.session_settle_state import find_agent_chat_session
 from daimon_door import (
     CardWrite,
     Document,
+    FileGrantWrite,
     JsonValue,
     document_text,
+    may_run_under_sitting,
     needs_exact_card,
     read_document,
 )
@@ -148,12 +150,14 @@ class PersonalDecision:
 
     @property
     def changes(self) -> tuple[str, ...]:
-        """The changes this person's own app may be asked to confirm."""
+        """The changes and opened-file tools this person's own app may use."""
         return tuple(
             name
             for name, use in self.server.door.from_apps.items()
-            if use in ("everyday", "sensitive")
-            and name in self.server.door.cards
+            if (
+                use == "file"
+                or (use in ("everyday", "sensitive") and name in self.server.door.cards)
+            )
             and name not in self.scope.tools.denied
         )
 
@@ -166,6 +170,7 @@ class PersonalDecision:
         return None if self.audience is None else read_document(self.audience)
 
 
+type FileUse = Literal["file", "facts"]
 type Step = Callable[[AsyncSession, PersonalDecision], Awaitable[None]]
 
 
@@ -214,21 +219,33 @@ def _require_live(deadline: float) -> None:
         raise PersonalRefused("unavailable")
 
 
+def _needs_open_file(request: DoorRequest) -> dict[str, JsonValue]:
+    message = "Nothing changed. This works on one file you open from a Daimon conversation."
+    return {
+        "jsonrpc": "2.0",
+        "id": request.body["id"],
+        "error": {"code": -32003, "message": message, "data": {"changed": False}},
+    }
+
+
 def _admit(
     evidence: ConfirmedPersonalScope,
     server: DoorServer,
     tool: str | None,
     request: DoorRequest,
-    approved: CardWrite | None,
+    approved: CardWrite | FileGrantWrite | None,
+    file_use: FileUse | None,
 ) -> tuple[tuple[str, ...], str | None]:
     tools = evidence.scope.tools
+    declared = None if tool is None else server.door.from_apps.get(tool)
+    if (declared if declared in ("file", "facts") else None) != file_use:
+        # Only the file desk asks for a tool that works on an opened file, or for a file's facts.
+        raise PersonalRefused("tool", _needs_open_file(request))
     if approved is not None:
         # An "ask" rule is met by the person's confirmation; a deny never is.
-        if (
-            tool is None
-            or tool in tools.denied
-            or not needs_exact_card(dict(server.door.tools).get(tool))
-        ):
+        kind = None if tool is None else dict(server.door.tools).get(tool)
+        fits = may_run_under_sitting if isinstance(approved, FileGrantWrite) else needs_exact_card
+        if tool is None or tool in tools.denied or not fits(kind):
             raise PersonalRefused("tool")
         document = personal_write_document(evidence, approved)
         if not isinstance(document, Document):
@@ -243,17 +260,6 @@ def _admit(
         )
         return reads, None
 
-    if server.door.from_apps.get(tool) in ("file", "facts"):
-        # One file the person opens first from a Daimon conversation, which no app can do yet.
-        # The list leaves these out, but a caller can still name one.
-        raise PersonalRefused(
-            "tool",
-            {
-                "jsonrpc": "2.0",
-                "id": request.body["id"],
-                "error": {"code": -32000, "message": "You can't use this tool here."},
-            },
-        )
     decision = personal_tool_decision(
         server.door,
         tool,
@@ -291,8 +297,9 @@ async def _observe(
     target: PersonalRegistration,
     admitted: DoorRequest,
     ready_by: float,
-    approved: CardWrite | None,
+    approved: CardWrite | FileGrantWrite | None,
     step: Step | None,
+    file_use: FileUse | None,
 ) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
@@ -376,7 +383,7 @@ async def _observe(
                     # The agent that calls must itself be one this person may use here.
                     raise PersonalRefused("connection")
                 credential_end = min(credential_end, confirmed_end)
-                reads, audience = _admit(result, server, tool, request, approved)
+                reads, audience = _admit(result, server, tool, request, approved, file_use)
                 deadline = min(limit, credential_end, result.deadline)
                 outcome = PersonalDecision(
                     binding,
@@ -420,8 +427,9 @@ async def decide_personal(
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
-    approved: CardWrite | None = None,
+    approved: CardWrite | FileGrantWrite | None = None,
     step: Step | None = None,
+    file_use: FileUse | None = None,
 ) -> PersonalDecision:
     """Decide one request. `step` is written in the same transaction, under the same locks, as
     the last check, so it commits only if everything still holds."""
@@ -444,6 +452,7 @@ async def decide_personal(
                 ready_by,
                 approved,
                 step,
+                file_use,
             )
     except PersonalRefused:
         raise
