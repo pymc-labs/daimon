@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import discord
 import pytest
@@ -16,26 +16,35 @@ from daimon.adapters.discord.room_write_approval import RoomWriteApprovals, _sto
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.door_approval import run_id
+from daimon.core.door_execution import ExecutionRefused
 from daimon.core.door_issue import IssuedApproval
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_write_face import (
     Facts,
+    Notice,
     PrivateApproval,
     Requester,
     ThreadApproval,
     render_stored_approval,
 )
+from daimon.core.stores import mux_state, turn_origins
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
-from daimon.core.stores.domain import ProofEvidence
+from daimon.core.stores.domain import ProofEvidence, Role
 from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.mux_state import fixed_clock
-from daimon.testing.factories import make_platform_principal
+from daimon.core.turn.posture import PolicyApproval
+from daimon.testing.factories import bind_origin_to_lease, make_platform_principal
+from daimon.testing.turn_fakes import FakeAnthropic, YieldEvent, run_turn_on_leg
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Lease, Slot
 from sqlalchemy import event as sql_event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 from packages.core.tests.factories.write_proofs import proof_evidence
+from packages.core.tests.turn.conftest import make_end_turn, make_status_idle
+from packages.core.tests.turn.test_driver_policy_approval import _confirmations, _script
 from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only
 
 
@@ -230,6 +239,7 @@ class RunningCard:
         self.cards = RoomWriteApprovals(timeout_at=self.timeout_at)
         self.timer = None
         self.invalidate_on = None
+        self.lose_lease_on = None
         self.after_press = None
         self.stopped = asyncio.Event()
         self.now: datetime = at(1)
@@ -243,6 +253,8 @@ class RunningCard:
 
     async def apply_live(self, build):
         event = build(compare)
+        if isinstance(event, self.lose_lease_on or ()):
+            raise ExecutionRefused("changed")
         if isinstance(event, self.invalidate_on or ()):
             event = build(only(LIVE, {self.issued.row.id: proofs.Unavailable.INVALIDATED}))
         self.events.append(event)
@@ -283,6 +295,7 @@ class RunningCard:
 )
 async def test_only_the_asker_can_answer_once(card_case, answer_index, state, notice):
     card = RunningCard(card_case)
+    card.issued = replace(card.issued, hold_until=at(60))
 
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
@@ -308,7 +321,9 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         first.response.defer.assert_awaited_once()
         second.response.defer.assert_awaited_once()
 
-    assert (await card.stored()).status == state
+    stored = await card.stored()
+    assert stored.status == state
+    assert stored.expires_at == card.issued.row.expires_at
     assert [type(event) for event in card.events] == [
         proofs.Post,
         proofs.EnableAck,
@@ -330,6 +345,136 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         assert (
             await card.case.commit(card.case.claim(), seconds=3)
         ).outcome is not proofs.Outcome.CLAIMED
+
+
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True)
+@pytest.mark.parametrize(
+    "answer",
+    ["expired", "denied", "approved", "first_refused", "permission", "lease", "stop", "turn_end"],
+)
+async def test_approved_change_survives_the_other_card(card_case, answer):
+    first = RunningCard(card_case)
+    first.issued = replace(first.issued, hold_until=at(60))
+    args = {"person": {"name": "item-b", "n": 2}}
+    issue = replace(first.case.issue("second"), arguments=args)
+    row = (await first.case.commit(issue, seconds=2)).row
+    assert row is not None
+    approval = render_stored_approval(
+        row,
+        server=first.server,
+        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+    )
+    assert isinstance(approval, ThreadApproval | PrivateApproval)
+    second = RunningCard(
+        (first.case, IssuedApproval(row, approval, hold_until=at(60)), first.server)
+    )
+    second.now = at(3)
+
+    provider = FakeAnthropic()
+    _script(provider, ("first", "sample", "change"), ("second", "sample", "change"))
+    provider.beta.sessions.events.stream_scripts.append(
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))]
+    )
+    cards = {"first": first, "second": second}
+    approved = asyncio.Event()
+    approval_text = []
+    second_approved = answer in ("approved", "first_refused")
+
+    async def record_approval(view):
+        body = _text(view)
+        if "Approved." in body:
+            approval_text.append(body)
+            approved.set()
+
+    async def decide(call):
+        return await cards[call.tool_use_id].run()
+
+    first.transport.before_edit = record_approval
+    original_apply = first.apply_live
+
+    async def slow_first_recheck(build):
+        if second_approved and isinstance(build(compare), proofs.CheckApproved):
+            first.now = second.now = at(23)
+        return await original_apply(build)
+
+    first.apply_live = slow_first_recheck
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(
+            run_turn_on_leg(
+                provider,
+                user_message="Save both",
+                tool_confirmation=PolicyApproval(decide),
+                cancel=first.stopped,
+                interrupt_timeout_s=0.05,
+            )
+        )
+        await first.ack.wait()
+        await second.ack.wait()
+        await first.press(_buttons(first.transport.edits[0])[0])
+        await approved.wait()
+        assert _confirmations(provider) == []
+        assert (await first.stored()).expires_at == at(60)
+        assert (await second.stored()).expires_at == row.expires_at
+
+        first.now = second.now = at(22 if answer == "expired" else 21)
+        if second_approved:
+            first.now = second.now = row.expires_at - timedelta(seconds=5)
+        if answer == "stop":
+            first.stopped.set()
+        elif answer == "turn_end":
+            turn.cancel()
+        elif answer == "expired":
+            assert second.timer is not None
+            second.timer.reschedule(asyncio.get_running_loop().time() - 1)
+        else:
+            if answer in ("permission", "first_refused"):
+                first.invalidate_on = proofs.CheckApproved
+            if answer == "lease":
+                first.lose_lease_on = proofs.CheckApproved
+            await second.press(_buttons(second.transport.edits[0])[int(not second_approved)])
+
+    if answer in {"permission", "lease", "stop", "turn_end"}:
+        assert all(event["result"] == "deny" for event in _confirmations(provider))
+        assert (await first.stored()).status == "retired"
+        assert "Nothing changed." in _text(first.transport.edits[-1])
+        return
+
+    assert turn.result().error is None
+    assert (await second.stored()).status == ("approved" if second_approved else answer)
+    batches = [
+        batch
+        for _, batch in provider.beta.sessions.events.sent_events
+        if any(event["type"] == "user.tool_confirmation" for event in batch)
+    ]
+    assert len(batches) == 1
+    allowed = [event["tool_use_id"] for event in batches[0] if event["result"] == "allow"]
+    expected = ["first"] if answer != "first_refused" else []
+    if second_approved:
+        expected.append("second")
+    assert allowed == expected
+    if second_approved:
+        second_row = await second.stored()
+        assert second_row.answered_at == row.expires_at - timedelta(seconds=5)
+        assert second_row.expires_at == at(60)
+        assert "The change will start in a moment." in _text(second.transport.edits[-1])
+        assert all(
+            "It starts when every other request" not in _text(view)
+            for view in second.transport.edits
+        )
+        assert (
+            await second.case.commit(second.case.claim(args), clock=fixed_clock(second.now))
+        ).outcome is proofs.Outcome.CLAIMED
+    if answer == "first_refused":
+        assert (await first.stored()).status == "retired"
+        assert "Nothing changed." in _text(first.transport.edits[-1])
+        return
+    claim = await first.case.commit(first.case.claim(), clock=fixed_clock(first.now))
+    assert claim.outcome is proofs.Outcome.CLAIMED
+    assert (await first.case.commit(first.case.claim(), clock=fixed_clock(first.now))).outcome is (
+        proofs.Outcome.WAIT
+    )
+    assert "It starts when every other request is answered or expires." in approval_text[0]
+    assert "The change will start in a moment." in approval_text[-1]
 
 
 @pytest.mark.parametrize("end", ["stop", "expiry", "early_expiry"])
@@ -896,6 +1041,164 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
         assert "Nothing changed." not in text
 
 
+async def _start_card_lease(card: RunningCard, *, ttl: int) -> Lease:
+    row = card.issued.row
+    source = row.evidence.source
+    origin_id = UUID(row.evidence.execution.origin_id)
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(
+                tenant_id=str(row.tenant_id), platform="discord", channel_id="lease-channel"
+            ),
+            thread_id=source.thread_id,
+        ),
+        account_id=str(row.account_id),
+    )
+    async with card.case.factory.begin() as db:
+        lease = await mux_state.acquire_lease(
+            db,
+            slot,
+            holder="worker",
+            turn_id="first",
+            clock=fixed_clock(at(0)),
+            ttl=timedelta(seconds=ttl),
+        )
+        await turn_origins.create_origin(
+            db,
+            origin_id=origin_id,
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            platform="discord",
+            parent_channel_id=source.parent_channel_id,
+            thread_id=source.thread_id,
+            responder_ma_agent_id="agent",
+            responder_name="Agent",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=at(120),
+            now=at(0),
+            sender_foreign=False,
+            shared_channel=False,
+            platform_message_id=source.message_id,
+        )
+        await bind_origin_to_lease(db, origin_id=origin_id, holder=lease.holder, fence=lease.fence)
+    return lease
+
+
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True)
+@pytest.mark.parametrize("loss", ["lease_expires", "new_turn", "origin_gone"])
+async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss):
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    lease = await _start_card_lease(card, ttl=20)
+    card.now = at(10)
+    guild, place = proofs.press_route(row.evidence.source)
+    await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+    held = await card.case.commit(
+        proofs.Press(
+            row.id, "55", guild, place, "44", True, proofs.Answer.APPROVE, at(60), compare=compare
+        ),
+        seconds=2,
+    )
+    assert held.row is not None and held.row.expires_at == at(60)
+    sibling = await card.case.issue_row("second")
+    posted = await card.case.commit(
+        proofs.Post(sibling.id, 0, "45", True, compare=compare), seconds=3
+    )
+    assert posted.row is not None
+
+    def message(id, view):
+        return SimpleNamespace(
+            id=id,
+            author=SimpleNamespace(id=12),
+            components=[discord.Container(view.to_components()[0], None)],
+            edit=AsyncMock(),
+        )
+
+    held_message = message(
+        44,
+        _view(
+            "First request",
+            notice=Notice(
+                "Approved.", "It starts when every other request is answered or expires."
+            ),
+            proof=row.id,
+        ),
+    )
+    open_message = message(
+        45,
+        _view(
+            "Second request",
+            notice=approval.card.decision,
+            card=approval.card,
+            proof=sibling.id,
+            enabled=True,
+        ),
+    )
+    ticks = asyncio.Queue()
+
+    async def wait_for_poll():
+        tick = asyncio.get_running_loop().create_future()
+        ticks.put_nowait(tick)
+        await tick
+
+    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll)
+    if loss == "new_turn":
+        async with card.case.factory.begin() as db:
+            await mux_state.release_lease(db, lease)
+            await mux_state.acquire_lease(
+                db,
+                lease.slot,
+                holder=lease.holder,
+                turn_id="second",
+                clock=card.db_clock,
+                ttl=timedelta(seconds=90),
+            )
+    if loss == "origin_gone":
+        async with card.case.factory.begin() as db:
+            await turn_origins.delete_origin(db, origin_id=UUID(row.evidence.execution.origin_id))
+
+    try:
+        await restarted.reconcile_startup(
+            [held.row, posted.row],
+            client=SimpleNamespace(
+                user=held_message.author,
+                get_partial_messageable=lambda *_, **__: SimpleNamespace(
+                    fetch_message=AsyncMock(side_effect={44: held_message, 45: open_message}.get)
+                ),
+            ),
+            servers=(card.server,),
+            may_edit=lambda: True,
+            sessions=card.case.factory,
+            db_clock=card.db_clock,
+        )
+        assert "This request has ended." in _text(open_message.edit.await_args.kwargs["view"])
+        if loss == "lease_expires":
+            async with asyncio.timeout(4):
+                tick = await ticks.get()
+                held_message.edit.assert_not_awaited()
+                assert (await card.stored()).status == "approved"
+                card.now = at(21)
+                watch = restarted._refreshing[row.id]
+                tick.set_result(None)
+                next_tick = asyncio.create_task(ticks.get())
+                try:
+                    done, _ = await asyncio.wait(
+                        (watch, next_tick), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    assert watch in done
+                finally:
+                    next_tick.cancel()
+                    await asyncio.gather(next_tick, return_exceptions=True)
+        assert (await card.stored()).status == "retired"
+        assert "Nothing changed." in _text(held_message.edit.await_args.kwargs["view"])
+    finally:
+        watches = list(restarted._startup_refreshes)
+        restarted.stop_startup_refreshes()
+        await asyncio.gather(*watches, return_exceptions=True)
+
+
 @pytest.mark.parametrize(
     ("state", "notice", "status"),
     [
@@ -921,6 +1224,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     from packages.core.tests.write_proof_support import settlement
 
     card = RunningCard(card_case)
+    await _start_card_lease(card, ttl=120)
     row, approval = card.issued.row, card.issued.approval
     assert approval is not None
     if state == "pending":

@@ -673,9 +673,9 @@ async def test_issue_requires_the_installed_write_without_connection_conflict(
     ]
 
 
-@pytest.mark.parametrize("ends", [False, True], ids=["shorten-timeout", "ends-during-read"])
+@pytest.mark.parametrize("bound", ["turn", "credential", "ends-during-read"])
 async def test_issue_measures_turn_time_left_after_provider_read(
-    read_setup, issuer, monkeypatch, ends
+    read_setup, issuer, monkeypatch, bound
 ):
     from daimon.core.door_issue import IssuedApproval, issue_approval
 
@@ -683,17 +683,19 @@ async def test_issue_measures_turn_time_left_after_provider_read(
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
     issuer["turn_ends_at"] = now + 10
+    if bound == "credential":
+        issuer["credential"] = replace(issuer["credential"], expires_at=_at(8))
 
     async def advance(request):
         nonlocal now
         if request.url.path == SESSION_PATH:
-            now += 11 if ends else 4
+            now += 11 if bound == "ends-during-read" else 4
 
     read_setup.interleave = advance
     read_setup.queue()
     with capture_logs() as logs:
         result = await issue_approval(read_setup.sessions, **issuer)
-    if ends:
+    if bound == "ends-during-read":
         assert isinstance(result, Refusal)
         assert [entry["reason"] for entry in logs if entry["event"] == "door.approval_refused"] == [
             "expired"
@@ -701,7 +703,9 @@ async def test_issue_measures_turn_time_left_after_provider_read(
         assert await _rows(read_setup) == []
     else:
         assert isinstance(result, IssuedApproval)
-        assert result.row.expires_at == _at(9)
+        expected = issuer["credential"].expires_at if bound == "credential" else _at(9)
+        assert result.row.expires_at == expected
+        assert result.hold_until == expected
 
 
 async def test_renewed_credential_cannot_reuse_the_original_approval(read_setup, issuer):
