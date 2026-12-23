@@ -61,10 +61,7 @@ STEPS = {
     "check": (),
     "finish-reword": ('daimon cutover reword install --tenant "$TENANT" --run "$RUN"',),
     "retire": (),
-    "undo": (
-        'daimon cutover swap-server --restore "$COPY"',
-        'daimon sessions start-fresh --tenant "$TENANT"',
-    ),
+    "undo": ('daimon cutover swap-server --restore "$COPY"',),
 }
 
 
