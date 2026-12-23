@@ -44,7 +44,7 @@ class WriteRequestTooLarge(ValueError):
 type WriteAnswer = (
     tuple[Success, dict[str, JsonValue]]
     | tuple[Literal[WriteResolution.REFUSED], str | None]
-    | tuple[Literal[WriteResolution.LOST], None]
+    | tuple[Literal[WriteResolution.LOST], str | None]
 )
 
 
@@ -292,9 +292,26 @@ def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswe
         raise ValueError("invalid receiver response")
     if result.get("isError") is True:
         if uncertain:
-            return WriteResolution.LOST, None
+            # The words say what is known; a stopped list says it item by item.
+            return WriteResolution.LOST, _visible_content(result)
         return WriteResolution.REFUSED, _visible_content(result)
     return Success(_visible_content(result)), result
+
+
+type WriteEffect = Literal["changed", "unchanged", "needs_input", "partial"]
+_EFFECTS: tuple[WriteEffect, ...] = ("changed", "unchanged", "needs_input", "partial")
+
+
+def write_effect(body: bytes, content_type: str) -> WriteEffect | None:
+    """What a receiver says its tool did. None: it did not say, so nothing may be assumed."""
+    try:
+        answer = _answer_object(body, content_type)
+    except ValueError:
+        return None
+    result = None if "error" in answer else answer.get("result")
+    meta = result.get("_meta") if isinstance(result, dict) else None
+    said = meta.get("daimon/effect") if isinstance(meta, dict) else None
+    return next((effect for effect in _EFFECTS if effect == said), None)
 
 
 def classify_write_response(
