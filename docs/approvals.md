@@ -16,8 +16,9 @@ Daimon always asks for its own confirmed actions and permission changes.
 
 When you mention a Claude agent in an eligible public Discord thread, it can
 ask you to approve a change to connected data. The card shows the proposed
-change and updates with the result. In a private Discord chat, a Claude agent
-can save a Gmail draft without a card.
+change and updates with the result. In a thread, these changes always need a
+card. Slack and Teams have no cards for these changes. In a private Discord
+chat, a Claude agent can save a Gmail draft without a card.
 
 ## Ask or allow writes
 
