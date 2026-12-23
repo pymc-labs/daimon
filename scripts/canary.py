@@ -5,8 +5,9 @@ backend's QA channel and waits for the answer. A backend passes when Daimon answ
 "done" in the thread it opened on the question in under `--limit` seconds and, unless
 `--no-outcomes`, that thread's single outcome row (read from the database in the
 workers VM over IAP) ended `completed` in under `--limit` with models from the
-expected provider. With outcome access, the canary also checks the settled thread
-for attachments, extra text and model availability notices. Every result is written
+expected provider. With outcome access, the canary waits briefly for detached file
+delivery, then checks the thread for attachments, extra text and model availability
+notices. The wait does not count toward answer time. Every result is written
 to Cloud Logging as `daimon-canary` (ERROR when it failed), which an alert policy in
 the project watches. Exit status 1 if any backend failed.
 
@@ -237,22 +238,26 @@ def settled_reply_problem(discord: Discord, thread: str) -> str | None:
         page = f"{path}&before={replies[-1]['id']}"
 
 
+OUTCOME_SQL = (
+    "SELECT o.channel_id, o.thread_id, o.reason, o.duration_ms, "
+    "o.cost_usd::text AS cost_usd, o.started_at, o.model_ids, "
+    # A slot can move to another provider. Match the generation for this turn's native session.
+    "(SELECT b.provider FROM journal_session j JOIN provider_binding b "
+    "ON b.binding_id = j.binding_id AND b.tenant_id = j.tenant_id "
+    "WHERE j.tenant_id = o.tenant_id AND j.session_id = o.session_id "
+    "AND b.binding->'native_refs'->>'session' = o.session_id "
+    "ORDER BY b.generation DESC LIMIT 1) AS backend "
+    "FROM turn_outcomes o WHERE o.platform = 'discord' AND o.thread_id = ANY(:threads) "
+    "ORDER BY o.started_at"
+)
+
 QUERY = """
 import asyncio, json
 from daimon.core.config import load_settings
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 WANTED = json.loads({wanted!r})
-SQL = (
-    "SELECT o.channel_id, o.thread_id, o.reason, o.duration_ms, "
-    "o.cost_usd::text AS cost_usd, o.started_at, o.model_ids, "
-    "(SELECT DISTINCT b.provider FROM thread_sessions s JOIN provider_binding b "
-    "ON b.binding_id = s.binding_id AND b.generation = s.binding_generation "
-    "WHERE s.tenant_id = o.tenant_id AND s.platform = o.platform "
-    "AND s.thread_id = o.thread_id AND s.ma_session_id = o.session_id) AS backend "
-    "FROM turn_outcomes o WHERE o.platform = 'discord' AND o.thread_id = ANY(:threads) "
-    "ORDER BY o.started_at"
-)
+SQL = {sql!r}
 async def main():
     url = load_settings().database.url
     url = url.get_secret_value() if hasattr(url, "get_secret_value") else str(url)
@@ -269,7 +274,9 @@ def outcomes(threads: list[str]) -> list[dict[str, object]]:
     """The outcome rows of exactly these canary threads, read in the Discord worker.
     Thread ids are Discord snowflakes, checked before they leave."""
     assert threads and all(t.isdigit() for t in threads)
-    code = base64.b64encode(QUERY.format(wanted=json.dumps(threads)).encode()).decode()
+    code = base64.b64encode(
+        QUERY.format(wanted=json.dumps(threads), sql=OUTCOME_SQL).encode()
+    ).decode()
     remote = (
         "sudo docker exec -i $(sudo docker ps -q --filter name=daimon-discord | head -1) "
         f"python -c \"import base64;exec(base64.b64decode('{code}'))\""
@@ -334,7 +341,9 @@ def judge(check: Check, rows: list[dict[str, object]] | None, limit_s: float) ->
         check.problem = "the outcome row names another channel"
     elif check.reason != "completed":
         check.problem = f"the turn ended {check.reason}, not completed"
-    elif check.recorded_backend is not None and check.recorded_backend != check.backend:
+    elif check.recorded_backend is None:
+        check.problem = "the outcome row has no backend for this session"
+    elif check.recorded_backend != check.backend:
         check.problem = "the outcome row names another backend"
     elif not model_ids:
         check.problem = "the outcome row recorded no models"
@@ -366,7 +375,14 @@ def report(check: Check, env: str, run_url: str | None) -> None:
     )
 
 
-def run(checks: list[Check], limit: float, wait_s: float, read_outcomes: bool) -> None:
+def run(
+    checks: list[Check],
+    limit: float,
+    wait_s: float,
+    read_outcomes: bool,
+    *,
+    output_settle_s: float = 15.0,
+) -> None:
     """Every failure lands on a check, so each backend is still reported."""
     try:
         discord = Discord(qa_token())
@@ -391,12 +407,20 @@ def run(checks: list[Check], limit: float, wait_s: float, read_outcomes: bool) -
             check.problem = check.problem or f"outcome read failed: {type(error).__name__}"
         return
     for check in checks:
-        if rows is not None and check.problem is None and check.thread is not None:
-            try:
-                check.problem = settled_reply_problem(discord, check.thread)
-            except Exception as error:
-                check.problem = f"settled reply read failed: {type(error).__name__}"
         judge(check, rows, limit)
+    if rows is None:
+        return
+    passed = [(check, check.thread) for check in checks if check.ok and check.thread is not None]
+    if not passed:
+        return
+    # Discord can post files from the detached output sweep after the outcome commits.
+    time.sleep(output_settle_s)
+    for check, thread in passed:
+        try:
+            check.problem = settled_reply_problem(discord, thread)
+        except Exception as error:
+            check.problem = f"settled reply read failed: {type(error).__name__}"
+        check.ok = check.problem is None
 
 
 def main() -> int:
