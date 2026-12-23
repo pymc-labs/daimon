@@ -280,6 +280,8 @@ save the configuration privately for rollback. With services stopped, apply
 both reviewed registrations and refresh worker settings. If interrupted,
 restore the saved configuration before retrying.
 
+Optionally [disable memory](isolation.md#turn-memory-off-for-a-workspace).
+
 Start the new server, check readiness, then start MCP. Recreate only the
 interactive workers on their recorded images. Skip the deploy refresh to keep
 the scheduler stopped. Match names and digests in the MCP and Discord
