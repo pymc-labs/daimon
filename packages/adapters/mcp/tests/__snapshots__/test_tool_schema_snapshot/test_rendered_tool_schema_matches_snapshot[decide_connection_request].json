@@ -1,7 +1,8 @@
 {
   "description": [
-    "Admin only: approve or decline a request to share a connection, loosen what it may",
-    "change, or share an agent."
+    "Admin only: approve or decline requests to share a connection, loosen what it may",
+    "change, approve its new tools or skills, or share an agent. The person confirms on one",
+    "card that lists each request."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -9,9 +10,12 @@
       "approve": {
         "type": "boolean"
       },
-      "request": {
-        "description": "A request id from list_connections.",
-        "type": "string"
+      "requests": {
+        "description": "Request ids from list_connections.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       },
       "skills": {
         "anyOf": [
@@ -31,7 +35,7 @@
       }
     },
     "required": [
-      "request",
+      "requests",
       "approve"
     ],
     "type": "object"

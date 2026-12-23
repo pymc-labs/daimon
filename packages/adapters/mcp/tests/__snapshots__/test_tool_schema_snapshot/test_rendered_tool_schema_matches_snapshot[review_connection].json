@@ -1,55 +1,47 @@
 {
   "description": [
-    "Admin only: set one tool of a connection to read, change or off, or approve one",
-    "skill that waits."
+    "Admin only: approve a connection's tools as reads or as changes, turn tools off and",
+    "approve skills. The person confirms the whole review on one card, so put all of it in",
+    "one call."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "changes": {
+        "default": [],
+        "description": "Tools that change something.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
       "connection": {
         "description": "The connection's handle from list_connections, or its name.",
         "type": "string"
       },
-      "kind": {
-        "anyOf": [
-          {
-            "enum": [
-              "read",
-              "change",
-              "off"
-            ],
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "description": "read, change or off. Goes with tool."
+      "off": {
+        "default": [],
+        "description": "Tools nobody may use.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       },
-      "skill": {
-        "anyOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "description": "A skill to approve."
+      "reads": {
+        "default": [],
+        "description": "Tools that only read, or the connection's Server instructions.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       },
-      "tool": {
-        "anyOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "description": "One of the connection's tools, or its Server instructions."
+      "skills": {
+        "default": [],
+        "description": "Skills that wait, to approve.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       }
     },
     "required": [

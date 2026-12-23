@@ -11,11 +11,13 @@
   admin's review. An agent can be given one, and shared the same way. A setting per agent
   (`agent_connections`) says whether it uses people's connections: On, Ask first or
   Blocked. An agent uses them for the person it answers, and each change waits for that
-  person's press on a card. Daimon records
+  person's press on a card. In chat, so does managing connections, such as adding,
+  sharing or reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
   ([Connections](docs/connections.md)). An operator opens a signed server to
   connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential
   form's check accepts the `connection_key` and `connection_sign_in` kinds.
+  Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,
   and add `use_my_connections` and `make_change` where you pin Daimon's tools by name.

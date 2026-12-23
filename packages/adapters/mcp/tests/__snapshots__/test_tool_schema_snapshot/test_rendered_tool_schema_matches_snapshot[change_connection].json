@@ -1,6 +1,7 @@
 {
   "description": [
-    "Change what a connection may do, how its skills are handled, or pause or resume it."
+    "Change what a connection may do, how its skills are handled, or pause or resume it.",
+    "The person confirms on a card."
   ],
   "parameters": {
     "additionalProperties": false,

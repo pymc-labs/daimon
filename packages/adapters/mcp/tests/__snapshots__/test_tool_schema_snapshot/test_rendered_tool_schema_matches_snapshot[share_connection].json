@@ -1,7 +1,7 @@
 {
   "description": [
-    "Share a connection with people, everyone or a Space. An admin's share applies at",
-    "once; anyone else's waits for an admin."
+    "Share a connection with people, everyone or a Space. The person confirms on a card.",
+    "Then an admin's share applies at once; anyone else's waits for an admin."
   ],
   "parameters": {
     "additionalProperties": false,
