@@ -42,6 +42,7 @@ from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
+    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
     DirectMessageReply,
@@ -146,6 +147,8 @@ def _error_message(exc: Exception, *, settings: Settings, team_id: str) -> str:
     else goes through `render_error`: `UserFacingError` text is shown, any
     other failure gets its cause lines and a Ref, never the exception's text.
     """
+    if isinstance(exc, DirectMessageAccessRevoked) and exc.reason == "source_sealed":
+        return SEALED_SINCE_MESSAGE
     if isinstance(exc, SlackApiError):
         code = exc.response.get("error")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # SlackApiError.response is untyped
         if code in _SCOPE_ERRORS:
@@ -702,6 +705,10 @@ async def _deliver_files(
             await require_dm_delivery(runtime.turn_deps, reply)
         except DirectMessageAccessRevoked as exc:
             log.info("slack.dm.output_suppressed", reason=exc.reason)
+            if exc.reason == "source_sealed":
+                await _tell_failure(
+                    runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
+                )
             return False
         return True
 

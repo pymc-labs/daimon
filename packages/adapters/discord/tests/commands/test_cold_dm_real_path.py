@@ -15,6 +15,7 @@ import pytest
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.config import TurnSettings
+from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
@@ -39,7 +40,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
-from .test_cold_direct_messages import interaction, message, offered, selector
+from .test_cold_direct_messages import interaction, message, offered, selector, sent_text
 
 
 class _Provider:
@@ -313,7 +314,76 @@ async def test_active_route_unavailable_authority_is_silent_no_model_no_rediscov
     assert len(real_dm.provider.state.sessions) == 1
 
 
-async def test_moved_source_sealed_during_turn_is_quarantined_without_private_delivery(real_dm):
+@pytest.mark.parametrize(
+    "outcome", ["selected", "unconfirmed", "refused", "interrupted", "expired"]
+)
+async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypatch, outcome):
+    opened = message(101)
+    await real_dm.cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    current = await active(real_dm)
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    await switch.children[0].callback(interaction(channel=opened.channel))
+    view = selector(opened)
+    one, two = _typed("first for the new server", 102), _typed("second for the new server", 103)
+    waiting = asyncio.Event()
+    one.add_reaction.side_effect = lambda _: waiting.set()
+
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(real_dm.cog.on_message(one))
+            await clock.finish(waiting.wait())
+            await clock.finish(real_dm.cog.on_message(two))
+            click = interaction()
+            if outcome == "expired":
+                await view.on_timeout()
+                view.stop()
+                assert "`/dm-settings`" in view.message.edit.await_args.kwargs["content"]
+            else:
+                if outcome == "unconfirmed":
+                    real_dm.fetch.return_value = Membership()
+                elif outcome == "refused":
+                    real_dm.fetch.return_value = Membership(is_member=False)
+                elif outcome == "interrupted":
+                    click.edit_original_response.side_effect = RuntimeError("interrupted pick")
+                if outcome == "interrupted":
+                    with pytest.raises(RuntimeError, match="interrupted pick"):
+                        await view.choose(click, str(target.id))
+                else:
+                    await view.choose(click, str(target.id))
+            await clock.finish(first)
+
+    after = await active(real_dm)
+    if outcome == "selected":
+        assert after.tenant_id == target.id and after.scope_id != current.scope_id
+        assert model_prompts(real_dm.provider)[-1].endswith(f"{one.content}\n\n{two.content}")
+        assert len(real_dm.provider.submissions) == 2
+    else:
+        assert after.scope_id == current.scope_id
+        assert len(real_dm.provider.submissions) == 1
+        one.channel.send.assert_awaited_once()
+        notice = sent_text(one.channel.send.await_args)
+        drop_notice = (
+            "Your message wasn't sent. Open the private conversation you want in "
+            "`/dm-settings`, then send it again."
+        )
+        if outcome == "unconfirmed":
+            assert "Try again in a minute." in notice
+            assert notice.endswith(drop_notice)
+        else:
+            assert notice == drop_notice
+    two.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("seal_during_turn", [False, True], ids=["turn-start", "delivery"])
+async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_during_turn):
     from daimon.core.direct_messages import start_dm
     from daimon.core.handoff_context import TranscriptTurn
     from daimon.core.stores.domain import Role
@@ -354,11 +424,14 @@ async def test_moved_source_sealed_during_turn_is_quarantined_without_private_de
                 policy=TenantAccessPolicy(channel_rules={"123": ChannelRule(readers="inside")}),
             )
 
-    real_dm.provider.on_stream = seal_source
+    if seal_during_turn:
+        real_dm.provider.on_stream = seal_source
+    else:
+        await seal_source()
     msg = message()
     await real_dm.cog.on_message(msg)
-    msg.channel.send.assert_not_awaited()
-    assert len(real_dm.provider.submissions) == 1
+    assert [sent_text(call) for call in msg.channel.send.await_args_list] == [SEALED_SINCE_MESSAGE]
+    assert len(real_dm.provider.submissions) == int(seal_during_turn)
     assert await active(real_dm) is None
     assert all(
         session.archived_at is not None for session in real_dm.provider.state.sessions.values()

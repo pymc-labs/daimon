@@ -32,8 +32,10 @@ from daimon.core.caller_proof import (
 from daimon.core.config import McpIdentitySettings
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
+    DirectMessageMembershipUnknown,
     admit_cold_dm,
     reply_to_dm_result,
+    require_dm_delivery,
     start_cold_dm,
     start_dm,
 )
@@ -2018,6 +2020,21 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
             merged_message_ids=merged_ids if suffix == 1 else (),
         )
         assert reply is not None and reply.grant.is_dm
+        if admin_case and suffix == 1:
+            resolver = world.deps.membership_resolver
+            assert isinstance(resolver, FixtureMembershipResolver)
+            admitted = resolver.members[ASKER]
+            try:
+                await require_dm_delivery(world.deps, reply)
+                resolver.members[ASKER] = Membership()
+                with pytest.raises(DirectMessageMembershipUnknown):
+                    await require_dm_delivery(world.deps, reply)
+                resolver.members[ASKER] = Membership(is_member=True, role_ids=(TEAM,))
+                with pytest.raises(DirectMessageAccessRevoked) as refused:
+                    await require_dm_delivery(world.deps, reply)
+                assert refused.value.reason == "delivery_access_revoked"
+            finally:
+                resolver.members[ASKER] = admitted
         async with world.sessions() as db:
             row = await get_live_thread_session(
                 db,

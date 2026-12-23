@@ -60,6 +60,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, env_admits, env_dm_policy
 from daimon.core.continuity.messages import render_fresh_start
 from daimon.core.direct_messages import (
+    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
     DirectMessageMembershipUnknown,
@@ -147,6 +148,10 @@ _DM_FAILURES = (
 _DISCOVERY_FAILURE_NOTICE = "Couldn't open a private conversation. Please retry or ask an admin."
 _BUSY_NOTICE = "I'm still answering your last message.\nTry again once it's done, or press Stop."
 _DROPPED_NOTICE = "Your message wasn't sent. Please send it again."
+_DROPPED_SWITCH_NOTICE = (
+    "Your message wasn't sent. Open the private conversation you want in `/dm-settings`, "
+    "then send it again."
+)
 _EMPTY_NOTICE = "Send a text message to continue this conversation."
 _SEEN_REACTION = "👀"
 
@@ -179,6 +184,15 @@ class _PendingSelection:
     expires_at: float
     selector_id: int | None = None
     view: ServerSelector | None = None
+    consumed: bool = False
+    started_scope_id: str | None = None
+    waiting: bool = False
+    refusal: str | None = None
+
+    @property
+    def drop_notice(self) -> str:
+        notice = _DROPPED_SWITCH_NOTICE if self.expected_scope_id is not None else _DROPPED_NOTICE
+        return f"{self.refusal}\n\n{notice}" if self.refusal else notice
 
 
 def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
@@ -301,6 +315,7 @@ class DirectMessageCog(commands.Cog):
         *,
         denied: set[uuid.UUID] | None = None,
         agent: str | None = None,
+        tell_failure: Callable[[str], Awaitable[None]] | None = None,
     ) -> _Eligibility:
         """Admit `message` through `tenant`, or say why not.
 
@@ -431,9 +446,12 @@ class DirectMessageCog(commands.Cog):
                 error_type=type(exc).__name__,
             )
             try:
-                await message.channel.send(
-                    _DISCOVERY_FAILURE_NOTICE, allowed_mentions=discord.AllowedMentions.none()
-                )
+                if tell_failure is not None:
+                    await tell_failure(_DISCOVERY_FAILURE_NOTICE)
+                else:
+                    await message.channel.send(
+                        _DISCOVERY_FAILURE_NOTICE, allowed_mentions=discord.AllowedMentions.none()
+                    )
             finally:
                 # After the notice: a failing database must not delay it.
                 await self._report(tenant.id, "discovery", message)
@@ -499,6 +517,15 @@ class DirectMessageCog(commands.Cog):
         pending = _PendingSelection(message, expected_scope_id, monotonic() + SELECTION_SECONDS)
         self._pending[key] = pending
 
+        async def tell_failure(text: str) -> None:
+            if pending.waiting:
+                pending.refusal = text
+                return
+            await message.channel.send(
+                view=notice_card(text),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
         async def choose(interaction: discord.Interaction, selected: str) -> None:
             try:
                 await pick(interaction, selected)
@@ -515,9 +542,7 @@ class DirectMessageCog(commands.Cog):
                     or interaction.user.id != key[0]
                     or interaction.channel_id != key[1]
                 ):
-                    await interaction.response.send_message(
-                        "This selector expired. Send a new message.", ephemeral=True
-                    )
+                    await interaction.response.send_message(view.expired_text, ephemeral=True)
                     return
                 if selected not in {choice.value for choice in candidates}:
                     await interaction.response.defer()
@@ -526,6 +551,7 @@ class DirectMessageCog(commands.Cog):
                 await interaction.response.defer()
                 # Consume before checking: duplicate clicks cannot answer the retained text twice.
                 del self._pending[key]
+                pending.consumed = True
                 view.complete()
                 await interaction.edit_original_response(view=None)
                 tenant_part, _, agent_part = selected.partition("/")
@@ -544,11 +570,13 @@ class DirectMessageCog(commands.Cog):
                 if tenant is None:
                     self._suppress(message, "tenant_unavailable")
                     return
-                found = await self._eligible(tenant, message, agent=agent)
+                found = await self._eligible(
+                    tenant, message, agent=agent, tell_failure=tell_failure
+                )
                 if found.failed:
                     return
                 if found.unknown:
-                    await message.channel.send(
+                    await tell_failure(
                         admission_refusal_message(
                             "membership_unavailable", self.bot.runtime.settings
                         )
@@ -556,13 +584,15 @@ class DirectMessageCog(commands.Cog):
                     return
                 if found.admission is None:
                     return
-                await self._start(
+                started = await self._start(
                     message,
                     tenant,
                     found.admission,
                     expected_scope_id=expected_scope_id,
                     remember_pick=agent is not None,
                 )
+                if started is not None:
+                    pending.started_scope_id = started.scope_id
 
         several = len({choice.tenant.id for choice in candidates}) > 1
         picking_agent = any(choice.agent is not None for choice in candidates)
@@ -588,6 +618,11 @@ class DirectMessageCog(commands.Cog):
             choose=choose,
             expire=expire,
             placeholder="Choose an agent" if picking_agent else "Choose a server",
+            expired_text=(
+                "This selector expired. Open `/dm-settings` to choose again."
+                if expected_scope_id is not None
+                else None
+            ),
         )
         pending.view = view
         try:
@@ -1253,14 +1288,34 @@ class DirectMessageCog(commands.Cog):
                     if fresh and self._open_pick(key) is None:
                         found = await self._open(message)
                     pending = self._open_pick(key)
+                    if pending is not None:
+                        pending.waiting = True
                 if pending is not None:
-                    # Outside the lock, which the pick takes: every message waits for it,
-                    # then goes where the pick, or its expiry, left the conversation.
-                    settled = partial(self._settled, key, pending)
-                    await burst.hold(settled, self._react, SELECTION_SECONDS)
+                    # Outside the lock, which the pick takes. A switch may release these
+                    # messages only into the conversation that this pick opened.
+                    settled = await burst.hold(
+                        partial(self._settled, key, pending), self._react, SELECTION_SECONDS
+                    )
+                    pending.waiting = False
                     if burst.stopped:
-                        return  # what was held is told it was not sent
-                    found = await self._conversation(message)
+                        return  # The drain reports what was held.
+                    if settled:
+                        found = await self._conversation(message)
+                    if not settled or (
+                        pending.started_scope_id is not None
+                        and (found is None or found.scope_id != pending.started_scope_id)
+                    ):
+                        await self._bursts.end(key, burst)
+                        if pending.consumed or pending.expected_scope_id is not None:
+                            await self._tell_dropped(
+                                message,
+                                reason="switch_failed"
+                                if pending.expected_scope_id
+                                else "pick_failed",
+                                tenant_id=None,
+                                notice=pending.drop_notice,
+                            )
+                        return
                 if found is None:
                     # The refusal, the failed pick or the expired selector speaks for the burst.
                     await self._bursts.end(key, burst)
@@ -1279,7 +1334,9 @@ class DirectMessageCog(commands.Cog):
 
                     async def answer(group: list[discord.Message]) -> None:
                         nonlocal scope_id
-                        scope_id = await self._answer(group, scope_id, tenant_id)
+                        answered_scope = await self._answer(group, scope_id, tenant_id)
+                        if pending is None:
+                            scope_id = answered_scope
 
                     await burst.answer(seconds, self._react, answer)
             finally:
@@ -1318,12 +1375,16 @@ class DirectMessageCog(commands.Cog):
         return pending if pending is not None and monotonic() < pending.expires_at else None
 
     async def _settled(self, key: tuple[int, int], pending: _PendingSelection) -> bool | None:
-        """True once `pending` was picked or expired; None while it is open or its pick runs.
+        """Whether the pick can release the burst, or None while it is open or running.
 
-        Only the process holding the gateway lease (`__main__.start_when_leased`) gets DMs,
-        so the selector and the burst it holds live in one process.
+        An unpicked first-chat selector keeps its existing expiry behavior. The process
+        holding the gateway lease owns both the selector and its burst.
         """
-        return None if self._open_pick(key) is pending or self._lock(key).locked() else True
+        if self._open_pick(key) is pending or self._lock(key).locked():
+            return None
+        return pending.started_scope_id is not None or (
+            not pending.consumed and pending.expected_scope_id is None
+        )
 
     async def _conversation(self, message: discord.Message | _DmRequest) -> DirectMessageRow | None:
         async with self.bot.runtime.sessionmaker() as session:
@@ -1386,11 +1447,13 @@ class DirectMessageCog(commands.Cog):
         *,
         reason: str,
         tenant_id: uuid.UUID | None,
+        notice: str = _DROPPED_NOTICE,
     ) -> None:
         """Tell the person messages taken in for a turn that will not run were not sent.
 
         A deploy stopping the process is not an issue, and an interrupted burst only
-        warns: the error that interrupted it is reported where it happened."""
+        warns: the error that interrupted it is reported where it happened.
+        A failed pick only needs a notice."""
         stopping = is_shutting_down()
         (log.info if stopping else log.warning)(
             "discord.dm.dropped_on_stop" if stopping else "discord.dm.dropped",
@@ -1399,10 +1462,10 @@ class DirectMessageCog(commands.Cog):
         )
         with contextlib.suppress(discord.HTTPException):
             await message.channel.send(
-                view=notice_card(_DROPPED_NOTICE),
+                view=notice_card(notice),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        if not stopping and reason != "burst_interrupted":
+        if not stopping and reason not in ("burst_interrupted", "pick_failed", "switch_failed"):
             await self._report(tenant_id, "dropped", message)
 
     async def _explain_no_private_chat(
@@ -1480,7 +1543,7 @@ class DirectMessageCog(commands.Cog):
                     verified = False
                     return
                 except DirectMessageAccessRevoked as exc:
-                    self._suppress(message, exc.reason)
+                    await self._suppress_revoked(message, exc)
                     raise AdmissionDenied(reason="invoker_not_allowed") from exc
                 verified = True
 
@@ -1536,6 +1599,17 @@ class DirectMessageCog(commands.Cog):
 
         return build
 
+    async def _suppress_revoked(
+        self, message: discord.Message | _DmRequest, exc: DirectMessageAccessRevoked
+    ) -> None:
+        self._suppress(message, exc.reason)
+        if exc.reason == "source_sealed":
+            with contextlib.suppress(discord.HTTPException):
+                await message.channel.send(
+                    view=notice_card(SEALED_SINCE_MESSAGE),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
     def _deliver_files(
         self,
         message: discord.Message | _DmRequest,
@@ -1560,7 +1634,7 @@ class DirectMessageCog(commands.Cog):
             try:
                 await require_dm_delivery(runtime.turn_deps, reply)
             except DirectMessageAccessRevoked as exc:
-                self._suppress(message, exc.reason)
+                await self._suppress_revoked(message, exc)
                 return False
             return True
 
@@ -1820,7 +1894,7 @@ class DirectMessageCog(commands.Cog):
                 error_type=type(exc).__name__,
             )
             if isinstance(exc, DirectMessageAccessRevoked):
-                self._suppress(message, exc.reason)
+                await self._suppress_revoked(message, exc)
                 return
             if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
                 self._suppress(message, exc.reason)

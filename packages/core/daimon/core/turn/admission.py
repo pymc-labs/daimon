@@ -2784,6 +2784,11 @@ async def _helper_reach(
     return here, owned
 
 
+def dm_agent_subject(subject: Subject, *, cold_dm: bool) -> Subject:
+    """A cold chat checks agent access with member privileges."""
+    return replace(subject, is_admin=False) if cold_dm else subject
+
+
 def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
     """The agent pin, then channel isolation; any denial refuses the turn."""
     if (
@@ -2793,7 +2798,7 @@ def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None
     ):
         # Unattended: only a freshly verified owner holding every required role.
         raise AdmissionDenied(reason="invoker_not_allowed")
-    subject = replace(grant.subject, is_admin=False) if grant.cold_dm else grant.subject
+    subject = dm_agent_subject(grant.subject, cold_dm=grant.cold_dm)
     if grant.cold_dm and not authorize(
         policy,
         subject=subject,

@@ -317,20 +317,24 @@ async def finish_message(
 
 async def quarantine_conversation(
     session: AsyncSession, *, conversation: DirectMessageRow
-) -> list[str]:
+) -> list[str] | None:
     """Remove this exact conversation and retire the provider sessions of its scope.
 
-    Returns the retired MA session ids, for a best-effort upstream archive. A
-    later message finds no conversation; a fresh /dm-me starts a new scope.
+    Return the retired MA session ids for a best-effort archive. If the route
+    was already removed or replaced, return None so only the closer can notify.
     """
-    await session.execute(
-        delete(DirectMessageConversation).where(
+    removed = await session.scalar(
+        delete(DirectMessageConversation)
+        .where(
             DirectMessageConversation.platform == conversation.platform,
             DirectMessageConversation.route_key == conversation.route_key,
             DirectMessageConversation.external_user_id == conversation.external_user_id,
             DirectMessageConversation.scope_id == conversation.scope_id,
         )
+        .returning(DirectMessageConversation.scope_id)
     )
+    if removed is None:
+        return None
     return await retire_dm_scope(
         session,
         tenant_id=conversation.tenant_id,
