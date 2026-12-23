@@ -15,8 +15,8 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -333,10 +333,16 @@ def cost(input_tokens: int, output_tokens: int) -> Decimal:
     return (input_tokens * INPUT_USD + output_tokens * OUTPUT_USD) / 1_000_000
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+@contextmanager
+def _reserved_port() -> Iterator[int]:
+    """A free loopback port. On Linux no other socket is given it before its server listens."""
+    with socket.socket() as reserved:
+        reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # shared with `serve_app`
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        if sys.platform != "linux":
+            reserved.close()  # elsewhere a held port refuses the server too
+        yield port
 
 
 @asynccontextmanager
@@ -352,8 +358,25 @@ async def selfhosted_e2e(
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
     set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
     is the member's id on `platform`."""
+    with _reserved_port() as mcp_port, _reserved_port() as harness_port:
+        async with _on_ports(
+            sm, tmp_path, monkeypatch, platform, workspace_id, person, mcp_port, harness_port
+        ) as kit:
+            yield kit
+
+
+@asynccontextmanager
+async def _on_ports(
+    sm: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Platform,
+    workspace_id: str,
+    person: str,
+    mcp_port: int,
+    harness_port: int,
+) -> AsyncIterator[E2E]:
     database_url = os.environ["DAIMON_DATABASE__TEST_URL"]
-    mcp_port, harness_port = _free_port(), _free_port()
     mcp = McpSettings.model_validate(
         {"public_url": f"http://127.0.0.1:{mcp_port}/mcp", "jwt_secret": SIGNING}
     )
