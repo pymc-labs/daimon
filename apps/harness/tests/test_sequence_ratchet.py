@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -264,35 +265,43 @@ class HostSeen:
             assert outcome["type"] == "usage" and outcome["data"] == data, "measured became unknown"
 
 
-OPERATIONS = st.lists(
-    st.tuples(
-        st.sampled_from(
-            [
-                "poll",
-                "turn",
-                "action",
-                "cancel",
-                "checkpoint",
-                "restore",
-                "crash",
-                "concurrent",
-                "reservation_failure",
-                "cold_cancel",
-                "remote_usage_crash",
-                "paid_reservation_failure",
-                "warning_reservation_failure",
-                "recover_retry",
-                "local_commit_failure",
-                "cleanup_failure",
-                "empty_remote_cursor",
-            ]
-        ),
+OPERATION_NAMES = [
+    "poll",
+    "turn",
+    "action",
+    "cancel",
+    "checkpoint",
+    "restore",
+    "crash",
+    "concurrent",
+    "reservation_failure",
+    "cold_cancel",
+    "remote_usage_crash",
+    "paid_reservation_failure",
+    "warning_reservation_failure",
+    "recover_retry",
+    "local_commit_failure",
+    "cleanup_failure",
+    "empty_remote_cursor",
+]
+
+
+def operations(names):
+    return st.tuples(
+        st.sampled_from(names),
         st.integers(min_value=0, max_value=3000),
         st.integers(min_value=0, max_value=2),
-    ),
-    min_size=8,
-    max_size=24,
-)
+    )
+
+
+@st.composite
+def traces(draw, part):
+    """8 to 24 operations. The first one belongs to this part only, so no two parts repeat a trace."""
+    first = draw(operations(OPERATION_NAMES[part::PARTS]))
+    return [first, *draw(st.lists(operations(OPERATION_NAMES), min_size=7, max_size=23))]
+
+
+PARTS = 4
 
 
 KNOWN_TRACES = [
@@ -321,7 +330,7 @@ async def check_interleaving(tmp_path, monkeypatch, trace):
     # Crashes here are simulated in the process, so nothing needs to survive a power loss. On a
     # memory disk the journal's many fsyncs cost nothing; on a busy disk they took most of the time.
     memory = Path("/dev/shm")
-    scratch_dir = memory if memory.is_dir() else tmp_path
+    scratch_dir = memory if os.access(memory, os.W_OK | os.X_OK) else tmp_path
     with tempfile.TemporaryDirectory(prefix="sequence-reservation-", dir=scratch_dir) as scratch:
         root, blobs, oracle = Path(scratch), ReservationBlobs(), HostSeen()
         blobs.oracle = oracle
@@ -723,13 +732,15 @@ async def test_sequence_ratchet_known_interleavings(tmp_path, monkeypatch, trace
     await check_interleaving(tmp_path, monkeypatch, trace)
 
 
-@pytest.mark.parametrize("part", range(4))
-@settings(max_examples=25, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(trace=OPERATIONS)
-async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, part, trace):
-    """100 traces in four parts that run side by side. Hypothesis seeds each part by its own
-    test id, so the parts draw different traces."""
-    await check_interleaving(tmp_path, monkeypatch, trace)
+@pytest.mark.parametrize("part", range(PARTS))
+@settings(
+    max_examples=max(1, (settings.default.max_examples if settings.default else 100) // PARTS),
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(data=st.data())
+async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, part, data):
+    """The profile's traces, split into parts that run side by side."""
+    await check_interleaving(tmp_path, monkeypatch, data.draw(traces(part), label="trace"))
 
 
 async def test_unauthenticated_request_cannot_raise_the_ratchet(tmp_path):
