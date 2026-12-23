@@ -62,7 +62,8 @@ TenantOption = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace
 _NAMES_HELP = (
     "The names file: a JSON object with servers (the tool servers that go away), renames "
     "(old name to new), gone (old name to what to use instead) and after_server (names "
-    "from renames or gone that count only after a server's name)."
+    "from renames or gone that count only after a server's name). An optional off_to maps a "
+    "gone name to the new tool that an agent's own switched-off setting carries to."
 )
 NamesOption = Annotated[Path, typer.Option("--names", help=_NAMES_HELP)]
 NewRunNamesOption = Annotated[

@@ -357,9 +357,14 @@ async def _switched_off(
         all_off = all(default is False for _, default, _ in toolsets)
         for name, default, switches in toolsets:
             off = [
-                (tool, successor_for(f"{name}/{tool}", names))
+                (
+                    tool,
+                    Name(names.off_to[tool])
+                    if tool in names.off_to
+                    else successor_for(f"{name}/{tool}", names),
+                )
                 for tool, switch in switches.items()
-                if switch is False and tool not in names.gone
+                if switch is False and (tool not in names.gone or tool in names.off_to)
             ]
             if default is False:
                 # A tool that no old server switches on is off. One switched on under any of its
