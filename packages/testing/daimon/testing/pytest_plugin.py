@@ -124,6 +124,22 @@ def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnused
         cards.cancel_pending_card_edits()
 
 
+@pytest.fixture(autouse=True)
+def _forget_late_turn_costs() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    """`LATE_TURN_COSTS` is one process-wide store keyed by (session id, observation id), and
+    tests reuse the ids "session" and "usage": a debit settled by one test would be shown
+    in the next test's footer, and an edit still waiting to retry would hold its `wait()`."""
+    yield
+    module = sys.modules.get("daimon.core.provider_turn_cost")
+    if module is not None:
+        costs = module.LATE_TURN_COSTS
+        for task in list(costs._shows):
+            task.cancel()
+        costs._shows.clear()
+        costs._settled.clear()
+        costs._waiting.clear()
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def _drain_ops_events() -> AsyncIterator[None]:  # pyright: ignore[reportUnusedFunction]
     """Write a test's coalesced ops events in its own teardown: on the shared loop a pending
