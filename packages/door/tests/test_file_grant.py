@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon_door import (
+    FILE_ID,
     AgentCaller,
     CardWrite,
     Document,
@@ -27,6 +29,9 @@ from daimon_door import (
     UnattendedCaller,
     digest,
     document_text,
+    is_write,
+    may_run_under_sitting,
+    needs_exact_card,
     read_document,
     read_file_facts,
 )
@@ -50,7 +55,7 @@ def call(operation, tool="edit", *, caller=None, text=TEXT, clock=NOW, personal=
         spent=MemorySpentIds(),
         tools=TOOLS,
         clock=lambda: clock,
-        personal_writes=frozenset(personal),
+        personal_writes=personal,
     )
     place = replace(PRIVATE, private_coverage="checked") if operation == Read() else PRIVATE
     signed = document_text(Document("s", caller or LiveCaller(PERSON), operation, place))
@@ -122,6 +127,59 @@ def test_a_persons_own_client_needs_the_server_to_opt_in():
     with pytest.raises(Refused) as refused:
         call(grant(), caller=PersonalCaller(PERSON), personal=())
     assert refused.value.code == "needs_a_card"
+
+
+def test_a_generator_can_name_the_personal_writes():
+    allowed = (name for name in ("edit",))
+    assert call(grant(), caller=PersonalCaller(PERSON), personal=allowed).tool == "edit"
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    ["edit", b"edit", None, 1, ([],), ("look",), ("missing",)],
+    ids=["string", "bytes", "none", "non-iterable", "non-string", "read", "undeclared"],
+)
+def test_personal_writes_names_only_declared_writes(allowed):
+    with pytest.raises(ValueError, match="personal_writes"):
+        call(grant(), personal=allowed)
+
+
+def test_a_personal_file_grant_on_a_plain_write_is_the_wrong_operation():
+    with pytest.raises(Refused) as refused:
+        call(grant(tool="change"), tool="change", caller=PersonalCaller(PERSON), personal=())
+    assert refused.value.code == "wrong_operation"
+
+
+@pytest.mark.parametrize(
+    ("kind", "writes", "card", "sitting"),
+    [
+        ("read", False, False, False),
+        ("write", True, True, False),
+        ("needs_a_person", True, True, False),
+        ("file_edit", True, False, True),
+        ("unknown", False, False, False),
+        (None, False, False, False),
+    ],
+)
+def test_the_tool_kind_helpers(kind, writes, card, sitting):
+    assert (is_write(kind), needs_exact_card(kind), may_run_under_sitting(kind)) == (
+        writes,
+        card,
+        sitting,
+    )
+
+
+def test_the_public_file_id_pattern_matches_only_a_whole_id():
+    assert FILE_ID.search("1AbC")
+    assert FILE_ID.search("/1AbC") is None
+    assert FILE_ID.match("1AbC\n") is None
+
+
+def test_until_must_fit_in_a_serialized_document():
+    limit = sys.get_int_max_str_digits()
+    if limit:
+        with pytest.raises(ValueError):
+            grant(until=10**limit)
 
 
 @pytest.mark.parametrize(

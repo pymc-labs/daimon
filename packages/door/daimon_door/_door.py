@@ -45,8 +45,8 @@ need an approval of the exact call."""
 
 
 def is_write(kind: ToolKind | None) -> bool:
-    """Whether a tool of this kind changes something. An undeclared tool (None) is no write."""
-    return kind is not None and kind != "read"
+    """Whether this is a recognized kind that changes something."""
+    return needs_exact_card(kind) or may_run_under_sitting(kind)
 
 
 def needs_exact_card(kind: ToolKind | None) -> bool:
@@ -289,7 +289,7 @@ class Door:
         tools: tuple[tuple[str, ToolKind], ...],
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
-        personal_writes: frozenset[str] = frozenset(),
+        personal_writes: Iterable[str] = (),
     ) -> None:
         # Checked as given: a server may pass anything here, whatever its annotations say.
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
@@ -310,10 +310,16 @@ class Door:
         _identifier(name, "server")
         self.name = name
         self.workspace = workspace
-        if any(not is_write(checked.get(tool)) for tool in personal_writes):
+        if isinstance(cast("object", personal_writes), (str, bytes)):
+            raise ValueError("personal_writes must be an iterable of tool names")
+        try:
+            allowed = tuple(personal_writes)
+        except TypeError as error:
+            raise ValueError("personal_writes must be an iterable of tool names") from error
+        if any(type(tool) is not str or not is_write(checked.get(tool)) for tool in allowed):
             raise ValueError("personal_writes names only declared writes")
         self._tools = checked
-        self._personal_writes = frozenset(personal_writes)
+        self._personal_writes = frozenset(allowed)
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -411,39 +417,36 @@ class Door:
         kind = self._tools.get(tool)
         if kind is None:
             raise Refused("unknown_tool")
-        if (
-            not isinstance(document.operation, Read)
-            and isinstance(document.caller, PersonalCaller)
-            and is_write(kind)
-            and tool not in self._personal_writes
-        ):
-            raise Refused("needs_a_card", "a person's own client may not make this change here")
-        match document.operation:
+        operation = document.operation
+        match operation:
             case Read():
                 if kind != "read":
                     raise Refused("needs_a_card")
                 return None
-            case CardWrite() | GateOff() as write:
+            case CardWrite() | GateOff():
                 if kind == "read":
                     raise Refused("wrong_operation")
                 if may_run_under_sitting(kind):
                     raise Refused("needs_a_card")
-                if isinstance(write, GateOff) and kind == "needs_a_person":
+                if isinstance(operation, GateOff) and kind == "needs_a_person":
                     raise Refused(
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )
-                return self._approved(tool, write.op, signed_arguments())
-            case FileGrantWrite() as grant:
+            case FileGrantWrite():
                 if not may_run_under_sitting(kind):
                     raise Refused("wrong_operation")
-                text, arguments = self._approved(tool, grant.op, signed_arguments())
-                file = arguments.get("file")
-                if type(file) is not str or file != grant.file:
-                    raise Refused("other_file")
-                now = self._clock()
-                if not now - LEEWAY_S <= grant.until <= now + MAX_GRANT_S + LEEWAY_S:
-                    raise Refused("grant_ended")
-                return text, arguments
+
+        if isinstance(document.caller, PersonalCaller) and tool not in self._personal_writes:
+            raise Refused("needs_a_card", "a person's own client may not make this change here")
+        text, arguments = self._approved(tool, operation.op, signed_arguments())
+        if isinstance(operation, FileGrantWrite):
+            file = arguments.get("file")
+            if type(file) is not str or file != operation.file:
+                raise Refused("other_file")
+            now = self._clock()
+            if not now - LEEWAY_S <= operation.until <= now + MAX_GRANT_S + LEEWAY_S:
+                raise Refused("grant_ended")
+        return text, arguments
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:
         """`text`, the `daimon/arguments` string a write's `op` signs for this server and tool,

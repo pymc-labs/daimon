@@ -227,10 +227,10 @@ class LiveCaller:
 
 @dataclass(frozen=True, slots=True)
 class PersonalCaller:
-    """A person's own client, signed in with their own key or sign-in: it reads, or makes one
-    write that person approved (`CardWrite`), and only in their own private place when it is
-    placed; a write is always placed. A credential held to a room is an `ObserverCaller`
-    instead."""
+    """A person's own client, signed in with their own key or sign-in. It can read, make an
+    approved write (`CardWrite`), or edit a file the person allowed (`FileGrantWrite`). Writes
+    require their own private place, which is also the only place where a read can be placed.
+    A credential held to a room is an `ObserverCaller`."""
 
     person: Person
 
@@ -338,7 +338,7 @@ class GateOff:
         _digest(self.op, "operation.op")
 
 
-FILE_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
+FILE_ID: Final = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
 """One Google file id. Narrower than the general identifier rule: it goes into a request path."""
 
 
@@ -359,7 +359,7 @@ class FileGrantWrite:
         _digest(self.op, "operation.op")
         if type(self.file) is not str or FILE_ID.fullmatch(self.file) is None:
             raise ValueError("operation.file must be one file id")
-        if type(self.until) is not int or self.until <= 0:
+        if _count(self.until, "operation.until") == 0:
             raise ValueError("operation.until must be a positive whole number of seconds")
 
 

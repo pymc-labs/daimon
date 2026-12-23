@@ -65,8 +65,8 @@ request or reuse one from another request. On the erasure route, call `Door.eras
 
 The server name must be a nonempty Unicode 16.0.0 identifier. `tools` is a required plain tuple
 of plain two-member tuples. Each pair has a nonempty plain string name without control
-characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one plain string kind: `read`, `write`, or
-`needs_a_person`. Empty registration is allowed. Duplicate names and other shapes raise
+characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one plain string kind: `read`, `write`,
+`needs_a_person`, or `file_edit`. Empty registration is allowed. Duplicate names and other shapes raise
 `ValueError` before serving. The door reads the declarations once into its own immutable table,
 so later changes to the caller's objects
 do not change it. The server owns its policy and must declare the right kind for each tool.
@@ -419,7 +419,7 @@ fails decides the refusal. The server must answer each refusal as the table belo
    accepts a mapping and returns an independent copy made of plain JSON values. Other arguments
    are refused (`bad_call`). A write runs on its approved arguments alone (section 5).
 
-Steps 4 to 8 after the document is read are one check of the operation. `Door.recheck(call,
+Steps 4 to 9 after the document is read are one check of the operation. `Door.recheck(call,
 tool)` makes it again on a verified call, for a server whose tool runs apart from where it called
 `Door.call`: `tool` must be the tool the call named (`different_call` otherwise), and the call's
 signed arguments string must still be the one its `op` signs. It returns the checked `Call` to
@@ -570,7 +570,9 @@ They are for a made-up server `acme-records`, whose read is `records_search` and
 are `records_add` and `records_share`, which needs a person. Each file gives the public key,
 issuer, server name, the time to verify at (`verify_at`), the token, the path, the request body
 and `expected`; a tool call's file also gives the workspace (`chat:workspace-1`), `reads`,
-`writes` and `needs_a_person`:
+`writes` and `needs_a_person`. When present, `file_edits` lists the tools of kind `file_edit`,
+and `personal_writes` lists the write tools a person's own client may call. The `expected`
+field describes the outcome:
 
 - a call that runs: `"outcome": "ran"`, the `tool`, the `arguments` it runs on,
   `signed_arguments` (a write's arguments string as received, null for a read), and the
