@@ -251,7 +251,9 @@ async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_
     await db_session.flush()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id, doors=(), confirmation=None)).db
+    report = (
+        await purge_account(sm=db_session_factory, account_id=ana.id, doors=(), confirmation=None)
+    ).db
     assert (preview.connection_shares.count, preview.connection_requests.count) == (1, 2)
     assert (report.connection_shares, report.connection_requests) == (1, 2)
 
