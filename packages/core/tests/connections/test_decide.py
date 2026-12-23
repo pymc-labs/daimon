@@ -55,7 +55,7 @@ def test_a_call_runs_only_when_every_rule_lets_it(
     assert (decision.text == "") == (code == "ran"), "a refusal says why, a run says nothing"
 
 
-UNCHECKED = replace(READ, reviewed=False)
+GUESSED = replace(READ, known=False)
 GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("ask", "allowed")}
 
 
@@ -65,7 +65,7 @@ GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("a
         (reach(), READ, "allow", "ran", "needs_use_tool"),
         (reach(), READ, "ask", "needs_make_change", "ran"),
         (reach(), READ, "deny", "rule_denied", "rule_denied"),
-        (reach(tester=True), UNCHECKED, "allow", "needs_make_change", "ran"),
+        (reach(tester=True), GUESSED, "allow", "needs_make_change", "ran"),
         (reach(changes="ask"), CHANGE, "allow", "needs_make_change", "ran"),
         (reach(changes="allowed"), CHANGE, "allow", "needs_make_change", "ran"),
         (reach(changes="allowed"), CHANGE, "deny", "rule_denied", "rule_denied"),
@@ -168,6 +168,10 @@ def test_a_person_is_offered_only_the_tools_approved_as_they_are_now() -> None:
     assert by_changes["ask"] == by_changes["allowed"] == ["get_a", "put_b", "remove_c"]
 
 
+def _marked(name: str, **hints: bool) -> dict[str, JsonValue]:
+    return {**_tool(name), "annotations": {**hints}}
+
+
 def test_the_tester_is_offered_every_tool_but_one_an_admin_turned_off() -> None:
     listed = [_tool("get_a"), _tool("delete_b"), _tool("get_off")]
     rows = [_row(_tool("get_off"), "off", "read")]
@@ -175,7 +179,27 @@ def test_the_tester_is_offered_every_tool_but_one_an_admin_turned_off() -> None:
     found = offered(reach(changes="allowed", tester=True), listed, rows)
 
     assert [(t.name, t.kind) for t in found] == [("get_a", "read"), ("delete_b", "change")]
-    assert not any(t.reviewed or t.reads for t in found), "a suggested kind is no reviewed read"
+    assert not any(t.reads for t in found), "a name alone is no read"
+
+
+@pytest.mark.parametrize(
+    ("hints", "reads"),
+    [
+        ({"readOnlyHint": True}, True),
+        ({"readOnlyHint": True, "destructiveHint": True}, False),
+        ({"readOnlyHint": False}, False),
+        ({}, False),
+    ],
+)
+def test_a_server_s_own_mark_makes_a_read_for_the_tester_alone(
+    hints: dict[str, bool], reads: bool
+) -> None:
+    tool = _marked("get_a", **hints)
+
+    (tried,) = offered(reach(changes="allowed", tester=True), [tool], [])
+
+    assert tried.reads is reads, f"the tester gets it as {tried}"
+    assert offered(reach(changes="allowed"), [tool], []) == [], "once shared an admin decides"
 
 
 def test_a_paused_connection_offers_no_tool_and_no_skill() -> None:

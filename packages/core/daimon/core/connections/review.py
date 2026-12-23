@@ -142,7 +142,8 @@ def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
 def _standing(reach: Reach, tool: Listed, rows: Sequence[ConnectionToolRow]) -> Offered | Held:
     """One listed tool as `reach` finds it. An admin's `off` holds for everyone. Otherwise
     only a tool approved as it is now worded (same digest) is offered, as the admin typed it;
-    the tester, who is trying the connection out alone, gets the rest typed by the suggestion."""
+    the tester, who is trying the connection out alone, gets the rest typed by the suggestion,
+    and takes the server's word for a read as tool safety does for an attached server."""
     name = _name(tool)
     assert name is not None, "callers pass only named tools"
     mine = [row for row in rows if row.name == name]
@@ -152,21 +153,23 @@ def _standing(reach: Reach, tool: Listed, rows: Sequence[ConnectionToolRow]) -> 
     description = tool.get("description")
     worded = digest(tool)
 
-    def of_kind(kind: ToolKind, *, reviewed: bool = True) -> Offered:
+    def of_kind(kind: ToolKind, *, known: bool = True) -> Offered:
         return Offered(
             name,
             description if isinstance(description, str) else "",
             schema if isinstance(schema, dict) else {"type": "object", "properties": {}},
             kind,
             worded,
-            reviewed,
+            known,
         )
 
     row = next((row for row in mine if row.digest == worded), None)
     if row is not None and row.state == "approved" and row.kind:
         return of_kind(row.kind)
     if reach.tester:
-        return of_kind(suggested_kind(tool), reviewed=False)
+        hints = _hints(tool)
+        marked = hints is not None and hints.read_only_hint is True
+        return of_kind(suggested_kind(tool), known=marked)
     return Held(name, "waiting")
 
 

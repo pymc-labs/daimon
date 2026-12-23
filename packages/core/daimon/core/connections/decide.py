@@ -109,8 +109,8 @@ def decide_call(reach: Reach | None, tool: Offered | Held | None) -> Decision:
 def decide_via(
     reach: Reach, tool: Offered, via: Via, *, rule: Rule = "allow", attended: bool = True
 ) -> Decision:
-    """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A read
-    an admin reviewed needs no approval, nor does a change on a connection given to the agent
+    """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A known
+    read (`Offered.reads`) needs no approval, nor does a change on a connection given to the agent
     that allows changes; `rule` can only tighten that. `attended` is False where nobody is
     there to approve. Every change with a person's own access is approved."""
     if rule == "deny":
@@ -136,7 +136,7 @@ def decide_via(
         if tool.reads
         else "This changes something."
         if tool.kind == "change"
-        else "No admin has checked yet that this only reads."
+        else "This may change something."
     )
     return _refuse("needs_make_change", f"{why} Call make_change with the same values.")
 

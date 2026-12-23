@@ -164,20 +164,21 @@ class Reach:
 @dataclass(frozen=True, slots=True)
 class Offered:
     """A tool a person may be given: what the server lists, and whether it changes anything.
-    `digest` names the wording it was offered as. `reviewed` is False where no admin typed it
-    and `kind` is only what the server suggests, so it never counts as a read."""
+    `digest` names the wording it was offered as. `known` is False where `kind` is only a guess
+    from the name: no admin reviewed the tool and its server does not mark it as a read, so it
+    never counts as one."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
     digest: str = ""
-    reviewed: bool = True
+    known: bool = True
 
     @property
     def reads(self) -> bool:
-        """An admin reviewed it as a read."""
-        return self.reviewed and self.kind == "read"
+        """It is a read, by an admin's review or, for the tester, by the server's mark."""
+        return self.known and self.kind == "read"
 
 
 @dataclass(frozen=True, slots=True)

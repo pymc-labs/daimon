@@ -53,6 +53,7 @@ class Server:
 
     def __init__(self, names: list[str]) -> None:
         self.names = names
+        self.unmarked: set[str] = set()
         self.skills: list[str] = []
         self.lists_tools = True
         self.instructions: str | None = None
@@ -89,7 +90,7 @@ class Server:
                         "name": name,
                         "description": f"Find {name} pages",
                         "inputSchema": {"type": "object"},
-                        "annotations": {"readOnlyHint": True},
+                        "annotations": {} if name in self.unmarked else {"readOnlyHint": True},
                     }
                     for name in self.names
                 ]
@@ -501,11 +502,12 @@ async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
     )
 
 
-async def test_what_an_admin_reviewed_decides_the_tool_to_call_with_not_the_server_s_word(
+async def test_an_admin_s_review_else_the_server_s_mark_decides_the_tool_to_call_with(
     sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
 ) -> None:
-    """The fake server says each of its tools only reads."""
-    hub.server.names = ["search", "remove", "fresh"]
+    """Only Ana reaches the connection, whose server marks all but `get_page` as reads."""
+    hub.server.names = ["search", "remove", "fresh", "get_page"]
+    hub.server.unmarked = {"get_page"}
     (ana,) = await _workspace(sessionmaker, "Acme")
     conn = await _connect(sessionmaker, ana)
     hub.people["ana"] = [ana]
@@ -519,22 +521,22 @@ async def test_what_an_admin_reviewed_decides_the_tool_to_call_with_not_the_serv
         await _approve(sessionmaker, conn, "change", "remove", changes="ask")
         tools = await hub.tools("ana")
         overview, _ = await hub.call("ana", "what_can_i_use")
-        refused = [await run("use_tool", "remove"), await run("use_tool", "fresh")]
+        refused = [await run("use_tool", "remove"), await run("use_tool", "get_page")]
         refused.append(await run("make_change", "search"))
         assert hub.server.called == [], "a refused call never left"
-        ran = [await run("use_tool", "search")]
-        ran += [await run("make_change", "remove"), await run("make_change", "fresh")]
+        ran = [await run("use_tool", "search"), await run("use_tool", "fresh")]
+        ran += [await run("make_change", "remove"), await run("make_change", "get_page")]
 
     assert refused == [
         ("This changes something. Call make_change with the same values.", True),
-        (
-            "No admin has checked yet that this only reads. Call make_change with the same values.",
-            True,
-        ),
+        ("This may change something. Call make_change with the same values.", True),
         ("This needs no approval. Call use_tool with the same values.", True),
     ]
-    assert ran == [("ran search", False), ("ran remove", False), ("ran fresh", False)]
-    shown = "Tools: fresh (not checked yet), remove (changes things), search (reads)"
+    assert ran == [(f"ran {t}", False) for t in ("search", "fresh", "remove", "get_page")]
+    shown = (
+        "Tools: fresh (reads), get_page (may change things), remove (changes things), "
+        "search (reads)"
+    )
     assert shown in overview, overview
 
     hints = {
@@ -542,7 +544,7 @@ async def test_what_an_admin_reviewed_decides_the_tool_to_call_with_not_the_serv
         for name, t in tools.items()
         if name in CONNECTION_TOOLS or "__" in name
     }
-    changes = {"make_change", "docs__remove", "docs__fresh"}
+    changes = {"make_change", "docs__remove", "docs__get_page"}
     assert {n for n, hint in hints.items() if hint == (False, True)} == changes, (
         f"a coding tool asks before each of these, got {hints}"
     )
@@ -560,14 +562,14 @@ async def test_a_name_that_is_not_one_connection_s_own_is_refused_with_the_names
     await _connect(sessionmaker, hidden, key="secret", name="Secret")
     hub.people["ana"] = [acme[0], beta[0]]
 
-    async def change(connection: str) -> tuple[str, bool]:
-        return await hub.call("ana", "make_change", {"connection": connection, "tool": "search"})
+    async def search(connection: str) -> tuple[str, bool]:
+        return await hub.call("ana", "use_tool", {"connection": connection, "tool": "search"})
 
     async with hub.serving():
-        two = [await change("docs"), await change("Docs")]
+        two = [await search("docs"), await search("Docs")]
         assert hub.server.called == [], "neither was guessed"
-        one = [await change("docs-beta"), await change("notes"), await change("NOTES")]
-        none = [await change("secret"), await change("made-up")]
+        one = [await search("docs-beta"), await search("notes"), await search("NOTES")]
+        none = [await search("secret"), await search("made-up")]
         overview, _ = await hub.call("ana", "what_can_i_use")
 
     text = "More than one connection has that name. Use one of: docs-acme, docs-beta."

@@ -174,7 +174,7 @@ def _ran[T](done: T | Refused) -> T:
 def _kind(tool: Offered) -> str:
     if tool.kind == "change":
         return "changes things"
-    return "reads" if tool.reviewed else "not checked yet"
+    return "reads" if tool.reads else "may change things"
 
 
 def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
@@ -265,16 +265,16 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        """Run a tool of a connection that only reads. One that changes something, or that no
-        admin has checked yet, runs with make_change."""
+        """Run a tool of a connection that only reads. One that changes something, or may, runs
+        with make_change."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "use_tool")
 
     @mcp.tool(annotations=CHANGES)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        """Run a tool of a connection that changes something, or that no admin has checked yet.
-        The person approves it first. One that only reads runs with use_tool."""
+        """Run a tool of a connection that changes something, or may. It needs the person's
+        approval. One that only reads runs with use_tool."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "make_change")
 
     @mcp.tool(annotations=READS)
