@@ -395,7 +395,9 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
         evidence.routine.id == routine_id and evidence.owner == evidence.run_account == account_id
     )
     assert evidence.execution_active is (state not in ("other routine", "expired execution"))
-    assert evidence.unedited is (state in ("valid", "attended", "expired turn"))
+    assert evidence.unedited is (
+        None if state == "unknown revision" else state in ("valid", "attended", "expired turn")
+    )
     assert (evidence.origin is None) is (state == "expired turn")
     return classify_caller(evidence, tool_name="summary", now=now)
 
@@ -404,7 +406,6 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
     "state",
     [
         "paused",
-        "unknown revision",
         "edited",
         "other routine",
         "expired execution",
@@ -415,6 +416,12 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
 async def test_invalid_routine_evidence(certified_room: CertifiedRoom, state: str) -> None:
     assert await _evidence(certified_room, state) == CallerRefused(
         "unverified_routine_destination", REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+    )
+
+
+async def test_unknown_routine_revision_is_temporary(certified_room: CertifiedRoom) -> None:
+    assert await _evidence(certified_room, "unknown revision") == CallerRefused(
+        "routine_revision_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
     )
 
 
