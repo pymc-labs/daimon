@@ -59,6 +59,7 @@ from daimon.core.door_selection import (
     declared_door_choice,
     door_conflicts,
     door_connections,
+    eligible_agent_doors,
     operator_permits_door_read,
     saved_agent_matches,
 )
@@ -113,14 +114,15 @@ async def _offered_reads(
     origin = pin.origin
     if (
         settings.mcp.public_url is None
-        or declaration.channel_scoped is not False
-        or saved.name not in declaration.agents
         or not saved_agent_matches(
             saved,
             tenant_id=origin.tenant_id,
             ma_agent_id=origin.responder_ma_agent_id,
             agent_name=origin.responder_name,
+            provider=pin.binding.provider,
         )
+        or (registration, declaration)
+        not in eligible_agent_doors(settings, saved, provider=pin.binding.provider)
     ):
         return ()
     connections = await door_connections(
