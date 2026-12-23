@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from time import monotonic
 from types import SimpleNamespace
@@ -39,11 +39,49 @@ def short_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hub, "HUB_FINISH_S", 0.2, raising=False)
 
 
+@pytest.fixture
+async def time_up(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[asyncio.Event]:
+    """Set it and the request is out of time. Until then the full 50 seconds stand, so a busy
+    machine cannot run out before the work begins, and no test waits for the clock."""
+    up = asyncio.Event()
+    in_time, ask = hub.in_time, hub._ask_impl
+    expiring: list[asyncio.Task[None]] = []
+
+    async def in_time_until_up(task: asyncio.Task[Any], budget: _hub_budget.Budget) -> bool:
+        assert 0 < budget.left() <= hub.HUB_REQUEST_S
+        waiting = asyncio.create_task(up.wait())
+        await asyncio.wait({task, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        waiting.cancel()
+        return await in_time(task, _hub_budget.Budget(wait_until=0.0, answer_by=0.0))
+
+    async def ask_briefly(*args: Any, deadline: float, **kwargs: Any) -> agent_chat.AskResult:
+        assert 0 < deadline - monotonic() <= hub.HUB_WAIT_S
+        return await ask(*args, deadline=monotonic() + 0.1, **kwargs)
+
+    def timeout_when_up(delay: float) -> asyncio.Timeout:
+        assert 0 < delay <= hub.HUB_REQUEST_S
+        cut = asyncio.timeout(delay)
+
+        async def expire() -> None:
+            await up.wait()
+            cut.reschedule(asyncio.get_running_loop().time())
+
+        expiring.append(asyncio.create_task(expire()))
+        return cut
+
+    monkeypatch.setattr(hub, "in_time", in_time_until_up)
+    monkeypatch.setattr(hub, "_ask_impl", ask_briefly)
+    monkeypatch.setattr(hub, "asyncio", SimpleNamespace(timeout=timeout_when_up))
+    yield up
+    for task in expiring:
+        task.cancel()
+
+
 async def test_ask_hands_back_the_handle_before_the_app_gives_up(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
-    short_request: None,
+    time_up: asyncio.Event,
 ) -> None:
     async def started(*_args: Any, **_kwargs: Any) -> dict[str, str]:
         return {
@@ -108,7 +146,7 @@ async def tool_call(
 async def test_a_slow_start_or_send_outlives_the_response(
     tool_call: Callable[..., Awaitable[dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
-    short_request: None,
+    time_up: asyncio.Event,
     tool: str,
     handle: str | None,
     impl: str,
@@ -120,6 +158,7 @@ async def test_a_slow_start_or_send_outlives_the_response(
         task = asyncio.current_task()
         assert task is not None
         work.append(task)
+        time_up.set()
         await release.wait()
         return {
             "handle": handle or "ses_new",
@@ -159,7 +198,6 @@ async def test_a_slow_start_or_send_outlives_the_response(
 async def test_a_finished_ask_keeps_its_reply_shape(
     tool_call: Callable[..., Awaitable[dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
-    short_request: None,
 ) -> None:
     monkeypatch.setattr(
         hub,
@@ -232,7 +270,7 @@ async def test_await_turn_preserves_only_a_requested_resume(
     db_session: AsyncSession,
     db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
-    short_request: None,
+    time_up: asyncio.Event,
     wait_seconds: float,
 ) -> None:
     monkeypatch.setattr(safety, "_REOPEN_S", 0.01)
@@ -250,6 +288,7 @@ async def test_await_turn_preserves_only_a_requested_resume(
         task = asyncio.current_task()
         assert task is not None
         resumes.append(task)
+        time_up.set()
         await release.wait()
         return await original(*args, **kwargs)
 
