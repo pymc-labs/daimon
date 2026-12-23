@@ -310,7 +310,11 @@ function Calls({ c }: { c: Connection }) {
               <li key={x.id} className="flex items-start gap-x-3 px-2 py-2 text-sm">
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-mono text-[12.5px] font-medium">{x.tool}</span>
-                  <span className="block truncate text-xs text-muted-foreground">{x.person.name}</span>
+                  <span className="flex h-5 min-w-0 items-center gap-1 text-xs text-muted-foreground">
+                    {x.agent && <AgentLink id={x.agent.id || null} name={x.agent.name} avatar={x.agent.avatar} className="shrink" />}
+                    {x.agent && x.person && <span className="shrink-0">for</span>}
+                    {x.person && <span className="truncate">{x.person.name}</span>}
+                  </span>
                 </span>
                 <span className="flex shrink-0 flex-col items-end gap-1">
                   <span className="flex items-center gap-2">

@@ -26,6 +26,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     origin_channel_id,
     resolve_setup_agent,
 )
+from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import agents, calls, inbox, requests, views, words
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
@@ -45,6 +46,8 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -165,6 +168,7 @@ class ConnectionDetail(BaseModel):
 class CallLine(BaseModel):
     at: str
     who: str | None
+    agent: str | None
     connection: str
     tool: str
     ran: bool
@@ -458,10 +462,18 @@ async def list_connection_calls_impl(
         account_id=account_id,
         limit=_CALLS_SHOWN,
     )
+    tenant_id = actor.person.tenant_id
+    agent_names = {
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): agent_name_of(a)
+        for a in await list_agents_by_tenant(
+            runtime.client, tenant_id=tenant_id, records=runtime.session_factory
+        )
+    }
     return [
         CallLine(
             at=c.at.isoformat(timespec="minutes"),
             who=_discord(c.platform_user_id),
+            agent=calls.agent_label(c.agent_id, agent_names),
             connection=c.connection_key,
             tool=c.tool,
             ran=c.ran,
@@ -742,8 +754,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         connection: Annotated[str | None, Field(description="Only this connection.")] = None,
         person: Annotated[str | None, Field(description="Only this person's Discord id.")] = None,
     ) -> list[CallLine]:
-        """Admin only: the latest uses of connections, newest first, with whether each ran
-        and why not."""
+        """Admin only: the latest uses of connections, newest first, with the agent that made
+        each (agent is empty for a person's own use, who is the person it was for) and whether
+        it ran and why not."""
         return await list_connection_calls_impl(runtime, await _auth(ctx), connection, person)
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]

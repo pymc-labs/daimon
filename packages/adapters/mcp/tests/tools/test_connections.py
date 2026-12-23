@@ -14,12 +14,15 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections import calls
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
+from daimon.core.stores import security_audit
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.identity import find_platform_principal
 from daimon.testing.crypto import make_fernet
@@ -280,3 +283,44 @@ async def test_nothing_works_where_connections_are_not_set_up(scene: Scene) -> N
     scene.runtime.connections = None
     with pytest.raises(ToolError, match="not set up on this Daimon yet"):
         await tool.list_connections_impl(scene.runtime, scene.admin)
+
+
+async def test_the_record_names_the_agent_beside_the_person(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known = derive_agent_uuid(tenant_id=scene.tenant_id, ma_agent_id="agent_01Helper")
+    gone = derive_agent_uuid(tenant_id=scene.tenant_id, ma_agent_id="agent_01Gone")
+
+    async def listed(*_args: object, **_kwargs: object) -> list[Any]:
+        return [ma_agent(id="agent_01Helper", name="helper", tenant_id=scene.tenant_id)]
+
+    monkeypatch.setattr(tool, "list_agents_by_tenant", listed)
+    scene.runtime.client = None
+    async with scene.runtime.session_factory.begin() as session:
+        for name, user, agent_id in (
+            ("own", "2", None),
+            ("asked", "2", known),
+            ("alone", None, known),
+            ("removed", None, gone),
+        ):
+            await security_audit.append_event(
+                session,
+                tenant_id=scene.tenant_id,
+                account_id=None,
+                agent_id=agent_id,
+                platform="discord",
+                platform_user_id=user,
+                tool_name=f"docs/{name}",
+                operation=calls.OPERATION,
+                outcome="allowed",
+                reason="ran",
+            )
+
+    shown = await tool.list_connection_calls_impl(scene.runtime, scene.admin, None, None)
+
+    assert {c.tool: (c.agent, c.who) for c in shown} == {
+        "own": (None, "<@2>"),
+        "asked": ("helper", "<@2>"),
+        "alone": ("helper", None),
+        "removed": ("Deleted agent", None),
+    }

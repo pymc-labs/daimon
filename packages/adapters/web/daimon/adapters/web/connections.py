@@ -178,7 +178,8 @@ class Request(BaseModel):
 class Call(BaseModel):
     id: str
     at: datetime
-    person: Ref
+    person: Ref | None
+    agent: Held | None
     tool: str
     outcome: Literal["ran", "refused"]
     reason: str | None
@@ -546,17 +547,36 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             limit=_CALLS_SHOWN,
         )
         known = await names(tenant_id, *(c.account_id for c in found))
-        return [
-            Call(
-                id=str(c.id),
-                at=c.at,
-                person=known.person(c.account_id) or Ref(id="", name=_SOMEONE),
-                tool=c.tool,
-                outcome="ran" if c.ran else "refused",
-                reason=c.why,
+        by_id = {
+            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): a
+            for a in await listed_agents(runtime, tenant_id)
+        }
+        faces = await avatars_of(runtime, tenant_id, list(by_id.values()))
+        agent_names = {id_: _agent_name(a) for id_, a in by_id.items()}
+        out: list[Call] = []
+        for c in found:
+            agent = by_id.get(c.agent_id) if c.agent_id else None
+            who = known.person(c.account_id)
+            out.append(
+                Call(
+                    id=str(c.id),
+                    at=c.at,
+                    # An agent's use nobody asked for has no person; a use with neither is one
+                    # whose person is no longer known.
+                    person=who or (None if c.agent_id else Ref(id="", name=_SOMEONE)),
+                    agent=None
+                    if c.agent_id is None
+                    else Held(
+                        id=agent.id if agent else "",
+                        name=str(calls.agent_label(c.agent_id, agent_names)),
+                        avatar=faces.get(agent.id) if agent else None,
+                    ),
+                    tool=c.tool,
+                    outcome="ran" if c.ran else "refused",
+                    reason=c.why,
+                )
             )
-            for c in found
-        ]
+        return out
 
     @router.get(f"{base}/audience")
     async def audience(caller: User, q: str = "") -> Options:  # pyright: ignore[reportUnusedFunction]

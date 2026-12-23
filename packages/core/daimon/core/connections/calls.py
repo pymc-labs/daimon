@@ -253,6 +253,16 @@ _WHY: Final[Mapping[str, str | None]] = {
 }
 
 
+#: What a record names an agent that is no longer there.
+DELETED_AGENT: Final = "Deleted agent"
+
+
+def agent_label(agent_id: uuid.UUID | None, names: Mapping[uuid.UUID, str]) -> str | None:
+    """The name of the agent that made a use, by its derived id in `names`: none for a person's
+    own use, `DELETED_AGENT` for an agent that is gone."""
+    return None if agent_id is None else names.get(agent_id, DELETED_AGENT)
+
+
 @dataclass(frozen=True, slots=True)
 class Call:
     """One recorded use: when, who, which connection and tool, and whether it ran. `agent_id`

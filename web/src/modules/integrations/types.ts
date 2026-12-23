@@ -119,7 +119,7 @@ export type ConnectionRequest = {
 }
 export type Decision = { approve: boolean; skills?: SkillsMode }
 
-export type ConnectionCall = { id: string; at: string; person: Ref; tool: string; outcome: "ran" | "refused"; reason: string | null }
+export type ConnectionCall = { id: string; at: string; person: Ref | null; agent: { id: string; name: string; avatar: string | null } | null; tool: string; outcome: "ran" | "refused"; reason: string | null }
 
 /** `GET /api/agents/{id}/shares`: who an agent is shared with, or why it cannot be. */
 export type AgentShares = { shares: Share[]; refusal: string | null }

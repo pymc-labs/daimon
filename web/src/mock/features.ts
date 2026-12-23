@@ -3,6 +3,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { FeaturesDoc, FeatureSchema, FeatureView, Tier } from "@/modules/features/types"
 import { wait } from "./util"
+import { me } from "./world"
 
 const ON_OFF = [{ value: "on", label: "On" }, { value: "off", label: "Off" }]
 const ALL: Tier[] = ["deployment", "workspace", "agent", "channel", "thread"]
@@ -24,6 +25,10 @@ const SCHEMA = [
   schema("direct_messages", "Direct messages", ["deployment", "workspace", "agent"]), schema("tool.bash", "Built-in tool: bash"), schema("cost_footer", "Cost footer"),
   schema("platform_skills", "Platform skills", ALL, "on", SKILLS), schema("agent_skills", "Agent skills", ALL, "on", SKILLS), schema("channel_skills", "Channel skills", ALL, "on", SKILLS),
   schema("artifacts", "Artifacts", ALL, "off", { category: "capabilities", categoryName: "Capabilities", values: DYNAMIC }),
+  schema("agent_connections", "Connections for this agent", ["agent"], "ask", {
+    category: "capabilities", categoryName: "Capabilities", platforms: ["discord"],
+    values: [{ value: "on", label: "On" }, { value: "ask", label: "Ask first" }, { value: "off", label: "Blocked" }],
+  }),
   schema("monitor_direct_messages", "Monitor direct messages", KEPT, "off", GUARDRAILS), schema("monitor_mcp", "Monitor coding tools", KEPT, "off", GUARDRAILS),
 ]
 /** Locked at the workspace, so every level below reads it as locked; `value` is what the lock holds. */
@@ -96,6 +101,9 @@ export const featuresHandlers: HttpHandler[] = [
     const b = (await request.json()) as { key: string; tier: Tier; value: string; locked?: boolean }
     const s = SCHEMA.find((x) => x.key === b.key)
     if (!s) return HttpResponse.json({ detail: "No such feature." }, { status: 404 })
+    if (b.key === "agent_connections" && b.value === "on" && !me()?.capabilities.includes("workspace.manage")) {
+      return HttpResponse.json({ detail: "Only a server admin can set Connections for this agent to On. Ask a server admin." }, { status: 403 })
+    }
     if (b.tier === "workspace" && (b.locked || locks.has(b.key))) {
       if (b.locked) locks.set(b.key, b.value)
       else locks.delete(b.key)

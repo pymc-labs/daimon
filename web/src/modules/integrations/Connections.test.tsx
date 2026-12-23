@@ -7,7 +7,7 @@ import { api } from "@/lib/api"
 import type { Capability } from "@/lib/types"
 import { renderAt } from "@/test/render"
 import { Integrations } from "./Integrations"
-import type { Connection, Connections, ConnectionRow } from "./types"
+import type { Connection, ConnectionCall, Connections, ConnectionRow } from "./types"
 
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn() } }))
 
@@ -25,11 +25,11 @@ const open: Connection = {
 
 const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
 
-function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open) {
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open, calls: ConnectionCall[] = []) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.endsWith("/requests") ? requests : path.includes("/calls") ? [] : path.includes("/audience") ? people : path === "/api/agents" ? []
+      : path.endsWith("/requests") ? requests : path.includes("/calls") ? calls : path.includes("/audience") ? people : path === "/api/agents" ? []
         : path.endsWith("/connections/docs") ? one
           : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
@@ -101,6 +101,21 @@ describe("Connections", () => {
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
     expect(screen.queryByRole("option", { name: /Ada/ })).not.toBeInTheDocument()
+  })
+
+  it("names the agent beside the person in the record, and the agent alone where nobody asked", async () => {
+    const at = new Date().toISOString()
+    const call = (id: string, person: string | null, agent: string | null): ConnectionCall => ({
+      id, at, tool: `tool_${id}`, outcome: "ran", reason: null,
+      person: person ? { id: "p", name: person } : null, agent: agent ? { id: agent === "Deleted agent" ? "" : "ag1", name: agent, avatar: null } : null,
+    })
+    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: true } },
+      [call("a", "Sam", "Analyst"), call("b", null, "Analyst"), call("c", "Sam", null), call("d", "Sam", "Deleted agent")])
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findAllByText("for")).toHaveLength(2)
+    expect(within(panel).getAllByText("Analyst")).toHaveLength(2)
+    expect(within(panel).getAllByText("Sam")).toHaveLength(3)
+    expect(within(panel).getByText("Deleted agent")).toBeInTheDocument()
   })
 
   it("keeps the tab as Tool servers with the feature off", async () => {

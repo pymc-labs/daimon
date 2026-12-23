@@ -126,7 +126,14 @@ let seq = 0
 const share = (audience: Audience, who?: Ref, state: Share["state"] = "approved"): Share => ({
   id: `sh_${++seq}`, audience, person: audience === "person" ? who! : null, space: audience === "space" ? who! : null, state,
 })
-const call = (h: number, by: string, name: string, outcome: "ran" | "refused" = "ran", reason: string | null = null) => ({ at: ago(h), person: person(by), tool: name, outcome, reason })
+/** `by` is who asked, if anyone; `agent` made the use, or "gone" for one that was deleted. */
+const call = (h: number, by: string | null, name: string, outcome: "ran" | "refused" = "ran", reason: string | null = null, agent: string | null = null): Omit<ConnectionCall, "id"> => {
+  const held = agent && agent !== "gone" ? AGENTS.find((a) => a.id === agent)! : null
+  return {
+    at: ago(h), person: by ? person(by) : null, tool: name, outcome, reason,
+    agent: agent === "gone" ? { id: "", name: "Deleted agent", avatar: null } : held && { id: held.id, name: held.name, avatar: held.avatar ?? null },
+  }
+}
 
 const recs: Rec[] = [
   {
@@ -135,7 +142,7 @@ const recs: Rec[] = [
     tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read")],
     skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide", state: "approved" }, { uri: "skill://docs/release-notes", name: "Release notes", state: "approved" }],
     knowledge: [{ uri: "docs://handbook", name: "Handbook" }, { uri: "docs://glossary", name: "Glossary" }], agents: ["ag_default"], signed_in: new Set(),
-    calls: [call(0.4, "p_priya", "search_docs"), call(2, "p_jonas", "get_page"), call(5, "p_maya", "search_docs"), call(30, "p_priya", "search_docs")],
+    calls: [call(0.4, "p_priya", "search_docs", "ran", null, "ag_default"), call(1, null, "get_page", "ran", null, "ag_mmm"), call(2, "p_jonas", "get_page"), call(5, "p_maya", "search_docs", "ran", null, "gone"), call(30, "p_priya", "search_docs")],
   },
   {
     id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", changes: "ask", requested_changes: null, skills: "review", paused: false,
@@ -328,7 +335,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden()
     const q = new URL(request.url).searchParams
     const rows = recs.filter((r) => !q.get("connection") || r.id === q.get("connection")).flatMap((r) => r.calls.map((c, i) => ({ ...c, id: `${r.id}_${i}`, connection: r.name })))
-    const body: ConnectionCall[] = rows.filter((c) => !q.get("person") || c.person.id === q.get("person")).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
+    const body: ConnectionCall[] = rows.filter((c) => !q.get("person") || c.person?.id === q.get("person")).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
     return HttpResponse.json(body)
   }),
   http.get(`${BASE}/audience`, async ({ request }) => {

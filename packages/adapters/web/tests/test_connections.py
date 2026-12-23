@@ -3,19 +3,23 @@ decides, a refusal keeps its words, and no answer carries a saved key."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.web import connections as connections_module
 from daimon.core.config import Settings
 from daimon.core.connections import calls
 from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import security_audit
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.ma_models import ma_agent
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -207,3 +211,49 @@ async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_kno
     assert [p["name"] for p in options["people"]] == ["Chat Only"], options
     assert shared.json()["person"]["name"] == "Chat Only", shared.text
     assert listed["signed_servers"] == [], "nothing is set up here"
+
+
+async def test_the_record_names_the_agent_beside_the_person(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _member, owner):
+
+        async def listed(runtime: Any, tenant_id: uuid.UUID) -> list[Any]:
+            return [ma_agent(id="ag_w", name="helper")]
+
+        monkeypatch.setattr(connections_module, "listed_agents", listed)
+        tenant_id = owner.tenant_id
+        known = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_w")
+        gone = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_gone")
+        async with db_session_factory.begin() as session:
+            for tool, account_id, agent_id in (
+                ("docs/own", owner.account_id, None),
+                ("docs/asked", owner.account_id, known),
+                ("docs/alone", None, known),
+                ("docs/removed", None, gone),
+            ):
+                await security_audit.append_event(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=account_id,
+                    agent_id=agent_id,
+                    platform="discord",
+                    platform_user_id=None,
+                    tool_name=tool,
+                    operation=calls.OPERATION,
+                    outcome="allowed",
+                    reason="ran",
+                )
+        shown = {c["tool"]: c for c in (await admin.get(f"{BASE}/calls")).json()}
+    seen = {
+        t: (c["agent"] and c["agent"]["name"], c["person"] and c["person"]["name"])
+        for t, c in shown.items()
+    }
+    assert seen == {
+        "own": (None, "Test Person"),
+        "asked": ("helper", "Test Person"),
+        "alone": ("helper", None),
+        "removed": ("Deleted agent", None),
+    }, seen
