@@ -388,9 +388,14 @@ For local Postgres, restore into an empty database and repoint Daimon.
 For managed Postgres, follow your provider's restore procedure. Once work resumes, use
 targeted recovery to preserve changes made since the backup.
 
-Restore saved deployment and worker settings while services are stopped.
-Restore event routes and the Spaces setting. Restore recorded agent pins by hand. Restore MCP on its
-recorded image, then recreate the worker containers needed to reattach saved
-OpenAI and Gemini connections on their recorded images. Verify the old path,
-then recreate the remaining containers on their recorded images and resume
-deployment pipelines.
+With services stopped, restore deployment and worker settings, event routes
+and the Spaces setting. Restore agent pins by hand. Mark open conversations
+to pick up the old server's tools on their next message.
+
+```bash
+daimon sessions start-fresh --tenant "$TENANT"
+```
+
+Restore MCP and recreate the workers needed to reattach OpenAI and Gemini
+connections. Verify the old path, recreate remaining containers and resume
+deploys. Use recorded images throughout.
