@@ -89,7 +89,7 @@ repos:
         entry: bash scripts/lint_anti_patterns.sh
         language: system
         pass_filenames: false
-        files: ^packages/.*/tests/.*\.py$
+        files: ^(packages/(adapters/)?[^/]+/tests|apps/[^/]+/tests|packages/testing|packages/mux/mux/testing|qa/live/tests|tests)/.*\.py$
 
       - id: lint-migrations
         name: lint migration downgrade markers

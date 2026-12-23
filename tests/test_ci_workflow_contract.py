@@ -1363,3 +1363,19 @@ def test_staging_deploys_wait_out_a_quiet_window() -> None:
     assert jobs["docker-publish-candidate"].get("needs") is None, (
         "the candidate image is not delayed"
     )
+
+
+def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:
+    test = tmp_path / "apps/x/tests/test_shape.py"
+    test.parent.mkdir(parents=True)
+    constructor = "MagicMock"
+    test.write_text(f'fake = {constructor}(id="agent_example")\n')
+    result = subprocess.run(
+        ["bash", str(_ROOT / "scripts/lint_anti_patterns.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "apps/x/tests/test_shape.py:1:" in result.stdout

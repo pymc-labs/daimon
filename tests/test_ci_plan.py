@@ -80,6 +80,7 @@ def _ci() -> dict[str, Any]:
         ("uv.lock", "all"),
         (".github/workflows/ci.yml", "all"),
         ("scripts/ci/plan.py", "all"),
+        ("scripts/lint_anti_patterns.sh", "repo"),
         ("newfile", "all"),
     ],
 )

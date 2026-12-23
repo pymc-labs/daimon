@@ -951,11 +951,10 @@ async def test_decoded_skill_caps_refuse_before_any_post(binary, per_turn):
     data = b"a" * (wire.SKILL_MAX_BYTES if per_turn else wire.SKILL_MAX_BYTES + 1)
 
     async def tools(scope, agent):
-        # model_construct also exercises the driver against a mutated/unvalidated bundle.
         return SimpleNamespace(
             mcp_servers=(),
             skills=tuple(
-                wire.InlineSkill.model_construct(
+                wire.InlineSkill.model_construct(  # bad-input: exercise the driver's own bundle size limits
                     name=f"skill{i}",
                     files={} if binary else {"SKILL.md": data.decode()},
                     binary_files={"asset.bin": base64.b64encode(data).decode()} if binary else {},
