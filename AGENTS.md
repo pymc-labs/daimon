@@ -216,8 +216,10 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    each check you dropped, with the test that covers it now or the promise we
    no longer make.
 5. A check that cannot run is red. A test file belongs where a CI job collects
-   it. A deploy check that is missing its key or its service fails, and so does a
-   scheduled one, unless the environment was never set up for it.
+   it. CI's `tests-ran` job requires a test in each report. Shards may be empty
+   if another shard of their suite ran a test. A deploy check that is missing
+   its key or its service fails, and so does a scheduled one, unless the
+   environment was never set up for it.
 
 Do not start CI by hand on a branch. Open the pull request and let it choose the
 jobs its files need.
