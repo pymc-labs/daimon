@@ -2855,9 +2855,6 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing):
         resumed = await world.bind(replace(admission, agent=agent))
         assert resumed.reused and resumed.mapping_id == result.mapping_id
         await world.ask(resumed, own_connector=True)
-        if legacy:
-            # The provider stub discovers with one legacy credential per session.
-            world.credentials.clear()
         _register(world.transport.state, admission.agent)
         before = len(world.creates)
         restored = await world.bind()
