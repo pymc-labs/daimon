@@ -38,7 +38,11 @@ from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import REFUSED_TEXT, read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
-from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.caller_proof import (
+    REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_WRITE_NEEDS_PERSON,
+)
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -86,7 +90,7 @@ from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refu
 from daimon.core.turn.approvals import origin_rule_lookup
 from daimon.core.turn_origin import origin_place
 from daimon.core.workflows.agent_step import running_step_decider
-from daimon_door import is_write, needs_exact_card
+from daimon_door import is_write, may_run_under_sitting, needs_exact_card
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue
 from starlette.requests import Request
@@ -835,6 +839,16 @@ class ConnectorRelay:
                 if self._calls_declared_write(
                     key, message, claims, room_only=credential.routine_execution is None
                 ) and (self._signed_door is None or not may_send_write(credential)):
+                    params = message.get("params")
+                    tool = params.get("name") if isinstance(params, dict) else None
+                    if (
+                        credential.routine_execution is not None
+                        and isinstance(tool, str)
+                        and may_run_under_sitting(dict(served[1].door.tools).get(tool))
+                    ):
+                        return receiver_tool_error(
+                            request_id, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
+                        )
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:
                     return await self._signed_door(

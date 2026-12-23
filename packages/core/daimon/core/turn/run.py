@@ -133,6 +133,7 @@ from daimon.core.turn.approvals import (
     door_posture,
     installed_read_pause,
     read_pause_stamp,
+    refuse_routine_file_edits,
     skill_update_lookup,
     unattended_decider,
 )
@@ -243,6 +244,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from daimon_door import may_run_under_sitting
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
@@ -2349,9 +2351,11 @@ async def run_prepared_turn_impl(
                 from daimon.core.door_registration import eligible_door_registrations
                 from daimon.core.door_selection import (
                     door_declaration,
-                    private_draft_place_permits,
+                    private_write_place_permits,
                 )
                 from daimon.core.place_decision import Unreadable
+                from daimon.core.stores.file_grants import Conversation
+                from daimon.core.turn.file_edits import decide_file_edit
 
                 settings = deps.settings
                 if (
@@ -2372,8 +2376,21 @@ async def run_prepared_turn_impl(
                 )
                 if registration is None:
                     return denied
-                draft_caller = None
-                if call.tool_name == PRIVATE_DRAFT:
+                write_caller = None
+                declaration = door_declaration(settings, registration)
+                asks_first = declaration is not None and may_run_under_sitting(
+                    dict(declaration.door.tools).get(call.tool_name)
+                )
+                cards = room_write.file_edits if room_write is not None else None
+                if asks_first and (
+                    cards is None
+                    or pause_pin is None
+                    or unattended
+                    or snapshot.mcp_hold is not None
+                    or snapshot.memory_scope is not None
+                ):
+                    return DOOR_WRITE_DENIED
+                if call.tool_name == PRIVATE_DRAFT or asks_first:
                     owner = READ_BINDING_OWNER.get()
                     if (
                         not private_pause_stamped
@@ -2382,7 +2399,7 @@ async def run_prepared_turn_impl(
                         or current_execution_origin_id.get() != origin_id
                     ):
                         return denied
-                    draft_caller = CallPlace(
+                    write_caller = CallPlace(
                         tenant_id,
                         "turn",
                         "discord",
@@ -2393,18 +2410,19 @@ async def run_prepared_turn_impl(
                         thread_id,
                         attended=True,
                     )
-                draft_allowed = False
+                permitted = False
                 try:
-                    if draft_caller is not None:
-                        draft = await private_draft_place_permits(
+                    if write_caller is not None:
+                        placed = await private_write_place_permits(
                             deps.sessionmaker,
-                            draft_caller,
+                            write_caller,
                             registration,
                             agent_id=admission.agent.id,
+                            tool=call.tool_name,
                         )
-                        if isinstance(draft, Unreadable) and draft.retryable:
+                        if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
                             return DOOR_CHECK_UNAVAILABLE
-                        draft_allowed = draft is True
+                        permitted = placed is True
                     live = await effective_session()
                 except (ScopeViolation, UnsupportedCapability):
                     return denied
@@ -2415,17 +2433,43 @@ async def run_prepared_turn_impl(
                     return denied
                 if snapshot.declared_receivers and settings.mcp.public_url is not None:
                     registration = registration.for_session(str(settings.mcp.public_url))
-                return installed_read_pause(
+                result = installed_read_pause(
                     call,
                     slot,
                     registration,
-                    door_declaration(settings, registration),
+                    declaration,
                     agent_name=snapshot.agent_name,
                     servers=live.agent.mcp_servers,
                     tools=live.agent.tools,
                     policy=deps.tool_safety,
-                    private_draft=draft_allowed,
+                    private_draft=permitted and not asks_first,
                     private=not unattended,
+                    file_edit=permitted and asks_first,
+                )
+                if not asks_first or not result.allow:
+                    return result
+                if cards is None or pause_pin is None or declaration is None:
+                    return denied
+                pin, stamp = pause_pin
+                (workspace,) = declaration.workspaces or ("",)
+                loop_time = asyncio.get_running_loop().time()
+                return await decide_file_edit(
+                    call,
+                    cards=cards,
+                    where=Conversation(
+                        pin.tenant_id,
+                        pin.account_id,
+                        stamp.author_id,
+                        pin.thread_id,
+                        pin.agent_id,
+                        slot.name,
+                        "chat",
+                    ),
+                    workspace_id=workspace.partition(":")[2],
+                    channel_id=pin.parent_id,
+                    message_id=pin.message_id,
+                    stopped=write_stopped,
+                    wait_s=min(deps.tool_safety.confirmation_timeout_s, turn_ends_at - loop_time),
                 )
             owner = READ_BINDING_OWNER.get()
             active = (
@@ -2982,16 +3026,26 @@ async def run_prepared_turn_impl(
                     ),
                 )
                 active_persistence_cell[0] = persistence
-                if (
-                    snapshot is not None
-                    and snapshot.receiver_bindings
-                    and isinstance(posture, PolicyApproval)
-                ):
-                    posture = door_posture(
-                        posture, receivers=snapshot.receiver_bindings, decide=decide_generated
+                receivers = snapshot.receiver_bindings if snapshot is not None else ()
+                unattended_file_edits = frozenset(
+                    (server.name, tool)
+                    for server in (
+                        deps.settings.mcp_identity.doors
+                        if unattended and origin == "routine" and deps.settings is not None
+                        else ()
                     )
-                    if room_write is not None:
-                        posture = replace(posture, on_render=finish_writes)
+                    for tool, kind in server.door.tools
+                    if may_run_under_sitting(kind)
+                )
+                if isinstance(posture, PolicyApproval):
+                    if receivers:
+                        posture = door_posture(
+                            posture, receivers=receivers, decide=decide_generated
+                        )
+                        if room_write is not None:
+                            posture = replace(posture, on_render=finish_writes)
+                    if unattended_file_edits:
+                        posture = refuse_routine_file_edits(posture, unattended_file_edits)
                 with persistence.activate():
                     yield posture
 

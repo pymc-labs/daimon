@@ -216,7 +216,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "compute-session": ("compute-session", "image-compute-session", "lint"),
     "door": _DOOR,
     # Core settings import the receiver package when the image starts.
-    "door-runtime": (*_DOOR, "image-daimon"),
+    "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull

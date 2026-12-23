@@ -147,11 +147,13 @@ def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | N
     return door.card_in(tool, private=private)
 
 
+def _private_write(tool: str, kind: ToolKind | None) -> bool:
+    return kind == "write" if tool == PRIVATE_DRAFT else may_run_under_sitting(kind)
+
+
 def _write_shown(door: DoorSettings, tool: str, kind: ToolKind, *, private: bool) -> bool:
-    if tool == PRIVATE_DRAFT:
-        return kind == "write"
-    if may_run_under_sitting(kind):
-        return False
+    if tool == PRIVATE_DRAFT or may_run_under_sitting(kind):
+        return (tool == PRIVATE_DRAFT or private) and _private_write(tool, kind)
     return kind != "read" and _card_shown(door, tool, private=private) is not None
 
 
@@ -175,11 +177,7 @@ def declared_door_choice(
 def private_writes(choice: DoorChoice, declaration: DoorServer) -> tuple[str, ...]:
     """The Gmail draft and edits of one file offered to a live private chat."""
     kinds = dict(declaration.door.tools)
-    return tuple(
-        name
-        for name in choice.writes
-        if name == PRIVATE_DRAFT or may_run_under_sitting(kinds.get(name))
-    )
+    return tuple(name for name in choice.writes if _private_write(name, kinds.get(name)))
 
 
 def write_may_be_asked(
@@ -801,18 +799,6 @@ def private_write_permitted(
     return (
         operator_denied_key(policy, server_name=server, tool_name=tool) is None
         and receiver_restriction(restrictions, server=server, tool=tool) != "deny"
-    )
-
-
-async def private_draft_place_permits(
-    sessions: async_sessionmaker[AsyncSession],
-    caller: CallPlace,
-    registration: DoorRegistration,
-    *,
-    agent_id: str,
-) -> bool | Unreadable:
-    return await private_write_place_permits(
-        sessions, caller, registration, agent_id=agent_id, tool=PRIVATE_DRAFT
     )
 
 

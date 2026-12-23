@@ -209,7 +209,7 @@ _DOOR_SUITES = {"door", "door-standalone", "core", "mcp", "lint"}
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"image-daimon"}),
+        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"discord", "image-daimon"}),
         ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", _DOOR_SUITES),
         ("docs/examples/fastmcp_server.py", _DOOR_SUITES),
     ],

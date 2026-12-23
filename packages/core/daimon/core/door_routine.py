@@ -68,7 +68,6 @@ from daimon.core.door_room import (
 )
 from daimon.core.door_selection import (
     PRIVATE_DRAFT,
-    DoorChoice,
     declared_door_choice,
     door_connections,
     door_declaration,
@@ -96,13 +95,20 @@ from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
 from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import RoutineRow, TurnOriginRow
-from daimon.core.stores.file_grants import Attempt, Conversation, begin_attempt
+from daimon.core.stores.file_grants import (
+    Attempt,
+    Conversation,
+    begin_attempt,
+    end_conversation,
+    end_for_member,
+)
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.lead_intake import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
+from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import (
     Document,
     FileGrantWrite,
@@ -409,8 +415,8 @@ async def decide_private_read(
         raise ReadRefused("invalid") from None
     if not private_session_matches(provider_session, pin, mapping):
         raise ReadRefused("access")
-    installed_tool_present = installed_write_present if draft else installed_read_present
-    if not edits and not installed_tool_present(
+    installed_tool_present = installed_write_present if draft or edits else installed_read_present
+    if not installed_tool_present(
         provider_session,
         declaration,
         installed,
@@ -421,9 +427,6 @@ async def decide_private_read(
         declared_door_choice(registration, declaration, private=claim is None),
         registration=installed,
     )
-    if edits:
-        # Check the exact installed tool below while keeping file edits out of the catalogue.
-        choice = DoorChoice(installed, (), (tool_name,))
     if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
         raise ReadRefused("access")
 
@@ -435,6 +438,25 @@ async def decide_private_read(
         if draft or edits
         else None
     )
+    here = Conversation(
+        tenant_id,
+        credential.account_id,
+        credential.asker_user_id or "",
+        origin.thread_id,
+        credential.agent_id,
+        registration.name,
+        "chat",
+    )
+
+    async def end_edit_access(*, left_workspace: bool = False) -> None:
+        async with sessions.begin() as db:
+            if left_workspace:
+                await end_for_member(
+                    db, tenant_id=tenant_id, platform_user_id=here.platform_user_id
+                )
+            else:
+                await end_conversation(db, here, "access_lost")
+
     scope = await private_read_scope(
         sessions,
         discord=discord,
@@ -445,9 +467,13 @@ async def decide_private_read(
         check_draft_rules=draft or edits,
     )
     if isinstance(scope, CallerRefused):
+        if edits and scope.code in ("no_eligible_space", "not_a_member"):
+            await end_edit_access(left_workspace=scope.code == "not_a_member")
         raise ReadRefused("access", scope.message)
 
     if personal_google and not has_verified_company_email(scope.person):
+        if edits:
+            await end_edit_access()
         raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
 
     try:
@@ -458,23 +484,18 @@ async def decide_private_read(
     except ValueError as wrong:
         raise ReadRefused("invalid", edit_words(wrong) if edits else None) from None
 
-    here = Conversation(
-        tenant_id,
-        credential.account_id,
-        credential.asker_user_id or "",
-        origin.thread_id,
-        credential.agent_id,
-        registration.name,
-        "chat",
-    )
     recorded: list[Attempt] = []
     asked: list[datetime] = []
 
     async def confirm(by: float) -> float:
         async with sessions.begin() as db:
-            return await confirm_in(db, by)
+            decision = await confirm_in(db, by)
+        if isinstance(decision, ReadRefused):
+            await end_edit_access()
+            raise decision
+        return decision
 
-    async def confirm_in(db: AsyncSession, by: float) -> float:
+    async def confirm_in(db: AsyncSession, by: float) -> float | ReadRefused:
         try:
             lease = await lock_private_read(db, pin=pin, mapping=mapping)
         except ExecutionRefused as refusal:
@@ -544,18 +565,29 @@ async def decide_private_read(
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
         agent = build_agent_ref(saved.name, saved.metadata, agent_name)
-        if conversation is not None:
-            await require_live_private_reader(
-                db,
-                settings,
-                policy,
-                scope=scope,
-                origin=current,
-                agent=agent,
-                conversation=conversation,
-            )
-        else:
-            require_private_reader(policy, scope=scope, origin=current, agent=agent, cold_dm=True)
+        try:
+            if conversation is not None:
+                await require_live_private_reader(
+                    db,
+                    settings,
+                    policy,
+                    scope=scope,
+                    origin=current,
+                    agent=agent,
+                    conversation=conversation,
+                )
+            else:
+                require_private_reader(
+                    policy, scope=scope, origin=current, agent=agent, cold_dm=True
+                )
+        except AdmissionDenied:
+            if edit is not None:
+                return ReadRefused("access")
+            raise
+        except ReadRefused as refusal:
+            if edit is not None:
+                return refusal
+            raise
         if not private_memory_access_permitted(provider_session, pin, mapping, current):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
         if write_operation is not None:
@@ -567,7 +599,10 @@ async def decide_private_read(
                 tool=tool_name,
                 restrictions=restrictions,
             ):
-                raise ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+                refusal = ReadRefused("access", REFUSE_WRITE_NEEDS_PERSON)
+                if edit is not None:
+                    return refusal
+                raise refusal
         elif not operator_permits_door_read(
             settings.tool_safety,
             server=registration.name,
