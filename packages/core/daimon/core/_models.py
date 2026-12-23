@@ -764,6 +764,7 @@ class ThreadSession(Base):
     __table_args__ = (
         Index("ix_thread_sessions_tenant_last_turn", "tenant_id", "last_turn_at"),
         Index("ix_thread_sessions_tenant_session", "tenant_id", "ma_session_id"),
+        Index("ix_thread_sessions_ma_session", "ma_session_id"),
         Index("thread_sessions_lookup_idx", "tenant_id", "platform", "thread_id"),
         Index("thread_sessions_tenant_idx", "tenant_id"),
         Index(
@@ -1242,6 +1243,11 @@ class TenantLedger(Base):
             "channel_id",
             "occurred_at",
             postgresql_where=text("channel_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_tenant_ledger_payment_intent",
+            "payment_intent",
+            postgresql_where=text("payment_intent IS NOT NULL"),
         ),
         CheckConstraint(
             "estimate IS NULL OR estimate IN ('cache_writes_unreported')",
@@ -4241,6 +4247,12 @@ class SecurityAuditEvent(Base):
             "occurred_at",
             postgresql_where=text("turn_ref IS NOT NULL"),
         ),
+        Index(
+            "ix_security_audit_account",
+            "account_id",
+            "tenant_id",
+            postgresql_where=text("account_id IS NOT NULL"),
+        ),
     )
     id: Mapped[UuidPk]
     tenant_id: Mapped[uuid.UUID]
@@ -5147,6 +5159,8 @@ class Journal(Base):
         UniqueConstraint(
             "session_id", "source_key", "revision", "preview", name="uq_journal_source"
         ),
+        Index("ix_journal_session_turn", "session_id", text("(event ->> 'turn_id')"), "sequence"),
+        Index("ix_journal_tenant_id", "tenant_id"),
     )
 
     session_id: Mapped[str] = mapped_column(
