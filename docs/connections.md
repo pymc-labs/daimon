@@ -81,7 +81,11 @@ Removing a connection deletes it with the agents it was given to, its shares, re
 
 The person who added a connection, or an admin, gives it to an agent they may change. Giving saves one record: the agent keeps no copy of the connection's address or key. A connection where each person signs in, or one signed by Daimon, cannot be given, and neither can any connection to an agent without Daimon's tools.
 
-The person who gave a connection, or an admin, takes it back in the connection's panel or in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
+Anyone who may change the agent takes a connection from it in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
+
+<!-- knowledge: web -->
+In the web app, give and take are under Agents in the connection's panel.
+<!-- /knowledge -->
 
 ## Choose how an agent uses connections
 
@@ -95,9 +99,11 @@ The setting `agent_connections` says whether an agent may use the connections of
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-In a conversation the agent looks things up with the access of the person it answers. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. Company data is already in the agent's conversation as tools, so its list only says so. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
+In a conversation the agent looks things up with the access of the person it answers. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
 
 In a room, the agent uses and names only connections that everyone there has. Connections for one person work in a private chat with it. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
+
+Company data an operator set up for the agent is already in its conversation as tools of their own.
 
 An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
