@@ -4,7 +4,9 @@ For each backend, the QA bot asks Daimon "Reply with the single word: done" in t
 backend's QA channel and waits for the answer. A backend passes when Daimon answered
 "done" in the thread it opened on the question in under `--limit` seconds and, unless
 `--no-outcomes`, that thread's single outcome row (read from the database in the
-workers VM over IAP) ended `completed` in under `--limit` too. Every result is written
+workers VM over IAP) ended `completed` in under `--limit` with models from the
+expected provider. With outcome access, the canary also checks the settled thread
+for attachments, extra text and model availability notices. Every result is written
 to Cloud Logging as `daimon-canary` (ERROR when it failed), which an alert policy in
 the project watches. Exit status 1 if any backend failed.
 
@@ -46,6 +48,12 @@ PROMPT = "Reply with the single word: done"
 CHANNELS: dict[str, str] = json.loads(os.environ.get("CANARY_CHANNELS") or "{}")
 """QA channels, each bound to one backend's agent."""
 
+MODEL_PREFIXES = {
+    "anthropic": ("claude-",),
+    "openai": ("gpt-", "o1-", "o3-", "o4-"),
+    "gemini": ("gemini-",),
+}
+
 CARD_FLAG = 1 << 15
 """Discord's flag on a card (a Components V2 message)."""
 
@@ -62,6 +70,8 @@ class Check:
     seconds: float | None = None
     cost_usd: str | None = None
     reply: str | None = None
+    model_ids: list[str] | None = None
+    recorded_backend: str | None = None
     problem: str | None = None
     sent: str | None = None
     thread: str | None = None
@@ -168,7 +178,7 @@ def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
         {"content": f"<@{DAIMON_BOT}> {PROMPT} ({label})"},
     )
     assert isinstance(sent, dict)
-    check.sent = str(sent["id"])
+    check.sent = str(cast(dict[str, object], sent)["id"])
     check.thread = check.sent
     finished_at: float | None = None
     while time.time() - check.started < wait_s:
@@ -202,6 +212,31 @@ def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
     check.problem = f"no answer within {wait_s:.0f} s"
 
 
+def settled_reply_problem(discord: Discord, thread: str) -> str | None:
+    """Check all of Daimon's messages once the turn outcome is committed."""
+    path = f"/channels/{thread}/messages?limit=100"
+    page = path
+    while True:
+        response = discord.call("GET", page)
+        assert isinstance(response, list)
+        replies = cast(list[dict[str, Any]], response)
+        for reply in replies:
+            if reply["author"]["id"] != DAIMON_BOT:
+                continue
+            if reply.get("attachments"):
+                return "Daimon posted an attachment"
+            if working(reply) or finishing(reply):
+                continue
+            text = words(reply)
+            if "isn't available" in body(text).lower().replace("’", "'"):
+                return "Daimon reported an unavailable model"
+            if not answered(text):
+                return "Daimon's reply is not the requested answer"
+        if len(replies) < 100:
+            return None
+        page = f"{path}&before={replies[-1]['id']}"
+
+
 QUERY = """
 import asyncio, json
 from daimon.core.config import load_settings
@@ -209,9 +244,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 WANTED = json.loads({wanted!r})
 SQL = (
-    "SELECT channel_id, thread_id, reason, duration_ms, cost_usd::text AS cost_usd, started_at "
-    "FROM turn_outcomes WHERE platform = 'discord' AND thread_id = ANY(:threads) "
-    "ORDER BY started_at"
+    "SELECT o.channel_id, o.thread_id, o.reason, o.duration_ms, "
+    "o.cost_usd::text AS cost_usd, o.started_at, o.model_ids, "
+    "(SELECT DISTINCT b.provider FROM thread_sessions s JOIN provider_binding b "
+    "ON b.binding_id = s.binding_id AND b.generation = s.binding_generation "
+    "WHERE s.tenant_id = o.tenant_id AND s.platform = o.platform "
+    "AND s.thread_id = o.thread_id AND s.ma_session_id = o.session_id) AS backend "
+    "FROM turn_outcomes o WHERE o.platform = 'discord' AND o.thread_id = ANY(:threads) "
+    "ORDER BY o.started_at"
 )
 async def main():
     url = load_settings().database.url
@@ -283,11 +323,23 @@ def judge(check: Check, rows: list[dict[str, object]] | None, limit_s: float) ->
     row = mine[0]
     check.reason = str(row["reason"])
     check.cost_usd = None if row["cost_usd"] is None else str(row["cost_usd"])
+    backend = row.get("backend")
+    check.recorded_backend = str(backend) if backend is not None else None
+    models = row.get("model_ids")
+    model_ids = cast(list[object], models) if isinstance(models, list) else []
+    check.model_ids = [str(model) for model in model_ids]
+    prefixes = MODEL_PREFIXES.get(check.backend, ())
     duration_s = int(str(row["duration_ms"] or 0)) / 1000
     if row["channel_id"] != check.channel:
         check.problem = "the outcome row names another channel"
     elif check.reason != "completed":
         check.problem = f"the turn ended {check.reason}, not completed"
+    elif check.recorded_backend is not None and check.recorded_backend != check.backend:
+        check.problem = "the outcome row names another backend"
+    elif not model_ids:
+        check.problem = "the outcome row recorded no models"
+    elif not all(isinstance(model, str) and model.startswith(prefixes) for model in model_ids):
+        check.problem = "the outcome row records a model from another provider"
     elif not (duration_s < limit_s and waited_s < limit_s):
         check.problem = (
             f"the answer took {waited_s:.0f} s (turn {duration_s:.0f} s), not under {limit_s:.0f} s"
@@ -339,11 +391,16 @@ def run(checks: list[Check], limit: float, wait_s: float, read_outcomes: bool) -
             check.problem = check.problem or f"outcome read failed: {type(error).__name__}"
         return
     for check in checks:
+        if rows is not None and check.problem is None and check.thread is not None:
+            try:
+                check.problem = settled_reply_problem(discord, check.thread)
+            except Exception as error:
+                check.problem = f"settled reply read failed: {type(error).__name__}"
         judge(check, rows, limit)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--backend", action="append", choices=sorted(CHANNELS))
     parser.add_argument("--limit", type=float, default=180.0, help="seconds an answer may take")
     parser.add_argument("--run-url", default=None)

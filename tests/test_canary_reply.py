@@ -147,3 +147,94 @@ def test_a_finished_card_alone_is_judged_after_the_grace(
 def test_an_error_card_fails_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     check = _ask([[_box("Daimon couldn't do it.\nRef X")]], monkeypatch)
     assert check.problem and check.seconds == 5
+
+
+@pytest.mark.parametrize(
+    ("backend", "row_backend", "models", "problem"),
+    [
+        ("anthropic", "anthropic", ["claude-haiku-4-5"], None),
+        ("openai", "openai", ["gpt-6-astra"], None),
+        ("gemini", "gemini", ["gemini-4-argon"], None),
+        ("gemini", "gemini", ["claude-haiku-4-5"], "another provider"),
+        ("gemini", "gemini", ["gemini-4-argon", "claude-haiku-4-5"], "another provider"),
+        ("gemini", "anthropic", ["gemini-4-argon"], "another backend"),
+        ("gemini", "gemini", [], "no models"),
+        ("gemini", "gemini", None, "no models"),
+    ],
+)
+def test_the_outcome_proves_which_provider_answered(
+    backend: str, row_backend: str, models: list[str] | None, problem: str | None
+) -> None:
+    check = canary.Check(backend, "9", seconds=5, thread="1")
+    row = {
+        "backend": row_backend,
+        "channel_id": "9",
+        "thread_id": "1",
+        "reason": "completed",
+        "duration_ms": 4000,
+        "cost_usd": None,
+        "model_ids": models,
+    }
+    canary.judge(check, [row], 180)
+    assert check.ok == (problem is None)
+    if problem is not None:
+        assert problem in check.problem
+
+
+def test_a_missing_outcome_cannot_pass() -> None:
+    check = canary.Check("gemini", "9", seconds=5, thread="1")
+    canary.judge(check, [], 180)
+    assert not check.ok and "0 outcome rows" in check.problem
+
+
+@pytest.mark.parametrize(
+    ("extra", "problem"),
+    [
+        ({"content": "", "attachments": [{"id": "2"}]}, "attachment"),
+        (_box("Gemini 4 Argon isn’t available on this server's Google plan."), "unavailable model"),
+        ({"content": "More text"}, "not the requested answer"),
+        ({"content": "", "attachments": [{"id": "2"}], "author": {"id": "other"}}, None),
+    ],
+    ids=["attachment-only", "notice", "extra-text", "another-author"],
+)
+@pytest.mark.parametrize("read_outcomes", [True, False], ids=["staging", "production"])
+def test_the_staging_canary_checks_the_thread_again_after_the_outcome(
+    extra: dict[str, Any],
+    problem: str | None,
+    read_outcomes: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    answer = {"content": "done"}
+    discord = _Thread([[answer], [answer, extra]])
+    check = canary.Check("gemini", "9")
+
+    def connect(_token: str) -> _Thread:
+        return discord
+
+    def outcomes(threads: list[str]) -> list[dict[str, object]]:
+        assert read_outcomes and threads == ["1"]
+        assert discord.polls == [[answer, extra]], "the answer came before its outcome"
+        return [
+            {
+                "backend": "gemini",
+                "channel_id": "9",
+                "thread_id": "1",
+                "reason": "completed",
+                "duration_ms": 4000,
+                "cost_usd": None,
+                "model_ids": ["gemini-4-argon"],
+            }
+        ]
+
+    monkeypatch.setattr(canary, "time", clock)
+    monkeypatch.setattr(canary, "DAIMON_BOT", "bot")
+    monkeypatch.setattr(canary, "Discord", connect)
+    monkeypatch.setattr(canary, "qa_token", lambda: "offline")
+    monkeypatch.setattr(canary, "outcomes", outcomes)
+    canary.run([check], 180, 180, read_outcomes)
+    expected = problem if read_outcomes else None
+    assert check.ok == (expected is None)
+    if expected is not None:
+        assert expected in check.problem
+    assert check.seconds == 5, "reading the settled thread does not add to answer latency"
