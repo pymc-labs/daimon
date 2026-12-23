@@ -732,8 +732,16 @@ def test_relay_scope_clear_checks_saved_and_effective_plain_relays(
     scoped_ordinary_settings = _settings(
         additional=(_SIBLING, {**_ORDINARY_RELAY, "channel_scoped": True})
     )
+    receiver = _server("alias", "https://host.example/mcp-identity/reports")
     historical = snapshot.model_copy(update={"door_mount": historical_mount})
     cases = (
+        (
+            settings,
+            snapshot,
+            saved.model_copy(update={"mcp_servers": [receiver]}),
+            effective,
+            False,
+        ),
         (settings, snapshot, saved, effective, True),
         (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, ordinary]), True),
         (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, external]), True),

@@ -5818,6 +5818,8 @@ async def _receiver_creation_world(
     account_id=None,
     writes=(),
     reads=("summary",),
+    packs=0,
+    now=_NOW,
 ):
     from daimon.core import sessions
     from daimon.core._models import FeatureValue
@@ -5837,30 +5839,45 @@ async def _receiver_creation_world(
 
     from .test_door_selection import REVISE
 
-    monkeypatch.setattr(sessions, "_door_now", lambda: _NOW, raising=False)
+    monkeypatch.setattr(sessions, "_door_now", lambda: now, raising=False)
+    from daimon.core.mcp_identity import relay_url
+
+    pack_names = tuple(f"pack-{index}" for index in range(packs))
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": _PUBLIC_URL, "jwt_secret": "local-test-value" * 3},
             "mcp_identity": {
                 "servers": [
-                    {
-                        "name": label,
-                        "url": f"https://service.example/{label}",
-                        "issuer": "example",
-                        "audience": label,
-                        "agents": ["reader"],
-                        "workspaces": [f"discord:{_RECEIVER_GUILD}"],
-                        "channel_scoped": False,
-                        "door": {
-                            "tools": [
-                                *[[tool, "read"] for tool in reads],
-                                *[[tool, "write"] for tool in writes],
-                            ],
-                            "cards": {tool: REVISE for tool in writes},
-                        },
-                    }
-                    for label in ("reports", "totals")
+                    *(
+                        {
+                            "name": name,
+                            "url": f"https://service.example/{name}",
+                            "issuer": "example",
+                            "audience": name,
+                            "channel_scoped": False,
+                        }
+                        for name in pack_names
+                    ),
+                    *(
+                        {
+                            "name": label,
+                            "url": f"https://service.example/{label}",
+                            "issuer": "example",
+                            "audience": label,
+                            "agents": ["reader"],
+                            "workspaces": [f"discord:{_RECEIVER_GUILD}"],
+                            "channel_scoped": False,
+                            "door": {
+                                "tools": [
+                                    *[[tool, "read"] for tool in reads],
+                                    *[[tool, "write"] for tool in writes],
+                                ],
+                                "cards": {tool: REVISE for tool in writes},
+                            },
+                        }
+                        for label in ("reports", "totals")
+                    ),
                 ]
             },
         }
@@ -5897,10 +5914,35 @@ async def _receiver_creation_world(
             id=_AGENT_ID,
             name="reader",
             tenant_id=tenant.id,
-            mcp_servers=(
-                [{"type": "url", "name": "daimon-mcp", "url": _PUBLIC_URL}] if management else []
-            ),
+            mcp_servers=[
+                *(
+                    {"type": "url", "name": name, "url": relay_url(_PUBLIC_URL, name)}
+                    for name in pack_names
+                ),
+                *(
+                    [{"type": "url", "name": "daimon-mcp", "url": _PUBLIC_URL}]
+                    if management
+                    else []
+                ),
+                *(
+                    [{"type": "url", "name": "catalogue", "url": "https://catalogue.example/mcp"}]
+                    if packs > 1
+                    else []
+                ),
+            ],
             tools=[
+                *(
+                    {
+                        "type": "mcp_toolset",
+                        "mcp_server_name": name,
+                        "default_config": {
+                            "enabled": True,
+                            "permission_policy": {"type": "always_ask"},
+                        },
+                        "configs": [],
+                    }
+                    for name in pack_names
+                ),
                 {
                     "type": "custom",
                     "name": "ordinary",
@@ -5958,10 +6000,10 @@ async def _receiver_creation_world(
             (discord_raw_facts.Member(_RECEIVER_USER, (_RECEIVER_GUILD, _RECEIVER_TEAM)),),
         )
         generation = await audience_facts.publish_facts(
-            db, tenant_id=tenant.id, rooms={}, now=_NOW, fresh_until=_NOW + timedelta(minutes=3)
+            db, tenant_id=tenant.id, rooms={}, now=now, fresh_until=now + timedelta(minutes=3)
         )
         await discord_raw_facts.replace_raw_facts(
-            db, tenant_id=tenant.id, facts=facts, generation=generation, now=_NOW
+            db, tenant_id=tenant.id, facts=facts, generation=generation, now=now
         )
         previous = await make_thread_session(
             db,
@@ -5989,7 +6031,7 @@ async def _receiver_creation_world(
             ),
             server="reports",
             lifetime=None,
-            now=_NOW,
+            now=now,
         )
         await mark_dead(db, id=previous.id)
 
@@ -6051,6 +6093,242 @@ async def _receiver_creation_world(
         door_candidates=candidates,
     )
     return deps, create, transport, vaults, watch_id
+
+
+@pytest.mark.parametrize("management", [True, False], ids=["management", "receiver-only"])
+@pytest.mark.parametrize("outcome", ["mounted", "no-selection", "rejected", "uncertain"])
+async def test_receiver_sessions_with_signed_relays(
+    committing_sessionmaker, monkeypatch, management, outcome
+):
+    from anthropic import APIConnectionError
+    from daimon.core import sessions
+    from daimon.core.door_creation import DoorFallback
+    from daimon.core.mcp_identity import relay_url
+    from daimon.core.mcp_vault import RELAY_GRANT_METADATA_KEY, RELAY_VAULT_PREFIX
+    from daimon.core.turn import prepare
+
+    events = []
+    mount = sessions.install_session_doors
+    make_relay = sessions.create_relay_vault
+    create_ma = prepare.create_session
+
+    async def install(*args, **kwargs):
+        installed = await mount(*args, **kwargs)
+        events.append("selected")
+        return installed
+
+    async def relay(*args, **kwargs):
+        vault = await make_relay(*args, **kwargs)
+        events.append("relay")
+        return vault
+
+    async def create_session(*args, **kwargs):
+        for key in ("before_create", "before_door_create"):
+            if key in kwargs:
+
+                async def observe(callback=kwargs[key], name=key):
+                    events.append(name)
+                    await callback()
+
+                kwargs[key] = observe
+        try:
+            return await create_ma(*args, **kwargs)
+        except DoorFallback:
+            events.append("fallback")
+            raise
+
+    def provider(request):
+        if (request.method, request.url.path) == ("POST", "/v1/sessions"):
+            events.append("create")
+            if events.count("create") == 1:
+                if outcome == "uncertain":
+                    raise httpx.ReadError("session reply lost", request=request)
+                if outcome == "rejected":
+                    return httpx.Response(
+                        400,
+                        json={
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Session rejected",
+                            },
+                        },
+                    )
+        raise NotHandled
+
+    monkeypatch.setattr(sessions, "install_session_doors", install)
+    monkeypatch.setattr(sessions, "create_relay_vault", relay)
+    monkeypatch.setattr(prepare, "create_session", create_session)
+    packs = 14 if management and outcome == "mounted" else 1
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker,
+        monkeypatch,
+        management=management,
+        packs=packs,
+        request_observer=provider,
+    )
+    reports = next(
+        candidate for candidate in create.keywords["door_candidates"] if candidate.name == "reports"
+    )
+    create.keywords["door_candidates"] = (reports,)
+    if outcome == "no-selection":
+        saved = transport.state.ma.agents[create.args[1].agent.id]
+        saved["mcp_servers"].append(
+            {"type": "url", "name": reports.name, "url": "https://other.example/reports"}
+        )
+    try:
+        if outcome == "uncertain":
+            with pytest.raises(APIConnectionError):
+                await create()
+        else:
+            fresh = await create()
+
+        relay_vaults = [
+            vault for vault, name in vaults.names.items() if name.startswith(RELAY_VAULT_PREFIX)
+        ]
+        callback = "before_create" if outcome == "no-selection" else "before_door_create"
+        assert events[:4] == ["selected", "relay", callback, "create"]
+        if outcome in {"rejected", "uncertain"}:
+            assert vaults.archived.count(relay_vaults[0]) == 1
+        else:
+            assert not vaults.archived
+        if outcome == "uncertain":
+            assert events[4:] == [] and len(relay_vaults) == 1
+            assert not transport.state.sessions
+            return
+        if outcome == "rejected":
+            assert events[4:] == ["fallback", "relay", "before_create", "create"]
+            assert len(relay_vaults) == 2 and relay_vaults[-1] not in vaults.archived
+        else:
+            assert events[4:] == [] and len(relay_vaults) == 1
+
+        native = transport.state.sessions[fresh.ma_session_id]
+        relay_vault = relay_vaults[-1]
+        assert native.vault_ids[0] == relay_vault
+        slots = vaults.credentials[relay_vault]
+        assert len(slots) == packs
+        relay_urls = {relay_url(_PUBLIC_URL, f"pack-{index}") for index in range(packs)}
+        assert {slot["auth"]["mcp_server_url"] for slot in slots} == relay_urls
+        assert {slot["metadata"].get(RELAY_GRANT_METADATA_KEY) for slot in slots} == {
+            fresh.snapshot.chat_session_id
+        }
+        assert tuple(slot.name for slot in fresh.snapshot.declared_receivers) == (
+            ("reports",) if outcome == "mounted" else ()
+        )
+        if outcome == "mounted":
+            receiver = fresh.snapshot.declared_receivers[0]
+            assert native.vault_ids == [
+                relay_vault,
+                fresh.snapshot.receiver_vault_id,
+                fresh.snapshot.vault_id,
+            ]
+            assert len(set(native.vault_ids)) == len(native.vault_ids)
+            assert len(native.agent.mcp_servers) == packs + int(management) + int(packs > 1) + 1
+            receiver_slots = [
+                vault
+                for vault, credentials in vaults.credentials.items()
+                for credential in credentials
+                if credential["auth"]["mcp_server_url"] == receiver.local_url
+            ]
+            assert receiver_slots == [fresh.snapshot.receiver_vault_id]
+            assert relay_urls.isdisjoint(
+                slot["auth"]["mcp_server_url"]
+                for slot in vaults.credentials[fresh.snapshot.receiver_vault_id]
+            )
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_receiver_installation_keeps_the_private_routines_relay_binding(
+    committing_sessionmaker,
+    monkeypatch,
+):
+    import jwt
+    from daimon.core.call_place import CallPlace
+    from daimon.core.door_selection import DoorRequest
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_identity import RELAY_CLAIM, DmRoutineRelay, parse_relay_claim
+    from daimon.core.sessions import create_session
+
+    signed = []
+
+    def store(request):
+        if request.method == "POST" and request.url.path.endswith("/credentials"):
+            auth = json.loads(request.content)["auth"]
+            if "/mcp-identity/pack-" in auth["mcp_server_url"]:
+                signed.append(auth["token"])
+        raise NotHandled
+
+    deps, create, _, _, _ = await _receiver_creation_world(
+        committing_sessionmaker,
+        monkeypatch,
+        packs=1,
+        request_observer=store,
+    )
+    admission = create.args[1]
+    tenant_id = create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    execution = uuid.uuid4()
+    routine_id = uuid.uuid4()
+    session_key = uuid.uuid4()
+    dm = "dm:owner"
+    fire = DmRoutineRelay(
+        routine_id=routine_id,
+        owner=_RECEIVER_USER,
+        execution=execution,
+        revision=_NOW.isoformat(),
+        channel="730000000000000007",
+    )
+    caller = CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "dm",
+        account_id,
+        _RECEIVER_USER,
+        None,
+        dm,
+        routine_id=routine_id,
+    )
+    mounts = []
+
+    async def fence():
+        return None
+
+    try:
+        with current_intake_execution.set((routine_id, execution)):
+            native = await create_session(
+                deps.anthropic,
+                agent=admission.agent,
+                environment=admission.environment,
+                mcp_settings=deps.mcp,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=admission.agent.id),
+                session_factory=committing_sessionmaker,
+                personal_memory=True,
+                private_dm_id=dm,
+                origin_thread_id=dm,
+                tool_safety=deps.tool_safety,
+                door_request=DoorRequest(deps.settings, create.keywords["door_candidates"], caller),
+                before_create=fence,
+                before_door_create=fence,
+                on_mount=mounts.append,
+                session_kind="private",
+                relay_session_key=session_key,
+                relay_dm_routine=fire,
+            )
+        (mount,) = mounts
+        assert mount.receiver_only
+        (token,) = signed
+        claims = jwt.decode(token, deps.mcp.jwt_secret.get_secret_value(), algorithms=["HS256"])
+        grant = native.metadata["daimon_chat_session_id"]
+        binding = parse_relay_claim(claims[RELAY_CLAIM])
+        assert binding == fire.binding(admission.agent.name, session_key=session_key, grant=grant)
+        assert grant
+    finally:
+        await deps.anthropic.close()
 
 
 @pytest.mark.parametrize("busy_server_edit", [False, True])
@@ -6352,6 +6630,151 @@ async def test_failed_room_receiver_installation(committing_sessionmaker, monkey
         assert transport.creates == (2 if outcome == "second-succeeds" else 3)
     finally:
         await engine.dispose()
+        await deps.anthropic.close()
+
+
+async def test_failed_receiver_setup_retries_with_signed_relays(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.connector_relay import session_credential
+    from daimon.core.mcp_identity import RELAY_CLAIM, parse_relay_claim
+    from daimon.core.mcp_vault import RELAY_VAULT_PREFIX
+    from daimon.core.turn.prepare import bind_session
+
+    tokens = {}
+    receiver_attempts = []
+
+    def provider(request):
+        path = request.url.path.split("/")
+        if (
+            request.method == "POST"
+            and path[1:3] == ["v1", "vaults"]
+            and path[4:5] == ["credentials"]
+        ):
+            auth = json.loads(request.content).get("auth", {})
+            if "token" in auth:
+                vault = path[3]
+                address = auth.get("mcp_server_url")
+                if address is None:
+                    slot = next(slot for slot in vaults.credentials[vault] if slot["id"] == path[5])
+                    address = slot["auth"]["mcp_server_url"]
+                tokens[vault, address] = auth["token"]
+        if (request.method, request.url.path) == ("POST", "/v1/sessions"):
+            body = json.loads(request.content)
+            overrides = body["agent"]
+            if isinstance(overrides, dict) and any(
+                "/connectors/" in entry["url"] for entry in overrides.get("mcp_servers", ())
+            ):
+                receiver_attempts.append(body)
+                if len(receiver_attempts) == 1:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Session rejected",
+                            },
+                        },
+                    )
+        raise NotHandled
+
+    now = datetime.now(UTC)
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker,
+        monkeypatch,
+        management=True,
+        packs=2,
+        request_observer=provider,
+        now=now,
+    )
+    owner = create.args[1]
+    session_kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    bind_kwargs = dict(
+        session_kwargs, external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: now
+    )
+    verifier = DaimonJWTVerifier(
+        secret=deps.mcp.jwt_secret.get_secret_value().encode(), sessionmaker=committing_sessionmaker
+    )
+
+    async def verify_packs(turn):
+        assert turn.snapshot is not None
+        native = transport.state.sessions[turn.ma_session_id]
+        relay_vault = native.vault_ids[0]
+        assert vaults.names[relay_vault].startswith(RELAY_VAULT_PREFIX)
+        assert relay_vault not in vaults.archived
+        pack_addresses = {
+            server.url for server in owner.agent.mcp_servers if "/mcp-identity/" in server.url
+        }
+        assert len(pack_addresses) == 2
+        assert pack_addresses <= {server.url for server in native.agent.mcp_servers}
+        assert {slot["auth"]["mcp_server_url"] for slot in vaults.credentials[relay_vault]} == (
+            pack_addresses
+        )
+        for address in pack_addresses:
+            access = await verifier.verify_token(tokens[relay_vault, address])
+            assert access is not None
+            relay = parse_relay_claim(access.claims[RELAY_CLAIM])
+            assert (relay.session_key, relay.grant) == (
+                turn.mapping_id,
+                turn.snapshot.chat_session_id,
+            )
+        return relay_vault
+
+    try:
+        # Seed the conversation as it was before the data server was offered.
+        existing = await create_fresh_session(deps, owner, **session_kwargs)
+        assert not existing.snapshot.receiver_offered and not existing.snapshot.receiver_bindings
+
+        fallback = await bind_session(deps, owner, **bind_kwargs)
+        assert fallback.ma_session_id != existing.ma_session_id
+        assert fallback.snapshot is not None and not fallback.snapshot.receiver_bindings
+        assert len(receiver_attempts) == 1 and transport.creates == 3
+        failed_vault = receiver_attempts[0]["vault_ids"][0]
+        assert vaults.names[failed_vault].startswith(RELAY_VAULT_PREFIX)
+        assert vaults.archived.count(failed_vault) == 1
+        assert all(
+            failed_vault not in session.vault_ids for session in transport.state.sessions.values()
+        )
+        fallback_vault = await verify_packs(fallback)
+        assert fallback_vault != failed_vault
+
+        await deps.anthropic.beta.sessions.events.send(
+            fallback.ma_session_id,
+            events=[
+                {"type": "user.message", "content": [{"type": "text", "text": "Try the packs"}]}
+            ],
+        )
+        assert transport.state.sent_batches[-1][0] == fallback.ma_session_id
+
+        retried = await bind_session(deps, owner, **bind_kwargs)
+        assert retried.ma_session_id != fallback.ma_session_id
+        assert len(receiver_attempts) == 2 and transport.creates == 4
+        retry_vault = await verify_packs(retried)
+        assert retry_vault not in {failed_vault, fallback_vault}
+
+        reused = await bind_session(deps, owner, **bind_kwargs)
+        assert reused.reused and reused.ma_session_id == retried.ma_session_id
+        assert len(receiver_attempts) == 2 and transport.creates == 4
+        assert await verify_packs(reused) == retry_vault
+        assert reused.snapshot is not None and reused.snapshot.receiver_vault_id is not None
+        receiver_vault = reused.snapshot.receiver_vault_id
+        native = transport.state.sessions[reused.ma_session_id]
+        assert receiver_vault in native.vault_ids and receiver_vault != retry_vault
+        assert {slot.name for slot in reused.snapshot.receiver_bindings} == {"reports", "totals"}
+        for receiver in reused.snapshot.receiver_bindings:
+            assert receiver.local_url in {server.url for server in native.agent.mcp_servers}
+            token = await verifier.verify_receiver_token(
+                tokens[receiver_vault, receiver.local_url], receiver=receiver.name
+            )
+            assert token is not None
+            credential = session_credential(token.claims)
+            assert credential is not None and credential.grant == reused.snapshot.chat_session_id
+    finally:
         await deps.anthropic.close()
 
 

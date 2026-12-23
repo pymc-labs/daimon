@@ -47,6 +47,7 @@ from daimon.core.door_selection import (
     door_pair,
     door_pair_present,
     installed_door_choice,
+    relays_allow_receivers,
     saved_agent_matches,
 )
 from daimon.core.ma_metadata_keys import (
@@ -56,7 +57,6 @@ from daimon.core.ma_metadata_keys import (
 )
 from daimon.core.mcp_auth import DoorAuthority
 from daimon.core.permissions import limiting_ids_at
-from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
@@ -546,10 +546,8 @@ def relay_scope_clear(
             return False
         saved_servers, _ = agent_arrays(saved)
         servers, _ = _effective_arrays(session)
-        return not agent_has_identity_relay(
-            (server.url for server in (*saved_servers, *servers)),
-            public_url=str(settings.mcp.public_url),
-            unscoped=settings.mcp_identity.unscoped_names,
+        return relays_allow_receivers(
+            settings, (server.url for server in (*saved_servers, *servers))
         )
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False

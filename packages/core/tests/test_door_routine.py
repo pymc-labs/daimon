@@ -53,6 +53,7 @@ from sqlalchemy.exc import MultipleResultsFound
 from structlog.testing import capture_logs
 
 from .test_caller_proof_matrix import ACCOUNT, NOW, ROUTINE_DM
+from .test_door_decision import read_setup as read_setup
 from .test_signed_evidence import (
     ASKER,
     BOT,
@@ -64,6 +65,7 @@ from .test_signed_evidence import (
     TEAM,
     THREAD,
     CertifiedRoom,
+    _at,
     _set_spaces,
     _tie_address,
 )
@@ -537,3 +539,74 @@ async def test_private_document_and_refusals(certified_room: CertifiedRoom, stat
         assert f"discord:{GUILD}:{GENERAL}" in document.place.history.rooms
         assert f"discord:{GUILD}:{SMALL}" not in document.place.history.rooms
         assert f"discord:{GUILD}:{THREAD}" in document.place.history.open_threads
+
+
+@pytest.mark.parametrize("read_setup", [True, "private"], ids=["room", "owner-dm"], indirect=True)
+async def test_a_routine_read_refuses_a_relay_scoped_after_session_creation(
+    read_setup, monkeypatch
+):
+    from daimon.core import door_decision, door_routine
+    from daimon.core.config import SignedIdentityServer
+    from daimon.core.mcp_identity import relay_url
+    from daimon.testing.builders import new_routine_execution
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    private = setup.issued.credential.session_kind == "private"
+    async with setup.sessions.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=setup.room.tenant_id,
+            created_by_user_id=ASKER,
+            agent_id=setup.origin.responder_ma_agent_id,
+            agent_name="reader",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Summarize",
+            destination_kind="dm" if private else "channel",
+            destination_id=None if private else GENERAL,
+            channel_id=None if private else GENERAL,
+        )
+        execution = await new_routine_execution(
+            db,
+            tenant_id=routine.tenant_id,
+            routine_id=routine.id,
+            expires_at=_at(90),
+            revision=await revision_now(db, routine),
+        )
+    if private:
+        await setup.change_origin(
+            human_invocation=False,
+            attended=False,
+            parent_channel_id=setup.origin.thread_id,
+            platform_channel_id=None,
+            platform_message_id=None,
+        )
+    credential = replace(setup.issued.credential, routine_execution=(routine.id, execution))
+
+    settings = setup.request["settings"]
+    pack = SignedIdentityServer(
+        name="pack",
+        url="https://pack.example/mcp",
+        issuer="example",
+        audience="pack",
+        channel_scoped=False,
+    )
+    settings.mcp_identity.servers.append(pack)
+    attached = {
+        "type": "url",
+        "name": pack.name,
+        "url": relay_url(str(settings.mcp.public_url), pack.name),
+    }
+    setup.saved["mcp_servers"].append(attached)
+    setup.effective["agent"]["mcp_servers"].append(attached)
+
+    setup.queue(agent_only=not private)
+    assert (await setup.read(door_decision, token=credential)).tool == "read"
+
+    settings.mcp_identity.servers[-1] = pack.model_copy(update={"channel_scoped": True})
+    setup.queue(agent_only=not private)
+    with pytest.raises(door_decision.ReadRefused) as refused:
+        await setup.read(door_decision, token=credential)
+    assert refused.value.reason == "access"
+    setup.script.assert_consumed()

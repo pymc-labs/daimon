@@ -1179,6 +1179,7 @@ def _receiver_settings(
     scoped: bool = False,
     personal: bool = False,
     writes: tuple[str, ...] = (),
+    sibling_scoped: bool | None = None,
 ):
     from daimon.core.config import Settings
 
@@ -1214,9 +1215,23 @@ def _receiver_settings(
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": "https://host.example/mcp"},
             "mcp_identity": {
-                "servers": [declaration("reports"), declaration("totals")]
-                if second
-                else [declaration("reports")]
+                "servers": [
+                    declaration("reports"),
+                    *([declaration("totals")] if second else []),
+                    *(
+                        [
+                            {
+                                "name": "other",
+                                "url": "https://service.example/other",
+                                "issuer": "example",
+                                "audience": "other",
+                                "channel_scoped": sibling_scoped,
+                            }
+                        ]
+                        if sibling_scoped is not None
+                        else []
+                    ),
+                ]
             },
         }
     )
@@ -1244,7 +1259,8 @@ def _receiver_settings(
         "stale_registration",
         "wrong_address",
         "local_agent",
-        "signed_sibling",
+        "unscoped_sibling",
+        "scoped_sibling",
         "no_explicit_choice",
     ],
 )
@@ -1258,7 +1274,11 @@ async def test_receiver_selection_requires_attached_member_space(
 
     attached = ("reports", "totals") if case != "unattached" else ()
     caller = await _receiver_place(world, committing_sessionmaker, case, attached=attached)
-    settings = _receiver_settings(second=True, scoped=case == "scoped")
+    settings = _receiver_settings(
+        second=True,
+        scoped=case == "scoped",
+        sibling_scoped={"unscoped_sibling": False, "scoped_sibling": True}.get(case),
+    )
     reports, totals = eligible_door_registrations(settings)
     candidates = (totals, reports, totals)
     if case == "stale_registration":
@@ -1277,7 +1297,7 @@ async def test_receiver_selection_requires_attached_member_space(
                 "url": "https://host.example/mcp-identity/other",
             }
         ]
-        if case == "signed_sibling"
+        if case in {"unscoped_sibling", "scoped_sibling"}
         else [],
     )
     found = await placed_doors(
@@ -1288,7 +1308,9 @@ async def test_receiver_selection_requires_attached_member_space(
         clock=_clock(NOW + timedelta(minutes=4) if case == "stale" else NOW),
     )
     assert tuple(choice.registration.name for choice in found) == (
-        ("reports", "totals") if case in ("member", "unpinned_space", "non_internal_viewer") else ()
+        ("reports", "totals")
+        if case in ("member", "unpinned_space", "non_internal_viewer", "unscoped_sibling")
+        else ()
     ), f"selection needs an attached Space and internal readers ({case})"
 
 
