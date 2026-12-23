@@ -1103,7 +1103,10 @@ def _nothing(place: PlaceKind, reason: str) -> Audience:
 
 
 class SpacesSnapshot:
-    """One snapshot of server facts. Policy previews share its Discord permission answers."""
+    """One snapshot of server facts. Policy previews share its Discord permission answers.
+
+    Omit the per-caller `asker` entry when sharing the snapshot across people.
+    """
 
     def __init__(self, facts: Mapping[str, Any]) -> None:
         self._raw = facts

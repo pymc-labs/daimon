@@ -13,16 +13,23 @@ import os
 import random
 import re
 import sys
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from daimon.core import spaces
-from daimon.core.access_policy import ChannelRule, LimitedRooms, room_fact_rules
+from daimon.core import authz, spaces
+from daimon.core.access_policy import (
+    ChannelRule,
+    LimitedRooms,
+    TenantAccessPolicy,
+    is_discord_snowflake,
+    room_fact_rules,
+    with_public_thread_room,
+)
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import (
     PATHS,
@@ -1198,55 +1205,145 @@ def _uncached_chat(f: spaces._Facts, asker: str | None, room: str | None) -> tup
     )
 
 
+class _ReferenceLimits:
+    """Hand-set readers win. Otherwise a public thread follows its parent, and a
+    snowflake with no automatic fact is narrow when the hold says unknown is narrow."""
+
+    def __init__(self, policy: TenantAccessPolicy) -> None:
+        self.policy = policy
+        hand = {c for c, rule in policy.channel_rules.items() if rule.readers != "any"}
+        self.explicit = hand | {
+            c for c, rule in policy.automatic_channel_rules.items() if rule.readers != "any"
+        }
+        self.parents = {c: p for c, p in policy.automatic_public_threads.items() if c not in hand}
+        self.listed = self.explicit | {c for c, p in self.parents.items() if p in self.explicit}
+
+    def room(self, channel: str) -> str:
+        return self.parents.get(channel, channel)
+
+    def __contains__(self, channel: str) -> bool:
+        if channel in self.explicit:
+            return True
+        if channel in self.parents:
+            return self.parents[channel] in self
+        return (
+            self.policy.automatic_unknown_narrow
+            and channel not in self.policy.automatic_channel_rules
+            and is_discord_snowflake(channel)
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.listed) or self.policy.automatic_unknown_narrow
+
+
 def _uncached_policy_read(
-    policy: spaces.TenantAccessPolicy,
-    origin: set[str],
+    policy: TenantAccessPolicy,
+    origin: Collection[str],
     channel: str,
-    parent: str | None,
+    parent: str | None = None,
 ) -> bool:
-    limited = spaces.TenantAccessPolicy.limited_rooms.func(policy)
+    limited = _ReferenceLimits(policy)
     room = limited.room(channel)
     if room == channel and channel in limited:
         return channel in origin
-    parents = {p for p in (room, parent) if p is not None and p != channel}
-    return all(p in origin for p in parents if p in limited)
+    required = {p for p in (room, parent) if p is not None and p != channel and p in limited}
+    return required.issubset(origin)
+
+
+def _uncached_thread_rule(
+    policy: spaces._Policy, channel: str, parent: str | None
+) -> TenantAccessPolicy:
+    if parent is None:
+        return policy.rules
+    return with_public_thread_room(policy.rules, channel_id=parent, thread_id=channel)
+
+
+def _audience_fields(answer: Audience) -> tuple[object, ...]:
+    return tuple(getattr(answer, f.name) for f in fields(Audience))
+
+
+def _draw_room_policy(
+    rng: random.Random, public: str, archived: str, *, exclude_general: bool
+) -> dict[str, Any]:
+    named: dict[str, Any] = {}
+    if rng.choice((True, False)):
+        named["team"] = {"member_roles": [TEAM_A]}
+    if rng.choice((True, False)):
+        named["project"] = {
+            "rooms": [ACME_ROOM],
+            "member_roles": [ACME],
+            "guest_roles": rng.choice(([TEAM_A], [])),
+        }
+    rules = {
+        channel: rule
+        for channel in (GENERAL, SMALL, ACME_ROOM, public, archived)
+        if (
+            rule := rng.choice(
+                (
+                    {},
+                    {"readers": "inside"},
+                    {"readers": "own", "writers": "own"},
+                    {"writers": "none"},
+                )
+            )
+        )
+    }
+    excluded = [GENERAL] if exclude_general else []
+    if rng.choice((True, False)):
+        excluded.append(EXCLUDED)
+    return {
+        **compiled(named, excluded_rooms=excluded),
+        "internal_role_ids": rng.choice(([TEAM_A], [TEAM_A, ACME])),
+        "channel_rules": rules,
+    }
+
+
+def _fresh_answers(
+    facts: Mapping[str, Any], policies: Iterable[Mapping[str, Any]], calls: Iterable[Call]
+) -> list[list[tuple[object, ...]]]:
+    return [
+        [_audience_fields(decide({**facts, "policy": policy}, call)) for call in calls]
+        for policy in policies
+    ]
 
 
 def test_room_answers_match_per_person_permission_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    randomizer = random.Random(971)
-    public, private, missing, unknown_thread = "1100", "1101", "1102", "1103"
+    rng = random.Random(971)
+    public, private, missing_room, orphan, archived = (
+        "730000000000000031",
+        "730000000000000032",
+        "720000000000000033",
+        "730000000000000034",
+        "730000000000000035",
+    )
     rooms = (GENERAL, SMALL, ACME_ROOM, EXCLUDED)
-    policy = {
-        **compiled(
-            {
-                "team": {"member_roles": [TEAM_A]},
-                "project": {"rooms": [ACME_ROOM], "member_roles": [ACME], "guest_roles": [TEAM_A]},
-            },
-            excluded_rooms=[EXCLUDED],
-        ),
-        "internal_role_ids": [TEAM_A, ACME],
-        "channel_rules": {SMALL: {"readers": "inside"}, "1104": {"readers": "inside"}},
-    }
     for i in range(240):
         people = {
             "a": [TEAM_A],
             "b": [TEAM_A],
             "c": [ACME],
-            "d": randomizer.choice([[], [TEAM_A], [ACME], [TEAM_A, ACME]]),
+            "d": rng.choice([[], [TEAM_A], [ACME], [TEAM_A, ACME]]),
+            "bot": [TEAM_A, ACME],
         }
-        threads = {public: (GENERAL, 11), private: (GENERAL, 12), unknown_thread: (missing, 11)}
+        threads = {public: (GENERAL, 11), private: (GENERAL, 12), orphan: (missing_room, 11)}
+        policies = (
+            _draw_room_policy(rng, public, archived, exclude_general=False),
+            _draw_room_policy(rng, public, archived, exclude_general=True),
+        )
         facts = world(
             people,
             dict.fromkeys(rooms, ()),
-            policy,
+            policies[0],
             fresh=i % 13 != 0,
             threads=threads,
             hold=("on", "off", "shadow")[i % 3],
-            room_facts={r: randomizer.choice((True, False)) for r in rooms if i % 7 or r != SMALL},
+            room_facts={r: rng.choice((True, False)) for r in rooms if i % 7 or r != SMALL},
         )
+        del facts["asker"]
         if i % 2:
             facts["public_threads"] = {public: GENERAL}
-        facts["guild"]["owner"] = randomizer.choice(("a", "nobody"))
+        facts["guild"]["owner"] = rng.choice(("a", "nobody"))
+        facts["members"][-1]["bot"] = True
         if i % 5 == 0:
             facts["members"][1]["timed_out_until"] = facts["state"]["fresh_until"]
         if i % 11 == 0:
@@ -1257,26 +1354,33 @@ def test_room_answers_match_per_person_permission_checks(monkeypatch: pytest.Mon
                 [kind, target, allow, deny]
                 for kind, targets in ((0, (GUILD, TEAM_A, ACME)), (1, tuple(people)))
                 for target in targets
-                for allow, deny in [randomizer.choice(masks)]
+                for allow, deny in [rng.choice(masks)]
                 if allow or deny
             ]
-        who = randomizer.choice(tuple(people))
+        who = rng.choice(("a", "b", "c", "d"))
         calls = (
-            Call(ROOM, who, channel=randomizer.choice(rooms)),
+            Call(ROOM, who, channel=rng.choice(rooms)),
             Call(ROOM, who, channel=public, parent=GENERAL, public_thread=True),
-            Call(ROOM, who, channel=randomizer.choice((private, missing, unknown_thread))),
+            Call(ROOM, who, channel=archived, parent=SMALL, public_thread=True),
+            Call(ROOM, who, channel=rng.choice((private, missing_room, orphan))),
+            Call(ROOM, None, channel=GENERAL),
             Call(DM, who, reach=True),
+            Call(DM, None),
         )
         snapshot = spaces.SpacesSnapshot(facts)
-        answer = snapshot.with_policy(policy)
-        actual = [answer(call) for call in calls]
-        assert actual == [decide(facts, call) for call in calls], (i, who)
+        answers = [snapshot.with_policy(policy) for policy in policies]
+        actual = [[_audience_fields(answer(call)) for call in calls] for answer in answers]
+
+        assert actual == _fresh_answers(facts, policies, calls), (i, who)
         with monkeypatch.context() as slow:
             slow.setattr(spaces._Facts, "bits", _uncached_bits)
             slow.setattr(spaces._Facts, "audience", _uncached_audience)
             slow.setattr(spaces, "_chat_rooms", _uncached_chat)
+            slow.setattr(spaces._Policy, "rules_at", _uncached_thread_rule)
+            slow.setattr(TenantAccessPolicy, "limited_rooms", property(_ReferenceLimits))
             slow.setattr(spaces, "readable_from", _uncached_policy_read)
-            assert actual == [decide(facts, call) for call in calls], (i, who)
+            slow.setattr(authz, "readable_from", _uncached_policy_read)
+            assert actual == _fresh_answers(facts, policies, calls), (i, who)
 
 
 def test_every_place_kind_is_one_the_decision_knows() -> None:
