@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from daimon_harness.journal import BLOCK, MAX_CURSOR, Journal
-from hypothesis import HealthCheck, example, given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mux.drivers.selfhosted.wire import Event, TurnRequest
 
@@ -295,10 +295,8 @@ OPERATIONS = st.lists(
 )
 
 
-@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(trace=OPERATIONS)
-@example(
-    trace=[
+KNOWN_TRACES = [
+    [
         ("turn", 0, 0),
         ("poll", 0, 0),
         ("restore", 0, 0),
@@ -307,18 +305,24 @@ OPERATIONS = st.lists(
         ("turn", 3000, 1),
         ("crash", 0, 1),
         ("poll", 0, 2),
-    ]
-)
-@example(trace=[("remote_usage_crash", 0, 0)] * 8)
-@example(trace=[("paid_reservation_failure", 0, 0)] * 8)
-@example(trace=[("warning_reservation_failure", 0, 0)] * 8)
-@example(trace=[("recover_retry", 0, 0)] * 8)
-@example(trace=[("local_commit_failure", 0, 0)] * 8)
-@example(trace=[("local_commit_failure", 0, 1)] * 8)
-@example(trace=[("cleanup_failure", 0, 0)] * 8)
-@example(trace=[("empty_remote_cursor", 3000, 0)] * 8)
-async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trace):
-    with tempfile.TemporaryDirectory(prefix="sequence-reservation-", dir=tmp_path) as scratch:
+    ],
+    [("remote_usage_crash", 0, 0)] * 8,
+    [("paid_reservation_failure", 0, 0)] * 8,
+    [("warning_reservation_failure", 0, 0)] * 8,
+    [("recover_retry", 0, 0)] * 8,
+    [("local_commit_failure", 0, 0)] * 8,
+    [("local_commit_failure", 0, 1)] * 8,
+    [("cleanup_failure", 0, 0)] * 8,
+    [("empty_remote_cursor", 3000, 0)] * 8,
+]
+
+
+async def check_interleaving(tmp_path, monkeypatch, trace):
+    # Crashes here are simulated in the process, so nothing needs to survive a power loss. On a
+    # memory disk the journal's many fsyncs cost nothing; on a busy disk they took most of the time.
+    memory = Path("/dev/shm")
+    scratch_dir = memory if memory.is_dir() else tmp_path
+    with tempfile.TemporaryDirectory(prefix="sequence-reservation-", dir=scratch_dir) as scratch:
         root, blobs, oracle = Path(scratch), ReservationBlobs(), HostSeen()
         blobs.oracle = oracle
         generation = serial = 0
@@ -712,6 +716,20 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
                 oracle.complete(await poll(cursor))
         finally:
             await manager.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("trace", KNOWN_TRACES, ids=lambda trace: f"{trace[0][0]}-{trace[0][2]}")
+async def test_sequence_ratchet_known_interleavings(tmp_path, monkeypatch, trace):
+    await check_interleaving(tmp_path, monkeypatch, trace)
+
+
+@pytest.mark.parametrize("part", range(4))
+@settings(max_examples=25, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(trace=OPERATIONS)
+async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, part, trace):
+    """100 traces in four parts that run side by side. Hypothesis seeds each part by its own
+    test id, so the parts draw different traces."""
+    await check_interleaving(tmp_path, monkeypatch, trace)
 
 
 async def test_unauthenticated_request_cannot_raise_the_ratchet(tmp_path):

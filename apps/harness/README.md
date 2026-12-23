@@ -724,9 +724,10 @@ and checkpoints; restore carries it into the replacement journal before repair.
 `replay_after_seq` selects only the read range and never changes the ratchet.
 Remote WAL inventory is imported with its original event sequence and identity.
 
-`tests/test_sequence_ratchet.py` runs 100 Hypothesis traces, each with 8–24
-random operations plus first-turn and final recovery checks. Its oracle records
-only HTTP events the host actually saw; request cursors remain independent.
+`tests/test_sequence_ratchet.py` runs 100 Hypothesis traces in four parallel parts
+and nine known traces, each with 8–24 operations plus first-turn and final
+recovery checks. Its oracle records only HTTP events the host actually saw;
+request cursors remain independent.
 Stale-first restore, cold cleanup cancel, first-turn loss without a checkpoint,
 failed reservation writes, approvals, turns, cancels and concurrent requests
 check immutable sequence/body identity, terminal-or-gap coverage and one usage
@@ -756,8 +757,8 @@ traces exercise stale-first recovery, cold cancel, first-turn crashes with no
 checkpoint, failed reservation writes, and turn/action/cancel interleavings.
 Mutation check: copy the harness package to a private temporary directory, change
 `Journal._next_seq()` from `max(local_next, floor, cursor + 1)` to
-`max(local_next, cursor + 1)`, and run the random-interleavings test with that copy
-first on `PYTHONPATH`. The explicit stale-first example must fail with
+`max(local_next, cursor + 1)`, and run the known-interleavings test with that copy
+first on `PYTHONPATH`. The stale-first trace must fail with
 `host-seen sequence reused`; the production implementation must pass. Do not run
 this mutation against the working source or commit it.
 
