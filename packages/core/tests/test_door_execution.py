@@ -28,7 +28,7 @@ from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts, mint_door_mcp_token
+from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts, mint_chat_mcp_token
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.mux_backend import resource_scope
 from daimon.core.session_preparation_gate import pool_headroom
@@ -279,24 +279,32 @@ def running_execution(origin_clock):
                     mention_check=lambda: True,
                 )
                 assert stamp == (grant, "worker-1", 1)
-                issued = await mint_door_mcp_token(
+                authority = DoorAuthority(
+                    registration,
+                    tenant.id,
+                    account.id,
+                    derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1"),
+                    RelayBinding("agent-a", session_key=mapping.id, grant=grant),
+                    None,
+                    frozenset(),
+                )
+                _, jti, expiry = await mint_chat_mcp_token(
                     db,
-                    settings=settings,
-                    authority=DoorAuthority(
-                        registration,
-                        tenant.id,
-                        account.id,
-                        derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1"),
-                        RelayBinding("agent-a", session_key=mapping.id, grant=grant),
-                        None,
-                        frozenset(),
-                    ),
-                    jti=uuid4(),
+                    account_id=account.id,
+                    agent_id=authority.agent_id,
                     secret=b"synthetic receiver fixture secret",
                     now=clock.now(),
+                    chat_session_id=grant,
+                    session_kind="room",
                 )
             yield RunningExecution(
-                clock, issued.facts, principal.id, origin.id, binding, lease, snapshot
+                clock,
+                DoorTokenFacts(authority, jti, expiry),
+                principal.id,
+                origin.id,
+                binding,
+                lease,
+                snapshot,
             )
 
     return seed
@@ -2742,7 +2750,6 @@ def test_execution_pin_owns_only_execution_checks(execution_api) -> None:
                 )
     tree = ast.parse(source.read_text())
     forbidden = {
-        "verify_door_mcp_token",
         "signed_evidence_in",
         "confirm_signed_evidence",
         "httpx",

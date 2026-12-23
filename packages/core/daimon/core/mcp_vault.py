@@ -21,7 +21,7 @@ import datetime as dt
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import structlog
@@ -44,13 +44,9 @@ from daimon.core.lead_intake_execution import (
 )
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_REFRESH_MARGIN,
-    DoorTokenFacts,
-    IssuedDoorToken,
     SessionCredential,
     chat_token_label,
     mint_chat_mcp_token,
-    mint_door_mcp_token,
-    read_door_token_row,
     receiver_session_token_label,
 )
 from daimon.core.mcp_hold import hold_from_metadata, hold_metadata_value, hold_vault_suffix
@@ -67,7 +63,6 @@ from daimon.core.mcp_server_url import (
 )
 from daimon.core.mux_compat import (
     archive_vault,
-    create_credential,
     create_vault,
     delete_credential,
     list_credentials,
@@ -89,7 +84,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.config import Settings
+    pass
 
 log = structlog.get_logger(__name__)
 
@@ -906,47 +901,10 @@ async def archive_relay_vaults(
 
 
 @dataclass(frozen=True, slots=True)
-class DoorVaultView:
-    vault_id: str
-    credentials: tuple[BetaManagedAgentsCredential, ...] = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class DoorSlotUpdate:
-    vault_id: str
-    credential_id: str
-    issued: IssuedDoorToken = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
 class OrdinaryRelaySeed:
     relay: RelayBinding
     hold: TurnHold | None
     slack_turn_context_id: uuid.UUID | None
-
-
-def door_metadata(facts: DoorTokenFacts) -> dict[str, str]:
-    authority = facts.authority
-    registration, relay = authority.registration, authority.relay
-    if relay.grant is None or relay.session_key is None:
-        raise ValueError("receiver slot requires a personal relay binding")
-    metadata = {
-        DOOR_METADATA_KEY: "true",
-        _DOOR_NAME_KEY: registration.name,
-        _DOOR_DIGEST_KEY: registration.digest,
-        _DOOR_URL_KEY: registration.local_url,
-        "daimon_chat_identity": str(authority.agent_id),
-        "daimon_chat_jti": str(facts.jti),
-        "daimon_chat_expires_at": facts.expires_at.isoformat(),
-        RELAY_AGENT_NAME_METADATA_KEY: relay.agent_name,
-        RELAY_SESSION_METADATA_KEY: str(relay.session_key),
-        RELAY_GRANT_METADATA_KEY: relay.grant,
-    }
-    if authority.hold is not None:
-        metadata[HOLD_METADATA_KEY] = hold_metadata_value(authority.hold)
-    if authority.seal_ids:
-        metadata[SEAL_METADATA_KEY] = format_seal_ids(authority.seal_ids)
-    return metadata
 
 
 def _require_door_scope(
@@ -959,146 +917,6 @@ def _require_door_scope(
         or (tenant_id is not None and scope.tenant_id != str(tenant_id))
     ):
         raise ValueError("receiver vault requires its owner's personal scope")
-
-
-async def read_door_vault(
-    client: AsyncAnthropic,
-    *,
-    scope: Scope,
-    vault_id: str,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-) -> DoorVaultView:
-    _require_door_scope(scope, account_id)
-    vault = await retrieve_vault(client, vault_id, scope=scope)
-    if (
-        vault.id != vault_id
-        or vault.archived_at is not None
-        or vault.display_name != f"{RELAY_VAULT_PREFIX}{account_id}:{agent_id}"
-    ):
-        raise ValueError("receiver vault does not match the live owner")
-    credentials = tuple(
-        [
-            credential
-            async for credential in list_credentials(
-                client, vault_id, scope=scope, require_complete=True
-            )
-        ]
-    )
-    return DoorVaultView(vault_id, credentials)
-
-
-def _matches_door_slot(
-    credential: BetaManagedAgentsCredential, *, vault_id: str, expected: DoorTokenFacts
-) -> bool:
-    return (
-        credential.vault_id == vault_id
-        and credential.auth.type == "static_bearer"
-        and credential.auth.mcp_server_url == expected.authority.registration.local_url
-        and credential.metadata == door_metadata(expected)
-    )
-
-
-def inspect_door_slot(view: DoorVaultView, *, credential_id: str, expected: DoorTokenFacts) -> bool:
-    if not credential_id:
-        return False
-    matches = [credential for credential in view.credentials if credential.id == credential_id]
-    try:
-        if len(matches) != 1 or not _matches_door_slot(
-            matches[0], vault_id=view.vault_id, expected=expected
-        ):
-            return False
-    except ValueError:
-        return False
-    registration = expected.authority.registration
-    return all(
-        same_receiver_endpoint(other.auth.mcp_server_url, address) is False
-        for other in view.credentials
-        if other.id != credential_id and other.auth.type != "environment_variable"
-        for address in (registration.local_url, registration.upstream_url)
-    )
-
-
-async def install_door_credentials(
-    client: AsyncAnthropic,
-    *,
-    scope: Scope,
-    vault_id: str,
-    issued: Sequence[IssuedDoorToken],
-    created_ids: dict[uuid.UUID, str],
-) -> None:
-    seen = set(created_ids.values())
-    for issue in issued:
-        authority = issue.facts.authority
-        _require_door_scope(scope, authority.account_id, authority.tenant_id)
-        if issue.facts.jti in created_ids:
-            raise ValueError("receiver credential already has an installation record")
-        credential = await create_credential(
-            client,
-            vault_id,
-            {
-                "auth": {
-                    "type": "static_bearer",
-                    "mcp_server_url": authority.registration.local_url,
-                    "token": issue.token,
-                },
-                "metadata": door_metadata(issue.facts),
-            },
-            scope=scope,
-        )
-        created_ids[issue.facts.jti] = credential.id
-        if (
-            not credential.id
-            or credential.id in seen
-            or not _matches_door_slot(credential, vault_id=vault_id, expected=issue.facts)
-        ):
-            raise ValueError("provider returned a different receiver credential")
-        seen.add(credential.id)
-
-
-async def prepare_door_slot_update(
-    session: AsyncSession,
-    *,
-    settings: Settings,
-    view: DoorVaultView,
-    credential_id: str,
-    current: DoorTokenFacts,
-    jti: uuid.UUID,
-    secret: bytes,
-    now: dt.datetime,
-) -> DoorSlotUpdate:
-    if (
-        jti == current.jti
-        or current.expires_at > now + CHAT_TOKEN_REFRESH_MARGIN
-        or not inspect_door_slot(view, credential_id=credential_id, expected=current)
-    ):
-        raise ValueError("receiver slot cannot be renewed")
-    fresh = await read_door_token_row(
-        session, settings=settings, authority=current.authority, jti=current.jti, now=now
-    )
-    if fresh != current:
-        raise ValueError("receiver registry facts changed")
-    issued = await mint_door_mcp_token(
-        session, settings=settings, authority=current.authority, jti=jti, secret=secret, now=now
-    )
-    return DoorSlotUpdate(view.vault_id, credential_id, issued)
-
-
-async def write_door_slot_update(
-    client: AsyncAnthropic, *, scope: Scope, update: DoorSlotUpdate
-) -> None:
-    authority = update.issued.facts.authority
-    _require_door_scope(scope, authority.account_id, authority.tenant_id)
-    await update_credential(
-        client,
-        update.vault_id,
-        update.credential_id,
-        {
-            "auth": {"type": "static_bearer", "token": update.issued.token},
-            "metadata": door_metadata(update.issued.facts),
-        },
-        scope=scope,
-    )
 
 
 def _receiver_marked(credential: BetaManagedAgentsCredential) -> bool:

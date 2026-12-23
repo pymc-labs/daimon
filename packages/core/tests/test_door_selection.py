@@ -467,7 +467,9 @@ async def test_selection_checks_applicable_database_connections(
 
     def connection_url(name):
         registration = registrations[name]
-        return registration.local_url if endpoint == "local" else registration.upstream_url
+        if endpoint == "local":
+            return registration.for_session(str(settings.mcp.public_url)).local_url
+        return registration.upstream_url
 
     tenant = await make_tenant(db_session, workspace_id="400", id=TENANT)
     account = await make_account(db_session, tenant=tenant, id=ACCOUNT)
@@ -570,6 +572,9 @@ async def test_selection_checks_applicable_database_connections(
     expected_clear = {"pending", "other-person", "other-agent"}
     saved = ma_agent(name="reader", tenant_id=TENANT)
     for choice in inputs["choices"]:
+        choice = replace(
+            choice, registration=choice.registration.for_session(str(settings.mcp.public_url))
+        )
         server, toolset = door_pair(choice)
         effective = ma_session(agent=ma_session_agent(mcp_servers=[server], tools=[toolset]))
         assert ordinary_connections_clear(effective, saved, choice, "summary", connections) is (

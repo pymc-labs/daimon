@@ -824,10 +824,12 @@ async def test_pre_receiver_verifier_refuses_registered_receiver_tokens(
 ) -> None:
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import RelayBinding
     from daimon.core.stores.accounts import get_account_with_tenant
     from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    from packages.core.tests.test_mcp_auth import historical_receiver_credential
 
     account_id = await _slack_account(sessionmaker)
     now = dt.datetime.now(dt.UTC)
@@ -863,13 +865,13 @@ async def test_pre_receiver_verifier_refuses_registered_receiver_tokens(
             hold,
             frozenset({"channel-1", "thread-1"}) if hold else frozenset(),
         )
-        issued = await mint_door_mcp_token(
-            db, settings=settings, authority=authority, jti=uuid.uuid4(), secret=SECRET, now=now
+        token, jti, _ = await historical_receiver_credential(
+            db, authority=authority, secret=SECRET, now=now
         )
-        row = await get_mcp_token(db, jti=issued.facts.jti)
+        row = await get_mcp_token(db, jti=jti)
     assert row is not None
     claims: dict[str, object] = pyjwt.decode(
-        issued.token, SECRET, algorithms=["HS256"], options={"verify_aud": False}
+        token, SECRET, algorithms=["HS256"], options={"verify_aud": False}
     )
     hold_claim = claims.pop(HOLD_CLAIM, None)
     reason = _pre_receiver_token_row_refusal(

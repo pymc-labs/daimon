@@ -951,7 +951,6 @@ async def select_door_mount(
     tools: Sequence[MaTool],
     hidden: frozenset[str],
     vault_ids: tuple[str, ...],
-    use_session_credential: bool = False,
     on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[DoorChoice, ...]:
     """Verify placed operations while the caller holds the agent writer transaction."""
@@ -960,16 +959,12 @@ async def select_door_mount(
 
     public_url = request.settings.mcp.public_url
     caller = request.caller
-    room_routine = use_session_credential and is_room_routine(caller)
+    room_routine = is_room_routine(caller)
     tenant_id = caller.tenant_id
     account_id = request.run_account if room_routine else caller.person
     if (
         public_url is None
-        or not (
-            _personal_caller(caller)
-            or room_routine
-            or (use_session_credential and _private_catalogue_caller(caller))
-        )
+        or not (_personal_caller(caller) or room_routine or _private_catalogue_caller(caller))
         or not isinstance(cast(object, tenant_id), uuid.UUID)
         or not isinstance(account_id, uuid.UUID)
         or not isinstance(cast(object, agent_id), uuid.UUID)
@@ -1087,9 +1082,7 @@ async def select_door_mount(
         choice
         for choice in applicable
         if not door_conflicts(
-            choice.registration.for_session(str(public_url))
-            if use_session_credential
-            else choice.registration,
+            choice.registration.for_session(str(public_url)),
             saved=saved,
             servers=effective_servers,
             tools=effective_tools,

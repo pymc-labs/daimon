@@ -30,7 +30,6 @@ from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
-    installed_slot,
     installed_write_present,
     memory_access_permitted,
     ordinary_connections_clear,
@@ -66,7 +65,6 @@ from daimon.core.mcp_auth import (
     SessionCredential,
     confirm_door_token_in,
     session_door_facts,
-    verify_door_mcp_token,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -79,7 +77,7 @@ from daimon.core.signed_evidence import (
     confirm_signed_evidence,
     signed_evidence_in,
 )
-from daimon.core.stores import UnflushedReadState, mux_state
+from daimon.core.stores import UnflushedReadState
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.turn.errors import AdmissionDenied
@@ -245,7 +243,6 @@ def freeze_read_arguments(arguments: object) -> tuple[bytes, dict[str, JsonValue
 
 
 def _require_installation(
-    settings: Settings,
     facts: DoorTokenFacts,
     original: ExecutionFacts,
 ) -> None:
@@ -253,18 +250,8 @@ def _require_installation(
     snapshot = mapping.effective_config
     if snapshot is None:
         raise ReadRefused("invalid")
-    # The mount holds the receiver token, so only that token needs one.
-    mount = snapshot.door_mount
-    if mount is None and not facts.by_session:
-        raise ReadRefused("incapable")
     if not same_installation(mapping, mapping):
         raise ReadRefused("invalid")
-    if not facts.by_session:
-        name = facts.authority.registration.name
-        if mount is None or not any(slot.name == name for slot in mount.slots):
-            raise ReadRefused("incapable")
-        if installed_slot(settings, facts, snapshot) is None:
-            raise ReadRefused("access")
     if not unheld_installation(facts.authority, original.origin, snapshot):
         raise ReadRefused("access")
 
@@ -409,23 +396,21 @@ async def decide_read(
     settings: Settings,
     discord: DiscordAdmission,
     client: AsyncAnthropic,
-    token: str | SessionCredential,
+    token: SessionCredential,
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
 ) -> ReadDecision | PrivateReadDecision:
     """Check current permission for a signed read.
 
-    `token` is the receiver's own token, or the session's ordinary credential once verified.
+    `token` is the session's verified credential.
     """
     loop = asyncio.get_running_loop()
     ready_by = loop.time() + FACTS_WAIT_S
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
     arguments_json, admitted_arguments = freeze_read_arguments(arguments)
-    if isinstance(token, SessionCredential) and (
-        token.routine_execution is not None or token.session_kind == "private"
-    ):
+    if token.routine_execution is not None or token.session_kind == "private":
         from daimon.core.door_routine import decide_private_read
 
         async with read_readiness(ready_by), read_decision_io():
@@ -443,10 +428,9 @@ async def decide_read(
             )
     if tool_name in PERSONAL_GOOGLE_TOOLS:
         raise ReadRefused("access", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
-    secret = settings.mcp.jwt_secret
-    if secret is None:
+    if settings.mcp.jwt_secret is None:
         raise ReadRefused("unavailable")
-    verifier_secret = secret.get_secret_value().encode()
+
     original_facts = None
     identified = None
     operation = None
@@ -454,43 +438,27 @@ async def decide_read(
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
             async with read_decision_io(), read_only_snapshot(sessions) as db:
-                if isinstance(token, SessionCredential):
-                    if identified is None:
-                        identified = await identify_read(db, facts=token)
-                    execution, mapping = identified[0].execution, identified[1].mapping
-                    if mapping.seal_ids is None:
-                        raise ReadRefused("invalid")
-                    facts = await session_door_facts(
-                        db,
-                        settings=settings,
-                        registration=registration,
-                        credential=token,
-                        agent_name=execution.agent_name,
-                        session_key=execution.mapping_id,
-                        seal_ids=frozenset(mapping.seal_ids),
-                    )
-                else:
-                    facts = await verify_door_mcp_token(
-                        db,
-                        settings=settings,
-                        registration=registration,
-                        token=token,
-                        secret=verifier_secret,
-                        now=await mux_state.database_clock(db),
-                    )
+                if identified is None:
+                    identified = await identify_read(db, facts=token)
+                execution, mapping = identified[0].execution, identified[1].mapping
+                if mapping.seal_ids is None:
+                    raise ReadRefused("invalid")
+                facts = await session_door_facts(
+                    db,
+                    settings=settings,
+                    registration=registration,
+                    credential=token,
+                    agent_name=execution.agent_name,
+                    session_key=execution.mapping_id,
+                    seal_ids=frozenset(mapping.seal_ids),
+                )
                 if facts is None:
-                    if isinstance(token, SessionCredential):
-                        raise ReadRefused("access")
-                    if original_facts is None:
-                        raise ReadRefused("credential")
                     raise ReadRefused("access")
                 if original_facts is None:
                     original_facts = facts
                 elif original_facts != facts:
                     raise ReadRefused("access")
 
-                if identified is None:
-                    identified = await identify_read(db, facts=original_facts)
                 pin, original = identified
 
             execution = pin.execution
@@ -511,18 +479,18 @@ async def decide_read(
             choice = declared_door_choice(registration, declaration)
             if tool_name not in choice.reads:
                 raise ReadRefused("access")
-            _require_installation(settings, original_facts, original)
+            _require_installation(original_facts, original)
 
             # The signed decision keeps its registered receiver. Only the provider's
             # installed server and connector conflicts use the session's live address.
-            installed = registration
             recorded = original.mapping.effective_config
-            if recorded is not None and recorded.declared_receivers:
-                address = recorded_door_registration(settings, recorded, registration)
-                if not original_facts.by_session or address is None:
-                    raise ReadRefused("access")
-                installed = address
-                choice = replace(choice, registration=installed)
+            assert recorded is not None
+            if not recorded.declared_receivers:
+                raise ReadRefused("incapable")
+            installed = recorded_door_registration(settings, recorded, registration)
+            if installed is None:
+                raise ReadRefused("access")
+            choice = replace(choice, registration=installed)
             saved, session = await fetch_provider_records(
                 client, pin, declaration, installed, tool_name, original
             )

@@ -386,7 +386,7 @@ def test_receiver_grant_cannot_satisfy_new_management_vault(
 
 
 @pytest.mark.parametrize("case", ["no-management", "execution-vault", "legacy-management"])
-def test_door_mount_alone_does_not_change_compatibility(
+def test_only_a_historical_receiver_mount_requires_replacement(
     receiver_snapshot: dict[str, Any], case: str
 ) -> None:
     if case == "execution-vault":
@@ -397,9 +397,8 @@ def test_door_mount_alone_does_not_change_compatibility(
     grant = None if case == "no-management" else recorded.chat_session_id
     desired = make_snapshot(vault_id="vault-1", chat_session_id=grant)
     assert (recorded.door_mount is None) == (case == "legacy-management"), "read the recorded form"
-    assert _decide_session_compatibility(recorded=recorded, desired=desired) == ReuseAsIs(), (
-        "keep the session if it meets the management requirement"
-    )
+    expected = ReuseAsIs() if recorded.door_mount is None else ReplaceSession(reasons=("vault",))
+    assert _decide_session_compatibility(recorded=recorded, desired=desired) == expected
 
 
 def test_app_token_swap_keeps_session_but_repo_set_change_replaces_it() -> None:

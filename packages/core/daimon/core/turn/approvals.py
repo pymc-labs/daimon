@@ -799,7 +799,7 @@ async def decide_door_pause(
         current = facts.mapping.effective_config
         if (
             current is None
-            or current.door_mount != snapshot.door_mount
+            or current.door_mount is not None
             or current.receiver_bindings != snapshot.receiver_bindings
             or current.receiver_vault_id != snapshot.receiver_vault_id
             or current.receiver_only != snapshot.receiver_only

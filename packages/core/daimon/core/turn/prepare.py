@@ -51,7 +51,6 @@ from daimon.core.door_creation import (
     SessionMount,
     door_cleanup_step,
     revoke_app_chat,
-    revoke_session_doors,
 )
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.features.eval_key import EvalKey
@@ -83,7 +82,6 @@ from daimon.core.session_exit import (
 )
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
-    DoorMount,
     MaSkill,
     SessionSnapshot,
     TokenScope,
@@ -729,7 +727,6 @@ async def _discard_door_session(
     *,
     tenant_id: uuid.UUID,
     session_id: str,
-    mount: DoorMount | None,
     scoped_vault_id: str | None,
     app_chat_jti: uuid.UUID | None,
 ) -> None:
@@ -741,24 +738,10 @@ async def _discard_door_session(
 
     sessions = deps.sessionmaker
     check_release(sessions)
-    agent_id = derive_agent_uuid(
-        tenant_id=tenant_id,
-        ma_agent_id=str(admission.agent.id),
-    )
 
     async def close_router() -> None:
         async with sessions.begin() as db:
             await close_for_ma_session(db, ma_session_id=session_id)
-
-    async def revoke() -> None:
-        assert mount is not None
-        await revoke_session_doors(
-            sessions,
-            jtis={uuid.UUID(slot.first_jti) for slot in mount.slots},
-            now=dt.datetime.now(dt.UTC),
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-        )
 
     async def archive_session() -> None:
         scope = admitted_session_scope(
@@ -774,7 +757,7 @@ async def _discard_door_session(
             )
 
     async def archive_relay() -> None:
-        vault_id = mount.relay_vault_id if mount is not None else scoped_vault_id
+        vault_id = scoped_vault_id
         assert vault_id is not None
         scope = admitted_session_scope(
             admission,
@@ -784,8 +767,6 @@ async def _discard_door_session(
         await archive_vault(deps.anthropic, vault_id, scope=scope)
 
     await door_cleanup_step(sessions, "router", close_router)
-    if mount is not None:
-        await door_cleanup_step(sessions, "revoke", revoke)
     if app_chat_jti is not None:
         await door_cleanup_step(
             sessions,
@@ -793,7 +774,7 @@ async def _discard_door_session(
             functools.partial(revoke_app_chat, sessions, app_chat_jti),
         )
     await door_cleanup_step(sessions, "session", archive_session)
-    if mount is not None or scoped_vault_id is not None:
+    if scoped_vault_id is not None:
         await door_cleanup_step(sessions, "relay_vault", archive_relay)
 
 
@@ -1213,7 +1194,6 @@ async def create_ma_session(
                     snapshot = SessionSnapshot.model_validate(
                         {
                             **snapshot.model_dump(mode="python"),
-                            "door_mount": evidence.door_mount,
                             "has_declared_receiver": True,
                             "declared_receivers": evidence.declared_receivers,
                             "receiver_vault_id": evidence.receiver_vault_id,
@@ -1244,7 +1224,6 @@ async def create_ma_session(
                     admission,
                     tenant_id=tenant_id,
                     session_id=ma_session.id,
-                    mount=evidence.door_mount,
                     scoped_vault_id=evidence.receiver_vault_id if evidence.receiver_only else None,
                     app_chat_jti=evidence.app_chat_jti,
                 )
@@ -1411,7 +1390,6 @@ async def create_fresh_session(
         if offered:
             snapshot = created.snapshot.model_copy(update={"receiver_offered": offered})
             created = replace(created, snapshot=snapshot)
-        mount = created.snapshot.door_mount
         if not created.snapshot.receiver_bindings:
             check_forward(guarded)
             if forwarded:
@@ -1463,7 +1441,6 @@ async def create_fresh_session(
                 created.admission or admission,
                 tenant_id=tenant_id,
                 session_id=created.ma_session_id,
-                mount=mount,
                 scoped_vault_id=(
                     created.snapshot.receiver_vault_id if created.snapshot.receiver_only else None
                 ),

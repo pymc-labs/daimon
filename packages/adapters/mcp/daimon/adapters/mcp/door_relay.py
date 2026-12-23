@@ -7,34 +7,21 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from traceback import walk_tb
 from typing import Final, Literal, assert_never, cast
-from uuid import UUID
 
 import structlog
-from anthropic import AnthropicError, AsyncAnthropic
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
-    InterfaceError,
-    InternalClientError,
-    PostgresError,
-)
 from daimon.adapters.mcp.door_send import send_approved_write
 from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     DoorRequest,
     buffer_door_reply,
-    canonical_door_post,
-    door_bearer,
     normalize_door_body,
-    parse_door_request,
     public_door_answer,
 )
-from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE
 from daimon.core.config import DoorServer, Settings
-from daimon.core.db import read_only_snapshot
-from daimon.core.db_transient import is_database_io_failure, sqlstate
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_decision import (
     ReadDecision,
@@ -49,37 +36,20 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
     PRIVATE_DRAFT,
-    agent_arrays,
     door_declaration,
     listed_session_tools,
-    saved_agent_matches,
 )
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.ma_resolver import ResolverCache, find_agent_by_derived_uuid_cached
 from daimon.core.mcp_auth import (
-    DoorTokenFacts,
     SessionCredential,
-    confirm_door_token_in,
-    verify_door_mcp_token,
 )
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
-from daimon.core.stores import UnflushedReadState, mux_state
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon_door import Document, JsonValue
-from mux.errors import ProviderError, ScopeViolation
+from daimon.core.stores import UnflushedReadState
+from daimon_door import JsonValue
 from pydantic import ValidationError
-from sqlalchemy import text
 from sqlalchemy.exc import (
-    DBAPIError,
-    DisconnectionError,
     MultipleResultsFound,
-    PendingRollbackError,
-    SQLAlchemyError,
-    StatementError,
 )
-from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 __all__ = ["SessionRequest", "build_door_handler", "receiver_tool_error", "served_receiver"]
@@ -92,12 +62,6 @@ _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder be
 _REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
 _DRAFT_STOPPED = "This run was stopped before saving your draft."
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
-# Only these resolver operations perform local database I/O.
-_LOCAL_AGENT_READS = (
-    SelfHostedAgents.list.__code__,
-    SelfHostedAgents.owns.__code__,
-    SelfHostedAgents.retrieve.__code__,
-)
 
 
 def _refuse(
@@ -123,15 +87,12 @@ def _read_refusal(
     admitted: DoorRequest,
     server: str,
     *,
-    by_session: bool = False,
     detail: str | None = None,
 ) -> Response:
     match reason:
         case "credential":
             return _refuse(401, reason, server)
         case "cancelled" | "expired" | "unavailable":
-            if not by_session:
-                return _refuse(503, reason, server)
             message = (
                 "This run was stopped before reading company data."
                 if reason == "cancelled"
@@ -156,19 +117,9 @@ def _read_refusal(
 
     if "id" not in admitted.body:
         return _refuse(403, reason, server)
-    if by_session:
-        message = detail or message
-        return _refuse(
-            200, reason, server, response=receiver_tool_error(admitted.body["id"], message)
-        )
-    response = JSONResponse(
-        {
-            "jsonrpc": "2.0",
-            "id": admitted.body["id"],
-            "error": {"code": -32000, "message": message},
-        }
+    return _refuse(
+        200, reason, server, response=receiver_tool_error(admitted.body["id"], detail or message)
     )
-    return _refuse(200, reason, server, response=response)
 
 
 def _expiry_reason(
@@ -179,144 +130,6 @@ def _expiry_reason(
     if authority_deadline is not None and not now < authority_deadline:
         return "expired"
     return None
-
-
-async def _verify_discovery(
-    sessions: Sessions,
-    *,
-    settings: Settings,
-    registration: DoorRegistration,
-    token: str,
-    secret: bytes,
-) -> DoorTokenFacts | None:
-    async with read_only_snapshot(sessions) as db:
-        return await verify_door_mcp_token(
-            db,
-            settings=settings,
-            registration=registration,
-            token=token,
-            secret=secret,
-            now=await mux_state.database_clock(db),
-        )
-
-
-def _resolver_database_failure(error: Exception) -> bool:
-    local_read = any(
-        any(frame.f_code is code for code in _LOCAL_AGENT_READS)
-        for frame, _ in walk_tb(error.__traceback__)
-    )
-    pending: list[BaseException] = [error]
-    seen: set[int] = set()
-    while pending:
-        item = pending.pop()
-        if not isinstance(item, Exception) or id(item) in seen:
-            return False
-        seen.add(id(item))
-        if isinstance(item, ExceptionGroup):
-            members = cast("ExceptionGroup[Exception]", item).exceptions
-            if not members:
-                return False
-            pending.extend(members)
-        elif isinstance(
-            item, (DBAPIError, DisconnectionError, PendingRollbackError, PoolTimeoutError)
-        ):
-            continue
-        elif isinstance(item, StatementError):
-            original = item.orig
-            if not isinstance(original, Exception):
-                return False
-            if isinstance(original, (ExceptionGroup, SQLAlchemyError)) or sqlstate(item) is None:
-                pending.append(cast("Exception", original))
-        elif isinstance(item, SQLAlchemyError):
-            return False
-        elif isinstance(item, (PostgresError, InterfaceError, InternalClientError)):
-            continue
-        elif sqlstate(item) is None and not (local_read and isinstance(item, OSError)):
-            return False
-    return True
-
-
-async def _saved_agent(
-    sessions: Sessions,
-    *,
-    client: AsyncAnthropic,
-    resolver: ResolverCache,
-    tenant_id: UUID,
-    agent_id: UUID,
-    agent_name: str | None = None,
-) -> BetaManagedAgentsAgent | Literal["access", "unavailable"]:
-    """The credential's saved agent, checked.
-
-    Split from `_confirm_discovery`, which needs the agent's name from a receiver token.
-    """
-    try:
-        require_anthropic(client)
-        provider = client.with_options(max_retries=0)
-        saved = await find_agent_by_derived_uuid_cached(
-            provider,
-            resolver,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            records=sessions,
-        )
-    except (ScopeViolation, *_CONTRADICTORY_DATA):
-        return "access"
-    except ProviderError as error:
-        return "access" if error.category == "not_found" else "unavailable"
-    except (AnthropicDisabled, AnthropicError, TimeoutError):
-        return "unavailable"
-    except Exception as error:
-        if not _resolver_database_failure(error):
-            raise
-        return "unavailable"
-
-    if saved is None:
-        return "access"
-    try:
-        derived = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=saved.id)
-        if derived != agent_id or not saved_agent_matches(
-            saved,
-            tenant_id=tenant_id,
-            ma_agent_id=saved.id,
-            agent_name=saved.name if agent_name is None else agent_name,
-        ):
-            return "access"
-        agent_arrays(saved)
-    except (AttributeError, TypeError, ValueError, RecursionError):
-        return "access"
-    return saved
-
-
-async def _confirm_discovery(
-    sessions: Sessions,
-    *,
-    settings: Settings,
-    client: AsyncAnthropic,
-    resolver: ResolverCache,
-    facts: DoorTokenFacts,
-) -> float | Literal["access", "unavailable"]:
-    authority = facts.authority
-    saved = await _saved_agent(
-        sessions,
-        client=client,
-        resolver=resolver,
-        tenant_id=authority.tenant_id,
-        agent_id=authority.agent_id,
-        agent_name=authority.relay.agent_name,
-    )
-    if isinstance(saved, str):
-        return saved
-    try:
-        async with sessions.begin() as db:
-            await db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"))
-            deadline = await confirm_door_token_in(db, settings=settings, facts=facts)
-    except _CONTRADICTORY_DATA:
-        return "access"
-    except Exception as error:
-        if not is_database_io_failure(error):
-            raise
-        return "unavailable"
-    return "access" if deadline is None else deadline
 
 
 def _call_inputs(admitted: DoorRequest) -> tuple[str, dict[str, JsonValue]] | None:
@@ -375,10 +188,7 @@ def served_receiver(settings: Settings, name: str) -> tuple[DoorRegistration, Do
 
 @dataclass(frozen=True, slots=True)
 class SessionRequest:
-    """A list or a call that the connector relay read for a session's verified credential.
-
-    The mount's handler takes an HTTP request, whose bearer is the receiver's own token.
-    """
+    """A list or call admitted by the connector relay for a verified session credential."""
 
     credential: SessionCredential | HostedCredential
     registration: DoorRegistration
@@ -398,14 +208,10 @@ def build_door_handler(
     discord: DiscordAdmission,
     signer: IdentitySigner,
     client: AsyncAnthropic,
-    resolver: ResolverCache,
     sessions: Sessions,
-    parse_request: Callable[
-        [Request, DoorServer], Awaitable[DoorRequest | BufferedDoorReply]
-    ] = parse_door_request,
     monotonic: Callable[[], float] = lambda: asyncio.get_running_loop().time(),
     utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> Callable[[Request | SessionRequest], Awaitable[Response]]:
+) -> Callable[[SessionRequest], Awaitable[Response]]:
     async def list_for_session(request: SessionRequest, deadline: float) -> Response:
         """Answer a session's tool list by its place, and with no tools on any failure.
 
@@ -465,15 +271,15 @@ def build_door_handler(
             {"jsonrpc": "2.0", "id": request.body["id"], "result": {"tools": tools}}
         )
 
-    async def handle_door_request(request: Request | SessionRequest) -> Response:
+    async def handle_door_request(request: SessionRequest) -> Response:
         request_deadline = monotonic() + 70.0
-        by_session = isinstance(request, SessionRequest)
-        if by_session and request.body["method"] == "tools/list":
+        if request.body["method"] == "tools/list":
             return await list_for_session(
                 request, min(request_deadline, request.ready_by or request_deadline)
             )
         timeout = asyncio.timeout_at(request_deadline)
-        server = None
+        registration, declaration = request.registration, request.declaration
+        server = declaration.name
         draft_exchange_started = False
 
         def mark_write_exchange() -> None:
@@ -481,7 +287,7 @@ def build_door_handler(
             draft_exchange_started = True
 
         def refuse(status: int, reason: str) -> Response:
-            if isinstance(request, SessionRequest) and request.body["method"] == "tools/call":
+            if request.body["method"] == "tools/call":
                 return _refuse(
                     200,
                     reason,
@@ -495,23 +301,8 @@ def build_door_handler(
 
         try:
             async with timeout:
-                if by_session:
-                    registration, declaration = request.registration, request.declaration
-                else:
-                    name: object = request.path_params.get("name")
-                    if (
-                        not isinstance(name, str)
-                        or not name
-                        or not canonical_door_post(request, name)
-                        or (served := served_receiver(settings, name)) is None
-                    ):
-                        return refuse(503, "receiver_not_ready")
-                    registration, declaration = served
-                server = declaration.name
-
                 if (
-                    by_session
-                    and isinstance(request.credential, SessionCredential)
+                    isinstance(request.credential, SessionCredential)
                     and request.body["method"] == "tools/call"
                 ):
                     params = request.body.get("params")
@@ -551,16 +342,11 @@ def build_door_handler(
                     return refuse(503, "receiver_not_ready")
                 if len(secret) < 32:
                     return refuse(503, "receiver_not_ready")
-                token = request.credential if by_session else door_bearer(request)
-                if token is None:
-                    return refuse(401, "no_bearer")
-                if by_session:
-                    try:
-                        admitted = request.admitted()
-                    except (ValueError, RecursionError):
-                        admitted = BufferedDoorReply(400)
-                else:
-                    admitted = await parse_request(request, declaration)
+                token = request.credential
+                try:
+                    admitted = request.admitted()
+                except (ValueError, RecursionError):
+                    admitted = BufferedDoorReply(400)
                 if isinstance(admitted, BufferedDoorReply):
                     reason = {400: "malformed_request", 413: "request_too_large"}.get(
                         admitted.status, "receiver_not_ready"
@@ -569,92 +355,58 @@ def build_door_handler(
 
                 assert declaration.workspaces is not None
                 (workspace,) = declaration.workspaces
-                document: Document | None = None
-                dispatch = None
-                if admitted.body["method"] == "tools/call":
-                    call = _call_inputs(admitted)
-                    if call is None or not call[0] or call[0] != call[0].strip():
-                        return refuse(400, "malformed_request")
-                    tool_name, arguments = call
-                    if expiry := _expiry_reason(monotonic(), request_deadline):
-                        return refuse(503, expiry)
-                    try:
-                        if isinstance(token, HostedCredential):
-                            assert by_session and request.saved_agent is not None
-                            dispatch = await decide_hosted_read(
-                                sessions,
-                                settings=settings,
-                                discord=discord,
-                                credential=token,
-                                registration=registration,
-                                declaration=declaration,
-                                saved=request.saved_agent,
-                                ready_by=request.ready_by,
-                                tool_name=tool_name,
-                                arguments=arguments,
-                            )
-                        else:
-                            dispatch = await decide_read(
-                                sessions,
-                                settings=settings,
-                                discord=discord,
-                                client=client,
-                                token=token,
-                                registration=registration,
-                                tool_name=tool_name,
-                                arguments=arguments,
-                            )
-                    except ReadRefused as refusal:
-                        return _read_refusal(
-                            refusal.reason,
-                            admitted,
-                            server,
-                            by_session=by_session,
-                            detail=(
-                                REFUSE_DISCORD_ACCESS_UNAVAILABLE
-                                if isinstance(token, HostedCredential)
-                                and refusal.reason == "unavailable"
-                                else _CALL_FAILED
-                                if isinstance(token, HostedCredential)
-                                and refusal.reason == "cancelled"
-                                else _DRAFT_STOPPED
-                                if tool_name == PRIVATE_DRAFT and refusal.reason == "cancelled"
-                                else refusal.message
-                            ),
-                        )
-                    document = dispatch.document
-                    if not _matches_dispatch(admitted, dispatch):
-                        return _read_refusal("access", admitted, server, by_session=by_session)
-                    authority_deadline = dispatch.deadline
-                else:
-                    assert isinstance(token, str)  # A session's list is answered above.
-                    try:
-                        discovery_facts = await _verify_discovery(
+                call = _call_inputs(admitted)
+                if call is None or not call[0] or call[0] != call[0].strip():
+                    return refuse(400, "malformed_request")
+                tool_name, arguments = call
+                if expiry := _expiry_reason(monotonic(), request_deadline):
+                    return refuse(503, expiry)
+                try:
+                    if isinstance(token, HostedCredential):
+                        assert request.saved_agent is not None
+                        dispatch = await decide_hosted_read(
                             sessions,
                             settings=settings,
+                            discord=discord,
+                            credential=token,
                             registration=registration,
-                            token=token,
-                            secret=secret,
+                            declaration=declaration,
+                            saved=request.saved_agent,
+                            ready_by=request.ready_by,
+                            tool_name=tool_name,
+                            arguments=arguments,
                         )
-                    except _CONTRADICTORY_DATA:
-                        return refuse(503, "unavailable")
-                    except Exception as error:
-                        if not is_database_io_failure(error):
-                            raise
-                        return refuse(503, "unavailable")
-                    if discovery_facts is None:
-                        return refuse(401, "token_rejected")
-                    confirmed = await _confirm_discovery(
-                        sessions,
-                        settings=settings,
-                        client=client,
-                        resolver=resolver,
-                        facts=discovery_facts,
+                    else:
+                        dispatch = await decide_read(
+                            sessions,
+                            settings=settings,
+                            discord=discord,
+                            client=client,
+                            token=token,
+                            registration=registration,
+                            tool_name=tool_name,
+                            arguments=arguments,
+                        )
+                except ReadRefused as refusal:
+                    return _read_refusal(
+                        refusal.reason,
+                        admitted,
+                        server,
+                        detail=(
+                            REFUSE_DISCORD_ACCESS_UNAVAILABLE
+                            if isinstance(token, HostedCredential)
+                            and refusal.reason == "unavailable"
+                            else _CALL_FAILED
+                            if isinstance(token, HostedCredential) and refusal.reason == "cancelled"
+                            else _DRAFT_STOPPED
+                            if tool_name == PRIVATE_DRAFT and refusal.reason == "cancelled"
+                            else refusal.message
+                        ),
                     )
-                    if isinstance(confirmed, str):
-                        return _read_refusal(confirmed, admitted, server)
-                    authority_deadline = confirmed
-
+                document = dispatch.document
+                if not _matches_dispatch(admitted, dispatch):
+                    return _read_refusal("access", admitted, server)
+                authority_deadline = dispatch.deadline
                 sign_by = min(request_deadline, authority_deadline)
                 if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                     return refuse(503, expiry)
@@ -675,7 +427,7 @@ def build_door_handler(
                 try:
                     if buffered.status not in (200, 202, 204):
                         if buffered.status == 403:
-                            return _read_refusal("access", admitted, server, by_session=by_session)
+                            return _read_refusal("access", admitted, server)
                         if buffered.status == 503:
                             expiry = _expiry_reason(
                                 monotonic(), request_deadline, authority_deadline
@@ -686,11 +438,9 @@ def build_door_handler(
                         )
                         return refuse(buffered.status, reason)
 
-                    call_id_digest = None
-                    if dispatch is not None:
-                        if not _correlates(buffered, dispatch):
-                            return refuse(502, "invalid_response")
-                        call_id_digest = buffered.call_id_digest
+                    if not _correlates(buffered, dispatch):
+                        return refuse(502, "invalid_response")
+                    call_id_digest = buffered.call_id_digest
 
                     if expiry := _expiry_reason(monotonic(), request_deadline):
                         return refuse(503, expiry)
@@ -699,7 +449,7 @@ def build_door_handler(
                     except (ValueError, RecursionError):
                         return refuse(502, "invalid_response")
                     try:
-                        if by_session and answer is not None and "error" in answer:
+                        if answer is not None and "error" in answer:
                             error = answer["error"]
                             code = error.get("code") if isinstance(error, dict) else None
                             message = error.get("message") if isinstance(error, dict) else None
@@ -739,7 +489,6 @@ def build_door_handler(
                             refusal.reason,
                             admitted,
                             server,
-                            by_session=by_session,
                             detail=(
                                 (
                                     _CALL_FAILED
