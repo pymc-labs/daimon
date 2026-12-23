@@ -10,6 +10,7 @@ stdlib-only. Run: python3 scripts/check_conventions.py [--base REF | --staged]
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess
@@ -83,6 +84,12 @@ RULES = {
         "delete the contract (forbidden_modules daimon.core._models) from pyproject.toml; "
         "packages/core/tests/test_orm_import_contract.py enforces it with no list to edit.",
         'CONTRIBUTING.md "Repo tour"',
+    ),
+    "agent-creation-lock": Rule(
+        "An agent create or copy takes its own name lock.",
+        "a caller can bypass the shared transaction or leave an unfinished provider agent.",
+        "use agent_lifecycle.agent_creation and the records bound to its transaction.",
+        'CLAUDE.md "One rule, every path"',
     ),
     "migration-edit": Rule(
         "A migration that is on the base branch is edited, renamed or deleted.",
@@ -218,6 +225,86 @@ def check_diff(root: Path, args: list[str] | None) -> list[Violation]:
     return found
 
 
+_CORE = "packages/core/daimon/core/"
+_AGENT_CREATES = {
+    "copy_agent",
+    "create_agent",
+    "create_blank_agent",
+    "create_owned_agent",
+    "create_owned_record",
+    "create_user_agent",
+    "fork_agent",
+    "fork_host_agent",
+    "reconcile_agent",
+}
+_PYTHON_SCOPES = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _scope_calls(node: ast.AST) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, _PYTHON_SCOPES):
+            continue
+        if isinstance(child, ast.Call):
+            calls.append(child)
+        calls.extend(_scope_calls(child))
+    return calls
+
+
+def _call_name(call: ast.Call, aliases: dict[str, str]) -> str:
+    target = call.func
+    if isinstance(target, ast.Name):
+        return aliases.get(target.id, target.id)
+    if isinstance(target, ast.Attribute):
+        if (
+            target.attr == "create"
+            and isinstance(target.value, (ast.Name, ast.Attribute))
+            and (target.value.id if isinstance(target.value, ast.Name) else target.value.attr)
+            == "agents"
+        ):
+            return "create_agent"
+        return target.attr
+    return ""
+
+
+def _check_agent_creation(root: Path, tracked: list[str]) -> list[Violation]:
+    found: list[Violation] = []
+    for path in tracked:
+        if not path.endswith(".py") or path == _CORE + "agent_lifecycle.py":
+            continue
+        file = root / path
+        if not file.is_file():
+            continue
+        source = file.read_bytes()
+        if b"agent_name_lock" not in source:
+            continue
+        tree = ast.parse(source, filename=path)
+        aliases = {
+            alias.asname: alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+            if alias.asname and alias.name in _AGENT_CREATES | {"agent_name_lock"}
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, _PYTHON_SCOPES):
+                continue
+            # Conversion resumes by ID after rows move. Generic cleanup could
+            # archive the replacement that owns those rows.
+            if (
+                path == _CORE + "agent_convert.py"
+                and isinstance(node, ast.AsyncFunctionDef)
+                and node.name in {"convert_agent_to_anthropic", "convert_agent_to_daimon"}
+            ):
+                continue
+            names = {_call_name(call, aliases): call.lineno for call in _scope_calls(node)}
+            if "agent_name_lock" in names and names.keys() & _AGENT_CREATES:
+                found.append(
+                    Violation("agent-creation-lock", path, f"line {names['agent_name_lock']}")
+                )
+    return found
+
+
 def check_tree(root: Path) -> list[Violation]:
     tracked = _git("ls-files", root=root).splitlines()
     found = [Violation("generated-page", p) for p in tracked if p in GENERATED]
@@ -233,7 +320,7 @@ def check_tree(root: Path) -> list[Violation]:
         for c in contracts
         if "daimon.core._models" in c.get("forbidden_modules", [])
     ]
-    return found
+    return found + _check_agent_creation(root, tracked)
 
 
 def _locate(root: Path, output: str, default: str) -> str:

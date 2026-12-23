@@ -79,6 +79,37 @@ def test_tree_violations(tmp_path: Path, files: dict[str, str], rule: str, secti
     _assert_explains(found[0], section)
 
 
+@pytest.mark.parametrize("create", ["reconcile_agent(client, spec)", "client.beta.agents.create()"])
+def test_agent_creation_cannot_take_its_own_name_lock(tmp_path: Path, create: str) -> None:
+    core = "packages/core/daimon/core/"
+    locked_create = (
+        "from daimon.core.agent_ownership import agent_name_lock as lock\n"
+        "async def make():\n"
+        "    async with lock(records, tenant_id=tenant, name=name):\n"
+        f"        await {create}\n"
+    )
+    root = _repo(
+        tmp_path,
+        {
+            core + "unguarded.py": locked_create,
+            core + "agent_lifecycle.py": locked_create,
+            core + "agent_convert.py": locked_create.replace(
+                "def make(", "def convert_agent_to_anthropic("
+            ),
+            core + "separate.py": (
+                "async def rename():\n"
+                "    async with agent_name_lock(records, tenant_id=tenant, name=name):\n"
+                "        await rename_agent(client, name)\n"
+                "async def fork():\n"
+                "    await copy_agent(client, records)\n"
+            ),
+        },
+    )
+    found = conv.check_tree(root)
+    assert [(v.rule, v.file) for v in found] == [("agent-creation-lock", core + "unguarded.py")]
+    _assert_explains(found[0], "One rule, every path")
+
+
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],

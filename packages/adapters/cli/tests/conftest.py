@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from daimon.testing.db import (  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    committing_sessionmaker,
     db_clean,
     db_engine,
     db_nullpool_engine,

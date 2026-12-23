@@ -43,8 +43,11 @@ from daimon.core.agent_convert import (
 )
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
-from daimon.core.agent_lifecycle import archive_agent_and_cleanup, clean_up_failed_creation
-from daimon.core.agent_ownership import agent_name_lock
+from daimon.core.agent_lifecycle import (
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
+)
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.authz import Subject
 from daimon.core.config import load_settings, load_turn_settings
@@ -56,9 +59,10 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
 )
-from daimon.core.defaults.owned import AgentNameTaken
+from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
+from daimon.core.defaults.report import Action
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -687,23 +691,22 @@ async def agents_create(
         f"agent {spec.name!r} already exists in this server — pick a different name, "
         "or use 'daimon agents update' to modify it."
     )
-    async with (
-        clean_up_failed_creation(
-            rt.anthropic,
-            rt.sessionmaker,
-            tenant_id=tenant_id,
-            name=spec.name,
-            scope=resource_scope(tenant_id=str(tenant_id)),
-        ) as creation,
-        agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=spec.name),
-    ):
+    account_id = derive_guild_account_uuid(tenant_id)
+    async with agent_creation(
+        rt.anthropic,
+        rt.sessionmaker,
+        tenant_id=tenant_id,
+        name=spec.name,
+        scope=owned_scope(tenant_id, account_id),
+        discard_error=lambda: AgentDiscardFailedError(spec.name),
+    ) as (creation, records):
         matches = await find_agents_by_daimon_tag(
-            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=records
         )
         if matches:
             raise StoreError(taken_message)
         await refuse_reader_name_in_tenant(
-            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=records
         )
         public_url = (
             str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
@@ -720,22 +723,28 @@ async def agents_create(
         # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
         # account_id: use the guild account so the panel can edit CLI-created agents.
         try:
-            await reconcile_agent(
+            outcome = await reconcile_agent(
                 rt.anthropic,
                 spec,
                 tenant_id=tenant_id,
                 dry_run=False,
-                account_id=derive_guild_account_uuid(tenant_id),
+                account_id=account_id,
                 public_url=public_url,
                 door_names=door_names,
                 managed=False,
-                references=rt.sessionmaker,
-                sessions=rt.sessionmaker,
+                sessions=records,
                 create_only=True,
                 on_provider_create=creation.remember,
             )
         except AgentNameTaken as exc:
             raise StoreError(taken_message) from exc
+        if (
+            outcome.action == Action.CREATED
+            and outcome.anthropic_id is not None
+            and creation.agent_id is None
+        ):
+            # Local writes roll back together. Remember the ID for a lost commit reply.
+            creation.remember(outcome.anthropic_id)
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,
@@ -745,14 +754,21 @@ async def agents_create(
         timeout_s=FACE_WAIT_S,
     )
     console.print(f"[green]✓ created agent {spec.name!r}[/green]")
-    await _apply_model_flag(
-        rt=rt,
-        console=console,
-        name=spec.name,
-        model=model,
-        yes=yes,
-        selector=selector,
-    )
+    try:
+        await _apply_model_flag(
+            rt=rt,
+            console=console,
+            name=spec.name,
+            model=model,
+            yes=yes,
+            selector=selector,
+        )
+    except typer.Abort:
+        raise  # Declining the separate backend switch leaves the agent as created.
+    except Exception as exc:
+        raise StoreError(
+            f"Agent {spec.name!r} was created. Its model backend change failed. {exc}"
+        ) from exc
 
 
 @agents_app.command("update")
@@ -1506,27 +1522,26 @@ async def agents_fork(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    async with (
-        clean_up_failed_creation(
-            rt.anthropic,
-            rt.sessionmaker,
-            tenant_id=tenant_id,
-            name=dst,
-            scope=resource_scope(tenant_id=str(tenant_id)),
-        ) as creation,
-        agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=dst),
-    ):
+    async with agent_creation(
+        rt.anthropic,
+        rt.sessionmaker,
+        tenant_id=tenant_id,
+        name=dst,
+        scope=resource_scope(tenant_id=str(tenant_id)),
+        discard_error=lambda: AgentDiscardFailedError(dst),
+    ) as (creation, records):
+        assert records is not None
         # Tenant-scoped collision pre-check on the destination name.
         # ANY match in this tenant blocks the fork regardless of owner.
         dst_matches = await find_agents_by_daimon_tag(
-            rt.anthropic, tenant_id=tenant_id, name=dst, records=rt.sessionmaker
+            rt.anthropic, tenant_id=tenant_id, name=dst, records=records
         )
         if dst_matches:
             raise StoreError(
                 f"agent {dst!r} already exists in this server — pick a different name."
             )
         source = await find_agent_by_daimon_tag(
-            rt.anthropic, tenant_id=tenant_id, name=src, records=rt.sessionmaker
+            rt.anthropic, tenant_id=tenant_id, name=src, records=records
         )
         if source is None:
             raise StoreError(f"no agent named {src!r} in your account or system defaults.")
@@ -1535,7 +1550,7 @@ async def agents_fork(
         )
         copy = await copy_agent(
             rt.anthropic,
-            rt.sessionmaker,
+            records,
             tenant_id=tenant_id,
             source=source,
             new_name=dst,
@@ -1543,6 +1558,7 @@ async def agents_fork(
             # The CLI is the deployment operator.
             subject=Subject(is_admin=True, operator=True),
             default_agent_name=rt.deployment_default.agent_name,
+            queue_face=False,
             on_provider_create=creation.remember,
         )
     await ensure_agent_face(
