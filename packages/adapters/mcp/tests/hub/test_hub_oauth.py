@@ -35,6 +35,7 @@ class PlatformHTTP:
 
     def __init__(self):
         self.guilds = [{"id": "19", "name": "Workspace 19"}]
+        self.slack_team: dict[str, str | None] = {"id": "T19", "name": "Workspace 19"}
         self.refresh_lifetime = {"refresh_expires_in": 86400}
 
     async def dispatch(self, request):
@@ -51,7 +52,7 @@ class PlatformHTTP:
         elif path == "/api/oauth.v2.access":
             body = {
                 "ok": True,
-                "team": {"id": "T19", "name": "Workspace 19"},
+                "team": self.slack_team,
                 "authed_user": {"id": "U71", "access_token": "user-one", "scope": "channels:read"},
             }
         elif path == "/api/auth.test":
@@ -128,8 +129,7 @@ async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeyp
         yield serve, upstream
 
 
-async def sign_in(client, platform):
-    """The client's id and its first tokens."""
+async def authorization_code(client, platform, *, resource=None):
     registered = await client.post(
         f"/base/{platform}/register",
         json={
@@ -148,6 +148,7 @@ async def sign_in(client, platform):
             "redirect_uri": REDIRECT,
             "code_challenge": CHALLENGE,
             "code_challenge_method": "S256",
+            **({"resource": resource} if resource is not None else {}),
         },
     )
     consent = await client.get(start.headers["location"])
@@ -165,6 +166,12 @@ async def sign_in(client, platform):
     assert callback.status_code == 302, callback.text
     assert callback.headers["location"].startswith(REDIRECT + "?")
     code = parse_qs(urlsplit(callback.headers["location"]).query)["code"][0]
+    return client_id, code
+
+
+async def sign_in(client, platform, *, resource=None):
+    """The client's id and its first tokens."""
+    client_id, code = await authorization_code(client, platform, resource=resource)
     granted = await client.post(
         f"/base/{platform}/token",
         data={
@@ -173,16 +180,22 @@ async def sign_in(client, platform):
             "code": code,
             "redirect_uri": REDIRECT,
             "code_verifier": PROOF,
+            **({"resource": resource} if resource is not None else {}),
         },
     )
     assert granted.status_code == 200, granted.text
     return client_id, granted.json()
 
 
-async def refresh(client, platform, client_id, token):
+async def refresh(client, platform, client_id, token, *, resource=None):
     renewed = await client.post(
         f"/base/{platform}/token",
-        data={"client_id": client_id, "grant_type": "refresh_token", "refresh_token": token},
+        data={
+            "client_id": client_id,
+            "grant_type": "refresh_token",
+            "refresh_token": token,
+            **({"resource": resource} if resource is not None else {}),
+        },
     )
     assert renewed.status_code == 200, renewed.text
     return renewed.json()
@@ -231,7 +244,87 @@ async def test_a_sign_in_reaches_the_persons_workspace(
     assert asked == [{tenant.id}]
 
 
-async def test_refresh_lasts_thirty_days_when_discord_names_no_lifetime(hub):
+async def test_hub_token_endpoint_keeps_cors_and_requires_the_code_verifier(hub):
+    serve, _ = hub
+    url = "/base/discord/token"
+    origin = {"Origin": "https://client.example.test"}
+    async with serve() as client:
+        preflight = await client.options(
+            url,
+            headers={
+                **origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "MCP-Protocol-Version",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == "*"
+        malformed = await client.post(url, json={}, headers=origin)
+        assert malformed.status_code == 401
+        assert malformed.json()["error"] == "invalid_client"
+        client_id, code = await authorization_code(client, "discord")
+        denied = await client.post(
+            url,
+            data={
+                "client_id": client_id,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": REDIRECT,
+                "code_verifier": "wrong",
+            },
+            headers=origin,
+        )
+        assert denied.status_code == 401
+        assert denied.json() == {
+            "error": "invalid_grant",
+            "error_description": "incorrect code_verifier",
+        }
+        assert denied.headers["cache-control"] == "no-store"
+        assert denied.headers["pragma"] == "no-cache"
+        assert denied.headers["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize(
+    ("platform", "workspace", "user", "fallback"),
+    [("discord", "19", "71", "Server"), ("slack", "T19", "U71", "T19")],
+)
+async def test_hub_resource_variants_keep_the_canonical_audience(
+    hub, committing_sessionmaker, platform, workspace, user, fallback
+):
+    serve, upstream = hub
+    upstream.guilds = [{"id": "19", "name": None}]
+    upstream.slack_team["name"] = None
+    audience = f"{ROOT}/{platform}/mcp"
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform=platform, workspace_id=workspace)
+    async with serve() as client:
+        for resource in (
+            None,
+            audience,
+            audience + "?kb_name=X",
+            audience + "/",
+            audience + "#app",
+        ):
+            client_id, tokens = await sign_in(client, platform, resource=resource)
+            claims = jwt.decode(tokens["access_token"], options={"verify_signature": False})
+            assert claims["aud"] == audience
+            identity = claims["upstream_claims"]
+            assert identity["platform"] == platform
+            assert identity["platform_user_id"] == user
+            assert len(identity["tenants"]) == 1
+            reached = identity["tenants"][0]
+            assert reached["tenant_id"] == str(tenant.id)
+            assert reached["workspace_id"] == workspace
+            assert reached["workspace_name"] == fallback
+            if platform == "discord":
+                renewed = await refresh(
+                    client, platform, client_id, tokens["refresh_token"], resource=resource
+                )
+                claims = jwt.decode(renewed["access_token"], options={"verify_signature": False})
+                assert claims["aud"] == audience
+
+
+async def test_refresh_lasts_thirty_days_when_discord_names_no_lifetime(hub, db_session):
     serve, upstream = hub
     upstream.refresh_lifetime = {}
     async with serve() as client:
@@ -240,6 +333,16 @@ async def test_refresh_lasts_thirty_days_when_discord_names_no_lifetime(hub):
     for tokens in (first, renewed):
         claims = jwt.decode(tokens["refresh_token"], options={"verify_signature": False})
         assert claims["exp"] - claims["iat"] == pytest.approx(30 * 24 * 60 * 60, abs=5)
+    rows = (
+        await db_session.execute(text("SELECT collection, value::text FROM hub_oauth_kv"))
+    ).all()
+    assert {
+        "discord__mcp-oauth-proxy-clients",
+        "discord__mcp-upstream-tokens",
+        "discord__mcp-jti-mappings",
+        "discord__mcp-refresh-tokens",
+    } <= {collection for collection, _ in rows}
+    assert all("user-one" not in value and "refresh-one" not in value for _, value in rows)
 
 
 async def test_a_person_in_a_hundred_workspaces_reaches_them_all(

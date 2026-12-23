@@ -1204,12 +1204,7 @@ async def test_tenant_retirement_removes_personal_keys_and_their_security_audit(
             created_at=created_at,
             expires_at=created_at + timedelta(days=30),
         )
-    assert await mcp_tokens.revoke_account_personal_key(
-        db_session,
-        tenant_id=tenant.id,
-        account_id=account.id,
-        jti=revoked,
-    )
+    assert await mcp_tokens.revoke_mcp_token(db_session, jti=revoked, now=now)
     await security_audit.append_event(
         db_session,
         tenant_id=tenant.id,

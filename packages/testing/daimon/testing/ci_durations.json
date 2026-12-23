@@ -444,7 +444,6 @@
   "packages/core/tests/test_coding_keys.py": 0.29,
   "packages/core/tests/test_cold_direct_messages.py": 7.92,
   "packages/core/tests/test_cold_dm.py": 0.01,
-  "packages/core/tests/test_company_data.py": 0.01,
   "packages/core/tests/test_compute_cloud_run.py": 0.07,
   "packages/core/tests/test_compute_provider_choice.py": 0.75,
   "packages/core/tests/test_compute_sessions.py": 14.05,

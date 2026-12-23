@@ -10,12 +10,8 @@ from __future__ import annotations
 
 import unicodedata
 import uuid
-from collections.abc import Callable, Coroutine
-from datetime import UTC
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-import asyncpg  # pyright: ignore[reportMissingTypeStubs]
-import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.web.audit import audit
 from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
@@ -26,11 +22,6 @@ from daimon.core.authz import Subject
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.personal_keys import (
-    PersonalKeyRefused,
-    issue_personal_key,
-    protect_personal_key_management,
-)
 from daimon.core.platform_words import words_for
 from daimon.core.privacy import (
     PurgePreview,
@@ -48,13 +39,11 @@ from daimon.core.purge import (
     purge_account,
 )
 from daimon.core.stores import identity as identity_store
-from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
+from daimon.core.stores import platform_names, tenants, web_people, web_sessions
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
 from daimon.core.web_roles_rules import chat_standings, has_left
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Caller = Annotated[WebCaller, Depends(current_caller)]
@@ -103,16 +92,6 @@ class KeyOut(BaseModel):
     expires_at: str | None
     bound: bool
     client: str | None
-
-
-class PersonalKeyOut(BaseModel):
-    id: str
-    created_at: str
-    expires_at: str
-
-
-class IssuedPersonalKeyOut(PersonalKeyOut):
-    token: str = Field(repr=False)
 
 
 class ProfileOut(BaseModel):
@@ -218,148 +197,6 @@ async def _record_profile(
         target=_TARGET,
         at=runtime.now(),
     )
-
-
-class PersonalKeyRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handle = super().get_route_handler()
-
-        async def route(request: Request) -> Response:
-            try:
-                return await handle(request)
-            except PersonalKeyRefused as refusal:
-                if refusal.reason == "link":
-                    raise HTTPException(
-                        status_code=403,
-                        detail=(
-                            "Daimon can’t match this key to your workspace account. "
-                            "Sign in with your workspace account."
-                        ),
-                    ) from refusal
-                status, detail = {
-                    "session": (401, "Sign in to continue."),
-                    "suspended": (403, "This account is suspended."),
-                    "membership": (403, "You don’t have access to company data in this workspace."),
-                    "unavailable": (
-                        503,
-                        "The company-data connection isn’t ready. Try again later.",
-                    ),
-                }[refusal.reason]
-                raise HTTPException(status_code=status, detail=detail) from refusal
-            except (
-                SQLAlchemyError,
-                StoreError,
-                OSError,
-                TimeoutError,
-                asyncpg.PostgresError,
-                asyncpg.InterfaceError,
-                pyjwt.exceptions.PyJWTError,
-            ):
-                raise HTTPException(
-                    status_code=503,
-                    detail="Daimon can’t check your access right now. Try again later.",
-                ) from None
-
-        return route
-
-
-async def _no_personal_key_options(request: Request) -> None:
-    if request.scope["query_string"]:
-        raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
-    async for chunk in request.stream():
-        if chunk:
-            raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
-
-
-def personal_keys_router(runtime: WebRuntime) -> APIRouter:
-    router = APIRouter(prefix="/api/profile/personal-keys", route_class=PersonalKeyRoute)
-
-    @router.get("")
-    async def list_personal_keys(request: Request, caller: Caller) -> list[PersonalKeyOut]:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            await protect_personal_key_management(
-                db,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            rows = await mcp_tokens.list_account_personal_keys(
-                db,
-                tenant_id=caller.person.tenant_id,
-                account_id=caller.person.account_id,
-            )
-        keys: list[PersonalKeyOut] = []
-        for row in rows:
-            assert row.expires_at is not None
-            keys.append(
-                PersonalKeyOut(
-                    id=str(row.jti),
-                    created_at=row.created_at.astimezone(UTC).isoformat(),
-                    expires_at=row.expires_at.astimezone(UTC).isoformat(),
-                )
-            )
-        return keys
-
-    @router.post("", status_code=201)
-    async def create_personal_key(request: Request, caller: Caller) -> IssuedPersonalKeyOut:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            issued = await issue_personal_key(
-                db,
-                settings=runtime.settings,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            await _record_profile(db, caller, "Created a company-data key", runtime=runtime)
-        return IssuedPersonalKeyOut(
-            id=str(issued.facts.jti),
-            created_at=issued.facts.created_at.isoformat(),
-            expires_at=issued.facts.expires_at.isoformat(),
-            token=issued.token,
-        )
-
-    @router.delete("/{key_id}")
-    async def revoke_personal_key(key_id: str, request: Request, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
-        await _no_personal_key_options(request)
-        async with runtime.sessionmaker.begin() as db:
-            await db.connection(
-                execution_options={
-                    "isolation_level": "READ COMMITTED",
-                    "postgresql_readonly": False,
-                }
-            )
-            await protect_personal_key_management(
-                db,
-                web_session=caller.session,
-                person=caller.person,
-                session_ttl=ttl_of(runtime),
-            )
-            done = await mcp_tokens.revoke_account_personal_key(
-                db,
-                jti=_uuid(key_id),
-                tenant_id=caller.person.tenant_id,
-                account_id=caller.person.account_id,
-            )
-            if not done:
-                raise HTTPException(status_code=404, detail=GONE)
-            await _record_profile(db, caller, "Revoked a company-data key", runtime=runtime)
-        return {"ok": True}
-
-    return router
 
 
 def profile_router(runtime: WebRuntime) -> APIRouter:

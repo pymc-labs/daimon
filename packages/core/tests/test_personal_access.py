@@ -178,8 +178,6 @@ async def test_personal_evidence_is_an_owned_operation(
             from daimon.core.personal_access import ConfirmedPersonalScope, PersonalEvidenceRequest
 
             assert {name for name in dir(locked) if not name.startswith("_")} == {
-                "lock_key",
-                "lock_cli",
                 "lock_hub",
                 "lock_identity",
                 "snapshot",
