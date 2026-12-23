@@ -368,10 +368,11 @@ RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver:"
 HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver-held:"
 
 
-#: Registry label of a per-turn credential minted for a Gemini agent-template
-#: turn. A name for people reading the registry only: what the server refuses
-#: follows the row's `surface` (`provider_turn`), never its label.
+#: Registry label of a per-turn credential minted for a Gemini agent-template turn.
 NO_CONFIRMATION_LABEL = "gemini-agent-turn"
+
+#: The registry label identifies ordinary OpenAI template credentials.
+OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
 
 #: Registry label prefix of a short-lived internal credential the server itself

@@ -21,7 +21,7 @@ import structlog
 from daimon.core.channel_backend import load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
-from daimon.core.mcp_auth import resolve_agent_mcp_credential
+from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, resolve_agent_mcp_credential
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_key_gate import ProviderKey
@@ -232,11 +232,6 @@ class OpenAIDeployment(BaseModel):
             or (expected is not None and environment.spec != expected)
         ):
             raise AdmissionDenied(reason="backend_unsupported")
-
-
-#: Registry label of a per-turn credential minted for an OpenAI agent-template turn
-#: (readability only; what the server refuses follows the row's `provider_turn` surface).
-OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
 
 def template_mcp_matches(request: ProviderPreparationRequest, target: AgentSpec) -> bool:
