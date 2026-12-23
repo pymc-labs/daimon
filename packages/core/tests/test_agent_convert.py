@@ -15,6 +15,7 @@ from daimon.core import agent_convert, agent_lifecycle, memory_carry, memory_sto
 from daimon.core._models import NeutralSkillVersion, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
+from daimon.core.agent_ownership import agent_owner, record_agent_creator
 from daimon.core.authz import Subject
 from daimon.core.defaults.ma_index import SkillVersionNotFoundError
 from daimon.core.defaults.metadata import (
@@ -22,7 +23,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
 )
-from daimon.core.defaults.owned import owned_scope
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import keeps_daimon_memory, selfhosted_store
@@ -48,6 +49,7 @@ from daimon.core.turn import session_skills
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef, Provider, SkillRef
+from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.errors import ProviderError
 from mux.profiles import PERSISTENT_WORKSPACE
@@ -56,11 +58,14 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     MARouter,
     build_fake_anthropic,
+    build_no_retry_anthropic,
     combine_handlers,
+    json_body,
+    list_response,
     make_fake_memory_store_handler,
 )
 from sqlalchemy import insert, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .factories.write_proofs import proof_values
 from .stores.test_selfhosted_resources import agent_spec
@@ -124,6 +129,123 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
     db_session.expire_all()
     policy = await load_access_policy(db_session, tenant_id=tenant.id)
     assert "analyst" in policy.agent_rules, "the name's rule survives the conversion"
+
+
+@pytest.mark.parametrize("to_daimon", [True, False], ids=["to-daimon", "to-claude"])
+async def test_lost_source_archive_reply_keeps_the_replacement(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    to_daimon: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    name = "analyst"
+    scope = resource_scope(tenant_id=str(tenant.id))
+    records = SelfHostedAgents(sessions)
+    remote = [ma_agent(id="agent_source", name=name, tenant_id=tenant.id)]
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _r, _m: list_response([agent.model_dump(mode="json") for agent in remote]),
+    )
+
+    def remote_archive(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        assert to_daimon and [agent.id for agent in remote] == [match.group(1)]
+        remote.clear()
+        raise httpx.ReadError("archive reply lost", request=request)
+
+    def remote_create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        assert not to_daimon and not remote
+        replacement = ma_agent(
+            id="agent_replacement",
+            name=name,
+            tenant_id=tenant.id,
+            metadata=json_body(request)["metadata"],
+        )
+        remote.append(replacement)
+        return httpx.Response(200, json=replacement.model_dump(mode="json"))
+
+    router.add("POST", r"/v1/agents/([^/]+)/archive", remote_archive)
+    router.add("POST", r"/v1/agents", remote_create)
+    if to_daimon:
+        source_id = remote[0].id
+    else:
+        remote.clear()
+        writer = owned_scope(tenant.id, None)
+        source = await create_owned_record(
+            sessions,
+            RecordAgentSpec(name=name, model=ModelRef(provider="openai", id="gpt-6-astra")),
+            scope=writer,
+            tenant_id=tenant.id,
+        )
+        source_id = source.id
+        local_archive = SelfHostedAgents.archive
+
+        async def lose_local_reply(self: SelfHostedAgents, *args: Any, **kwargs: Any) -> None:
+            await local_archive(self, *args, **kwargs)
+            raise RuntimeError("archive reply lost")
+
+        monkeypatch.setattr(SelfHostedAgents, "archive", lose_local_reply)
+    old_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=source_id)
+    assert await record_agent_creator(
+        sessions, tenant_id=tenant.id, agent_id=old_id, account_id=person.id
+    )
+    async with build_no_retry_anthropic(router) as client:
+
+        async def convert() -> None:
+            if to_daimon:
+                await convert_agent_to_daimon(
+                    client,
+                    sessions,
+                    tenant_id=tenant.id,
+                    name=name,
+                    subject=Subject(is_admin=True),
+                )
+            else:
+                await convert_agent_to_anthropic(
+                    client,
+                    sessions,
+                    tenant_id=tenant.id,
+                    name=name,
+                    subject=Subject(is_admin=True),
+                    public_url=None,
+                )
+
+        expected_error = anthropic.APIConnectionError if to_daimon else RuntimeError
+        with pytest.raises(expected_error):
+            await convert()
+
+        with pytest.raises(
+            UserFacingError, match="already runs on Daimon|No (Daimon )?agent named"
+        ):
+            await convert()
+
+    if to_daimon:
+        record = await records.resolve(scope, name)
+        assert not remote
+        metadata = record.spec.metadata or {}
+        new_id = record.ref.id
+    else:
+        [agent] = remote
+        metadata = agent.metadata
+        new_id = agent.id
+        with pytest.raises(ProviderError) as missing:
+            await records.resolve(scope, name)
+        assert missing.value.category == "not_found"
+    assert metadata.get(MA_METADATA_KEY_CONVERTED_FROM) == source_id
+    assert await agent_owner(sessions, tenant_id=tenant.id, agent_id=old_id) is None
+    assert (
+        await agent_owner(
+            sessions,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=new_id),
+        )
+        == person.id
+    )
 
 
 async def test_convert_is_admin_only(
