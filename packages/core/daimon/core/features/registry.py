@@ -92,12 +92,14 @@ class Authority:
     an owner or admin at the agent tier, anyone at the thread tier when `thread_anyone`.
     `native` (approvals) asks for a live native platform admin at every tier. With
     `action=None` only a server admin may set it, and `agent_owner=False` keeps an
-    agent's owner from setting the agent tier too (money and background work)."""
+    agent's owner from setting the agent tier too (money and background work).
+    `owner_in_chat` lets the owner set it from chat as well as in the web app."""
 
     action: DelegatedAction | None = None
     thread_anyone: bool = False
     native: bool = False
     agent_owner: bool = True
+    owner_in_chat: bool = False
 
 
 _MARKUP = frozenset("<>@#*_~|`[]\\:")
@@ -1419,7 +1421,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         doc="On counts only for admins' agents.",
         platforms=_DISCORD,
         depends_on=("connections",),
-        authority=_ADMIN,
+        authority=Authority(DelegatedAction.CHANNEL_PERMISSIONS, owner_in_chat=True),
         server_admin_on=True,
         page="connections.md#choose-how-an-agent-uses-connections",
     ),
