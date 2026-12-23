@@ -2090,6 +2090,14 @@ def _personal_registration_settings(
     )
 
 
+@pytest.mark.parametrize("claims", [True, False])
+def test_a_door_with_personal_claims_names_the_agent_chat_requester(claims: bool) -> None:
+    door = {"tools": [["summary", "read"]], "personal_claims": claims}
+    receiver = _personal_receiver("company", "https://company.example/mcp", door=door)
+    identity = _personal_registration_settings([receiver]).mcp_identity
+    assert identity.names_agent_chat_requester is claims
+
+
 @pytest.mark.parametrize(
     ("overrides", "ordinary_names"),
     [
