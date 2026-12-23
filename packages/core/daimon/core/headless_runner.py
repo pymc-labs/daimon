@@ -86,6 +86,7 @@ from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
 from daimon.core.output_runtime import OutputRuntime
+from daimon.core.repo_instructions import without_repo_instructions
 from daimon.core.routine_files import file_key
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
@@ -1114,7 +1115,9 @@ async def run_turn_impl(
                         ""
                         if step is not None
                         else context_prompt(
-                            origin, fragments=fragments, system=session.agent.system
+                            origin,
+                            fragments=fragments,
+                            system=without_repo_instructions(session.agent.system),
                         )
                     )
                     # Built-ins, search included, run only with the routine's sandbox

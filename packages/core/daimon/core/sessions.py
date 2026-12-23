@@ -123,6 +123,7 @@ from daimon.core.memory_resource import (
     memory_scope,
 )
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
+from daimon.core.repo_instructions import repo_instructions, with_repo_instructions
 from daimon.core.session_exit import (
     check_forward,
     check_release,
@@ -1831,6 +1832,18 @@ async def create_session(
                                 vault_id=vault_id,
                                 router_session_id=router_session_id,
                             )
+                            own = agent.system if system_override is None else system_override
+                            repo_block = await repo_instructions(
+                                app_client, app_access.checkouts, system=own
+                            )
+                        if repo_block:
+                            with_block: BetaManagedAgentsAgentWithOverridesParams = (
+                                {"type": "agent_with_overrides", "id": agent.id}
+                                if isinstance(agent_argument, str)
+                                else agent_argument.copy()
+                            )
+                            with_block["system"] = with_repo_instructions(own, repo_block)
+                            agent_argument = with_block
                         if on_app_access is not None:
                             check_forward(session_factory)
                             on_app_access(app_access)

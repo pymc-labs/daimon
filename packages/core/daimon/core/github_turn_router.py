@@ -18,7 +18,6 @@ A self-hosted reply also gets the agent's working repo checked out
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -33,6 +32,7 @@ from daimon.core.github_app_session import (
     revoke_app_access,
     revoke_session_tokens,
 )
+from daimon.core.repo_instructions import Checkout
 from daimon.core.stores import github_router_sessions
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -117,15 +117,6 @@ async def open_turn_router(
     return bearer
 
 
-@dataclass(frozen=True, slots=True)
-class Checkout:
-    """A repository to clone for one turn: `path` is the session mount path."""
-
-    url: str
-    path: str
-    token: str = field(repr=False)
-
-
 async def open_turn_checkout(
     sessionmaker: async_sessionmaker[AsyncSession],
     client: httpx.AsyncClient,
@@ -178,11 +169,7 @@ async def open_turn_checkout(
         if access is not None:
             await revoke_app_access(sessionmaker, client, access)
         raise
-    checkouts = tuple(
-        Checkout(resource["url"], path, resource["authorization_token"])
-        for resource in access.resources
-        if resource["type"] == "github_repository" and (path := resource.get("mount_path"))
-    )
+    checkouts = access.checkouts
     if not checkouts:
         # Nothing to clone, so the caller closes nothing: revoke what was minted now.
         await close_turn_router(sessionmaker, client, turn_jti=turn_id, fernet=fernet)

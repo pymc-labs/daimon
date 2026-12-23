@@ -2639,7 +2639,7 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     A watch report's read-only turn gets none. The mint itself: `tests/parity/
     test_selfhosted_checkouts.py`."""
     import structlog
-    from daimon.core import github_turn_router
+    from daimon.core import github_turn_router, repo_instructions
     from daimon.core.config import GithubAppSettings
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.turn.outcomes import drain_outcomes
@@ -2648,6 +2648,10 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
 
     request, wire, store, _ = composed
     wire.capabilities += ["repositories"]
+    agents = request.deps.turn_runtimes[PROFILE].agents
+    agents.value = agents.value.model_copy(
+        update={"spec": agents.value.spec.model_copy(update={"system": "Be helpful."})}
+    )
     request = replace(
         request,
         deps=replace(
@@ -2666,8 +2670,13 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     async def close(_sessions, _client, *, turn_jti, fernet):
         closed.append(turn_jti)
 
+    async def read_file(_client, checkout):
+        assert checkout.token == CHECKOUT_TOKEN, "read with the reply's own token"
+        return "Always run `make lint`."
+
     monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
     monkeypatch.setattr(selfhosted_host, "close_turn_router", close)
+    monkeypatch.setattr(repo_instructions, "_read_file", read_file)
     prepared = await prepare_selfhosted(request)
     [minted] = opened
     assert (minted["tenant_id"], minted["account_id"]) == (TENANT, ACCOUNT)
@@ -2703,6 +2712,10 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     ]
     tokens = body["secrets"]["repository_tokens"]
     assert tokens == {"https://github.com/acme/app": CHECKOUT_TOKEN}
+    own, _, block = body["instructions"].partition("\n\n<repo_instructions>\n")
+    assert own == "Be helpful.", "the agent's own instructions come first"
+    assert "Always run `make lint`." in block, "the repo's CLAUDE.md follows them"
+    assert 'path="~/workspace/acme/app/CLAUDE.md"' in block, "the path the agent sees"
     assert closed == [minted["turn_id"]], "the reply's end revokes its checkout token"
     kept_text = (
         repr(logs)

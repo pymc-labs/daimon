@@ -49,6 +49,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
+from daimon.core.repo_instructions import Checkout
 from daimon.core.session_exit import finish_door_recovery, is_protected, preserving
 from daimon.core.session_snapshot import SessionSnapshot, TokenScope, token_scope_parts
 from daimon.core.stores.github_access import (
@@ -239,6 +240,14 @@ class AppSessionAccess:
     multi_installation: bool = False
     working_repo_id: int | None = None
     repo_credential_map: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def checkouts(self) -> tuple[Checkout, ...]:
+        return tuple(
+            Checkout(resource["url"], path, resource["authorization_token"])
+            for resource in self.resources
+            if resource["type"] == "github_repository" and (path := resource.get("mount_path"))
+        )
 
     @property
     def per_token_credentials(self) -> bool:
