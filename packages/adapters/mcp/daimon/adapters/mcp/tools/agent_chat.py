@@ -153,6 +153,7 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_relay_vault,
 )
+from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import KeptQuestion, capture_question
 from daimon.core.mux_compat import retrieve_agent, retrieve_agent_version
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
@@ -1443,7 +1444,7 @@ async def _get_turn_cost_impl(
             runtime, auth.tenant_id, thread.session_id, turn_started_at
         )
     session = await _verify_agent_owns_session(runtime, auth, handle)
-    model_id = session.agent.model.id
+    model_id = model_choice_id(session.agent.model)
     pricing = MODEL_PRICING.get(model_id)
     if pricing is None:
         log.warning("agent_chat.get_turn_cost.unpriced_model", handle=handle, model_id=model_id)
