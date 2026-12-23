@@ -39,10 +39,13 @@ from daimon.core.erasure import ERASABLE
 from daimon.core.errors import StoreError
 from daimon.core.privacy import (
     DELETE_PAUSED,
+    HELD_LABELS,
     MONITORED_LINE,
+    NOT_LISTED,
     PurgePreview,
     PurgePreviewRow,
     account_other_providers,
+    cascade_lines,
     collect_purge_preview,
     delete_scope_lines,
     deletion_scope,
@@ -105,6 +108,27 @@ def test_monitored_people_are_told_on_the_privacy_panel() -> None:
     for count, words in ((1, "1 record admins can read"), (3, "3 records admins can read")):
         row = PurgePreviewRow(count=count, example=None)
         assert summary_line(preview.model_copy(update={"monitored_events": row})) == words
+
+
+def test_every_erased_category_has_words_or_a_reason_to_be_left_out() -> None:
+    listed, left_out = set(HELD_LABELS), set(NOT_LISTED)
+    assert not listed & left_out, f"both listed and left out: {sorted(listed & left_out)}"
+    missing = set(PurgePreview.model_fields) - listed - left_out
+    assert not missing, f"add to HELD_LABELS, or to NOT_LISTED with a reason: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("name", sorted({*HELD_LABELS, "account", "principal_links"}))
+def test_cascade_lines_when_only_one_category_is_held_then_names_it(
+    platform: str, name: str
+) -> None:
+    empty = PurgePreviewRow(count=0, example=None)
+    preview = PurgePreview(**{field: empty for field in PurgePreview.model_fields})
+    held = preview.model_copy(update={name: PurgePreviewRow(count=2, example="x")})
+    lines = cascade_lines(held, platform=platform)
+    assert len(lines) == 1, f"{platform} delete confirmation hides {name}: {lines}"
+    if name in HELD_LABELS:
+        assert held_lines(held), f"the held-data list hides {name}"
 
 
 def test_restricted_network_confirm_names_selected_channel_and_spaced_action() -> None:
