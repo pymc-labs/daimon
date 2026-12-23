@@ -334,7 +334,7 @@ class _Reader:
             raise ValueError(_INVALID)
         try:
             surplus = await self.receive()
-        except (ssl.SSLEOFError, ConnectionResetError):
+        except ssl.SSLEOFError:
             return
         if surplus:
             raise ValueError(_INVALID)
