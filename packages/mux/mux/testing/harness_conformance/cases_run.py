@@ -157,8 +157,9 @@ async def deadline(ctx: CaseContext) -> None:
     ctx.script(say("never delivered", delay_s=60))
     expire = ctx.target.expire_turn_deadline
     # Some loops start a fresh controller on every turn. With a controlled timer, allow
-    # normal startup and expire the deadline only when the fake provider has the request.
-    request = ctx.turn_request() if expire else ctx.turn_request(deadline_s=2)
+    # normal startup and check and expire the timer once the fake provider has the request.
+    # Use a non-default duration so the check can catch a timer that ignores the request.
+    request = ctx.turn_request(deadline_s=45 if expire else 2)
     await ctx.start(request)
     if expire is not None:
         await ctx.wait_for_model_requests(1)

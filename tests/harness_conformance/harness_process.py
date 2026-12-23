@@ -76,14 +76,26 @@ def pi_loop_adapter(home: Path) -> ModelAdapter:
 
 
 def control_turn_deadlines(app: FastAPI, token: str) -> None:
-    """Let the test expire the actual asyncio timeout in this child process."""
-    timers: dict[str, asyncio.Timeout] = {}
+    """Check and expire the actual asyncio timeout in this child process."""
+    timers: dict[str, tuple[asyncio.Timeout, str | None]] = {}
     supervisor: Supervisor = app.state.supervisor
     turn_timeout = supervisor.turn_timeout
 
     def record_timeout(request: TurnRequest) -> asyncio.Timeout:
+        clock = asyncio.get_running_loop().time
+        before = clock()
         timer = turn_timeout(request)
-        timers[request.turn_id] = timer
+        after = clock()
+        when = timer.when()
+        duration = request.limits.deadline_s
+        # Bracket the timer's clock read in case the process is interrupted during setup.
+        tolerance = 0.01
+        schedule_error = None
+        if when is None:
+            schedule_error = f"expected a {duration:g}s deadline, but none was scheduled"
+        elif not before + duration - tolerance <= when <= after + duration + tolerance:
+            schedule_error = f"expected a {duration:g}s deadline, scheduled {when - before:g}s"
+        timers[request.turn_id] = (timer, schedule_error)
         # A completion or cancellation must release the timer even if no test expires it.
         supervisor.tasks[request.turn_id].add_done_callback(
             lambda _: timers.pop(request.turn_id, None)
@@ -95,8 +107,13 @@ def control_turn_deadlines(app: FastAPI, token: str) -> None:
     async def expire(turn_id: str, authorization: Annotated[str, Header()]) -> Response:
         if authorization != f"Bearer {token}":
             raise HTTPException(401)
-        timer = timers.get(turn_id)
-        if timer is None or timer.when() is None or timer.expired():
+        recorded = timers.get(turn_id)
+        if recorded is None:
+            raise HTTPException(409, "turn has no active deadline")
+        timer, schedule_error = recorded
+        if schedule_error is not None:
+            raise HTTPException(409, schedule_error)
+        if timer.expired():
             raise HTTPException(409, "turn has no active deadline")
         try:
             timer.reschedule(asyncio.get_running_loop().time())

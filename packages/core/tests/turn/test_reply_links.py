@@ -13,6 +13,13 @@ from daimon.core.turn.reply_links import display_reply_links
         ("[report](</mnt/session/outputs/weekly report.md>)", "report"),
         ("[in.csv](/mnt/session/uploads/in.csv) [notes](/tmp/work/notes.md)", "in.csv notes"),
         ("![chart](/workspace/outputs/chart.png)", "chart"),
+        ("![](/workspace/outputs/chart.png)", "chart.png"),
+        ("![  ](/workspace/outputs/chart.png)", "chart.png"),
+        ("[](/workspace/outputs/report.pdf)", "report.pdf"),
+        ("[ \t](</mnt/session/outputs/weekly report.md>)", "weekly report.md"),
+        ("[](</workspace/outputs/   >)", "outputs"),
+        ("![](</workspace/outputs/   >)", "outputs"),
+        ("![](</workspace/outputs/chart.png   >)", "chart.png"),
         (
             "[docs](https://example.com) [site](/workspaces/guide)",
             "[docs](https://example.com) [site](/workspaces/guide)",

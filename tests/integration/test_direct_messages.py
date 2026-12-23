@@ -59,6 +59,7 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
+from daimon.testing.turn_router import AGENT_TEXT
 from fastmcp.server.context import Context
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -85,6 +86,7 @@ async def _setup(
     vault_state=None,
     session_state=None,
     id_prefix="ses_dm",
+    agent_text=AGENT_TEXT,
 ):
     """`id_prefix` keeps session ids distinct when one test sets up two fakes.
 
@@ -102,6 +104,7 @@ async def _setup(
         str(tenant.id),
         agent_id="ag_dm",
         env_id="env_dm",
+        agent_text=agent_text,
         fresh_event_ids=True,
         sent_event_bodies=sent,
         stream_hits=streams,
@@ -277,6 +280,15 @@ async def test_dms_are_on_until_a_tenant_turns_them_off(db_session, db_session_f
     assert await dm_enabled(db_session, tenant_id=tenant.id), "on by default"
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
     assert not await dm_enabled(db_session, tenant_id=tenant.id), "off when an admin says so"
+
+
+async def test_dm_reply_shows_the_filename_of_an_unlabeled_image(db_session, db_session_factory):
+    tenant, deps, admission, *_ = await _setup(
+        db_session, db_session_factory, agent_text="![](/workspace/outputs/chart.png)"
+    )
+    route = await _start(tenant, deps, admission)
+
+    assert await _reply(deps, route) == "chart.png"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
