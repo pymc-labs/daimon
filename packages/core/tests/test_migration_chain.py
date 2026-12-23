@@ -578,6 +578,13 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             if c["name"] == "ck_routine_sandbox_history_via"
         ]
         assert all(f"'{name}'" in via["sqltext"] for name in ("mcp", "cli", "edit"))
+    if expected == HEAD:
+        [offer_kind] = [
+            c
+            for c in inspector.get_check_constraints("door_offers")
+            if c["name"] == "ck_door_offers_kind"
+        ]
+        assert all(f"'{name}'" in offer_kind["sqltext"] for name in ("file", "teams"))
     # The usage table retains legacy repair columns intentionally absent from
     # the ORM. Compare only the two columns introduced by this chain.
     usage_columns = {c["name"]: c for c in inspector.get_columns("usage_reconcile_progress")}

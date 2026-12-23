@@ -33,18 +33,35 @@ def offer_key(account: AccountRow, *, subject: str = "file-1") -> OfferKey:
     )
 
 
-async def test_an_older_answer_never_replaces_a_newer_one(db_session: AsyncSession) -> None:
+async def test_answer_order_and_refresh_on_replacement(db_session: AsyncSession) -> None:
     key = offer_key(await make_account(db_session))
-    asked = await database_clock(db_session)
-
-    assert await door_offers.save(db_session, key, facts={"title": "New"}, asked_at=asked)
-    late = asked - timedelta(seconds=1)
-    assert not await door_offers.save(db_session, key, facts={"title": "Old"}, asked_at=late), (
-        "an answer to an earlier question arrives last and is dropped"
+    first_asked = await database_clock(db_session) - timedelta(seconds=1)
+    assert await door_offers.save(db_session, key, facts={"title": "First"}, asked_at=first_asked)
+    await db_session.execute(
+        update(DoorOffer)
+        .where(DoorOffer.account_id == key.account_id)
+        .values(seen_at=first_asked - timedelta(minutes=25))
     )
 
-    offer = await door_offers.fresh(db_session, key)
-    assert offer is not None and offer.facts == {"title": "New"}, "the newer answer stays"
+    asked = await database_clock(db_session)
+    assert await door_offers.save(db_session, key, facts={"title": "New"}, asked_at=asked)
+    newer = await door_offers.fresh(db_session, key)
+    assert newer is not None
+    assert newer.facts == {"title": "New"}
+    assert newer.asked_at == asked
+    assert newer.seen_at >= asked
+
+    assert await door_offers.save(db_session, key, facts={"title": "Last"}, asked_at=asked)
+    last = await door_offers.fresh(db_session, key)
+    assert last is not None
+    assert last.facts == {"title": "Last"}
+    assert last.asked_at == asked
+    assert last.seen_at > newer.seen_at
+
+    assert not await door_offers.save(
+        db_session, key, facts={"title": "Old"}, asked_at=first_asked
+    ), "an answer to an earlier question arrives last and is dropped"
+    assert await door_offers.fresh(db_session, key) == last
 
 
 async def test_two_subjects_are_kept_separately_and_forget_removes_only_one(
