@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts import canary
+
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 _ROOT = _WORKFLOWS.parents[1]
 
@@ -419,6 +421,24 @@ def test_every_promote_ends_with_a_production_canary_judged_by_the_reply() -> No
         "${{ matrix.environment != 'staging' && '--no-outcomes' || '' }}"
     )
     assert "$NO_OUTCOMES" in run["run"]
+    assert job["permissions"]["actions"] == verify["permissions"]["actions"] == "read"
+    assert job["timeout-minutes"] == "${{ matrix.environment == 'staging' && 45 || 10 }}"
+    assert (
+        run["env"]["GITHUB_TOKEN"] == "${{ matrix.environment == 'staging' && github.token || '' }}"
+    )
+    assert (
+        run["env"]["DEPLOY_REPO"]
+        == "${{ matrix.environment == 'staging' && github.repository || '' }}"
+    )
+    assert '--wait-for-deploys "$DEPLOY_REPO"' in run["run"]
+
+
+def test_canary_deploy_job_names_match_the_workflows() -> None:
+    ci_name = _workflow("ci.yml")["jobs"]["deploy-gcp"]["name"]
+    manual_name = _workflow("deploy.yml")["jobs"]["deploy"]["name"]
+    environment = "${{ inputs.environment }}"
+    assert ci_name == manual_name.replace(environment, "staging") == canary.STAGING_DEPLOY
+    assert manual_name.replace(environment, "production") == canary.PRODUCTION_DEPLOY
 
 
 _DIGEST = {
