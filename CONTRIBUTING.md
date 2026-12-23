@@ -31,16 +31,30 @@ Dependency rule (enforced by `import-linter` in CI):
 
 ## Dev setup
 
-Sync the workspace and start a local Postgres. Skip the Compose command if
-Postgres is already running. Compose reads the stack settings in `.env`
-(see [self-hosting](docs/self-hosting.md)).
+### Tools you need
+
+| Tool | Used for |
+| --- | --- |
+| [uv](https://docs.astral.sh/uv/getting-started/installation/) | Installs Python 3.12 and manages workspace dependencies |
+| Docker with Compose | Runs local Postgres |
+| Bash and Make | Run the setup and test commands |
+| Node 24 | Web app only. Run `npm ci` and `npm test` in `web/` |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) | Harness tests in `apps/harness` |
+
+### Set up
 
 ```bash
-uv sync --all-extras --all-packages
-docker compose up -d --wait postgres
+make dev-setup
+make test PYTEST_ARGS="-q packages/door"
 ```
 
-With Bash and Make, run `make test`. It creates the test database if missing,
+`make dev-setup` creates a local `.env` if needed, syncs the workspace, starts
+Postgres and installs the git hooks. If you already have an `.env`, set
+`POSTGRES_PASSWORD`, `DAIMON_MCP__JWT_SECRET` and `DAIMON_MCP__PUBLIC_URL` there.
+If port 5432 is taken, set `POSTGRES_PORT` in `.env`, and export
+`DAIMON_DATABASE__TEST_URL` with that port before `make test`.
+
+`make test` creates the test database if missing,
 migrates it and runs pytest. Pass a selection with
 `make test PYTEST_ARGS="-q tests/test_changelog.py"`. For a different port,
 credentials or worktree name, export `DAIMON_DATABASE__TEST_URL` first.
@@ -80,8 +94,9 @@ the schema rebuilt for the next one (`DAIMON_TEST_FRESH_SCHEMA=1` gives each suc
 private throwaway schema). Run `scripts/db/sweep_test_schemas.py` to reclaim schemas left
 behind by a killed run.
 
-Install the git hooks once so the gates below run automatically when you commit
-and push:
+`make dev-setup` installs the git hooks so the gates below run automatically
+when you commit and push. To refresh the hooks on an existing checkout, run
+the install command again.
 
 ```bash
 uv run pre-commit install
