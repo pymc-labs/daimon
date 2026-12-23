@@ -10,6 +10,7 @@ from daimon.adapters.web.caller import WebCaller
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.channel_backend import AnsweringAgent, BackendUnsupported, effective_thread_backend
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.model_presets import model_choice_id
 from daimon.core.stores import agent_backends
 from daimon.core.stores.domain import AgentBackendRevision, WebThreadRow
 from daimon.core.stores.thread_models import get_thread_choice, get_thread_choices
@@ -29,7 +30,7 @@ def model_on(
     pointed at there, else that provider's default.
     """
     if provider == DEFAULT_BACKEND:
-        return agent.model.id
+        return model_choice_id(agent.model)
     if revision is not None and revision.backend == provider and revision.model:
         return revision.model
     return fixed_default_model(provider) or ""
@@ -69,9 +70,9 @@ async def thread_model(
                 daimon_record=answering.daimon_record,
             )
         except (ScopeViolation, BackendUnsupported):
-            return agent.model.id
+            return model_choice_id(agent.model)
         if provider == DEFAULT_BACKEND:
-            return agent.model.id
+            return model_choice_id(agent.model)
         revisions = await agent_backends.current_many(
             session, tenant_id, [derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)]
         )
