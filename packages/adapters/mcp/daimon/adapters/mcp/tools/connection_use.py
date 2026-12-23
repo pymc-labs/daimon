@@ -25,7 +25,7 @@ from daimon.adapters.mcp.connection_tools import (
 )
 from daimon.adapters.mcp.hub.company import agent_note
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._card import require_card_in
+from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections.agent_safety import inner_verdict
@@ -53,9 +53,10 @@ class _Approved(Connection):
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         # With nobody there to approve, `calls` refuses every change itself.
         if via == "make_change" and self.asking.turn.person is not None:
-            await require_card_in(
-                self.runtime, self.auth, self.asking.origin, tool_name="make_change"
-            )
+            card = (self.runtime, self.auth, self.asking.origin)
+            await require_card_in(*card, tool_name="make_change")
+            made = self.reach.connection.created_at
+            await require_older_than_card(*card, tool_name="make_change", made=made)
         return await Connection.call(self, tool, arguments, via)
 
 

@@ -224,6 +224,9 @@ def wake_key(card_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"confirmed_call:{card_id}")
 
 
+#: On a card: when the agent asked, before anything the card says was read.
+ASKED_AT: Final[str] = "asked_at"
+
 #: On a card: the person's own message began the turn that asked (`agent_use.own_turn`).
 OWN_TURN: Final[str] = "own_turn"
 

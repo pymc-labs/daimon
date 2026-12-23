@@ -18,7 +18,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
-from daimon.adapters.mcp.tools._card import require_card_in
+from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.adapters.mcp.tools._owner import may_own
@@ -258,6 +258,35 @@ async def _entry(
     if isinstance(found, Refused):
         raise ToolError(found.text)
     return found
+
+
+async def _carded(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    asked: tuple[CallDeps, Actor, Asking | None],
+    connection: str,
+    *,
+    card: str,
+    tools: Sequence[str] = (),
+    first_share: bool = False,
+) -> ConnectionRow:
+    """The connection `card`'s press was about, by the name it gave. One made since under that
+    name is another. So is a tool worded since: one of `tools`, or any where a `first_share`
+    approves all that wait."""
+    deps, actor, asking = asked
+    conn = (await _entry(deps, actor, connection)).connection
+    async with runtime.session_factory() as session:
+        rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    every = first_share and not conn.reviewed
+    noted = [t.noted_at for t in rows if t.name in tools or (every and t.state == "waiting")]
+    await require_older_than_card(
+        runtime,
+        auth,
+        asking and asking.origin,
+        tool_name=card,
+        made=max([conn.created_at, *noted]),
+    )
+    return conn
 
 
 def _say(outcome: Outcome) -> str:
@@ -574,10 +603,10 @@ async def change_connection_impl(
     skills: SkillsMode | None,
     paused: bool | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="change_connection")
+    asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
     if changes is None and skills is None and paused is None:
         raise ToolError(NOTHING_NAMED)
-    conn = (await _entry(deps, actor, connection)).connection
+    conn = await _carded(runtime, auth, asked, connection, card="change_connection")
     done: list[tuple[str, Outcome]] = []
     if changes is not None:
         done.append(("Changes", await requests.set_changes(deps.changes, actor, conn.id, changes)))
@@ -592,8 +621,8 @@ async def change_connection_impl(
 
 
 async def remove_connection_impl(runtime: McpRuntime, auth: AuthIdentity, connection: str) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="remove_connection")
-    conn = (await _entry(deps, actor, connection)).connection
+    asked = deps, actor, _ = await _asker(runtime, auth, card="remove_connection")
+    conn = await _carded(runtime, auth, asked, connection, card="remove_connection")
     return _say(await requests.remove(deps.changes, actor, conn.id))
 
 
@@ -606,8 +635,10 @@ async def share_connection_impl(
     everyone: bool,
     space: str | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="share_connection")
-    conn = (await _entry(deps, actor, connection)).connection
+    asked = deps, actor, _ = await _asker(runtime, auth, card="share_connection")
+    conn = await _carded(
+        runtime, auth, asked, connection, card="share_connection", first_share=True
+    )
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=True
     )
@@ -664,8 +695,10 @@ async def review_connection_impl(
     off: Sequence[str] = (),
     skills: Sequence[str] = (),
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="review_connection")
-    conn = (await _entry(deps, actor, connection)).connection
+    asked = deps, actor, _ = await _asker(runtime, auth, card="review_connection")
+    conn = await _carded(
+        runtime, auth, asked, connection, card="review_connection", tools=(*reads, *changes, *off)
+    )
     return _say(
         await requests.review(
             deps.changes, actor, conn.id, reads=reads, changes=changes, off=off, skills=skills
@@ -682,13 +715,13 @@ async def give_connection_to_agent_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
+    asked = deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
     # The agent first: a private channel's own agent refuses before anything else is looked up.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     await require_agent_setup_change(
         runtime, auth, target, agent_name=agent, connection_editor=True
     )
-    conn = (await _entry(deps, actor, connection)).connection
+    conn = await _carded(runtime, auth, asked, connection, card="give_connection_to_agent")
     return _say(await agents.give(deps.changes, actor, conn.id, target))
 
 

@@ -101,6 +101,7 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
 def pressed(monkeypatch: pytest.MonkeyPatch) -> None:
     """The person approved each carded call: `test_connection_use` covers the card itself."""
     monkeypatch.setattr(tool, "require_card_in", AsyncMock())
+    monkeypatch.setattr(tool, "require_older_than_card", AsyncMock())
 
 
 async def _added_by(scene: Scene, who: AuthIdentity, name: str = "Docs") -> str:

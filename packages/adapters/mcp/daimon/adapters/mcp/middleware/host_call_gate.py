@@ -328,6 +328,7 @@ class HostCallGate:
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     host_calls.OWN_TURN: own,
+                    host_calls.ASKED_AT: now.isoformat(),
                     # The confirmed call's credential answers for the same eval item.
                     "eval_item": str(identity.eval_item_id) if identity.eval_item_id else None,
                 },

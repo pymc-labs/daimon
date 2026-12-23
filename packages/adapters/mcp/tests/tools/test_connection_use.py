@@ -4,6 +4,7 @@ test guards."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -21,7 +22,7 @@ from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, Ho
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_forms, connection_use
-from daimon.adapters.mcp.tools._card import NEEDS_CARD
+from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
@@ -68,6 +69,7 @@ from mux.contracts.events import Event, NativeProvenance
 from mux.contracts.ids import ResourceRef
 from mux.contracts.resources import ProviderBinding
 from mux.drivers.selfhosted import wire
+from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -132,6 +134,7 @@ class Scene:
     server: Server
     posted: list[object] = field(default_factory=list)
     journal: list[Event] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def sessions(self) -> async_sessionmaker[AsyncSession]:
@@ -292,6 +295,8 @@ async def _claude_session(scene: Scene, *, gated: bool) -> None:
     }
     agent = ma_session_agent(id=AGENT, name="Analyst", tools=[tools])
     scene.turns.router.add_session(ma_session(id="sesn_1", agent=agent))
+    events = r"/v1/sessions/sesn_1/events$"
+    scene.turns.router.add("GET", events, lambda _r, _m: list_response(scene.events))
     async with scene.sessions.begin() as session:
         await create_thread_session(
             session, tenant_id=scene.turns.tenant.id, platform="discord", thread_id=DM,
@@ -345,8 +350,8 @@ def _journaled(name: str, arguments: dict[str, Any], *, press: str | None) -> li
 
 
 async def _press(scene: Scene) -> uuid.UUID:
-    """Ana presses Approve on the one hosted card that was posted."""
-    (card,) = await scene.cards()
+    """Ana presses Approve on the hosted card posted last."""
+    *_, card = await scene.cards()
 
     async def admin(_: str) -> bool:
         return True
@@ -371,6 +376,13 @@ async def _approved(
     """Run `name` as `provider` runs a call its person approved, after `between` happened. Its
     session is there already (`_session`)."""
     if provider == "claude":
+        at = {"processed_at": datetime.now(UTC).isoformat()}
+        scene.events = [
+            {"id": "use-1", "type": "agent.mcp_tool_use", "mcp_server_name": "daimon-mcp",
+             "name": name, "input": arguments} | at,
+            {"id": "yes-1", "type": "user.tool_confirmation", "tool_use_id": "use-1",
+             "result": "allow"} | at,
+        ]  # fmt: skip
         if between:
             await between()
         return await scene.call(name, arguments, identity=scene.identity(**who))
@@ -782,6 +794,50 @@ async def test_what_changed_between_the_card_and_the_run_stops_it(
     assert words[lost] in str(refused.value), f"{lost}: {refused.value}"
     assert happened == [lost], "it was approved before that"
     assert scene.server.called == [], f"{lost} is gone, so nothing ran"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize(
+    "name", ["make_change", "change_connection", "remove_connection", "share_connection"]
+)
+async def test_a_press_is_for_the_connection_the_card_named(
+    scene: Scene, provider: Provider, name: str
+) -> None:
+    """One made under the same name after the card gets nothing; one made before it does, though
+    the turn was already running."""
+    await scene.turns.turn()
+    await _session(scene, provider)
+    await scene.allow()
+    named: dict[str, Any] = {"connection": "Tracker"}
+    sent = {
+        "make_change": CHANGE,
+        "change_connection": named | {"paused": True},
+        "remove_connection": named,
+        "share_connection": named | {"everyone": True},
+    }[name]
+
+    async def again() -> None:
+        await asyncio.sleep(0.05)  # the database keeps its own clock
+        old = await scene.connection()
+        ids = {"tenant_id": old.tenant_id}
+        async with scene.sessions.begin() as session:
+            await store.delete_connection(session, **ids, connection_id=old.id)
+            made = await store.create_connection(
+                session, **ids, key="tracker", name="Tracker", sign_in="none",
+                url="https://tracker.example.com/other", signed_server=None, added_by=old.added_by,
+            )  # fmt: skip
+            await store.set_changes(session, **ids, connection_id=made.id, changes="ask")
+        await asyncio.sleep(0.05)
+
+    await again()
+    who = {} if name == "make_change" else ADMIN
+    with pytest.raises(ToolError, match=CHANGED_SINCE):
+        await _approved(scene, provider, name, sent, again, **who)
+    assert scene.server.called == [], "the server made since is not called"
+    assert not (await scene.connection()).paused, "and it is as it was made"
+    async with scene.sessions() as session:
+        assert await store.list_shares(session, tenant_id=scene.turns.tenant.id) == []
+    await _approved(scene, provider, name, sent, **who)
 
 
 async def _ended(scene: Scene, origin: TurnOriginRow) -> None:
