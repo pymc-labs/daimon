@@ -60,7 +60,7 @@ from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
 from daimon.testing.turn_router import turn_events
 from mux.contracts.ids import Scope
-from mux.errors import UnsupportedCapability
+from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -6957,6 +6957,7 @@ async def test_turn_uses_executing_door(
     from daimon.core.stores.spaces import named_space_id, workspace_space_id
     from daimon.core.stores.thread_sessions import create_thread_session, mark_dead
     from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.core.turn.approvals import DOOR_CHECK_UNAVAILABLE
     from daimon.core.turn.posture import approved_on_card
     from daimon.core.turn.prepare import admitted_session_scope
     from daimon.core.turn_origin import turn_origin
@@ -7449,6 +7450,8 @@ async def test_turn_uses_executing_door(
     )
     if missing or case in ("unmounted", "wrong-ref"):
         assert reads == []
+    if case == "unavailable":
+        assert reads == [executing]
     if (
         case
         in (
@@ -7480,6 +7483,8 @@ async def test_turn_uses_executing_door(
         or repeat
     ):
         expected = [("tu_read_0", "allow", None)]
+    elif case == "unavailable":
+        expected = [("tu_read_0", "deny", DOOR_CHECK_UNAVAILABLE.deny_message)]
     else:
         expected = [("tu_read_0", "deny", mention_again if missing else access)]
     if case == "batch":
@@ -7515,6 +7520,8 @@ async def test_turn_uses_executing_door(
         "unlisted",
         "operator-denied",
         "wrong-server",
+        "scope-refused",
+        "unsupported",
         "new-declaration",
         "stop",
         "outside-own-chat",
@@ -7532,6 +7539,7 @@ async def test_private_receiver_provider_pause(
     case: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from daimon.core import session_ports_compat
     from daimon.core._models import Space
     from daimon.core.authz import Surface
     from daimon.core.door_registration import eligible_door_registrations
@@ -7690,6 +7698,21 @@ async def test_private_receiver_provider_pause(
     observed: list[ToolConfirmationResult] = []
     sent_batches: list[tuple[str, list[dict[str, object]]]] = []
     router = _router(session_bodies=[], dead_session_ids=set(), sent_batches=sent_batches)
+
+    if case in ("scope-refused", "unsupported"):
+        evidence_error = (
+            ScopeViolation(session_id, "scope refused")
+            if case == "scope-refused"
+            else UnsupportedCapability(("session_reads",), "test")
+        )
+        retrieve = session_ports_compat.retrieve_session_record
+
+        async def refuse_pause_read(*args, **kwargs):
+            if sent_batches:
+                raise evidence_error
+            return await retrieve(*args, **kwargs)
+
+        monkeypatch.setattr(session_ports_compat, "retrieve_session_record", refuse_pause_read)
 
     if case == "stop":
         door_posture = run_module.door_posture

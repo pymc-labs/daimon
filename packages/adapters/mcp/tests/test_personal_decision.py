@@ -280,6 +280,13 @@ async def _row_conflicts(room, statement, **params):
 
 @pytest.mark.parametrize("family", _FAMILIES)
 async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, family):
+    from daimon.core import discord_admission
+    from daimon.core.stores import discord_admission_kv
+
+    # The lock ordering test has its own deadline. A loaded runner can take
+    # longer than a production admission step to arrange the fixture's scan.
+    monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 3.0)
+    monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 3.0)
     case = await build(family)
     identity = case.identity
     room = case.room

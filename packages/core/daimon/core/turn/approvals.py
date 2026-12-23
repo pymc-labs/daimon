@@ -81,6 +81,7 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -873,7 +874,7 @@ async def decide_door_pause(
             restrictions=decision.restrictions,
             direct_mention_message_id=stamp.message_id,
         )
-    except ExecutionRefused:
+    except (ExecutionRefused, ScopeViolation, UnsupportedCapability):
         return _DOOR_ACCESS
     except Exception as error:
         # A failed evidence read must never fall through to ordinary approval.
