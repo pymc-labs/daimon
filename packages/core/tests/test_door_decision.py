@@ -633,8 +633,8 @@ async def test_read_dispatch_keeps_the_original_request(api, read_setup):
     assert await setup.stored() == (None, None)
 
 
-NORTH = {"meetings": ["c-1"], "drive": {"folders": ["f-1"]}, "integrations": ["google"]}
-NORTH_TEXT = '{"drive":{"folders":["f-1"]},"integrations":["google"],"meetings":["c-1"]}'
+NORTH = {"meetings": ["c-1"], "drive": {"folders": ["north-folder"]}, "integrations": ["google"]}
+NORTH_TEXT = '{"drive":{"folders":["north-folder"]},"integrations":["google"],"meetings":["c-1"]}'
 ADDRESS = "zq.reader.77@example.test"
 KNOWN = {"email": f'"{ADDRESS}"', "how": '"imported"'}
 
@@ -661,7 +661,7 @@ async def test_read_carries_only_its_spaces_settings_for_its_receiver(api, read_
     assert dispatch.document == read_document(decided.decode())
     for shown in (dispatch, dispatch.document, dispatch.document.caller):
         assert ADDRESS not in repr(shown)
-        assert "f-1" not in repr(shown)
+        assert "north-folder" not in repr(shown)
 
     # The decision stands as it was made; the next request sees what the operator changed.
     await _open_north(setup, {"meetings": ["c-2"]})
