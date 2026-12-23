@@ -65,6 +65,7 @@ def _ci() -> dict[str, Any]:
         ("alembic.ini", "migrations"),
         ("tests/test_ci_plan.py", "repo"),
         ("scripts/check_probe_line.py", "repo"),
+        ("scripts/nightly_probes.py", "repo"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),

@@ -223,6 +223,7 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
 
 Probes make real calls, so they never run in PR CI. A probe is one file for one
 question, checks shapes, statuses and published constants only, and deletes what it creates.
+Those in `probes/read/` run every night, once switched on.
 
 Do not start CI by hand on a branch. Open the pull request and let it choose the
 jobs its files need.
