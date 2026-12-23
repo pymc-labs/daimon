@@ -57,7 +57,8 @@ class RoutineEvidence:
     run_account: uuid.UUID
     origin: TurnOriginRow | None
     execution_active: bool
-    unedited: bool
+    #: None when the active execution has no recorded revision to compare.
+    unedited: bool | None
     thread_parent: str | None
     held: str | None
 
@@ -123,6 +124,9 @@ _NO_SPACE = CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
 _UNVERIFIED_DM = CallerRefused("unverified_private_chat", REFUSE_UNVERIFIED_PRIVATE_CHAT)
 _UNVERIFIED_ROUTINE = CallerRefused(
     "unverified_routine_destination", REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+)
+_ROUTINE_REVISION_UNAVAILABLE = CallerRefused(
+    "routine_revision_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
 )
 _GOOGLE_IN_ROOM = CallerRefused("personal_google_in_room", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
 _UNSUPPORTED_GOOGLE = CallerRefused(
@@ -212,7 +216,6 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
     if (
         evidence.execution[0] != routine.id
         or evidence.execution_active is not True
-        or evidence.unedited is not True
         or evidence.platform != "discord"
         or evidence.owner is None
         or evidence.owner != evidence.run_account
@@ -256,6 +259,9 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
             return _UNVERIFIED_ROUTINE
     else:
         return _UNVERIFIED_ROUTINE
+
+    if evidence.unedited is not True:
+        return _ROUTINE_REVISION_UNAVAILABLE if evidence.unedited is None else _UNVERIFIED_ROUTINE
 
     private = kind == "dm"
     place = call_place.of_routine(

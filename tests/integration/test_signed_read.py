@@ -1446,8 +1446,10 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         if case == "foreign":
             http.bot_user_id = int(NONVIEWER)
 
-        # The REST creation succeeds before the gateway's THREAD_CREATE.
+        # The REST creation succeeds before the gateway's THREAD_CREATE. Discord also
+        # sends the opening message again, with its "has thread" flag and no edit time.
         def created(data):
+            state.parse_message_update({**event, "flags": 32, "edited_timestamp": None})
             if case == "found":
                 guild._add_thread(discord.Thread(guild=guild, state=state, data=data))
             if case == "edit-before":
@@ -2850,6 +2852,18 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
         resumed = await world.bind(replace(admission, agent=agent))
         assert resumed.reused and resumed.mapping_id == result.mapping_id
         await world.ask(resumed, own_connector=True)
+        if legacy:
+            # The provider stub discovers with one legacy credential per session.
+            world.credentials.clear()
+        _register(world.transport.state, admission.agent)
+        before = len(world.creates)
+        restored = await world.bind()
+        assert not restored.reused and restored.mapping_id != resumed.mapping_id
+        assert restored.snapshot.receiver_bindings
+        await world.ask(restored)
+        again = await world.bind()
+        assert again.reused and again.mapping_id == restored.mapping_id
+        assert len(world.creates) == before + 1
 
 
 async def test_the_relay_address_answers_as_the_mount_does(world):
@@ -3283,7 +3297,7 @@ async def _routine_read_refusals(world):
         await update_routine_execution(
             db, **execution_key, expires_at=execution.expires_at, revision=None
         )
-    await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    await refused("access", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
     async with world.sessions.begin() as db:
         await update_routine_execution(
             db, **execution_key, expires_at=execution.expires_at, revision=execution.revision

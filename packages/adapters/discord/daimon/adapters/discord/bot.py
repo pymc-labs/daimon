@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -2477,9 +2477,7 @@ class DaimonBot(commands.Bot):
             self._unedited.clear()
             self._gateway_live = False
         elif event == "raw_message_edit" and args:
-            self._unedited.pop(args[0].message_id, None)
-        elif event == "message_edit" and args:
-            self._unedited.pop(args[0].id, None)
+            self._forget_if_edited(args[0])
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
         if event == "message" and args and isinstance(args[0], discord.Message):
@@ -3336,6 +3334,26 @@ class DaimonBot(commands.Bot):
         )
         await self._room_write_cards.handle_press(interaction)
 
+    def _forget_if_edited(self, payload: discord.RawMessageUpdateEvent) -> None:
+        """Stop treating a message as original, unless this update proves nobody edited it.
+
+        Discord also sends a full update when a thread opens on the message or a link
+        preview arrives. It repeats the text and the files and has a null edit time.
+        """
+        message = self._unedited.get(payload.message_id)
+        data = payload.data
+        files = cast("list[dict[str, object]] | None", data.get("attachments"))
+        if (
+            message is not None
+            and data.get("edited_timestamp", "") is None
+            and data.get("content") == message.content
+            and files is not None
+            and [str(file.get("id")) for file in files]
+            == [str(file.id) for file in message.attachments]
+        ):
+            return
+        self._unedited.pop(payload.message_id, None)
+
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         """An edit that adds a mention of the bot answers like a fresh mention.
 
@@ -3344,7 +3362,7 @@ class DaimonBot(commands.Bot):
         alone, since the ledger can no longer tell whether it was answered. One
         that already has a thread is answered in that thread.
         """
-        self._unedited.pop(payload.message_id, None)
+        self._forget_if_edited(payload)
         if self.user is None or payload.guild_id is None:
             return
         data = payload.data

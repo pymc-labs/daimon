@@ -45,14 +45,13 @@ from starlette.responses import Response
 from structlog.testing import capture_logs
 
 from packages.core.tests import test_personal_access as private
+from packages.core.tests import test_signed_evidence as evidence_fixtures
 from packages.core.tests.discord_admission import (
     DiscordAPI,
     assert_live_queries,
     evidence_clock,
     scan_failures,
 )
-from packages.core.tests.stores import test_discord_signed_evidence as proof
-from packages.core.tests.stores.test_discord_signed_evidence import _at, _clock
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 from packages.core.tests.test_personal_access import pinned_identity as pinned_identity
 from packages.core.tests.test_personal_execution import _try_erasure_lock
@@ -63,6 +62,8 @@ from packages.core.tests.test_signed_evidence import (
     OTHER,
     SMALL,
     THREAD,
+    _at,
+    _clock,
 )
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
@@ -80,7 +81,7 @@ def _api():
 @pytest.fixture(autouse=True)
 def evidence_time(monkeypatch, db_committing_engine):
     now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=2)
-    monkeypatch.setattr(proof, "_NOW", now)
+    monkeypatch.setattr(evidence_fixtures, "_NOW", now)
     with evidence_clock(db_committing_engine.sync_engine, outer=5):
         yield
 
