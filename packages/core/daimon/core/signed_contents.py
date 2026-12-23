@@ -32,7 +32,6 @@ THREAD_PARENT_TYPES: Final[Mapping[int, frozenset[int]]] = MappingProxyType(
 
 _ID = re.compile(r"[1-9][0-9]*")
 _PREVIEW_FEATURES = frozenset({"DISCOVERABLE", "PREVIEW_ENABLED"})
-_SCAN_FACT_KEYS = frozenset({"v", "categories", "preview_features"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,21 +116,6 @@ def _validate_scan_facts(facts: ScanFacts, *, raw: RawFacts) -> None:
         parent = channels.get(parent_id)
         if parent is None or parent.type not in parent_types:
             raise ValueError("unresolved thread parent")
-
-
-def decode_scan_facts(value: object, *, raw: RawFacts) -> ScanFacts:
-    if not isinstance(value, dict):
-        raise ValueError("expected a stored scan object")
-    stored = cast(dict[object, object], value)
-    if stored.keys() != _SCAN_FACT_KEYS or type(stored["v"]) is not int or stored["v"] != 3:
-        raise ValueError("unsupported stored scan object")
-
-    categories, features = stored["categories"], stored["preview_features"]
-    if not isinstance(categories, dict) or not isinstance(features, list):
-        raise ValueError("invalid stored scan shape")
-    facts = ScanFacts(cast(dict[str, str], categories), tuple(cast(list[str], features)))
-    _validate_scan_facts(facts, raw=raw)
-    return facts
 
 
 def _validated_bits(bits: int) -> int:

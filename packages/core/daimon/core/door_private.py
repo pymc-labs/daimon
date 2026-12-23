@@ -214,7 +214,7 @@ async def private_read_scope(
             base = await evidence_base_in(session, tenant_id=place.tenant_id, live=live)
             if isinstance(base, EvidenceRefused):
                 return _NO_SPACE if base.reason == "space_denied" else _UNAVAILABLE
-            checked_at = base.snapshot.checked_at
+            checked_at = base.checked_at
             publication = await evidence_publication_in(session, base=base)
             if isinstance(publication, EvidenceRefused):
                 return _UNAVAILABLE

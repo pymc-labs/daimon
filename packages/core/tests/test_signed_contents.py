@@ -194,11 +194,8 @@ async def test_fixed_vector_matches_scan_and_readback(
     stored = await raw_facts_in(db_session, tenant.id)
     assert stored is not None, "published raw facts must round-trip"
     rows = await list_channel_facts(db_session, tenant_id=tenant.id)
-    decoded = contents.decode_scan_facts(stored_object, raw=stored.facts)
-    assert decoded == facts, "stored evidence must round-trip exactly"
     assert (
-        contents.signed_contents(stored.facts, rows, bot_user_id="11", scan_facts=decoded)
-        == expected
+        contents.signed_contents(stored.facts, rows, bot_user_id="11", scan_facts=facts) == expected
     ), "database readback yields the same bytes"
 
     reordered = replace(
@@ -303,89 +300,11 @@ def test_scan_facts_are_owned_and_immutable(snapshot):
     assert contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts) == original
 
 
-@pytest.mark.parametrize(
-    ("key", "invalid"),
-    [
-        ("v", 1),
-        ("v", 2),
-        ("v", True),
-        ("v", 3.0),
-        ("v", "3"),
-        ("v", 4),
-        ("categories", []),
-        ("categories", {"020": "100"}),
-        ("categories", {"20": "0100"}),
-        ("categories", {"20": "20"}),
-        ("categories", {"100": "100"}),
-        ("categories", {"200": "100"}),
-        ("categories", {"30": "100"}),
-        ("categories", {"20": "101"}),
-        ("preview_features", None),
-        ("preview_features", [False]),
-        ("preview_features", ["DISCOVERABLE", "DISCOVERABLE"]),
-        ("preview_features", ["PREVIEW_ENABLED", "DISCOVERABLE"]),
-        ("preview_features", ["EXAMPLE"]),
-    ],
-)
-def test_scan_facts_codec_rejects_noncanonical_objects(snapshot, key, invalid):
-    raw = raw_facts_of(snapshot)
-    stored_object = json.loads(_VECTORS[0].values[0])
-    with pytest.raises(ValueError):
-        contents.decode_scan_facts({**stored_object, key: invalid}, raw=raw)
-
-
-def test_scan_facts_codec_requires_the_complete_v3_object(snapshot):
-    raw = raw_facts_of(snapshot)
-    stored_object = json.loads(_VECTORS[0].values[0])
-    legacy = json.loads(_LEGACY_BYTES)
-    assert sha256(_LEGACY_BYTES).hexdigest() == _LEGACY_DIGEST, (
-        "the v1 witness is the frozen vector"
-    )
-    for key in stored_object:
-        with pytest.raises(ValueError):
-            contents.decode_scan_facts(
-                {k: v for k, v in stored_object.items() if k != key}, raw=raw
-            )
-        with pytest.raises(ValueError):
-            contents.decode_scan_facts(
-                {**stored_object, f"extra_{key}": stored_object[key]}, raw=raw
-            )
-    for invalid in (
-        {},
-        {"20": "100"},
-        legacy,
-        None,
-        [],
-        {"v": 3, "categories": {}, "preview_features": [], "unknown_threads": []},
-        {
-            **stored_object,
-            "category_nsfw": {"100": False},
-            "room_nsfw": {"20": False},
-            "unknown_threads": [],
-            "nsfw_level": 0,
-        },
-    ):
-        with pytest.raises(ValueError):
-            contents.decode_scan_facts(invalid, raw=raw)
-
-
-def test_scan_facts_codec_rejects_incompatible_private_parent(snapshot):
-    raw = raw_facts_of(snapshot)
-    stored_object = json.loads(_VECTORS[0].values[0])
-    voice, thread, room, category = raw.channels
-    raw = replace(raw, channels=(voice, replace(thread, type=12, parent_id="9"), room, category))
-    with pytest.raises(ValueError):
-        contents.decode_scan_facts(stored_object, raw=raw)
-
-
 def test_scan_facts_codec_rejects_unsorted_application_features(snapshot):
     raw = raw_facts_of(snapshot)
     reversed_features = ("PREVIEW_ENABLED", "DISCOVERABLE")
     bad = replace(_scan_facts(), preview_features=reversed_features)
     assert bad.preview_features == reversed_features, "construction preserves the observed order"
-    stored_object = {**json.loads(_VECTORS[0].values[0]), "preview_features": [*reversed_features]}
-    with pytest.raises(ValueError):
-        contents.decode_scan_facts(stored_object, raw=raw)
     with pytest.raises(ValueError):
         contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=bad)
     assert contents.preview_features(list(reversed_features)) == (
