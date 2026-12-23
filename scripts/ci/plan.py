@@ -47,6 +47,7 @@ FILES: dict[str, str] = {
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/check_probe_line.py": "repo",
+    "scripts/nightly_probes.py": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
