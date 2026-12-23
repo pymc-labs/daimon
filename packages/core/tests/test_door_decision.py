@@ -16,8 +16,15 @@ from uuid import uuid4
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
 import pytest
-from daimon.core._models import McpToken, ThreadLease, ThreadSession, TurnOrigin
-from daimon.core.config import Settings
+from daimon.core._models import (
+    DirectMessageConversation,
+    McpToken,
+    ThreadLease,
+    ThreadSession,
+    TurnOrigin,
+)
+from daimon.core.config import DoorServer, DoorSettings, McpIdentitySettings, Settings
+from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -33,7 +40,7 @@ from daimon.core.mcp_auth import (
     SessionCredential,
     mint_chat_mcp_token,
 )
-from daimon.core.mcp_identity import RelayBinding
+from daimon.core.mcp_identity import RelayBinding, SessionKind
 from daimon.core.place_decision import History
 from daimon.core.session_seal import origin_stamp
 from daimon.core.session_snapshot import DeclaredReceiver, SessionSnapshot
@@ -265,8 +272,13 @@ class ReadSetup:
 
 @pytest.fixture
 async def read_setup(request, certified_room, origin_clock, monkeypatch):
-    """An installed receiver. A parameter adds a paused write, with tool safety on or off."""
-    safety = getattr(request, "param", None)
+    """An installed receiver in a room or private chat, optionally with a write."""
+    parameter = getattr(request, "param", None)
+    private = parameter == "private"
+    safety = True if private else parameter
+    parent = "740000000000000021" if private else GENERAL
+    thread = f"dm:{parent}" if private else THREAD
+    session_kind = "private" if private else "room"
     writes = () if safety is None else ("revise",)
     room = certified_room
     account_id = room.caller.person
@@ -321,6 +333,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
         token_issued_at_by_installation={1: 1},
         receiver_vault_id="receiver",
         has_declared_receiver=True,
+        uses_receiver_session_credentials=private,
         declared_receivers=(
             DeclaredReceiver(
                 name=address.name,
@@ -342,18 +355,38 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 tenant=tenant,
                 account=account,
             )
+            if private:
+                db.add(
+                    DirectMessageConversation(
+                        platform="discord",
+                        route_key=parent,
+                        external_user_id=ASKER,
+                        tenant_id=tenant.id,
+                        account_id=account.id,
+                        workspace_id=GUILD,
+                        channel_id=parent,
+                        scope_id=thread,
+                        source_url="https://discord.example/source",
+                        source_channel_id=GENERAL,
+                        context="",
+                        memory_read_only=True,
+                        history=[],
+                        recent_message_ids=[MESSAGE],
+                        claimed_at=_at(1),
+                    )
+                )
             mapping = await new_thread_session(
                 db,
                 tenant_id=tenant.id,
                 account_id=account.id,
-                thread_id=THREAD,
+                thread_id=thread,
                 ma_session_id=SESSION,
                 ma_agent_id=AGENT,
                 channel_id=SMALL,
                 budget_channel_id=SMALL,
                 effective_config=snapshot,
                 created_at=_at(1),
-                place=SessionPlace("discord", GENERAL, THREAD, True),
+                place=SessionPlace("discord", parent, thread, not private),
                 seal_ids=frozenset(),
             )
             origin = await turn_origins.create_origin(
@@ -361,8 +394,8 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 tenant_id=tenant.id,
                 account_id=account.id,
                 platform="discord",
-                parent_channel_id=GENERAL,
-                thread_id=THREAD,
+                parent_channel_id=parent,
+                thread_id=thread,
                 responder_ma_agent_id=AGENT,
                 responder_name="reader",
                 configuration_target_ma_agent_id=None,
@@ -372,18 +405,20 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 expires_at=_at(90),
                 sender_foreign=False,
                 shared_channel=False,
-                public_thread=True,
+                public_thread=not private,
+                own_dm_reach=private,
+                platform_channel_id=parent if private else None,
                 platform_message_id=MESSAGE,
-                direct_mention_message_id=MESSAGE,
-                direct_mention_user_id=ASKER,
-                mention_check=lambda: True,
+                direct_mention_message_id=None if private else MESSAGE,
+                direct_mention_user_id=None if private else ASKER,
+                mention_check=None if private else lambda: True,
             )
             slot = Slot(
                 thread=ThreadRef(
                     channel=ChannelRef(
                         tenant_id=str(tenant.id), platform="discord", channel_id=SMALL
                     ),
-                    thread_id=THREAD,
+                    thread_id=thread,
                 ),
                 account_id=str(account.id),
             )
@@ -417,9 +452,10 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 memory_read_only=True,
                 attended=True,
                 lease=lease,
-                direct_mention_message_id=MESSAGE,
-                direct_mention_user_id=ASKER,
-                mention_check=lambda: True,
+                private_user_id=ASKER if private else None,
+                direct_mention_message_id=None if private else MESSAGE,
+                direct_mention_user_id=None if private else ASKER,
+                mention_check=None if private else lambda: True,
             ) == (grant, "worker-1", 1)
             issued = await _issue_read_credential(
                 db,
@@ -433,6 +469,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                     frozenset(),
                 ),
                 now=_at(1),
+                session_kind=session_kind,
             )
 
         saved = ma_agent(
@@ -477,7 +514,11 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 {"type": "memory_store", "memory_store_id": "memory-example", "access": "read_only"}
             ],
             metadata={
-                **origin_stamp(channel_id=GENERAL, thread_id=THREAD),
+                **(
+                    {MA_METADATA_KEY_PRIVATE_DM: thread}
+                    if private
+                    else origin_stamp(channel_id=parent, thread_id=thread)
+                ),
                 MA_METADATA_KEY_TENANT: str(room.tenant_id),
                 MA_METADATA_KEY_ACCOUNT: str(account_id),
                 MA_METADATA_KEY_CHAT_SESSION: grant,
@@ -544,7 +585,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 event.remove(pool, "checkin", checked_in)
 
 
-async def _issue_read_credential(db, authority, *, now):
+async def _issue_read_credential(db, authority, *, now, session_kind: SessionKind = "room"):
     token, jti, expiry = await mint_chat_mcp_token(
         db,
         account_id=authority.account_id,
@@ -552,7 +593,7 @@ async def _issue_read_credential(db, authority, *, now):
         secret=SECRET.encode(),
         now=now,
         chat_session_id=authority.relay.grant,
-        session_kind="room",
+        session_kind=session_kind,
     )
     credential = SessionCredential(
         tenant_id=authority.tenant_id,
@@ -563,7 +604,7 @@ async def _issue_read_credential(db, authority, *, now):
         jti=jti,
         expires_at=expiry,
         asker_user_id=ASKER,
-        session_kind="room",
+        session_kind=session_kind,
     )
     return SessionReadCredential(DoorTokenFacts(authority, jti, expiry), token, credential)
 
@@ -584,9 +625,9 @@ async def _replace_read_credential(setup, *, agent_id=AGENT, minted_at=None):
     setup.request["token"] = issued.credential
 
 
-async def _dispatch(setup, api):
+async def _dispatch(setup, api, **changes):
     setup.queue()
-    return await setup.read(api)
+    return await setup.read(api, **changes)
 
 
 async def _refused(setup, api, reason, **changes):
@@ -873,7 +914,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
     ("case", "reason"),
     [
         ("unmounted", "incapable"),
-        ("changed-declaration", "access"),
+        ("wrong-slot-address", "access"),
         ("missing-responder", "invalid"),
         ("blank-name", "invalid"),
         ("native-agent", "changed"),
@@ -901,7 +942,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     setup = read_setup
     session = copy.deepcopy(setup.effective)
-    if case in {"unmounted", "changed-declaration", "open", "stamped-opener"}:
+    if case in {"unmounted", "wrong-slot-address", "open", "stamped-opener"}:
         data = setup.snapshot.model_dump(mode="json")
         if case == "unmounted":
             data["declared_receivers"] = []
@@ -914,7 +955,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
             if case == "open":
                 session["metadata"].pop(MA_METADATA_KEY_THREAD)
         else:
-            data["declared_receivers"][0]["digest"] = "stale"
+            data["declared_receivers"][0]["local_url"] = "https://other.example/mcp"
             await setup.change_mapping(effective_config=data)
     elif case == "missing-responder":
         await setup.change_origin(responder_ma_agent_id="")
@@ -956,7 +997,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     before_provider = {
         "unmounted",
-        "changed-declaration",
+        "wrong-slot-address",
         "missing-responder",
         "blank-name",
         "native-agent",
@@ -1602,6 +1643,162 @@ async def test_live_discord_denial_requires_status_and_code(api, read_setup, sta
     await _refused(setup, api, reason)
     assert setup.discord.server.reads["channels"] == 1
     assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize("agents", [["reader", "another"], ["another"]], ids=["added", "removed"])
+async def test_an_open_session_follows_the_live_agent_list(api, read_setup, agents):
+    """Another agent changes nothing for this one; its own removal ends its reads at once."""
+    setup = read_setup
+    settings = setup.request["settings"]
+    (server,) = settings.mcp_identity.doors
+    settings = Settings.model_validate(
+        settings.model_dump()
+        | {"mcp_identity": {"servers": [server.model_dump() | {"agents": agents}]}}
+    )
+    (registration,) = eligible_door_registrations(settings)
+    if "reader" in agents:
+        dispatch = await _dispatch(setup, api, settings=settings, registration=registration)
+        assert dispatch.phase == "dispatch"
+    else:
+        await _refused(setup, api, "access", settings=settings, registration=registration)
+
+
+DECLARATION_SKEW = {
+    "add-agent": "agents",
+    "remove-agent": "agents",
+    "add-tool": "door.tools",
+    "card-words": "door.cards",
+    "undo-mark": "door.cannot_undo",
+    "upstream-url": "url",
+    "issuer": "issuer",
+}
+
+# Fields outside the skew matrix either define the binding, are forbidden by
+# DoorServer validation, or control a separate capability rather than this call.
+REFUSED_SKEW_FIELDS = {
+    "name",
+    "auth",
+    "audience",
+    "workspaces",
+    "channel_scoped",
+    "requester_meta",
+    "wake_tools",
+    "agent_chat_requester",
+    "ca_certificate",
+    "door.erasure",
+    "door.personal_claims",
+    "door.private_answers",
+}
+
+
+def test_declaration_skew_accounts_for_every_field():
+    tested = set(DECLARATION_SKEW.values())
+    assert tested.isdisjoint(REFUSED_SKEW_FIELDS)
+    fields = tested | REFUSED_SKEW_FIELDS
+    assert {field.partition(".")[0] for field in fields} == DoorServer.model_fields.keys()
+    assert {
+        field.removeprefix("door.") for field in fields if field.startswith("door.")
+    } == DoorSettings.model_fields.keys()
+
+
+def skewed_declaration(settings, case):
+    (server,) = settings.mcp_identity.doors
+    data = server.model_dump(mode="json")
+    if case == "add-agent":
+        data["agents"].append("another")
+    elif case == "remove-agent":
+        data["agents"] = ["another"]
+    elif case == "add-tool":
+        data["door"]["tools"].append(["extra", "read"])
+    elif case == "card-words":
+        data["door"]["cards"]["revise"]["question"] = "Save this edit?"
+    elif case == "undo-mark":
+        data["door"]["cannot_undo"] = ["revise"]
+    elif case == "upstream-url":
+        data["url"] = "https://new-receiver.example/mcp"
+    elif case == "issuer":
+        data["issuer"] = "new-issuer"
+    else:
+        raise AssertionError(case)
+    return settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(
+                servers=[data], signing_key=settings.mcp_identity.signing_key
+            )
+        }
+    )
+
+
+def skewed_read(setup, case):
+    settings = skewed_declaration(setup.request["settings"], case)
+    (registration,) = eligible_door_registrations(settings)
+    assert registration.digest != setup.snapshot.declared_receivers[0].digest
+    return {"settings": settings, "registration": registration}
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("case", DECLARATION_SKEW)
+async def test_room_read_follows_the_live_declaration(api, read_setup, case):
+    options = skewed_read(read_setup, case)
+    if case == "remove-agent":
+        await _refused(read_setup, api, "access", **options)
+    else:
+        assert (await _dispatch(read_setup, api, **options)).phase == "dispatch"
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("case", DECLARATION_SKEW)
+async def test_private_read_follows_the_live_declaration(api, read_setup, case, monkeypatch):
+    from daimon.core import door_routine
+
+    monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
+    options = skewed_read(read_setup, case)
+    if case == "remove-agent":
+        await _refused(read_setup, api, "access", **options)
+    else:
+        dispatch = await _dispatch(read_setup, api, **options)
+        assert dispatch.tool == "read" and dispatch.document.place.kind == "private"
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("case", DECLARATION_SKEW)
+async def test_room_routine_read_follows_the_live_declaration(api, read_setup, case, monkeypatch):
+    from daimon.core import door_routine
+    from daimon.core.routine_approval import revision_now
+    from daimon.core.stores.routines import create_routine
+    from daimon.testing.builders import new_routine_execution
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    async with setup.sessions.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=setup.room.tenant_id,
+            created_by_user_id=ASKER,
+            agent_id=AGENT,
+            agent_name="reader",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Summarize",
+            destination_kind="channel",
+            destination_id=GENERAL,
+            channel_id=GENERAL,
+        )
+        execution = await new_routine_execution(
+            db,
+            tenant_id=routine.tenant_id,
+            routine_id=routine.id,
+            expires_at=_at(90),
+            revision=await revision_now(db, routine),
+        )
+    credential = replace(setup.issued.credential, routine_execution=(routine.id, execution))
+    options = skewed_read(setup, case) | {"token": credential}
+    setup.queue(agent_only=True)
+    if case == "remove-agent":
+        await _refused(setup, api, "access", **options)
+    else:
+        dispatch = await setup.read(api, **options)
+        assert dispatch.tool == "read" and dispatch.document.place.room == GENERAL
 
 
 @pytest.mark.parametrize("denied", [False, True], ids=["readiness-budget", "already-denied"])

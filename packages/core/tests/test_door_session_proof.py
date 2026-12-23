@@ -235,6 +235,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     assert (
         await listed_session_tools(
             setup.sessions,
+            settings=setup.request["settings"],
             declaration=declaration,
             credential=credential,
             registration=setup.request["registration"],
@@ -246,6 +247,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     assert (
         await listed_session_tools(
             setup.sessions,
+            settings=setup.request["settings"],
             declaration=declaration,
             credential=credential,
             registration=setup.request["registration"],
@@ -284,6 +286,7 @@ async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, c
     )
     tools = await listed_session_tools(
         read_setup.sessions,
+        settings=settings,
         declaration=declaration,
         credential=credential,
         registration=issuer["registration"],

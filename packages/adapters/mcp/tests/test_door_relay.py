@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from threading import Timer
+from time import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -420,7 +421,7 @@ async def wire(tmp_path):
         await site.start()
         observed.url = f"https://127.0.0.1:{runner.addresses[0][1]}/mcp"
 
-        def signer_for(declaration):
+        def signer_for(declaration, *, clock=time):
             (workspace,) = declaration.workspaces
             observed.receiver = Door(
                 declaration.name,
@@ -429,6 +430,7 @@ async def wire(tmp_path):
                 issuer=declaration.issuer,
                 spent=MemorySpentIds(),
                 tools=declaration.door.tools,
+                clock=clock,
             )
             signer = IdentitySigner(
                 signing_key,
@@ -513,6 +515,46 @@ async def signed_call(read_setup, wire):
         sessions=setup.sessions,
         credential=setup.issued.credential,
     )
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize("skew", [False, True], ids=["unchanged", "new-declaration"])
+async def test_relay_lists_writes_installed_in_the_room(signed_call, read_setup, wire, skew):
+    from packages.core.tests.test_door_decision import skewed_declaration
+
+    (slot,) = read_setup.snapshot.declared_receivers
+    snapshot = read_setup.snapshot.model_copy(
+        update={"declared_receivers": (slot.model_copy(update={"writes": ("revise",)}),)}
+    )
+    await read_setup.change_mapping(effective_config=snapshot.model_dump(mode="json"))
+    if skew:
+        signed_call.settings = skewed_declaration(signed_call.settings, "add-agent")
+    (declaration,) = signed_call.settings.mcp_identity.doors
+    now = read_setup.clock.now()
+    signed_call.signer = wire.signer_for(declaration, clock=now.timestamp)
+    wire.replies.append(
+        _json_reply(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "result": {
+                        "tools": [
+                            {"name": name, "inputSchema": {}}
+                            for name in ("read", "summary", "revise")
+                        ]
+                    },
+                }
+            ).encode()
+        )
+    )
+    response = await signed_call.request(LIST, path=RELAY, utc_now=read_setup.clock.now)
+    assert response.status_code == 200
+    assert [tool["name"] for tool in response.json()["result"]["tools"]] == [
+        "read",
+        "summary",
+        "revise",
+    ]
 
 
 async def test_signed_size_includes_the_audience(signed_call, read_setup, wire):
@@ -1843,6 +1885,7 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
         "private",
         "held",
         "invalid_number",
+        "removed_agent",
     ],
 )
 async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, case, monkeypatch):
@@ -1979,6 +2022,13 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 now += timedelta(seconds=1)
 
             read_setup.interleave = advance_wall_clock
+        credential = kwargs["credential"]
+        registration = kwargs["registration"]
+        if case == "removed_agent":
+            from packages.core.tests.test_door_decision import skewed_declaration
+
+            settings = skewed_declaration(settings, "remove-agent")
+            registration, declaration = door_relay.served_receiver(settings, "tools")
         handler = door_relay.build_door_handler(
             settings=settings,
             discord=kwargs["discord"],
@@ -1987,7 +2037,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             sessions=read_setup.sessions,
             utc_now=lambda: now,
         )
-        credential = kwargs["credential"]
         if case == "private":
             credential = replace(credential, session_kind="private")
         if case == "held":
@@ -2006,14 +2055,17 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         )
         request = door_relay.SessionRequest(
             credential,
-            kwargs["registration"],
+            registration,
             declaration,
             json.loads(raw),
             raw,
         )
         async with asyncio.timeout(4):
-            if case in {"private", "held", "invalid_number"}:
+            if case in {"private", "held", "invalid_number", "removed_agent"}:
                 response = await handler(request)
+                if case == "removed_agent":
+                    with pytest.raises(BlockingIOError):
+                        listener.accept()
             elif case == "signing_error":
                 read_setup.queue()
                 response = await handler(request)
@@ -2121,6 +2173,9 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         if case in {"private", "held", "invalid_number"}:
             assert row.status == "approved" and calls == []
             assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+        elif case == "removed_agent":
+            assert row.status == "approved" and row.claimed_at is None and calls == []
+            assert result["isError"]
         elif case == "lost_commit":
             assert row.status == "claimed" and calls == []
             assert result["isError"]
