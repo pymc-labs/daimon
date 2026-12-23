@@ -250,10 +250,14 @@ class DmBursts[K: Hashable, T]:
         self._open[key] = burst
         return burst
 
-    def rekey(self, old: K, new: K) -> None:
-        """Move an open burst to the picker that took ownership of its messages."""
-        if (burst := self._open.pop(old, None)) is not None:
-            self._open[new] = burst
+    def rekey(self, old: K, new: K, *, replace_existing: bool = True) -> bool:
+        """Move an open burst to a different key, leaving it in place if the move is refused."""
+        if not replace_existing and new in self._open:
+            return False
+        if (burst := self._open.pop(old, None)) is None:
+            return False
+        self._open[new] = burst
+        return True
 
     async def end(self, key: K, burst: DmBurst[T]) -> list[T]:
         """Close `burst`, so later messages open a new one; the messages it never answered."""

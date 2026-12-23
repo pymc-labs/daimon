@@ -1268,6 +1268,8 @@ class DirectMessageCog(commands.Cog):
         )
         if await claim_message(self.bot.runtime, message, tenants):
             return
+        if pending is None:
+            pending = self._open_pick(key)
         # A workflow lookup can outlast the pick. Such a message still belongs to
         # that picker, but it no longer joins a burst.
         burst_key: object = key
@@ -1311,41 +1313,44 @@ class DirectMessageCog(commands.Cog):
                         pending.waiting = False
                     if burst.stopped:
                         return  # The drain reports what was held.
-                async with self._lock(key):
-                    if pending is not None:
-                        found = await self._conversation(message) if selected_scope else None
-                        if found is not None and found.scope_id != selected_scope:
-                            found = None
-                    if found is None:
-                        await self._bursts.end(burst_key, burst)
-                        if pending is not None and (pending.consumed or pending.expected_scope_id):
-                            await self._tell_dropped(
-                                message,
-                                reason="switch_failed"
-                                if pending.expected_scope_id
-                                else "pick_failed",
-                                tenant_id=None,
-                                notice=pending.drop_notice,
-                            )
-                        return
-                    tenant_id = found.tenant_id
-                    seconds = 0.0
-                    if not fresh:
-                        seconds = await debounce_seconds(
-                            self.bot.runtime.sessionmaker,
-                            self.bot.runtime.settings,
-                            found.tenant_id,
-                            "discord",
-                        )
-                    scope_id: str | None = found.scope_id
+                if found is not None or selected_scope:
+                    async with self._lock(key):
+                        if pending is not None:
+                            found = await self._conversation(message)
+                            if found is not None and found.scope_id != selected_scope:
+                                found = None
+                        if found is not None:
+                            tenant_id = found.tenant_id
+                            seconds = 0.0
+                            if not fresh:
+                                seconds = await debounce_seconds(
+                                    self.bot.runtime.sessionmaker,
+                                    self.bot.runtime.settings,
+                                    found.tenant_id,
+                                    "discord",
+                                )
+                            scope_id: str | None = found.scope_id
 
-                    async def answer(group: list[discord.Message]) -> None:
-                        nonlocal scope_id
-                        answered_scope = await self._answer(group, scope_id, tenant_id)
-                        if pending is None:
-                            scope_id = answered_scope
+                            async def answer(group: list[discord.Message]) -> None:
+                                nonlocal scope_id
+                                answered_scope = await self._answer(group, scope_id, tenant_id)
+                                if pending is None:
+                                    scope_id = answered_scope
 
-                    await burst.answer(seconds, self._react, answer)
+                            if pending is not None and self._bursts.rekey(
+                                burst_key, key, replace_existing=False
+                            ):
+                                burst_key = key
+                            await burst.answer(seconds, self._react, answer)
+                            return
+                await self._bursts.end(burst_key, burst)
+                if pending is not None and (pending.consumed or pending.expected_scope_id):
+                    await self._tell_dropped(
+                        message,
+                        reason="switch_failed" if pending.expected_scope_id else "pick_failed",
+                        tenant_id=None,
+                        notice=pending.drop_notice,
+                    )
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
                 if await self._bursts.end(burst_key, burst):
