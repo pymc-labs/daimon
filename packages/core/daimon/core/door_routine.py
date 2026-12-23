@@ -72,6 +72,7 @@ from daimon.core.door_selection import (
     door_declaration,
     operator_permits_door_read,
     private_draft_permitted,
+    relays_allow_receivers,
     saved_agent_matches,
 )
 from daimon.core.fire.admit import routine_agent_decision
@@ -381,7 +382,7 @@ async def decide_private_read(
     if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
         raise ReadRefused("access")
 
-    if claim is None and not relay_scope_clear(settings, snapshot, saved, provider_session):
+    if not relay_scope_clear(settings, snapshot, saved, provider_session):
         raise ReadRefused("access")
 
     draft_operation = (
@@ -593,6 +594,8 @@ async def _decide_room_routine_read(
     if agent.name not in declaration.agents or not saved_agent_matches(
         agent, tenant_id=tenant_id, ma_agent_id=routine.agent_id, agent_name=agent.name
     ):
+        raise ReadRefused("access")
+    if not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers)):
         raise ReadRefused("access")
     room_id = routine_destination_channel(routine)
     thread_id = routine.destination_id if routine.destination_kind == "thread" else None

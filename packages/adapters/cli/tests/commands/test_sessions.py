@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 from functools import partial
 from io import StringIO
 from typing import Any
@@ -19,6 +20,7 @@ from anthropic.types.beta import (
 from daimon.adapters.cli.commands.sessions import (
     sessions_create,
     sessions_get,
+    sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import (
@@ -32,8 +34,17 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
+from daimon.core.stores import workflow_runs
+from daimon.core.stores.github_issued_tokens import (
+    mark_headless_app_session_closed,
+    register_app_session_vault,
+)
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.thread_session_lineage import mark_retired, request_fresh_start
+from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
+from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -509,3 +520,123 @@ async def test_sessions_create_threads_agent_uuid(
     assert "agent_sys" not in created_name, (
         "vault display_name must use the derived UUID, not the raw MA agent id"
     )
+
+
+async def test_sessions_start_fresh_is_workspace_scoped_and_repeatable(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    stub_anthropic: AsyncAnthropic,
+) -> None:
+    tenant = await make_tenant(db_session)
+    other = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    row_ids: dict[str, uuid.UUID] = {}
+    for name, platform, workspace in (
+        ("room", "discord", tenant),
+        ("private", "slack", tenant),
+        ("web", "web", tenant),
+        ("previously-marked", "discord", tenant),
+        ("retired", "discord", tenant),
+        ("other-workspace", "discord", other),
+    ):
+        row = await make_thread_session(db_session, tenant=workspace, platform=platform)
+        row_ids[name] = row.id
+    await mark_retired(db_session, id=row_ids["retired"])
+    await request_fresh_start(db_session, id=row_ids["previously-marked"], at=now)
+    for name, workspace in (("open", tenant), ("closed", tenant), ("other", other)):
+        account = await make_account(db_session, tenant=workspace)
+        await register_app_session_vault(
+            db_session,
+            tenant_id=workspace.id,
+            session_id=f"chat-{name}",
+            vault_id="vault",
+            is_mcp=True,
+            is_unmapped=True,
+            agent_id=uuid.uuid4(),
+            account_id=account.id,
+        )
+    await mark_headless_app_session_closed(db_session, session_id="chat-closed")
+    await db_session.commit()
+
+    lane_runs: dict[str, uuid.UUID] = {}
+    nodes = {"a": {"kind": "agent", "instructions": "Review the report"}}
+    for workspace in (tenant, other):
+        world = await make_world(db_session, nodes, "a", tenant=workspace)
+        cases = (
+            ("queued", "running", "waiting", "failed", "timed_out", "succeeded")
+            if workspace == tenant
+            else ("other",)
+        )
+        for case in cases:
+            run = await world.run()
+            async with world.sm.begin() as session:
+                await workflow_runs.update_run(
+                    session, run.id, status="failed" if case == "other" else case
+                )
+                await workflow_runs.put_lane(
+                    session,
+                    tenant_id=workspace.id,
+                    run_id=run.id,
+                    lane="main",
+                    agent_id="agent",
+                    session_id=f"session-{case}",
+                )
+                if case == "failed":
+                    await workflow_runs.put_lane(
+                        session,
+                        tenant_id=workspace.id,
+                        run_id=run.id,
+                        lane="unused",
+                        agent_id="agent",
+                        session_id=None,
+                    )
+            lane_runs[case] = run.id
+    rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_fake_settings())
+
+    async def run_command(*, dry_run: bool) -> str:
+        out = StringIO()
+        await sessions_start_fresh(
+            rt=rt,
+            console=Console(file=out),
+            tenant=tenant.id,
+            dry_run=dry_run,
+        )
+        return out.getvalue()
+
+    async def marked_at(name: str) -> datetime | None:
+        row = await get_thread_session_by_id(db_session, id=row_ids[name])
+        assert row is not None
+        return row.fresh_start_requested_at
+
+    async def lane_session(case: str) -> str | None:
+        return await workflow_runs.get_lane(db_session, run_id=lane_runs[case], lane="main")
+
+    preview = await run_command(dry_run=True)
+    assert "Live sessions to mark: 3" in preview
+    assert "Workflow lanes to archive: 2" in preview
+    for name in ("room", "private", "web"):
+        assert await marked_at(name) is None
+    assert await lane_session("failed") == "session-failed"
+    assert await lane_session("timed_out") == "session-timed_out"
+
+    output = await run_command(dry_run=False)
+    assert "Live sessions marked: 3" in output
+    assert "Open Claude agent chats with GitHub App vaults: 1" in output
+    assert "Resumable workflow lanes with sessions: 3" in output
+    assert "Workflow lanes archived: 2" in output
+    for name in ("room", "private", "web"):
+        assert await marked_at(name) is not None
+    assert await marked_at("previously-marked") == now
+    assert await marked_at("retired") is None
+    assert await marked_at("other-workspace") is None
+    for case in ("failed", "timed_out"):
+        assert await lane_session(case) is None
+    for case in ("queued", "running", "waiting", "succeeded", "other"):
+        assert await lane_session(case) == f"session-{case}"
+
+    repeated = await run_command(dry_run=False)
+    assert "Live sessions marked: 0" in repeated
+    assert "Workflow lanes archived: 0" in repeated
+    preview = await run_command(dry_run=True)
+    assert "Live sessions to mark: 0" in preview
+    assert "Workflow lanes to archive: 0" in preview

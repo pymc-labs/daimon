@@ -687,6 +687,9 @@ class Audience:
 
     standing: Literal["member", "guest"] | None = field(default=None, compare=False)
     all_readers_internal: bool = field(default=False, compare=False)
+    fits: bool = field(default=False, compare=False)
+    """Without the stored room assignments, this is a preview of the proposed fit."""
+    thread_confirmed: bool = field(default=False, compare=False)
 
     @property
     def own(self) -> bool:
@@ -1025,6 +1028,31 @@ def _all_viewers_in(f: _Facts, viewers: Iterable[str], roles: frozenset[str]) ->
     return all(f.people[u].role_ids & roles for u in viewers)
 
 
+def space_fits(
+    sp: SpaceSpec,
+    room: str,
+    viewer_roles: Collection[frozenset[str]],
+    internal_roles: frozenset[str],
+    pinned_rooms: Collection[str],
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether a named Space can serve this room's viewers. Previews use the proposed pins."""
+    if not viewer_roles:
+        return False
+    if sp.pinned:
+        return (
+            room in sp.rooms
+            and (stored_named_pins is None or stored_named_pins.get(room) == sp.name)
+            and all(roles & sp.viewers for roles in viewer_roles)
+        )
+    return (
+        room not in pinned_rooms
+        and (stored_named_pins is None or room not in stored_named_pins)
+        and all(roles & sp.members and roles & internal_roles for roles in viewer_roles)
+    )
+
+
 def _may_use(pol: _Policy, f: _Facts, asker: str | None, sp: SpaceSpec) -> bool:
     """Whether the person asking may use the Space in its room: a member, or a guest whose
     guest role is some Space's member role."""
@@ -1051,18 +1079,23 @@ def decide(facts: Mapping[str, Any], call: Call) -> Audience:
 
 
 def decide_with_rules(
-    facts: Mapping[str, Any], call: Call
+    facts: Mapping[str, Any],
+    call: Call,
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
 ) -> tuple[Audience, TenantAccessPolicy | None]:
     pol = _policy(facts)
     if pol is None:
         return _nothing("unknown", UNREADABLE), None
-    found = _decide(facts, pol, call)
+    found = _decide(facts, pol, call, stored_named_pins)
     if not pol.spaces:
         found = replace(found, spaces=(WORKSPACE,), shares=())
     return found, pol.rules
 
 
-def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
+def _decide(
+    facts: Mapping[str, Any], pol: _Policy, call: Call, stored_named_pins: Mapping[str, str] | None
+) -> Audience:
     row = PATHS.get(call.path)
     if row is None:
         return _nothing("unknown", NO_PATH)
@@ -1075,6 +1108,7 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
             replace(
                 call, path=HELD_PATH, channel=call.held, parent=None, public_thread=False, held=None
             ),
+            stored_named_pins,
         )
         if row.kind != "private":
             return _nothing("unknown", HELD_ELSEWHERE)
@@ -1087,7 +1121,7 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         return _private(facts, pol, call)
     if row.kind != _FACTS:
         return _nothing("unknown" if row.kind == "unknown" else "outside", row.why)
-    return _room(facts, pol, call)
+    return _room(facts, pol, call, stored_named_pins)
 
 
 def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
@@ -1122,7 +1156,9 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
     )
 
 
-def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
+def _room(
+    facts: Mapping[str, Any], pol: _Policy, call: Call, stored_named_pins: Mapping[str, str] | None
+) -> Audience:
     f = _fresh(facts)
     if f is None:
         return _nothing("unknown", STALE)
@@ -1148,12 +1184,12 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         narrow = f.meta[channel][0] == _PRIVATE_THREAD or _narrow(f, readers, sp)
         if sp is None:
             return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through, narrow)
-        confirmed = (
+        internal_roles = frozenset(pol.rules.internal_role_ids)
+        thread_confirmed = (
             call.public_thread
             and channel == call.channel
             and f.meta[channel][0] in PUBLIC_THREAD_TYPES
             and f.meta[channel][1] == call.parent == here
-            and here in sp.rooms
         )
         return Audience(
             "space",
@@ -1166,9 +1202,21 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
             through,
             narrow,
             standing="member" if _holds(f, asker, sp.members) else "guest",
-            all_readers_internal=confirmed
+            all_readers_internal=thread_confirmed
             and bool(readers)
-            and _all_viewers_in(f, readers, frozenset(pol.rules.internal_role_ids)),
+            and _all_viewers_in(f, readers, internal_roles),
+            fits=asker in readers
+            and _holds(f, asker, sp.members)
+            and _holds(f, asker, internal_roles)
+            and space_fits(
+                sp,
+                here,
+                tuple(f.people[u].role_ids for u in readers),
+                internal_roles,
+                pinned,
+                stored_named_pins=stored_named_pins,
+            ),
+            thread_confirmed=thread_confirmed,
         )
 
     sp = pol.pinned_at(here)

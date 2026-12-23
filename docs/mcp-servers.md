@@ -100,10 +100,14 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
-A `door` entry reserves the receiver's exact name. `tools` lists tool names
-and kinds. Permissions accept `true` or `false` (the default).
-Enabling `erasure` records applicable deletion requests.
+See [Data servers in rooms](outside-people.md#data-servers-in-rooms).
+
+A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
+default to `false`. Enabling `erasure` records applicable deletion requests.
 Neither `personal_claims` nor `private_answers` alone authorizes a read.
+An agent can use a data server alongside its other signed servers when each
+has a registered entry with `channel_scoped: false`. Remove a signed server's
+address from agents before deleting its entry.
 
 | Permission | What it covers | Effect on receiver credentials when changed |
 | --- | --- | --- |
@@ -190,16 +194,15 @@ which calls carry different claims.
 Without `workspaces`, every workspace's agents reach the server. Request bodies over 4 MiB
 are refused.
 
-A channel turn of an agent with a relay server runs held: it posts only in its
-channel and its threads, sends no DMs and has no admin tools. The agent keeps no
-long-term memory, and its sessions are sealed to the channel.
+A relay defaults to `channel_scoped: true`. The agent posts only in its channel
+and threads, sends no DMs, and has no admin tools or long-term memory. Its
+sessions are sealed to the channel.
 
-Set `"channel_scoped": false` on a server that checks each call's asker and
-place itself. An agent whose relay servers all set it gets its normal memory and
-sessions, so what it learns can surface in its other channels. One server left
-at the default `true` still limits the agent. Existing conversations keep their
-limits until someone starts a new one with `/new`. Remove the key before rolling
-back to a release without it, which refuses to start on the unknown key.
+Set `channel_scoped: false` on servers that check the asker and place on every
+call. Agents keep normal memory and sessions when all their relays set it, so
+what they learn can surface in other channels. Existing conversations keep
+their limits until `/new`. Remove the key before rolling back to a release that
+rejects it.
 
 Only agents on Anthropic Managed Agents can use the relay.
 

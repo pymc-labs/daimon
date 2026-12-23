@@ -84,7 +84,18 @@ class AgentDiscardFailedError(UserFacingError):
         )
 
 
-type CreatedAgentCheck = Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[bool]]
+class ChannelCopyUnconfirmed(AgentDiscardFailedError):
+    """The channel save reached commit, so its copy was kept."""
+
+    def __init__(self, name: str) -> None:
+        UserFacingError.__init__(
+            self,
+            f"I couldn't confirm that {name} was saved for this channel. "
+            f"Check which agent answers there. If it isn't {name}, "
+            f"ask an admin to archive {name}.",
+        )
+
+
 type CreatedAgentDiscard = Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[None]]
 
 
@@ -96,10 +107,9 @@ async def _discard_created(
     tenant_id: uuid.UUID,
     scope: Scope,
     name: str | None,
-    may_remove: CreatedAgentCheck | None,
     discard: CreatedAgentDiscard | None,
-) -> Literal["removed", "kept", "failed"]:
-    """Check and remove on the same connection, after the create transaction ends."""
+) -> Literal["removed", "failed"]:
+    """Remove under the name lock after the create transaction ends."""
     try:
         async with contextlib.AsyncExitStack() as stack:
             records = sessionmaker
@@ -108,8 +118,6 @@ async def _discard_created(
                     agent_name_lock(records, tenant_id=tenant_id, name=name)
                 )
                 records = await agent_records_in_transaction(session)
-            if may_remove is not None and not await may_remove(records, ma_agent_id):
-                return "kept"
             try:
                 if discard is None:
                     await archive_agent(client, ma_agent_id, scope=scope, records=records)
@@ -150,10 +158,15 @@ class AgentCreation:
     name: str | None
     agent_id: str | None = None
     created_scope: Scope | None = None
+    kept: Exception | None = None
 
     def remember(self, agent_id: str, scope: Scope | None = None) -> None:
         self.agent_id = agent_id
         self.created_scope = scope
+
+    def keep(self, unconfirmed: Exception) -> None:
+        """A save pointing at this agent is about to commit. Keep the agent."""
+        self.kept = unconfirmed
 
 
 @contextlib.asynccontextmanager
@@ -166,15 +179,16 @@ async def agent_creation(
     scope: Scope,
     discard_error: Callable[[], Exception],
     start: Callable[[str], Awaitable[object]] | None = None,
-    may_remove: CreatedAgentCheck | None = None,
     discard: CreatedAgentDiscard | None = None,
+    refusals: tuple[type[BaseException], ...] = (DaimonError,),
 ) -> AsyncIterator[tuple[AgentCreation, async_sessionmaker[AsyncSession] | None]]:
     """Create under the name lock, with record operations on its transaction.
 
     Remember the provider ID as soon as the create returns it. The guard covers
     commit and essential follow-up. Follow-up runs after the transaction closes
     so it can read the committed agent and owner on its own connections.
-    When may_remove returns False, keep the agent and propagate the original error.
+    A follow-up that points at the new agent marks it to be kept before commit.
+    Known refusals without a recorded ID skip the unknown-outcome warning.
     """
     creation = AgentCreation(name=name)
     try:
@@ -189,7 +203,11 @@ async def agent_creation(
         if start is not None and creation.agent_id is not None:
             await start(creation.agent_id)
     except BaseException as exc:
-        if creation.agent_id is not None:
+        if creation.kept is not None:
+            _log.warning("create_agent.kept", agent_name=creation.name, agent_id=creation.agent_id)
+            if isinstance(exc, Exception):
+                raise creation.kept from exc
+        elif creation.agent_id is not None:
             outcome = await _despite_cancellation(
                 _discard_created(
                     client,
@@ -198,12 +216,17 @@ async def agent_creation(
                     tenant_id=tenant_id,
                     scope=creation.created_scope or scope,
                     name=creation.name,
-                    may_remove=may_remove,
                     discard=discard,
                 )
             )
             if outcome == "failed" and isinstance(exc, Exception):
                 raise discard_error() from exc
+        elif not isinstance(exc, refusals):
+            _log.warning(
+                "create_agent.outcome_unknown",
+                agent_name=creation.name,
+                error_type=type(exc).__name__,
+            )
         raise
 
 

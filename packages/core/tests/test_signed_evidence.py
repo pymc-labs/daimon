@@ -147,7 +147,7 @@ def _publication() -> RawFacts:
     )
 
 
-def _ordinary(raw: RawFacts) -> dict[str, StoredRoom]:
+def _ordinary(raw: RawFacts, *, team_rooms: tuple[str, ...] = ()) -> dict[str, StoredRoom]:
     channels = [
         AudienceChannel(
             channel.id,
@@ -171,6 +171,7 @@ def _ordinary(raw: RawFacts) -> dict[str, StoredRoom]:
         channels=channels,
         internal_role_ids=(TEAM,),
         team_role_ids=(TEAM,),
+        team_room_ids=team_rooms,
     )
     return stored_rooms(rooms, channels)
 
@@ -440,7 +441,9 @@ async def test_ordinary_placement_does_not_establish_a_signed_audience(
         await room.publish(raw, _ordinary(raw))
     result = await decide_operation(room.sessions, room.caller, OPERATION, clock=lambda: _at(3))
     assert isinstance(result, Placed), "ordinary placement still opens the Space"
-    assert result.classification == "space" and not result.all_readers_internal
+    assert result.classification == "space" and result.fits
+    assert result.thread_confirmed is unpinned
+    assert result.all_readers_internal is unpinned
     assert isinstance(result.readers, Incomplete), "ordinary placement does not list room viewers"
 
 
@@ -522,6 +525,7 @@ async def test_committed_room_is_independently_consumable(
         "space_name": "north",
         "settings_json": "{}",
         "room_claim": "team",
+        "all_readers_internal": True,
         "viewers": (
             SignedViewer(ASKER, (TEAM,)),
             SignedViewer(OTHER, (TEAM,)),
@@ -853,9 +857,9 @@ def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
         ("different ordinary parent", "not_public"),
         ("public false", "not_public"),
         ("contained", "not_internal"),
-        ("mark", "not_internal"),
+        ("mark", None),
         ("parent contained", "not_internal"),
-        ("parent mark", "not_internal"),
+        ("parent mark", None),
         ("narrow", "invalid"),
         ("ordinary parent absent", "not_public"),
         ("raw parent absent", "not_public"),
@@ -1019,7 +1023,16 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
         ("shadow", "space_denied"),
         ("implicit", "space_denied"),
         ("ambiguous", "space_denied"),
-        ("unique unpinned", "space_denied"),
+        ("unique unpinned", None),
+        ("unpinned guest viewer", "space_denied"),
+        ("unpinned non-internal member", "space_denied"),
+        ("pinned elsewhere", "space_denied"),
+        ("stale named pin", "space_denied"),
+        ("removed named pin", "space_denied"),
+        ("room-set pin", None),
+        ("pinned guest viewer", None),
+        ("team room outsider", "space_denied"),
+        ("non-internal asker", "space_denied"),
         ("missing pin", "space_denied"),
         ("wrong pin", "space_denied"),
         ("unattached", "space_denied"),
@@ -1056,10 +1069,35 @@ async def test_spaces_switch_and_attachment(
         authored = {"north": north}
         if case == "implicit":
             authored.clear()
-        if case in ("unique unpinned", "ambiguous"):
+        outside = case in (
+            "unpinned guest viewer",
+            "unpinned non-internal member",
+            "pinned guest viewer",
+            "team room outsider",
+            "non-internal asker",
+        )
+        if case in (
+            "unique unpinned",
+            "ambiguous",
+            "unpinned guest viewer",
+            "unpinned non-internal member",
+            "stale named pin",
+            "removed named pin",
+            "room-set pin",
+            "pinned elsewhere",
+        ):
             north["rooms"] = []
             if case == "ambiguous":
                 authored["south"] = {"member_roles": [TEAM]}
+        if case == "pinned elsewhere":
+            authored["south"] = {"member_roles": ["91"], "rooms": [GENERAL]}
+        if outside and case != "team room outsider":
+            roles_key = (
+                "member_roles"
+                if case in ("unpinned non-internal member", "non-internal asker")
+                else "guest_roles"
+            )
+            north.setdefault(roles_key, []).append("91")
         if case == "unattached":
             north["mcp_servers"] = []
         if case == "guest asker":
@@ -1081,7 +1119,41 @@ async def test_spaces_switch_and_attachment(
                 tenant_id=room.tenant_id,
                 rooms={name: tuple(spec.get("rooms", ())) for name, spec in authored.items()},
             )
+        if case == "stale named pin":
+            await room.write(
+                "INSERT INTO space_rooms (tenant_id, channel_id, space_id) VALUES (:tenant, :room, :space)",
+                room=GENERAL,
+                space=named_space_id(room.tenant_id, "north"),
+            )
+        if case in ("removed named pin", "room-set pin"):
+            space = uuid4()
+            await room.write(
+                "INSERT INTO spaces (id, tenant_id, kind, label) VALUES (:space, :tenant, :kind, 'retired')",
+                space=space,
+                kind="space" if case == "removed named pin" else "room_set",
+            )
+            await room.write(
+                "INSERT INTO space_rooms (tenant_id, channel_id, space_id) VALUES (:tenant, :room, :space)",
+                room=GENERAL,
+                space=space,
+            )
         raw = room.raw
+        if outside:
+            target = ASKER if case == "non-internal asker" else OTHER
+            raw = replace(
+                raw,
+                roles={**raw.roles, "91": VR},
+                members=tuple(
+                    replace(member, role_ids=("91",)) if member.id == target else member
+                    for member in raw.members
+                ),
+            )
+            if target == ASKER:
+                await room.write(
+                    "UPDATE workspace_members SET role_ids=:roles WHERE tenant_id=:tenant AND platform_user_id=:asker",
+                    roles=["91"],
+                    asker=ASKER,
+                )
         if case in ("outsider", "internal guest viewer"):
             raw = replace(
                 raw,
@@ -1093,13 +1165,16 @@ async def test_spaces_switch_and_attachment(
                 roles=[TEAM, "91"],
                 asker=ASKER,
             )
-        room = await room.republish(raw, room.rows)
+        rows = _ordinary(raw, team_rooms=(GENERAL,)) if outside else room.rows
+        if outside:
+            assert rows[GENERAL].facts.team_by_mark
+        room = await room.republish(raw, rows)
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
-        assert SignedViewer(OTHER, (TEAM,)) in result.facts.viewers
-        await _stored_change(room, internal_role_ids=["91"])
-        assert await room.read() == EvidenceRefused("not_internal")
+        outside_guest = case == "pinned guest viewer"
+        assert result.facts.all_readers_internal is not outside_guest
+        assert SignedViewer(OTHER, ("91",) if outside_guest else (TEAM,)) in result.facts.viewers
     else:
         assert result == EvidenceRefused(reason)
 

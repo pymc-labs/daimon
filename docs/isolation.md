@@ -155,6 +155,47 @@ Memory written before personal stores existed may still hold personal facts.
 `daimon memory personal-report` lists, per agent, how many shared entries look
 personal, redacted. Nothing is moved automatically.
 
+### Turn memory off for a workspace
+
+Files that exist only in the old chat's workspace are lost. Save them first.
+Let turns and workflows finish, then stop Daimon services. A marked Claude
+chat starts fresh on its next reply. Relay turns already start fresh.
+
+```bash
+# Set TENANT to the workspace UUID.
+daimon sessions start-fresh --tenant "$TENANT" --dry-run
+```
+
+Finish or cancel any reported resumable workflows, and if Claude agent chats
+with GitHub App vaults remain, wait 46 minutes after stopping.
+
+```bash
+# Record each workspace setting before changing it.
+daimon features get memory_shared --tenant "$TENANT"
+daimon features get memory_personal --tenant "$TENANT"
+daimon features get memory_channel --tenant "$TENANT"
+
+# Match --expected to the recorded workspace setting (default, value, or value:locked).
+daimon features set memory_shared off --tier workspace --lock --expected default --tenant "$TENANT"
+daimon features set memory_personal off --tier workspace --lock --expected default --tenant "$TENANT"
+daimon features set memory_channel off --tier workspace --lock --expected default --tenant "$TENANT"
+daimon sessions start-fresh --tenant "$TENANT"
+daimon sessions start-fresh --tenant "$TENANT" --dry-run
+```
+
+Rerun marking if any remain. Confirm all three features are Off and locked
+for each provider.
+
+```bash
+# Restore each recorded value. Add --lock if it was locked. This example restores Default.
+daimon features set memory_shared default --tier workspace --expected off:locked --tenant "$TENANT"
+daimon features set memory_personal default --tier workspace --expected off:locked --tenant "$TENANT"
+daimon features set memory_channel default --tier workspace --expected off:locked --tenant "$TENANT"
+```
+
+Hosted chats regain memory immediately. Claude chats regain it after `/new`.
+Stored memories stay untouched.
+
 ## Keys and credentials
 
 | Credential | Keyed by | Shared with |

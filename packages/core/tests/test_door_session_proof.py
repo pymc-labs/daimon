@@ -260,13 +260,30 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
 @pytest.mark.parametrize(
-    "case", ["room", "held", "routine", "observer", "denied", "old_session", "removed-write"]
+    "case",
+    [
+        "room",
+        "guest",
+        "unpinned",
+        "held",
+        "routine",
+        "observer",
+        "denied",
+        "old_session",
+        "removed-write",
+    ],
 )
 async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, case):
     from daimon.core.tool_safety import ToolSafetyPolicy
 
-    from .test_door_issue import build_issuer
+    from .test_door_issue import _GUEST_ROLE, _place_write_room, build_issuer
+    from .test_door_room import _guest_view
 
+    if case in ("guest", "unpinned"):
+        await _place_write_room(read_setup, pinned=case == "guest")
+    if case == "guest":
+        room = _guest_view(read_setup.room, role=_GUEST_ROLE)
+        await room.publish(room.raw, room.rows)
     issuer = await build_issuer(read_setup)
     credential = issuer["credential"]
     if case == "held":
@@ -301,4 +318,6 @@ async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, c
         policy=policy,
         clock=read_setup.clock.now,
     )
-    assert tools == (("read", "summary", "revise") if case == "room" else ("read", "summary"))
+    assert tools == (
+        ("read", "summary", "revise") if case in ("room", "unpinned") else ("read", "summary")
+    )

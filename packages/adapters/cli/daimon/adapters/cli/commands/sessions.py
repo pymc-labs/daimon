@@ -1,4 +1,4 @@
-"""`daimon sessions create` and `daimon sessions get`.
+"""Operator commands for sessions and conversations.
 
 `create` composes adapter preconditions, name resolution, and
 `daimon.core.sessions.create_session` (ephemeral MA session); an agent that is
@@ -9,6 +9,8 @@ through the session port under CLI operator authority.
 from __future__ import annotations
 
 import json
+import uuid
+from datetime import UTC, datetime
 from typing import Annotated
 
 import typer
@@ -32,11 +34,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import platform_scope
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.sessions import create_session
+from daimon.core.stores.github_issued_tokens import count_live_mcp_app_sessions
 from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.thread_sessions import mark_workspace_fresh_start
+from daimon.core.stores.workflow_runs import archive_retryable_lanes, count_resumable_lanes
 from mux.profiles import MANAGED_AGENTS
 from rich.console import Console
 
-sessions_app = typer.Typer(help="Sessions: create, get")
+sessions_app = typer.Typer(help="Create, inspect or start sessions fresh.")
 _GET_COLUMNS = ("id", "status", "environment_id", "title", "created_at", "updated_at")
 
 
@@ -196,3 +201,36 @@ async def sessions_get(*, rt: CliRuntime, console: Console, session_id: str, as_
         columns=_GET_COLUMNS,
         as_json=as_json,
     )
+
+
+@sessions_app.command("start-fresh")
+def sessions_start_fresh_command(
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant", help="Workspace UUID.")],
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Count without marking.")] = False,
+) -> None:
+    """Mark live sessions to start fresh on their next message. Run with services stopped."""
+    console = Console(highlight=False)
+
+    async def run() -> None:
+        async with build_runtime(load_settings()) as rt:
+            await sessions_start_fresh(rt=rt, console=console, tenant=tenant, dry_run=dry_run)
+
+    run_cli(run(), console=console)
+
+
+async def sessions_start_fresh(
+    *, rt: CliRuntime, console: Console, tenant: uuid.UUID, dry_run: bool
+) -> None:
+    async with rt.sessionmaker.begin() as db:
+        tenant_id = await discover_tenant(db, override=tenant)
+        now = datetime.now(UTC)
+        agent_chats = await count_live_mcp_app_sessions(db, tenant_id=tenant_id, now=now)
+        lanes = await count_resumable_lanes(db, tenant_id=tenant_id)
+        archived = await archive_retryable_lanes(db, tenant_id=tenant_id, dry_run=dry_run)
+        count = await mark_workspace_fresh_start(db, tenant_id=tenant_id, at=now, dry_run=dry_run)
+    label = "Live sessions to mark" if dry_run else "Live sessions marked"
+    console.print(f"{label}: {count}")
+    console.print(f"Open Claude agent chats with GitHub App vaults: {agent_chats}")
+    console.print(f"Resumable workflow lanes with sessions: {lanes}")
+    archive_label = "Workflow lanes to archive" if dry_run else "Workflow lanes archived"
+    console.print(f"{archive_label}: {archived}")

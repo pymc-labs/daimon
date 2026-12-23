@@ -91,7 +91,9 @@ __all__ = ["IssuedApproval", "issue_approval", "session_write_execution", "write
 log = structlog.get_logger(__name__)
 
 
-type CardEvent = write_proofs.Post | write_proofs.EnableAck | write_proofs.Press
+type CardEvent = (
+    write_proofs.BeforePost | write_proofs.Post | write_proofs.EnableAck | write_proofs.Press
+)
 type ApplyCardEvent = Callable[
     [Callable[[write_proofs.CompareAuthority], CardEvent]], Awaitable[write_proofs.Result]
 ]

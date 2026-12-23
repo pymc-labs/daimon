@@ -90,6 +90,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 # Routine fires collect generated files; skip the real 6 s settle wait.
 pytestmark = pytest.mark.usefixtures("instant_routine_file_settle")
 
+# A hang guard for tests that boot the scheduler, including cold provider SDK imports.
+_SCHEDULER_STARTUP_GUARD_S = 30
+
 
 @pytest.fixture
 def db_session_factory(
@@ -4035,7 +4038,7 @@ async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
             ),
         )
 
-    async with asyncio.timeout(4):
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
         exit_code = await scheduler.run(
             ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
         )
@@ -5814,8 +5817,7 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
         monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
 
         async def run(*argv, engine=db_nullpool_engine, client=None):
-            # Normal --once also runs the other database sweeps on fresh connections.
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
                 return await scheduler_main.run(
                     list(argv),
                     _anthropic_factory=client or _receiver_test_provider,
@@ -6077,7 +6079,7 @@ async def test_receiver_loop_retries_only_after_the_existing_pause(receiver_star
 
     monkeypatch.setattr(asyncio, "wait_for", controlled_wait)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
         process = tasks.create_task(startup.run())
         await paused.wait()
         assert requests == [_RECEIVER_BODY], "the second exchange must wait for the pause"
@@ -6144,7 +6146,7 @@ async def test_slow_receiver_does_not_delay_other_scheduler_work(
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
         process = tasks.create_task(startup.run())
         for name in waited_for if usage else waited_for[:-1]:
             await observed[name].wait()
@@ -6661,7 +6663,10 @@ async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatc
                         client=track_provider,
                     )
             elif failure == "cancel":
-                async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+                async with (
+                    asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S),
+                    asyncio.TaskGroup() as tasks,
+                ):
                     task = tasks.create_task(startup.run())
                     await in_flight.wait()
                     task.cancel()

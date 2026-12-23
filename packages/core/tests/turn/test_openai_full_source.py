@@ -882,6 +882,8 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     from daimon.adapters.mcp.server import create_mcp_app
     from daimon.core._models import Account, Tenant
     from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import AccountRow, Role, TenantRow
     from daimon.core.stores.task_continuations import list_pending_continuations
     from daimon.core.stores.turn_origins import get_active_origin
@@ -961,6 +963,13 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             channel_id="channel",
             thread_id=thread_id,
         )
+        if index:
+            place = FeaturePlace(request.tenant_id, request.platform, backend="openai")
+            features = {
+                key: ResolvedFeature(key, "off", "workspace", locked=True)
+                for key in ("memory_shared", "memory_personal", "memory_channel")
+            }
+            admitted = replace(admitted, features=FeatureSnapshot(place, 1, features))
         async with turn_origin(
             sessions,
             tenant_id=request.tenant_id,

@@ -122,6 +122,11 @@ class _ForProof:
 
 
 @dataclass(frozen=True)
+class BeforePost(_ForProof, _LiveEvent):
+    position: int
+
+
+@dataclass(frozen=True)
 class Post(_ForProof, _LiveEvent):
     position: int
     message_id: str
@@ -197,7 +202,7 @@ class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
 
-type AuthorityEvent = Issue | Claim | Post | EnableAck | Press
+type AuthorityEvent = Issue | Claim | BeforePost | Post | EnableAck | Press
 type Event = (
     AuthorityEvent | PostFailed | EnableFailed | ConfirmFailed | Stop | Expire | Settlement | _Sweep
 )
@@ -209,6 +214,7 @@ class Outcome(StrEnum):
     REPLAYED = "replayed"
     FRAGMENT_RECORDED = "fragment_recorded"
     LATE_FRAGMENT = "late_fragment"
+    POST_READY = "post_ready"
     POSTED = "posted"
     ENABLED = "enabled"
     DISABLE = "disable"
@@ -504,6 +510,8 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
         case Press() if not _authentic_press(event, row):
             # Foreign actor, route, message or invalid control.
             return Result(Outcome.REFUSED)
+        case BeforePost():
+            return await _before_post(session, event, facts, row)
         case Post():
             return await _record_post(session, event, facts, row)
         case PostFailed():
@@ -706,6 +714,23 @@ async def _count_asks(session: AsyncSession, tenant: UUID, run: UUID, origin: st
             )
         )
     ).scalar_one()
+
+
+async def _before_post(
+    session: AsyncSession, event: BeforePost, facts: _Facts, row: WriteProofRow
+) -> Result:
+    authority = facts.target_authority(row)
+    row, ended = await _refresh_unused(session, facts, row, authority)
+    if ended is not None:
+        return Result(ended, row)
+    if (
+        row.status == "pending"
+        and not row.card.posted
+        and event.position == len(row.card.message_ids)
+        and isinstance(authority, Live)
+    ):
+        return Result(Outcome.POST_READY, row)
+    return Result(Outcome.DISABLE, row)
 
 
 async def _record_post(

@@ -226,6 +226,30 @@ async def list_live_sessions_for_agent(
     ]
 
 
+async def mark_workspace_fresh_start(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, at: datetime, dry_run: bool
+) -> int:
+    """Count or mark live thread sessions that have no pending fresh start."""
+    pending = (
+        ThreadSession.tenant_id == tenant_id,
+        ThreadSession.status == "live",
+        ThreadSession.fresh_start_requested_at.is_(None),
+    )
+    if dry_run:
+        return int(
+            await session.scalar(select(func.count()).select_from(ThreadSession).where(*pending))
+            or 0
+        )
+    marked = (
+        update(ThreadSession)
+        .where(*pending)
+        .values(fresh_start_requested_at=at)
+        .returning(ThreadSession.id)
+        .cte("marked")
+    )
+    return int(await session.scalar(select(func.count()).select_from(marked)) or 0)
+
+
 async def mark_github_key_restart(
     session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: _uuid.UUID
 ) -> int:

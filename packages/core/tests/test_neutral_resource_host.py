@@ -17,7 +17,7 @@ import pytest_asyncio
 from daimon.core import agent_fork, channel_rules
 from daimon.core.agent_fork import fork_host_agent
 from daimon.core.authz import Subject
-from daimon.core.channel_rules import set_channel_rule
+from daimon.core.channel_rules import RuleChange, set_channel_rule
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL_COPY,
@@ -589,6 +589,7 @@ async def test_failed_native_channel_copy_removes_the_exact_agent(
         reply("DELETE", "/agents/new-native", {"id": "new-native", "deleted": True}),
     )
     failure = OSError(f"{failure_at} failed")
+    write_channel_default = channel_rules.write_channel_default
     if failure_at == "catalog":
         put_agent = PostgresNeutralCatalog.put_agent
 
@@ -607,8 +608,9 @@ async def test_failed_native_channel_copy_removes_the_exact_agent(
 
     anthropic = ScriptedTransport()
     async with case.sdk() as sdk, anthropic.client() as legacy:
-        with pytest.raises(OSError, match=str(failure)) as caught:
-            await set_channel_rule(
+
+        async def save(key: str) -> RuleChange:
+            return await set_channel_rule(
                 legacy,
                 case.sessions,
                 tenant_id=uuid.UUID(case.scope.tenant_id),
@@ -620,17 +622,33 @@ async def test_failed_native_channel_copy_removes_the_exact_agent(
                 copy=True,
                 copy_from="source",
                 channel_label="Team Alpha",
-                resource_host=case.host(sdk),
+                resource_host=case.host(sdk, key=key),
                 actor_account_id=uuid.UUID(case.scope.account_id),
             )
+
+        with pytest.raises(OSError, match=str(failure)) as caught:
+            await save("channel-copy")
         assert caught.value is failure
+        row = await case.catalog.get_agent(case.scope, "team-alpha")
+        if failure_at == "catalog":
+            assert row is None
+        else:
+            assert row is not None and row.agent.lifecycle == "deleted"
+            monkeypatch.setattr(channel_rules, "write_channel_default", write_channel_default)
+            case.trace.queue(
+                reply("GET", "/agents/original", raw_agent(original, case.scope)),
+                reply("GET", "/agents/original", raw_agent(original, case.scope)),
+                reply(
+                    "POST", "/agents", raw_agent(spec("team-alpha-2"), case.scope, "retry-native")
+                ),
+            )
+            change = await save("channel-copy-retry")
+            assert change.rule.readers == "own"
+            assert change.agent_name == "team-alpha-2"
+            retry = await case.catalog.get_agent(case.scope, "team-alpha-2")
+            assert retry is not None and retry.agent.ref.id == "retry-native"
     case.trace.assert_consumed()
     assert not anthropic.requests
-    row = await case.catalog.get_agent(case.scope, "team-alpha")
-    if failure_at == "catalog":
-        assert row is None
-    else:
-        assert row is not None and row.agent.lifecycle == "deleted"
 
 
 async def test_source_owned_unversioned_pin_needs_native_default_resolution_before_copy_write(

@@ -16,6 +16,8 @@ import httpx
 import pytest
 from daimon.core import pricing
 from daimon.core.channel_backend import check_backend
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.provider_key_gate import ProviderKey
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -503,9 +505,17 @@ async def test_application_constructs_gemini_and_reuses_persisted_native_binding
 
     session_id = None
     for index in range(2):
+        admission = selected.admission
+        if index:
+            place = FeaturePlace(selected.tenant_id, selected.platform, backend="gemini")
+            features = {
+                key: ResolvedFeature(key, "off", "workspace", locked=True)
+                for key in ("memory_shared", "memory_personal", "memory_channel")
+            }
+            admission = replace(admission, features=FeatureSnapshot(place, 1, features))
         prepared = await bind_session_impl(
             deps,
-            selected.admission,
+            admission,
             tenant_id=selected.tenant_id,
             platform=selected.platform,
             external_user_id=selected.external_user_id,

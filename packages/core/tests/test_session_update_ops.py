@@ -1146,3 +1146,120 @@ async def test_remirror_excludes_original_receiver_addresses(
     if mounted:
         (scoped,) = [row for row in rows if row not in ordinary_rows]
         assert scoped.label == receiver_session_token_label(scoped.jti)
+
+
+@pytest.mark.parametrize("extra_path", ["pack-14", "../mcp/connectors/reports"])
+async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
+    committing_sessionmaker,
+    monkeypatch,
+    extra_path,
+):
+    from daimon.core.config import SignedIdentityServer
+    from daimon.core.door_comparison import relay_scope_clear
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_identity import relay_url
+    from daimon.core.mcp_vault import RELAY_GRANT_METADATA_KEY, RELAY_SESSION_METADATA_KEY
+    from daimon.core.relay_scope import scoped_relay_names
+
+    from .test_session_preparation import _receiver_creation_world
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, management=True, packs=14
+    )
+    settings = deps.settings
+    public_url = str(settings.mcp.public_url)
+    root = create.args[1].agent
+    tenant_id = create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    extra = BetaManagedAgentsMCPServerURLDefinition(
+        name="pack-extra", type="url", url=relay_url(public_url, extra_path)
+    )
+    ordinary = extra_path == "pack-14"
+    if ordinary:
+        settings.mcp_identity.servers.append(
+            SignedIdentityServer(
+                name=extra_path,
+                url="https://service.example/pack-extra",
+                issuer="example",
+                audience=extra_path,
+                channel_scoped=False,
+            )
+        )
+
+    try:
+        # Keep one receiver so there is exactly one receiver slot to renew.
+        create.keywords["door_candidates"] = create.keywords["door_candidates"][:1]
+        created = await create()
+        session_id = created.ma_session_id
+        native = transport.state.sessions[session_id]
+        relay_vault, session_vault, caller_vault = native.vault_ids
+        (receiver,) = created.snapshot.declared_receivers
+
+        def slots(vault):
+            return {
+                slot["auth"]["mcp_server_url"]: slot["metadata"]
+                for slot in vaults.credentials[vault]
+            }
+
+        receiver_before = slots(session_vault)[receiver.local_url]
+        expiry = datetime.fromisoformat(receiver_before["daimon_chat_expires_at"])
+        now = expiry - timedelta(minutes=1 if ordinary else 55)
+        original = slots(relay_vault)
+
+        async def edit(agent, snapshot):
+            result = await apply_update_ops(
+                deps.anthropic,
+                committing_sessionmaker,
+                ops=(ReplaceToolsAndMcpServers(),),
+                session_id=session_id,
+                recorded=snapshot,
+                agent=agent,
+                tenant_id=tenant_id,
+                agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+                account_id=account_id,
+                mcp=settings.mcp,
+                settings=settings,
+                tool_safety=OPEN_TOOL_SAFETY,
+                fernet=None,
+                github_fallback_pat=None,
+                github_app_id=None,
+                github_app_private_key=None,
+                now=now,
+            )
+            assert isinstance(result, AppliedOps)
+            return result.snapshot
+
+        agent = root.model_copy(update={"mcp_servers": [*root.mcp_servers, extra]})
+        updated = await edit(agent, created.snapshot)
+        after = slots(relay_vault)
+        assert set(after) == {*original, extra.url}
+        for metadata in after.values():
+            assert metadata[RELAY_GRANT_METADATA_KEY] == updated.chat_session_id
+            assert metadata[RELAY_SESSION_METADATA_KEY] == str(created.mapping_id)
+        receiver_slot = slots(session_vault)[receiver.local_url]
+        assert set(after).isdisjoint(slots(session_vault))
+        assert receiver.local_url not in slots(caller_vault) and receiver.local_url not in after
+        assert scoped_relay_names(
+            [extra.url], public_url=public_url, unscoped=settings.mcp_identity.unscoped_names
+        ) == (() if ordinary else (extra_path,))
+        assert (
+            relay_scope_clear(settings, updated, agent, transport.state.sessions[session_id])
+            is ordinary
+        )
+
+        sent = [s["url"] for s in transport.updates[-1]["agent"]["mcp_servers"]]
+        assert extra.url in sent
+        if ordinary:
+            for address, prior in original.items():
+                assert after[address]["daimon_chat_jti"] != prior["daimon_chat_jti"]
+            assert receiver_slot["daimon_chat_jti"] != receiver_before["daimon_chat_jti"]
+            assert receiver.local_url in sent
+            await edit(root, updated)
+            sent = [s["url"] for s in transport.updates[-1]["agent"]["mcp_servers"]]
+            assert receiver.local_url in sent and extra.url not in sent
+        else:
+            assert receiver_slot == receiver_before
+            assert receiver.local_url not in sent
+        assert extra.url in slots(relay_vault)
+    finally:
+        await deps.anthropic.close()

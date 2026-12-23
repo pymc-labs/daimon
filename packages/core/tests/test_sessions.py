@@ -3409,6 +3409,20 @@ async def test_identity_relay_gets_a_vault_of_the_sessions_own_mounted_first(
     assert binding.agent_name == "Helper", "and the agent"
 
 
+async def test_headless_room_with_a_bearer_only_relay_binds_no_session_key(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    binding, _ = await _relay_session(
+        monkeypatch,
+        db_session_factory,
+        session_kind="room",
+        requester_is_headless=True,
+        relay_session_key=uuid.uuid4(),
+    )
+    assert binding == RelayBinding("Helper")
+
+
 @pytest.mark.parametrize(
     ("kwargs", "daimon_mcp", "bound"),
     [

@@ -41,6 +41,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.agent_memory_stores import insert_memory_store
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.shared_channels import mark_channel_shared
@@ -254,11 +255,26 @@ async def _assert_refused(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["channel", "archived thread", "admin run now", "renamed agent", "new declaration"]
+    "scenario",
+    [
+        "channel",
+        "archived thread",
+        "admin run now",
+        "renamed agent",
+        "new declaration",
+        "unpinned viewers change",
+        "fitting space changes",
+    ],
 )
 async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: str) -> None:
     await _start(world)
     archived = scenario == "archived thread"
+    if scenario in ("unpinned viewers change", "fitting space changes"):
+        first = {**_ROOM_SPACE["member"], "rooms": []}
+        spaces = {"member": first}
+        if scenario == "fitting space changes":
+            spaces["other"] = {**first, "member_roles": ["91"], "mcp_servers": ["tools"]}
+        await _set_spaces(world.room, spaces, internal_role_ids=(TEAM, "91"))
     routine = await _routine(
         world,
         kind="thread" if archived else "channel",
@@ -296,6 +312,46 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         before = len(world.discord.thread_reads)
         await world._read()
         assert world.discord.thread_reads[before:] == ([THREAD] if archived else [])
+        if scenario == "unpinned viewers change":
+            general = next(c for c in world.room.raw.channels if c.id == GENERAL)
+            world.discord.load(
+                _channel(
+                    world.room.raw,
+                    GENERAL,
+                    overwrites=(*general.overwrites, Overwrite(MEMBER, NONVIEWER, VR, 0)),
+                )
+            )
+            await mark_material_change(world.sessions, world.room.tenant_id)
+            await _assert_refused(world, credential, REFUSE_NO_ELIGIBLE_SPACE)
+            world.discord.load(world.room.raw)
+            await mark_material_change(world.sessions, world.room.tenant_id)
+            await world._read()
+        if scenario == "fitting space changes":
+            general = next(c for c in world.room.raw.channels if c.id == GENERAL)
+            raw = _channel(
+                world.room.raw,
+                GENERAL,
+                overwrites=tuple(
+                    replace(o, target_id="91") if o.target_id == TEAM else o
+                    for o in general.overwrites
+                ),
+            )
+            world.discord.load(
+                replace(
+                    raw,
+                    roles={**raw.roles, "91": raw.roles[TEAM]},
+                    members=tuple(
+                        replace(
+                            member, role_ids=(*member.role_ids, "91") if member.is_bot else ("91",)
+                        )
+                        if TEAM in member.role_ids
+                        else member
+                        for member in raw.members
+                    ),
+                )
+            )
+            await mark_material_change(world.sessions, world.room.tenant_id)
+            await world._read()
 
     world.own_connector_call = True
     world.while_running = read_after_confirmation
@@ -318,7 +374,20 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         if item["type"] == "memory_store"
     } == {"memstore_shared": "read_only"}
 
-    assert world.reads == [(200, relay.PROJECTED)]
+    member = [("member", {"integrations": ["toggl"]})]
+    expected_spaces = {
+        "unpinned viewers change": [member, member],
+        "fitting space changes": [member, [("other", {})]],
+    }.get(scenario, [member])
+    assert world.reads == [(200, relay.PROJECTED)] * len(expected_spaces)
+    assert [
+        [
+            (sp.name, sp.settings)
+            for sp in read_document(envelope["params"]["_meta"]["daimon/audience"]).place.spaces
+        ]
+        for envelope, _, _ in world.wire.calls
+        if envelope["method"] == "tools/call"
+    ] == expected_spaces
     envelope, _, call = world.wire.calls[-1]
     assert call is not None
     document = read_document(envelope["params"]["_meta"]["daimon/audience"])
