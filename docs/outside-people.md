@@ -58,6 +58,25 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
+## Data servers in rooms
+
+With Spaces On, a staff member of the one fitting Space can call its attached data server
+with a typed mention in a public thread. A room routine can read on behalf of its owner,
+who must also be a staff member of that Space and able to view the room.
+
+If a Space lists rooms, it fits only those rooms and every viewer must hold a member
+or guest role of the Space. If it lists no rooms, it fits rooms pinned to no named Space
+when every viewer holds both a member role and an internal role. Assigning these Discord
+roles can grant access to data.
+
+Everything listed for a guest room can reach its guests, including progress text.
+Writes and staff-only tools stay closed in rooms with outside viewers.
+After taking away someone's Space role, also remove their view of the room and start new
+threads there, since open threads keep what they already read.
+
+Contained rooms cannot use these servers. Data-server reads use the definition of narrow
+above when checking memory access.
+
 ## Read a narrow room from your own DM
 
 Only people inside a narrow room can read it through Daimon. On Discord, a routine that

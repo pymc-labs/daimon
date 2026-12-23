@@ -118,7 +118,12 @@ def _kept_for(role: str) -> tuple[Overwrite, ...]:
 
 
 async def _world(
-    sessions: async_sessionmaker[AsyncSession], rooms: Mapping[str, StoredRoom] | None = None
+    sessions: async_sessionmaker[AsyncSession],
+    rooms: Mapping[str, StoredRoom] | None = None,
+    *,
+    internal_roles: tuple[str, ...] = (),
+    team_rooms: tuple[str, ...] = (),
+    north_room: Channel | None = None,
 ) -> World:
     """The workspace, with the audience hold's room facts `rooms` (none by default)."""
     now = datetime.now(UTC)
@@ -132,6 +137,14 @@ async def _world(
             full_name="example-org/north-tools",
             installation_id=4401,
         )
+        if internal_roles:
+            await set_access_policy(
+                session,
+                tenant_id=tenant,
+                policy=TenantAccessPolicy(
+                    internal_role_ids=internal_roles, team_room_ids=team_rooms
+                ),
+            )
         generation = await publish_facts(
             session,
             tenant_id=tenant,
@@ -148,7 +161,8 @@ async def _world(
                 roles={GUILD: READS, NORTH_ROLE: 0, SOUTH_ROLE: 0},
                 channels=(
                     Channel(OPEN_ROOM, 0, name="open-room"),
-                    Channel(NORTH_ROOM, 0, name="north-room", overwrites=_kept_for(NORTH_ROLE)),
+                    north_room
+                    or Channel(NORTH_ROOM, 0, name="north-room", overwrites=_kept_for(NORTH_ROLE)),
                     Channel(SOUTH_ROOM, 0, name="south-room", overwrites=_kept_for(SOUTH_ROLE)),
                 ),
                 members=(
@@ -274,6 +288,63 @@ async def _switch(w: World, value: str) -> None:
             set_by=None,
             surface="cli",
         )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("staff", "fits"),
+        ("guest", "fits"),
+        ("contained", "contained room"),
+        ("excluded", "excluded room"),
+        ("voice", "unsupported room type"),
+        ("stage", "unsupported room type"),
+        ("implicit", "no named Space is configured"),
+        ("empty", "no human viewers"),
+    ],
+)
+async def test_spaces_check_data_server_fit(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    case: str,
+    reason: str,
+) -> None:
+    overwrites = {
+        "contained": (),
+        "empty": (Overwrite(ROLE, GUILD, 0, DISCORD_VIEW_CHANNEL),),
+    }.get(case, _kept_for(NORTH_ROLE))
+    w = await _world(
+        schema_sessionmaker,
+        internal_roles=(NORTH_ROLE,),
+        team_rooms=(OPEN_ROOM,) if case == "guest" else (),
+        north_room=Channel(
+            NORTH_ROOM,
+            {"voice": 2, "stage": 13}.get(case, 0),
+            name="north-room",
+            overwrites=overwrites,
+        ),
+    )
+    policy = yaml.safe_load(FILE)
+    north = policy["spaces"]["north"]
+    north["mcp_servers"] = ["reports"]
+    if case in ("guest", "contained"):
+        north["guest_roles"] = [SOUTH_ROLE]
+    if case == "contained":
+        north["rooms"] = [NORTH_ROOM]
+    elif case == "excluded":
+        policy["excluded_rooms"] = [NORTH_ROOM]
+    elif case == "implicit":
+        policy["spaces"] = {}
+    report, status = await _checked(w, _file(tmp_path, yaml.safe_dump(policy)), full=True)
+    assert status == 0
+    assert f"#north-room ({NORTH_ROOM}) | data server: {reason}" in report, report
+    fitting = int(reason == "fits")
+    assert f"Data server fit: {fitting} fit, {3 - fitting} do not fit." in report
+    if case == "guest":
+        assert (
+            f"#open-room ({OPEN_ROOM}) | data server: every viewer must be a staff member "
+            "of a Space without pinned rooms"
+        ) in report
 
 
 async def test_check_says_what_apply_would_change_and_who_reaches_less_and_changes_nothing(

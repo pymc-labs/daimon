@@ -112,6 +112,7 @@ class _RoomEvidence:
     settings_json: str = field(repr=False)
     room_claim: Literal["team", "narrow"]
     viewers: tuple[SignedViewer, ...]
+    all_readers_internal: bool
     history: History
     room: ChannelPermissions
     restrictions: tuple[Restriction, ...]
@@ -139,6 +140,7 @@ class RoutineRoomEvidence:
     settings_json: str = field(repr=False)
     history: History
     policy_rev: int
+    all_readers_internal: bool
     deadline: float
 
 
@@ -551,7 +553,8 @@ async def signed_write_evidence_in(
         refuse_ask=False,
     )
     if isinstance(result, EvidenceCandidate) and (
-        declaration.workspaces != frozenset({f"discord:{result.facts.guild_id}"})
+        not result.facts.all_readers_internal
+        or declaration.workspaces != frozenset({f"discord:{result.facts.guild_id}"})
         or not write_may_be_asked(
             declaration,
             caller=caller,
@@ -679,11 +682,7 @@ async def _room_evidence_in(
         elif thread is not None or thread_row is not None:
             return EvidenceRefused("not_public")
 
-    if (
-        parent_row.contained
-        or parent_row.team_by_mark
-        or (thread_row is not None and (thread_row.contained or thread_row.team_by_mark))
-    ):
+    if parent_row.contained or (thread_row is not None and thread_row.contained):
         return EvidenceRefused("not_internal")
     if thread_row is not None and thread_row.narrow != parent_row.narrow:
         return EvidenceRefused("invalid")
@@ -750,11 +749,11 @@ async def _room_evidence_in(
     if (
         spec is None
         or space_name == WORKSPACE
-        or parent_id not in spec.rooms
         or operation.server not in spec.mcp_servers
         or space_id is None
-        or calculation.workspace.pinned.get(parent_id) != space_id
         or found.standing != "member"
+        or not found.fits
+        or (thread is not None and not found.thread_confirmed)
     ):
         return EvidenceRefused("space_denied")
     (opened,) = calculation.open_spaces(operation.server)
@@ -765,16 +764,14 @@ async def _room_evidence_in(
         return EvidenceRefused("space_denied")
 
     members_by_id = {member.id: member for member in members}
-    if thread is not None and not found.all_readers_internal:
-        return EvidenceRefused("not_internal")
+    all_readers_internal = True
     internal_roles = frozenset(policy.internal_role_ids)
     viewers: list[SignedViewer] = []
     for viewer_id in sorted(found.readers):
         member = members_by_id.get(viewer_id)
         if member is None or member.is_bot:
             return EvidenceRefused("not_internal")
-        if thread is None and internal_roles.isdisjoint(member.role_ids):
-            return EvidenceRefused("not_internal")
+        all_readers_internal &= not internal_roles.isdisjoint(member.role_ids)
         viewers.append(SignedViewer(member.id, member.role_ids))
 
     history = confirmed_history(calculation.history(), raw=raw.facts, rows=rows)
@@ -802,6 +799,7 @@ async def _room_evidence_in(
             opened.settings,
             history,
             evidence.base.rev,
+            all_readers_internal,
             deadline,
         )
     assert isinstance(caller.person, UUID) and thread_id is not None and thread_type is not None
@@ -838,6 +836,7 @@ async def _room_evidence_in(
             opened.settings,
             room_claim,
             tuple(viewers),
+            all_readers_internal,
             history,
             room,
             restrictions,

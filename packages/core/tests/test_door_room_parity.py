@@ -35,7 +35,17 @@ from mux.testing.isolated_sdk import build_async_anthropic
 
 from .test_door_decision import SECRET, SESSION, SESSION_PATH, ReadSetup
 from .test_door_decision import read_setup as read_setup
-from .test_signed_evidence import ASKER, GENERAL, GUILD, OPERATION, TEAM, THREAD, VR, _at
+from .test_signed_evidence import (
+    ASKER,
+    GENERAL,
+    GUILD,
+    OPERATION,
+    TEAM,
+    THREAD,
+    VR,
+    _at,
+    _stored_change,
+)
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -156,6 +166,8 @@ async def _stamp_reused_session(setup: ReadSetup, effective: dict) -> None:
     ("case", "claude_allowed", "hosted_allowed"),
     [
         ("wide-room-writable-memory", True, True),
+        ("one-member-outside-writable-memory", True, True),
+        ("three-team-members-outside-writable-memory", False, False),
         ("no-mention", False, False),
         ("private-thread", False, False),
         ("shared-channel", False, False),
@@ -201,6 +213,16 @@ async def test_room_read_verdicts(
         case == "next-turn-after-narrowing"
     ):
         _narrow_room(setup)
+    if case in ("one-member-outside-writable-memory", "three-team-members-outside-writable-memory"):
+        await _stored_change(setup.room, team_role_ids=[TEAM])
+        blocked = "710000000000000091"
+        setup.discord.server.roles[int(blocked)] = 0
+        members = ("730000000000000011", "730000000000000012", "730000000000000013")
+        for member in members[:1] if case.startswith("one") else members:
+            setup.discord.server.members.append({"user": {"id": member}, "roles": [TEAM, blocked]})
+        setup.discord.channel(GENERAL)["permission_overwrites"].append(
+            {"id": blocked, "type": 0, "allow": "0", "deny": str(VR)}
+        )
     if case == "stored-readers-rule-during-turn":
         await _set_readers_rule(setup)
 
@@ -235,7 +257,9 @@ async def test_room_read_verdicts(
 
     hosted_refusal = None
     try:
-        await _hosted_read(setup)
+        hosted = await _hosted_read(setup)
+        assert hosted.confirm_release is not None
+        await hosted.confirm_release(hosted.deadline)
     except ReadRefused as refusal:
         hosted_refusal = refusal.reason
 

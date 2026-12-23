@@ -398,6 +398,39 @@ class RoomWriteApprovals:
                 return
             await self._wait_for_edit_retry(delay)
 
+    async def _remove_refused_page(self, message: discord.Message) -> None:
+        try:
+            async with asyncio.timeout(_EDIT_BUDGET_S):
+                await message.delete()
+            return
+        except discord.NotFound:
+            return
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError):
+            pass
+
+        view = notice_card(_ENDED)
+        view.stop()
+
+        async def edit() -> None:
+            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+
+        await self._queued_edit_with_retry(message, edit, "door.approval_page_cleanup_failed")
+
+    async def _queued_edit_with_retry(
+        self, message: discord.Message, edit: Callable[[], Awaitable[None]], failed_event: str
+    ) -> None:
+        # Keep retries ordered with other edits. Wait only for the first attempt.
+        first_attempt = asyncio.get_running_loop().create_future()
+        task = queue_card_edit(
+            self._retry_edit(edit, first_attempt=first_attempt),
+            card_key=("discord", message.id),
+            failure_errors=(discord.HTTPException, discord.RateLimited),
+            failed_event=failed_event,
+        )
+        await asyncio.wait(
+            {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
+        )
+
     async def _show_notice(
         self,
         message: discord.Message,
@@ -426,18 +459,7 @@ class RoomWriteApprovals:
             )
             return
 
-        # Keep retries in the same queue so an older outcome cannot land after
-        # a later settlement. The turn only waits for the usual first edit budget.
-        first_attempt = asyncio.get_running_loop().create_future()
-        task = queue_card_edit(
-            self._retry_edit(edit, first_attempt=first_attempt),
-            card_key=("discord", message.id),
-            failure_errors=(discord.HTTPException, discord.RateLimited),
-            failed_event="door.approval_notice_edit_failed",
-        )
-        await asyncio.wait(
-            {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
-        )
+        await self._queued_edit_with_retry(message, edit, "door.approval_notice_edit_failed")
 
     async def _observe_card(
         self, sessions: Sessions, row: WriteProofRow, *, startup_clock: Clock | None = None
@@ -716,6 +738,8 @@ class RoomWriteApprovals:
         stop_task = asyncio.create_task(stopped.wait())
         message: discord.Message | None = None
         posted_page = ""
+        posted_messages: list[discord.Message] = []
+        posting_refused = False
         current = row
         allowed = False
         press_started = False
@@ -729,7 +753,7 @@ class RoomWriteApprovals:
                     sessions, row, stop=stopped.is_set(), confirmation_failed=True, clock=db_clock
                 )
             finally:
-                if message is not None:
+                if message is not None and not posting_refused:
                     await self._show_notice(message, posted_page, row.id, closed, server)
             return closed
 
@@ -771,18 +795,37 @@ class RoomWriteApprovals:
                 timer = self._timeout_at(deadline)
 
                 async def post_pages() -> bool:
-                    nonlocal message, posted_page, current
+                    nonlocal message, posted_page, current, posting_refused
                     lock = self._posting.setdefault(thread.id, asyncio.Lock())
                     async with lock:
                         for position, page in enumerate(pages):
                             if stopped.is_set() or asyncio.get_running_loop().time() >= deadline:
                                 return False
+                            # Issuing the card established authority for the first page.
+                            if position:
+                                posting_refused = True
+                                ready = await apply_live(
+                                    lambda compare, pos=position: proofs.BeforePost(
+                                        row.id, pos, compare=compare
+                                    )
+                                )
+                                current = ready.row or current
+                                if ready.outcome is not proofs.Outcome.POST_READY:
+                                    return False
+                                posting_refused = False
+                                if (
+                                    stopped.is_set()
+                                    or asyncio.get_running_loop().time() >= deadline
+                                ):
+                                    return False
                             last = position == len(pages) - 1
                             message = await thread.send(
                                 view=disabled if last else _view(page, proof=row.id),
                                 allowed_mentions=discord.AllowedMentions.none(),
                             )
                             posted_page = page
+                            posted_messages.append(message)
+                            posting_refused = True
                             posted = await apply_live(
                                 lambda compare, pos=position, mid=str(message.id), complete=last: (
                                     proofs.Post(row.id, pos, mid, complete, compare=compare)
@@ -793,6 +836,7 @@ class RoomWriteApprovals:
                                 proofs.Outcome.POSTED if last else proofs.Outcome.FRAGMENT_RECORDED
                             ):
                                 return False
+                            posting_refused = False
                     return True
 
                 async with timer:
@@ -871,7 +915,7 @@ class RoomWriteApprovals:
                     confirmation_failed=press_started,
                     clock=db_clock,
                 )
-            if message is not None:
+            if message is not None and not posting_refused:
                 await self._show_notice(message, posted_page, row.id, notice_row, server)
             if allowed and stopped.is_set():
                 allowed = False
@@ -899,7 +943,21 @@ class RoomWriteApprovals:
             self._waiters.pop(row.id, None)
             receive.cancel()
             stop_task.cancel()
-            self._running.remove(row.id)
+            try:
+                if posting_refused:
+                    results = await asyncio.gather(
+                        *(self._remove_refused_page(page) for page in posted_messages),
+                        return_exceptions=True,
+                    )
+                    for page, result in zip(posted_messages, results, strict=True):
+                        if isinstance(result, BaseException):
+                            log.warning(
+                                "door.approval_page_cleanup_failed",
+                                message_id=page.id,
+                                error_type=type(result).__name__,
+                            )
+            finally:
+                self._running.remove(row.id)
 
         if allowed:
             return ToolConfirmationResult(allow=True, on_card=True, retire_unsent=retire_unsent)

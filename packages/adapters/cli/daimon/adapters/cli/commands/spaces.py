@@ -52,6 +52,8 @@ from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
+from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -59,6 +61,7 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.errors import DaimonError
 from daimon.core.observability import redact_text
 from daimon.core.place_decision import room_facts_for
+from daimon.core.signed_contents import SIGNED_ROOM_TYPES
 from daimon.core.spaces import (
     CARRIED_KEYS,
     HELD_PATH,
@@ -868,6 +871,7 @@ def _askers(raw: StoredRawFacts, now: datetime) -> dict[str, str]:
 class _Room:
     room: str
     viewers: int
+    data_server: str
     changes: list[tuple[int, _Change]]
     """Each distinct change, with how many of the room's viewers it is for."""
 
@@ -932,10 +936,43 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
     today = _facts(raw, now, plan.today(), audience)
     then = _facts(raw, now, plan.policy, audience)
 
-    def change(call: Call) -> _Change:
+    specs = spaces_of(then["policy"])
+    facts = raw.facts
+    room_facts = compute_room_facts(
+        guild_id=facts.guild_id,
+        members=(
+            AudienceMember(
+                m.id,
+                frozenset(m.role_ids),
+                m.is_bot,
+                m.id == facts.owner_id,
+                m.timed_out_until is not None and m.timed_out_until > now,
+            )
+            for m in facts.members
+        ),
+        role_permissions=facts.roles,
+        channels=[
+            AudienceChannel(
+                c.id,
+                c.type,
+                c.name,
+                c.parent_id,
+                tuple(
+                    DiscordOverwrite(o.target_id, o.target_type, o.allow, o.deny)
+                    for o in c.overwrites
+                ),
+            )
+            for c in facts.channels
+        ],
+        internal_role_ids=plan.policy.internal_role_ids,
+        team_role_ids=plan.policy.team_role_ids,
+        team_room_ids=plan.policy.team_room_ids,
+    )
+
+    def change(call: Call, found: Audience) -> _Change:
         return _Change(
             _have(decide(today, call), audience.usable),
-            _have(decide(then, call), audience.usable),
+            _have(found, audience.usable),
             audience.usable,
         )
 
@@ -950,17 +987,29 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
         for reader in readers:
             by.setdefault(askers.get(reader, reader), []).append(reader)
         counts: dict[_Change, int] = {}
+        placements: list[Audience] = []
         for asker, group in (by or {None: []}).items():
-            found = change(Call(HELD_PATH, asker, channel=c.id))
+            call = Call(HELD_PATH, asker, channel=c.id)
+            placement = decide(then, call)
+            placements.append(placement)
+            found = change(call, placement)
             counts[found] = counts.get(found, 0) + len(group)
             for person in group:
                 kinds.setdefault(person, []).append(found.kind)
-        rooms.append(_Room(c.id, len(readers), [(n, ch) for ch, n in counts.items()]))
+        fit = _data_server_fit(
+            placements,
+            specs,
+            signed_room=c.type in SIGNED_ROOM_TYPES,
+            excluded=c.id in plan.policy.excluded_room_ids,
+            contained=room_facts[c.id].contained if c.id in room_facts else True,
+        )
+        rooms.append(_Room(c.id, len(readers), fit, [(n, ch) for ch, n in counts.items()]))
     asked: dict[str, _Change] = {}
     private: dict[str, _Change] = {}
     for person, asker in askers.items():
         if asker not in asked:
-            asked[asker] = change(Call(_DM_PATH, asker))
+            call = Call(_DM_PATH, asker)
+            asked[asker] = change(call, decide(then, call))
         private[person] = asked[asker]
         kinds[person].append(private[person].kind)
     people: dict[str, _Kind] = {
@@ -970,6 +1019,38 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
         for person, mine in kinds.items()
     }
     return _Reaches(rooms, private, people)
+
+
+def _data_server_fit(
+    placements: list[Audience],
+    specs: Mapping[str, SpaceSpec],
+    *,
+    signed_room: bool,
+    excluded: bool,
+    contained: bool,
+) -> str:
+    """Summarize fit after applying the draft to the current Discord facts."""
+    if not specs:
+        return "no named Space is configured"
+    if not signed_room:
+        return "unsupported room type"
+    if excluded:
+        return "excluded room"
+    if not placements[0].readers:
+        return "no human viewers"
+    if contained:
+        return "contained room"
+    opened = {name for found in placements for name in found.spaces if name in specs}
+    if not opened:
+        return placements[0].reason
+    attached = {name for name in opened if specs[name].mcp_servers}
+    if not attached:
+        return "no data server is attached"
+    if any(found.fits and attached.intersection(found.spaces) for found in placements):
+        return "fits"
+    if any(not specs[name].pinned for name in attached):
+        return "every viewer must be a staff member of a Space without pinned rooms"
+    return "a staff member of the Space must ask"
 
 
 _KIND_WORDS: Final[Mapping[_Kind, str]] = {
@@ -1032,6 +1113,10 @@ def _reach_lines(found: _Reaches, plan: _Plan, audience: _AudienceFacts, full: b
             if change.kind != "same"
         ]
         lines += _capped(said, full)
+    lines.append("Data server fit after applying this file:")
+    lines += _capped(
+        [f"{names.room(r.room)} | data server: {r.data_server}" for r in found.rooms], full
+    )
     groups: dict[_Change, list[str]] = {}
     for person, change in found.private.items():
         if change.kind != "same":
@@ -1107,6 +1192,8 @@ def _summary(plan: _Plan, found: _Reaches | None) -> list[str]:
         lines.append("- Who would reach more or less: not known (see below).")
     else:
         lines.append(f"- Rooms: {_tally([r.kind for r in found.rooms])}.")
+        fitting = sum(room.data_server == "fits" for room in found.rooms)
+        lines.append(f"- Data server fit: {fitting} fit, {len(found.rooms) - fitting} do not fit.")
         lines.append(
             "- People, across the rooms they view and their private place: "
             f"{_tally(list(found.people.values()))}."

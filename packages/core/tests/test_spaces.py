@@ -62,6 +62,40 @@ PRIVATE_PATHS = (DM, WEB, MCP)
 FIXTURE = Path(__file__).parent / "fixtures" / "spaces_policy.yaml"
 
 
+@pytest.mark.parametrize(
+    ("rooms", "roles", "other_pins", "stored_pins", "expected"),
+    [
+        ((), [{TEAM_A}], (), {}, True),
+        ((), [{TEAM_A}, {GUEST_A}], (), {}, False),
+        ((), [{TEAM_A}], (), {GENERAL: "other"}, False),
+        ((), [{TEAM_A}], (GENERAL,), {}, False),
+        ((), [{TEAM_A}], (), None, True),
+        ((), [{TEAM_B}], (), {}, False),
+        ((), [{GUEST_A, TEAM_C}], (), {}, False),
+        ((), [], (), {}, False),
+        ((GENERAL,), [{TEAM_A}, {GUEST_A}], (), {GENERAL: "example"}, True),
+        ((GENERAL,), [{GUEST_A}], (), {}, False),
+        ((GENERAL,), [{TEAM_A}], (), {GENERAL: "other"}, False),
+        ((GENERAL,), [{ACME}], (), {GENERAL: "example"}, False),
+        ((SMALL,), [{TEAM_A}], (), {GENERAL: "example"}, False),
+        ((GENERAL,), [], (), {GENERAL: "example"}, False),
+    ],
+)
+def test_space_fits(rooms, roles, other_pins, stored_pins, expected):
+    spec = spaces.SpaceSpec("example", rooms, (TEAM_A, TEAM_B), (GUEST_A,))
+    assert (
+        spaces.space_fits(
+            spec,
+            GENERAL,
+            tuple(map(frozenset, roles)),
+            frozenset({TEAM_A, TEAM_C}),
+            frozenset((*rooms, *other_pins)),
+            stored_named_pins=stored_pins,
+        )
+        is expected
+    )
+
+
 def key(room: str) -> str:
     return f"discord:{GUILD}:{room}"
 
