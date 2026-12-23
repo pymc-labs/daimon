@@ -936,8 +936,9 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     async def sync(*_args: object, **_kwargs: object) -> None:
         calls.append("sync")
 
-    async def refresh(*_args: object, **_kwargs: object) -> None:
+    async def refresh(*_args: object, **_kwargs: object) -> frozenset[str]:
         calls.append("refresh")
+        return frozenset({server_url})
 
     monkeypatch.setattr(session_update_ops, "sync_agent_mcp_credentials", sync)
     monkeypatch.setattr(session_update_ops, "refresh_mounted_mcp_vaults", refresh)

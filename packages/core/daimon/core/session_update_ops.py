@@ -4,7 +4,7 @@ The shell half of `session_compat`: that module decides *what* has to change,
 this one performs it against the API and reports the configuration the session
 runs afterwards. Nothing here decides anything — the op list is the decision.
 
-Two failure shapes are deliberately not exceptions:
+Three failure shapes the caller must act on:
 
 - `SessionBusy` — MA refuses `sessions.update` while the session is running
   ("Cannot update agent while session is running"). That is a wait, not a
@@ -14,6 +14,10 @@ Two failure shapes are deliberately not exceptions:
   against a session whose secrets just vanished, but it carries the snapshot
   the caller must persist: with `env_sha256` cleared, the next bind's decision
   is another `ReplaceEnvFile` that only has to add.
+- `RelayVaultMissing` — the agent has a signed-identity server this session holds
+  no credential for and can never gain one, because MA fixes a session's vaults
+  at create. It IS an exception, raised before any op runs: the caller replaces
+  the session, whose successor mounts a relay vault.
 
 Every other API failure propagates; the caller turns it into a preparation
 failure that leaves the old session live and untouched.
@@ -104,7 +108,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-__all__ = ["AppliedOps", "EnvMountLost", "SessionBusy", "apply_update_ops"]
+__all__ = [
+    "AppliedOps",
+    "EnvMountLost",
+    "RelayVaultMissing",
+    "SessionBusy",
+    "apply_update_ops",
+]
 
 _ENV_MOUNT_PATH = ".env"
 _RUNNING_MARKER = "while session is running"
@@ -137,6 +147,17 @@ class EnvMountLost(DaimonError):
     def __init__(self, *, snapshot: SessionSnapshot, session_id: str) -> None:
         super().__init__(f"the .env resource for session {session_id} could not be remounted")
         self.snapshot = snapshot
+        self.session_id = session_id
+
+
+class RelayVaultMissing(Exception):
+    """The agent's signed servers need a vault this session was created without.
+
+    Not a `DaimonError`: it asks for a new session, and is no failure to report.
+    """
+
+    def __init__(self, *, session_id: str) -> None:
+        super().__init__(f"session {session_id} mounts no vault for the agent's signed servers")
         self.session_id = session_id
 
 
@@ -358,7 +379,7 @@ async def apply_update_ops(
                     item.local_url for item in recorded.declared_receivers
                 ),
             }
-        await refresh_mounted_mcp_vaults(
+        reachable = await refresh_mounted_mcp_vaults(
             anthropic,
             vault_ids=mounted_vaults,
             account_id=account_id,
@@ -372,6 +393,8 @@ async def apply_update_ops(
             hold=hold,
             **receiver,
         )
+        if not reachable.issuperset(relay_urls):
+            raise RelayVaultMissing(session_id=session_id)
 
     for op in ops:
         match op:

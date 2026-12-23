@@ -37,6 +37,7 @@ import hashlib
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Literal, Protocol
 
 import anthropic as anthropic_pkg
@@ -102,6 +103,7 @@ from daimon.core.session_snapshot import (
 from daimon.core.session_update_ops import (
     AppliedOps,
     EnvMountLost,
+    RelayVaultMissing,
     SessionBusy,
     apply_update_ops,
 )
@@ -487,6 +489,7 @@ async def _run_replacement(
     deadline: dt.datetime,
     now: dt.datetime,
     receiver_replacement: bool = False,
+    relay_replacement: bool = False,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
 
@@ -502,6 +505,8 @@ async def _run_replacement(
             target_fingerprint = hashlib.sha256(
                 f"{target_fingerprint}:receiver".encode()
             ).hexdigest()
+        if relay_replacement:
+            target_fingerprint = hashlib.sha256(f"{target_fingerprint}:relay".encode()).hexdigest()
         if "budget_channel" in reasons:
             target = f"{target_fingerprint}:{admission.budget_channel_id!r}"
             target_fingerprint = hashlib.sha256(target.encode()).hexdigest()
@@ -622,6 +627,7 @@ async def _run_replacement(
         new_session_id=fresh.ma_session_id,
         transfer_kind=None if replacement is None else replacement.transfer_kind,
         **({"trigger": "untried_receiver_offer"} if receiver_replacement else {}),
+        **({"trigger": "relay_vault_missing"} if relay_replacement else {}),
     )
     return _Replaced(
         fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
@@ -716,25 +722,34 @@ async def prepare_session_for_turn(
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Queue before the advisory-lock transaction checks out a connection."""
 
+    prepare = partial(
+        _prepare_session_for_turn_locked,
+        deps,
+        admission,
+        ops=ops,
+        tenant_id=tenant_id,
+        platform=platform,
+        external_user_id=external_user_id,
+        thread_id=thread_id,
+        session_account_id=session_account_id,
+        reuse_existing=reuse_existing,
+        capabilities=capabilities,
+        transfer=transfer,
+        deadline=deadline,
+        now=now,
+        find_carry_over=find_carry_over,
+        receiver_offer=receiver_offer,
+    )
+
     async def attempt():
         async with deps.preparation_gate.hold(), pool_headroom(deps.sessionmaker, preparation=True):
-            return await _prepare_session_for_turn_locked(
-                deps,
-                admission,
-                ops=ops,
-                tenant_id=tenant_id,
-                platform=platform,
-                external_user_id=external_user_id,
-                thread_id=thread_id,
-                session_account_id=session_account_id,
-                reuse_existing=reuse_existing,
-                capabilities=capabilities,
-                transfer=transfer,
-                deadline=deadline,
-                now=now,
-                find_carry_over=find_carry_over,
-                receiver_offer=receiver_offer,
-            )
+            try:
+                return await prepare()
+            except RelayVaultMissing as missing:
+                # The refresh changed nothing. Decide again from the start, under the lock,
+                # so a running turn, a checkpoint and a retry are handled as for any other
+                # replacement.
+                return await prepare(without_relay_vault=missing.session_id)
 
     return await retry_fences(attempt)
 
@@ -808,8 +823,12 @@ async def _prepare_session_for_turn_locked(
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
     receiver_offer: ReceiverOffer | None = None,
+    without_relay_vault: str | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Find, refresh or replace this caller's session, then bind its recorder.
+
+    `without_relay_vault` is a session a refresh found unable to reach the agent's
+    signed servers (`RelayVaultMissing`): it is replaced, never refreshed again.
 
     Billing binds to the model the bound session actually runs — the fresh
     session's own snapshot, or the reused row's recorded one — never the
@@ -1146,7 +1165,10 @@ async def _prepare_session_for_turn_locked(
             else ReceiverOffers()
         )
         receiver_replacement = bool(offers.pending)
-        if receiver_replacement:
+        relay_replacement = without_relay_vault == row.ma_session_id and not isinstance(
+            decision, ReplaceSession
+        )
+        if receiver_replacement or relay_replacement:
             reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons
             decision = ReplaceSession(reasons=tuple(dict.fromkeys((*reasons, "mcp_servers"))))
 
@@ -1313,6 +1335,7 @@ async def _prepare_session_for_turn_locked(
                 reasons=decision.reasons,
                 fresh_start=fresh_start,
                 receiver_replacement=receiver_replacement,
+                relay_replacement=relay_replacement,
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
