@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -234,6 +235,23 @@ async def _refused(case, reason, **changes):
     assert refused.value.reason == reason
     assert case.pool.checkedout() == 1, "the decision leaked a reserved connection"
     return refused.value
+
+
+@pytest.mark.parametrize(
+    "expires_at", [datetime(2026, 1, 1), "invalid"], ids=["naive", "malformed"]
+)
+async def test_agent_chat_driver_refuses_an_invalid_expiry(build, monkeypatch, expires_at):
+    case = await build("hub")
+    driver = case.api.AgentChatDriver(
+        case.identity.tenant_id,
+        case.identity.account_id,
+        case.identity.platform_user_id,
+        uuid4(),
+        "chat-grant",
+        cast(datetime, expires_at),
+    )
+    monkeypatch.setattr(case.api.AgentChatDriver, "confirm", AsyncMock(return_value=True))
+    await _refused(case, "invalid", entrance=driver)
 
 
 async def _at_barrier(case, patch, module, name, action, *, before=False):

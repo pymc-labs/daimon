@@ -34,6 +34,7 @@ from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.door_registration import personal_registrations
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
@@ -47,6 +48,7 @@ from daimon.core.features.tool_gate import (
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
@@ -59,9 +61,10 @@ from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
 from daimon.core.workflows.runs import running_action_tool
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
+from sqlalchemy.exc import SQLAlchemyError
 
 import mcp.types as mt
 
@@ -275,6 +278,27 @@ async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
         return False
 
 
+async def _in_agent_chat(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the credential is from an unplaced Discord agent chat with a personal
+    registration in its workspace. A failed lookup keeps the tools hidden."""
+    if (
+        auth.platform != "discord"
+        or auth.hold is not None
+        or auth.requester_account_id is not None
+        or not any(
+            target.workspace_id == auth.external_id
+            for target in personal_registrations(runtime.settings)
+        )
+    ):
+        return False
+    try:
+        found = await _agent_chat_session(runtime, auth)
+    except SQLAlchemyError:
+        log.warning("capability_gate.agent_chat_read_failed", exc_info=True)
+        return False
+    return found is not None and found[0].channel_id is None
+
+
 _NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."
 
 
@@ -410,6 +434,12 @@ class CapabilityGateMiddleware(Middleware):
                 _SEARCHING.reset(token)
         if not isinstance(auth, AuthIdentity):
             return await call_next(context)
+        if (
+            tool in COMPANY_DATA_TOOLS
+            and auth.daimon_tools is not None
+            and tool not in auth.daimon_tools
+        ):
+            raise NotFoundError(f"Unknown tool: {tool!r}")
         arguments = context.message.arguments or {}
         origin_context_id = arguments.get("origin_context_id")
         parts = candidate_old_names(tool, arguments)
@@ -444,6 +474,13 @@ class CapabilityGateMiddleware(Middleware):
             or not in_workspace(FEATURES[k], settings, auth.tenant_id)
         )
         tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
+        # Listed only where the agent's own tool list names them, so no list ever changes;
+        # any other agent finds them by search, in an agent chat alone.
+        if auth.daimon_tools is not None or not (
+            _SEARCHING.get() and await _in_agent_chat(self._runtime, auth)
+        ):
+            hidden = COMPANY_DATA_TOOLS - (auth.daimon_tools or frozenset())
+            tools = [t for t in tools if t.name not in hidden]
         pageless = _pageless(settings, auth.tenant_id)
         if _watchless(settings, auth):
             tools = [t for t in tools if t.name not in WATCH_TOOLS]

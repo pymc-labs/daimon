@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_pins import agent_pin_names
@@ -13,6 +13,9 @@ from daimon.core.permissions import hub_sees
 from daimon.core.place_decision import Operation, PlaceCalculation, restriction_for
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: What an agent in a signed-in person's coding-tool conversation reads company data with.
+COMPANY_DATA_TOOLS: Final = frozenset({"find_company_data", "read_company_data"})
 
 
 @dataclass(frozen=True, slots=True)
