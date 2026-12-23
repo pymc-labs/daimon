@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
@@ -35,7 +34,6 @@ from daimon.core.confirmation import (
     ToolRuleCardReference,
     confirmed_tools_for_tenant,
 )
-from daimon.core.connections.review import agent_instructions
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.context_provider import ContextHook, ContextRequest, LoadedProvider
 from daimon.core.errors import TurnError
@@ -1874,44 +1872,6 @@ async def _repo_memory_state(
     )
 
 
-_INSTRUCTIONS_KEPT_S = 86_400.0
-"""How long this process remembers what it sent a session, before sending it again."""
-
-
-_NO_INSTRUCTIONS = hashlib.sha256(b"").hexdigest()
-"""What is remembered for a session that was sent none."""
-_INSTRUCTIONS_CHANGED = "Earlier connection instructions in this conversation no longer apply.\n"
-"""Put before a session's new instructions, or alone, when the ones it was sent changed or went."""
-
-
-async def _connection_instructions(
-    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, session_id: str
-) -> tuple[str, str | None]:
-    """What to put before the message, and the digest to remember once the turn completes.
-
-    A session gets the agent's approved connection instructions when it starts or is replaced,
-    and again when they change, after a line saying the earlier ones no longer apply (alone
-    when they went). A restart sends them once more. Nothing is read with connections off."""
-    if not admission.feature_on("connections"):
-        return "", None
-    text = await agent_instructions(
-        deps.sessionmaker, tenant_id=tenant_id, agent_id=admission.agent.id
-    )
-    if text is None:
-        return "", None
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    before = deps.instructions_sent.recall(session_id)
-    if before == digest:
-        return "", digest
-    return (text if before in (None, _NO_INSTRUCTIONS) else _INSTRUCTIONS_CHANGED + text), digest
-
-
-def _instructions_delivered(deps: TurnDeps, session_id: str, digest: str | None) -> None:
-    """Remember a completed turn's instructions; a turn that did not complete sends them again."""
-    if digest is not None:
-        deps.instructions_sent.remember(session_id, digest, for_s=_INSTRUCTIONS_KEPT_S)
-
-
 async def _record_memory_state(
     deps: TurnDeps,
     *,
@@ -3269,12 +3229,6 @@ async def run_prepared_turn_impl(
             ) as attempt_confirmation:
                 with output_authorization(guard):
                     try:
-                        said, said_digest = await _connection_instructions(
-                            deps,
-                            prepared.admission,
-                            tenant_id=tenant_id,
-                            session_id=ma_session_id,
-                        )
                         state = await run_turn(
                             **_turn_port_kwargs(
                                 deps,
@@ -3289,7 +3243,7 @@ async def run_prepared_turn_impl(
                             anthropic=deps.anthropic,
                             session_id=ma_session_id,
                             user_message=_frame_user_message(
-                                prefix=prefix + said + await briefing(prepared.admission, cancel),
+                                prefix=prefix + await briefing(prepared.admission, cancel),
                                 message=with_memory_prefix(user_message, repo_memory),
                                 context=context,
                                 origin=origin,
@@ -3315,7 +3269,6 @@ async def run_prepared_turn_impl(
                             ),
                         )
                         if state.error is None and state.termination == TerminationReason.COMPLETED:
-                            _instructions_delivered(deps, ma_session_id, said_digest)
                             await _record_memory_state(
                                 deps,
                                 tenant_id=tenant_id,
@@ -3519,18 +3472,11 @@ async def run_prepared_turn_impl(
                     ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
-                    recovery_said, recovery_digest = await _connection_instructions(
-                        deps,
-                        recovery_admission,
-                        tenant_id=tenant_id,
-                        session_id=new_session_id,
-                    )
                     reseeded_message = _frame_user_message(
                         prefix=(
                             plans
                             + sources
                             + loss_user_prefix
-                            + recovery_said
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
                         message=with_memory_prefix(reseed, recovery_memory),
@@ -3587,7 +3533,6 @@ async def run_prepared_turn_impl(
                         recovered_state.error is None
                         and recovered_state.termination == TerminationReason.COMPLETED
                     ):
-                        _instructions_delivered(deps, new_session_id, recovery_digest)
                         await _record_memory_state(
                             deps,
                             tenant_id=tenant_id,

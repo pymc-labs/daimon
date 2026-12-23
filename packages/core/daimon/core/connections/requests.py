@@ -5,8 +5,6 @@ Each function takes an `Actor` and answers with an outcome a route or a chat too
 a decision `Decided`. A person who adds a connection manages it, and so do admins. Anything
 that widens who can reach a connection or what it may do needs an admin; the same change by
 anyone else opens one request. Tightening, pausing and unsharing apply at once.
-
-A change that alters what an agent is given ends with `agents.sync`.
 """
 
 from __future__ import annotations
@@ -109,11 +107,6 @@ async def _connection(
     return await store.get_connection(
         session, tenant_id=actor.person.tenant_id, connection_id=connection_id
     )
-
-
-async def _synced(deps: Deps, conn: ConnectionRow, text: str = "") -> Done:
-    unsynced = await agents.sync(deps, conn.tenant_id, conn.id)
-    return Done(text, unsynced=unsynced)
 
 
 def _is_door(deps: Deps, key: str, url: str) -> bool:
@@ -401,8 +394,7 @@ async def share(
             else []
         )
     text = f"Shared. Tools approved: {inbox.tool_list(approved)}." if approved else "Shared."
-    done = await _synced(deps, conn, text) if first else Done(text)
-    return Done(done.text, share=row, unsynced=done.unsynced)
+    return Done(text, share=row)
 
 
 async def unshare(deps: Deps, actor: Actor, share_id: uuid.UUID) -> Outcome:
@@ -456,7 +448,7 @@ async def set_changes(
                 by=actor.person.account_id,
                 now=deps.clock(),
             )
-    return await _synced(deps, conn, f"{conn.name} can now {inbox.CHANGES_WORDS[changes]}.")
+    return Done(f"{conn.name} can now {inbox.CHANGES_WORDS[changes]}.")
 
 
 async def set_skills_mode(
@@ -497,7 +489,7 @@ async def review_tool(
         )
         if not found:
             return Refused("This connection does not list that tool. Check its tools again.")
-    return await _synced(deps, conn, "Saved.")
+    return Done("Saved.")
 
 
 async def approve_skill(deps: Deps, actor: Actor, connection_id: uuid.UUID, uri: str) -> Outcome:
@@ -543,71 +535,20 @@ async def _set_paused(
         await store.set_paused(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, paused=paused
         )
-    return await _synced(deps, conn, f"{conn.name} is {'paused' if paused else 'on again'}.")
-
-
-#: How often a removal looks again for an agent given the connection while it ran.
-_REMOVE_ROUNDS: Final = 3
-_AGENTS_KEPT: Final = (
-    "Could not take this connection from every agent, so nothing was removed. "
-    "Try again, or ask an admin."
-)
+    return Done(f"{conn.name} is {'paused' if paused else 'on again'}.")
 
 
 async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
-    """Remove a connection: take it from its agents, delete people's sign-ins to it, delete it.
-    Nothing is deleted if an agent could not be changed."""
-    async with deps.sessions() as session:
+    """Remove a connection with the agents it was given to, and delete people's sign-ins to it."""
+    async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
-    if conn is None:
-        return Refused(agents.GONE)
-    if not manages(actor, conn):
-        return Refused(NOT_YOURS)
-    taken: set[str] = set()
-    leftovers = False
-    for _ in range(_REMOVE_ROUNDS):
-        async with deps.sessions.begin() as session:
-            # A give can record its agent while agents are being changed. Hold the row and
-            # look again: one recorded before now is taken next, one after finds it gone.
-            await store.lock_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-            rows = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-            held = [row.agent_id for row in rows if row.agent_id not in taken]
-            if not held:
-                await delete_connector_tokens_for_agent(session, agent_id=conn.id)
-                await store.delete_connection(
-                    session, tenant_id=conn.tenant_id, connection_id=conn.id
-                )
-        if not held:
-            leftovers |= await _taken_again(deps, conn, taken)
-            return Done(
-                f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else ""
-            )
-        for agent_id in held:
-            try:
-                leftovers |= not await agents.detach(deps, conn, agent_id)
-            except Exception as err:
-                log.warning(
-                    "connection.remove_blocked", agent_id=agent_id, error=type(err).__name__
-                )
-                return Refused(_AGENTS_KEPT)
-            taken.add(agent_id)
-    return Refused(_AGENTS_KEPT)
-
-
-async def _taken_again(deps: Deps, conn: ConnectionRow, taken: set[str]) -> bool:
-    """A give that was attaching while its agent was cleaned can end after the cleaning and
-    before the removal, and keep the server. Clean each agent once more, now that a give finds
-    the connection gone. True when something may be left on an agent."""
-    left = False
-    for agent_id in sorted(taken):
-        try:
-            left |= not await agents.detach(deps, conn, agent_id)
-        except Exception as err:  # boundary: the connection is removed already
-            log.warning(
-                "connection.remove_recheck_failed", agent_id=agent_id, error=type(err).__name__
-            )
-            left = True
-    return left
+        if conn is None:
+            return Refused(agents.GONE)
+        if not manages(actor, conn):
+            return Refused(NOT_YOURS)
+        await delete_connector_tokens_for_agent(session, agent_id=conn.id)
+        await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    return Done(f"{conn.name} is removed.")
 
 
 async def _agent_refusal(
@@ -708,7 +649,6 @@ async def decide(
     tenant_id, me, now = actor.person.tenant_id, actor.person.account_id, deps.clock()
     if approve and (refusal := await _agent_share_refusal(deps, tenant_id, request_id)):
         return Refused(refusal)
-    sync_for: ConnectionRow | None = None
     async with deps.sessions.begin() as session:
         req = await queue.get_request(
             session, tenant_id=tenant_id, request_id=request_id, lock=True
@@ -732,11 +672,8 @@ async def decide(
             if req.connection_id is not None
             else None
         )
-        sync_for = await _carry_out(
-            session, req, conn, approve=approve, skills=skills, by=me, now=now
-        )
-    unsynced = await agents.sync(deps, tenant_id, sync_for.id) if sync_for else ()
-    return Decided(decided, inbox.told(decided, inbox.name_of(decided, conn)), unsynced)
+        await _carry_out(session, req, conn, approve=approve, skills=skills, by=me, now=now)
+    return Decided(decided, inbox.told(decided, inbox.name_of(decided, conn)))
 
 
 async def _agent_share_refusal(
@@ -769,46 +706,45 @@ async def _carry_out(
     skills: SkillsMode | None,
     by: uuid.UUID,
     now: datetime,
-) -> ConnectionRow | None:
-    """Apply (or drop) what the request asks. Returns the connection whose agents must be
-    synced, if any."""
+) -> None:
+    """Apply (or drop) what the request asks."""
     tenant_id = req.tenant_id
     match req.kind:
         case "share":
             assert req.share_id is not None, "an open share request names its share"
             if not approve:
                 await store.drop_share(session, tenant_id=tenant_id, share_id=req.share_id)
-                return None
+                return
             await store.approve_share(
                 session, tenant_id=tenant_id, share_id=req.share_id, by=by, now=now
             )
             if conn is None or conn.reviewed:
-                return None
+                return
             named = inbox.named(req, "tools")
             await _first_share_effects(session, conn, named=named, skills=skills, by=by, now=now)
-            return conn
+            return
         case "changes":
             assert conn is not None, "a changes request names its connection"
             wanted = req.payload.get("changes")
             if not approve or wanted not in _LOOSENESS:
-                return None
+                return
             await store.set_changes(
                 session, tenant_id=tenant_id, connection_id=conn.id, changes=wanted
             )
-            return conn
+            return
         case "tools":
             assert conn is not None, "a tools request names its connection"
             if not approve:
-                return None
+                return
             shown = inbox.named(req, "tools")
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
                 if tool.state == "waiting" and tool.digest in shown:
                     await _approve_wording(session, conn, tool, by, now)
-            return conn
+            return
         case "skills":
             assert conn is not None, "a skills request names its connection"
             if not approve:
-                return None
+                return
             shown = inbox.named(req, "skills")
             for skill in await store.list_skills(
                 session, tenant_id=tenant_id, connection_id=conn.id
@@ -821,7 +757,7 @@ async def _carry_out(
                         uri=skill.uri,
                         state="approved",
                     )
-            return None
+            return
 
 
 async def forget_left(

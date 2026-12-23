@@ -198,7 +198,6 @@ def upgrade() -> None:
         sa.Column("agent_id", sa.Text(), nullable=False),
         sa.Column("given_by", _UUID, nullable=True),
         _now("given_at"),
-        sa.Column("sync_due_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
         tenant_key,
         _connection("connection_agents"),
