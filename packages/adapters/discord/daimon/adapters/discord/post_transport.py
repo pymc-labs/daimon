@@ -55,7 +55,7 @@ def _finish_creation(channel_id: int, task: asyncio.Task[discord.Webhook | None]
             )
 
 
-def _retry_after(exc: discord.HTTPException) -> float:
+def discord_retry_after(exc: discord.HTTPException) -> float:
     value: object = getattr(exc, "retry_after", None)
     if value is None:
         headers: object = getattr(exc.response, "headers", None)
@@ -347,7 +347,7 @@ class DiscordPostTransport:
                         hook = await parent.create_webhook(name=DISCORD_AGENT_WEBHOOK_NAME)
                     except discord.HTTPException as exc:
                         if exc.status == 429:
-                            retry_after = _retry_after(exc)
+                            retry_after = discord_retry_after(exc)
                             _unavailable_until[parent.id] = time.monotonic() + retry_after
                             _permission_backoff.discard(parent.id)
                             _log.warning(

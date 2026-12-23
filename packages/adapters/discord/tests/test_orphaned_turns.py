@@ -13,6 +13,7 @@ import asyncio
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from typing import Any
@@ -37,6 +38,8 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores import write_proofs
+from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.domain import TurnCardIntentRow
 from daimon.core.stores.thread_session_lineage import mark_retired
 from daimon.core.stores.thread_sessions import (
@@ -654,10 +657,17 @@ async def test_a_turn_started_before_on_ready_is_not_interrupted_by_the_boot_swe
     )
 
 
+@pytest.mark.parametrize("lease_held", [False, True])
 async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    lease_held: bool,
 ) -> None:
     bot = _make_bot(db_session_factory)
+    lease = MagicMock(spec=GatewayLease, held=lease_held)
+    bot.runtime = replace(bot.runtime, gateway_lease=lease)
+    read_cards = AsyncMock(return_value=[])
+    monkeypatch.setattr(write_proofs, "recent_posted_cards", read_cards)
     bot.add_cog = AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]  # cogs are not under test
     bot.add_dynamic_items = MagicMock()  # pyright: ignore[reportAttributeAccessIssue]
     bot.start_orphan_recovery = MagicMock()  # pyright: ignore[reportAttributeAccessIssue]
@@ -665,6 +675,8 @@ async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     await bot.setup_hook()
 
     bot.start_orphan_recovery.assert_called_once_with()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    assert read_cards.await_count == int(lease_held)
 
 
 async def test_a_hung_interrupt_does_not_hold_the_sweep(

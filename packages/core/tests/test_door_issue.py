@@ -10,9 +10,13 @@ from uuid import uuid4
 
 import pytest
 from daimon.core._models import AgentMcpCredential, WriteProof
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.caller_proof import (
+    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_WRITE_NEEDS_PERSON,
+)
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import McpIdentitySettings
+from daimon.core.door_approval import REFUSE_WRITE_RETRY
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_write_face import Refusal, ThreadApproval
@@ -303,6 +307,82 @@ async def test_issue_rechecks_authority_after_provider_read(read_setup, issuer, 
         reason
     ]
     assert await _rows(read_setup) == []
+
+
+@pytest.mark.parametrize("failure", ["timeout", "discord"])
+async def test_a_failed_access_check_asks_the_person_to_try_again(
+    read_setup, issuer, failure, monkeypatch
+):
+    from daimon.core import door_issue, door_send
+    from daimon.core.door_decision import ReadRefused
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError if failure == "timeout" else ReadRefused("unavailable")
+
+    monkeypatch.setattr(door_issue, "_issue", fail)
+    monkeypatch.setattr(door_send, "identify_write", fail)
+
+    refused = await door_issue.issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(refused, Refusal) and refused.title == REFUSE_WRITE_RETRY
+
+    refused = await door_send.claim_write(
+        read_setup.sessions,
+        settings=issuer["settings"],
+        discord=issuer["discord"],
+        client=issuer["client"],
+        credential=issuer["credential"],
+        registration=issuer["registration"],
+        tool="revise",
+        arguments=prepare_arguments("tools", "revise", {"name": "First"}),
+        deadline=asyncio.get_running_loop().time() + 10,
+    )
+    assert isinstance(refused, Refusal)
+    assert refused.title == REFUSE_DISCORD_ACCESS_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("status", "message"), [(503, REFUSE_WRITE_RETRY), (403, REFUSE_WRITE_NEEDS_PERSON)]
+)
+async def test_only_a_temporary_credential_failure_asks_to_try_again(
+    read_setup, issuer, monkeypatch, status, message
+):
+    import httpx
+    from anthropic import APIStatusError
+    from daimon.core import mcp_vault
+    from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
+
+    async def fail(*args, **kwargs):
+        response = httpx.Response(status, request=httpx.Request("GET", "https://provider.example"))
+        raise APIStatusError("failed", response=response, body=None)
+
+    async def wait(*args):
+        pytest.fail("No card may be posted")
+
+    monkeypatch.setattr(mcp_vault, "mounted_room_credential", fail)
+    credential = issuer["credential"]
+    (declaration,) = issuer["settings"].mcp_identity.doors
+    result = await decide_room_write(
+        issuer["call"],
+        host=RoomWriteHost(issuer["discord"], issuer["requester"], wait),
+        settings=issuer["settings"],
+        registration=issuer["registration"],
+        declaration=declaration,
+        sessions=read_setup.sessions,
+        client=issuer["client"],
+        scope=resource_scope(
+            tenant_id=str(credential.tenant_id),
+            account_id=str(credential.account_id),
+            authorization_id="approval",
+        ),
+        pin=credential,
+        asker_user_id=ASKER,
+        owner=issuer["owner"],
+        snapshot=read_setup.snapshot,
+        stopped=asyncio.Event(),
+        turn_ends_at=issuer["turn_ends_at"],
+        clock=read_setup.clock.now,
+    )
+    assert not result.allow and result.deny_message == message
 
 
 async def test_guest_visibility_refuses_with_a_reason_and_no_values(read_setup, issuer):

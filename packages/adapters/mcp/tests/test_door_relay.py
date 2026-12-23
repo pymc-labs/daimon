@@ -1671,6 +1671,9 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
     "case",
     [
         "success",
+        "progress_metadata",
+        "caller_audience_metadata",
+        "rpc_internal_error",
         "stop_before_send",
         "stamp_withdrawn",
         "stop_after_send",
@@ -1754,6 +1757,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                     audience=declaration.audience,
                 )["iat"]
             )
+            assert set(envelope["params"]["_meta"]) == {"daimon/audience", "daimon/arguments"}
             checked = receiver.call(identity, envelope["params"])
             calls.append(checked)
             received.set()
@@ -1762,6 +1766,8 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 reply = RESULT
                 if case == "receiver_refused":
                     reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "rpc_internal_error":
+                    reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                     + f"Content-Length: {len(reply)}\r\n\r\n".encode()
@@ -1831,10 +1837,16 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         if case == "held":
             credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
         number = b"1.00000000000000001" if case == "invalid_number" else b"1.0"
+        metadata = {
+            "progress_metadata": b',"_meta":{"progressToken":"request-progress"}',
+            "caller_audience_metadata": b',"_meta":{"daimon/audience":"caller-supplied"}',
+        }.get(case, b"")
         raw = (
             b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"revise","arguments":{"name":'
             + number
-            + b"}}}"
+            + b"}"
+            + metadata
+            + b"}}"
         )
         request = door_relay.SessionRequest(
             credential,
@@ -1964,7 +1976,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             assert call.signed_arguments == '{"name":1}'
             assert isinstance(call.document.operation, CardWrite)
             assert call.document.operation.id == str(row.id)
-            if case in {"lost_reply", "classification_error"}:
+            if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
                 assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
                 assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
             elif case == "receiver_refused":

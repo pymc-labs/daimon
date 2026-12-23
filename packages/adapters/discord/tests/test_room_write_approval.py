@@ -115,7 +115,7 @@ async def card_case(db_committing_engine, db_clean, request):
                     "change": {
                         "question": "Save this change?",
                         "button": "Save change",
-                        "done": "Change saved",
+                        "done": "Change saved in the data server",
                         "fields": [
                             ["person.name", "Name"],
                             ["person.n", "Number"],
@@ -339,6 +339,123 @@ async def test_last_fragment_gets_controls_and_waits_for_enable_ack(card_case):
     assert "a" * 2500 in _text(first) and not _buttons(first)
     assert "b" * 2500 in _text(last) and all(button.disabled for button in _buttons(last))
     assert "Approved." in _text(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("interruption", [None, "stop", "failure"])
+@pytest.mark.parametrize("card_case", ["multipart"], indirect=True)
+async def test_pages_from_same_thread_are_posted_together(card_case, interruption):
+    first = RunningCard(card_case)
+    case = first.case.another_run()
+    event = replace(case.issue(), arguments={"person": {"name": "x" * 2500, "n": "y" * 2500}})
+    row = (await case.commit(event)).row
+    face = render_stored_approval(
+        row, server=first.server, facts=Facts(Requester("55", "Garden"), "pending", 1)
+    )
+    second = RunningCard((case, IssuedApproval(row, face), first.server))
+    second.cards = first.cards
+    second.transport = first.transport
+    sending_second_page = asyncio.Event()
+    release = asyncio.Event()
+    second_is_ready = asyncio.Event()
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                second_is_ready.set()
+            return await super().acquire()
+
+    lock = ObservedLock()
+    first.cards._posting[first.transport.id] = lock
+
+    async def hold_first_card(view):
+        if "x" * 2500 in _text(view):
+            second_is_ready.set()
+        if "b" * 2500 in _text(view):
+            sending_second_page.set()
+            await release.wait()
+            if interruption == "failure":
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), None)
+
+    first.transport.before_send = hold_first_card
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        first_task = tasks.create_task(first.run())
+        await sending_second_page.wait()
+        tasks.create_task(second.run())
+        await second_is_ready.wait()
+        assert len(first.transport.sent) == 1
+        if interruption == "stop":
+            first.stopped.set()
+        else:
+            release.set()
+        await second.ack.wait()
+        sent = [_text(view) for view in first.transport.sent]
+        first_pages = 2 if interruption is None else 1
+        assert ["Page 1 of 2" in page for page in sent] == (
+            [True, False, True, False] if interruption is None else [True, True, False]
+        )
+        for approval, pages in ((first, sent[:first_pages]), (second, sent[first_pages:])):
+            for number, page in enumerate(pages, start=1):
+                assert page.startswith(
+                    f"Request {approval.issued.row.id.hex[:8]}. Page {number} of 2"
+                )
+        if interruption is None:
+            await first.ack.wait()
+            assert not first_task.done()
+        first.stopped.set()
+        second.stopped.set()
+
+
+@pytest.mark.parametrize("status", [503, 429, "sdk429", 400, 401, 403, 404])
+async def test_final_edit_retries_without_holding_the_turn(card_case, status):
+    card = RunningCard(card_case)
+    delays = asyncio.Queue()
+    sleeps = []
+    attempts = 0
+
+    async def wait_for_edit_retry(delay):
+        sleeps.append(delay)
+        resume = asyncio.get_running_loop().create_future()
+        delays.put_nowait(resume)
+        await resume
+
+    card.cards = RoomWriteApprovals(wait_for_edit_retry=wait_for_edit_retry)
+    finished = asyncio.Event()
+    retry_after = 1.75
+
+    async def fail_final_edit(view):
+        nonlocal attempts
+        if _buttons(view):
+            return
+        attempts += 1
+        if attempts < 3:
+            if status == "sdk429":
+                raise discord.RateLimited(retry_after)
+            response = SimpleNamespace(
+                status=status, reason="Test", headers={"Retry-After": str(retry_after)}
+            )
+            raise discord.HTTPException(response, None)
+        finished.set()
+
+    card.transport.before_edit = fail_final_edit
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
+        card.stopped.set()
+        assert not (await running).allow
+        assert (await card.stored()).status == "retired"
+        if status in (400, 401, 403, 404):
+            assert attempts == 1 and sleeps == []
+        else:
+            for _ in range(2):
+                (await delays.get()).set_result(None)
+            await finished.wait()
+            assert attempts == 3
+            if status in (429, "sdk429"):
+                assert sleeps == [retry_after, retry_after]
+            else:
+                assert 0 < sleeps[0] < sleeps[1]
+            assert "Nothing changed." in _text(card.transport.edits[-1])
+            assert not _buttons(card.transport.edits[-1])
 
 
 @pytest.mark.parametrize("end", ["stop", "already_expired", "database_unavailable", "contended"])
@@ -619,6 +736,8 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         )
         assert copied == '┃ "' + value + '"'
     assert 2 <= len(card.transport.sent) <= 6
+    for view in card.transport.sent[:-1]:
+        assert len(_text(view).encode("utf-16-le")) // 2 <= 3400
 
 
 @pytest.mark.parametrize("state", ["done", "unknown_retirement"])
@@ -632,13 +751,250 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
             "finished_at": at(2),
         }
     )
-    notice = _stored_notice(row, server, issued.approval.card)
+    notice = _stored_notice(row, server)
     text = _text(_view("Request", notice=notice, proof=row.id))
     if state == "done":
         assert f"at <t:{int(at(2).timestamp())}:F>" in text
     else:
         assert "I couldn't confirm whether the change was saved." in text
         assert "Nothing changed." not in text
+
+
+@pytest.mark.parametrize(
+    ("state", "notice", "status"),
+    [
+        ("pending", "This request has ended.", "pending"),
+        ("approved_claimed", "Change saved", "done"),
+        ("approved_buttons", "Change saved", "done"),
+        ("approved_expires", "Expired", "expired"),
+        ("expired_at_start", "Expired", "expired"),
+        ("claimed", "Change saved", "done"),
+        ("claim_ages", "Change saved", "done"),
+        ("stale_claim", "Change saved", "done"),
+        ("unconfirmed", "Change saved", "done"),
+        ("old_unconfirmed", "couldn't confirm", "unconfirmed"),
+        ("settled_after_snapshot", "Change saved", "done"),
+        ("already_closed", "Change saved in the data server", "done"),
+        ("shutdown", "Approved.", "approved"),
+        ("watch_timeout", "Approved.", "approved"),
+    ],
+)
+async def test_startup_closes_recent_cards_from_stored_message_ids(
+    card_case, state, notice, status, monkeypatch
+):
+    from packages.core.tests.write_proof_support import settlement
+
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    assert approval is not None
+    if state == "pending":
+        await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+        active_view = _view(
+            "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+        )
+    else:
+        card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
+        async with asyncio.timeout(4):
+            assert (await card.run()).allow
+        active_view = card.transport.edits[0 if state in ("approved_buttons", "claim_ages") else -1]
+    claimed = None
+    if state in (
+        "claimed",
+        "claim_ages",
+        "stale_claim",
+        "unconfirmed",
+        "old_unconfirmed",
+        "settled_after_snapshot",
+        "already_closed",
+    ):
+        claimed = await card.case.claimed()
+        if state in ("unconfirmed", "old_unconfirmed"):
+            await card.case.commit(
+                settlement(claimed, proofs.WriteResolution.LOST),
+                seconds=92 if state == "old_unconfirmed" else 4,
+            )
+        if state == "already_closed":
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+            active_view = _view(
+                "Request", notice=_stored_notice(await card.stored(), card.server), proof=row.id
+            )
+
+    message = SimpleNamespace(
+        id=44,
+        author=SimpleNamespace(id=12),
+        components=[discord.Container(active_view.to_components()[0], None)],
+    )
+
+    async def edit(*, view, allowed_mentions):
+        DiscordTransport.check_payload(view)
+        assert allowed_mentions.to_dict()["parse"] == []
+        if status == "expired":
+            assert (await card.stored()).status == "expired"
+        message.components = [discord.Container(view.to_components()[0], None)]
+        return message
+
+    message.edit = AsyncMock(side_effect=edit)
+    fetch = AsyncMock(return_value=message)
+    channel = SimpleNamespace(fetch_message=fetch)
+    client = SimpleNamespace(user=message.author, get_partial_messageable=lambda *_, **__: channel)
+    ticks = asyncio.Queue()
+    poller = None
+    timer = None
+
+    async def wait_for_poll():
+        nonlocal poller
+        poller = asyncio.current_task()
+        tick = asyncio.get_running_loop().create_future()
+        ticks.put_nowait(tick)
+        await tick
+
+    def timeout_at(deadline):
+        nonlocal timer
+        timer = asyncio.timeout_at(deadline)
+        return timer
+
+    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll, timeout_at=timeout_at)
+    card.now = at(40 if state in ("stale_claim", "expired_at_start") else 10)
+    if state == "old_unconfirmed":
+        card.now = at(93)  # The claim is 90 seconds old. The loss is only one second old.
+    read = AsyncMock(wraps=proofs.read_card_proof)
+    monkeypatch.setattr(proofs, "read_card_proof", read)
+    async with card.case.factory() as db:
+        assert await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601))) == []
+        candidates = await proofs.recent_posted_cards(db, clock=card.db_clock)
+    assert [row.id for row in candidates] == [row.id]
+
+    if state == "settled_after_snapshot":
+
+        async def settle_before_returning_message(_message_id):
+            assert claimed is not None
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+            return message
+
+        fetch.side_effect = settle_before_returning_message
+
+    server = card.server
+    if state == "already_closed":
+        server = server.model_copy(update={"agents": (*server.agents, "another")})
+
+    async def recover():
+        await restarted.reconcile_startup(
+            candidates,
+            client=client,
+            servers=(server,),
+            may_edit=lambda: True,
+            sessions=card.case.factory,
+            db_clock=card.db_clock,
+        )
+
+    def displayed():
+        (container,) = message.components
+        (display,) = container.children
+        return display.content
+
+    await recover()
+    fetch.assert_awaited_once_with(44)
+    fetch.side_effect = None
+    if state == "old_unconfirmed":
+        assert not restarted._startup_refreshes
+    if state in ("approved_buttons", "claim_ages"):
+        message.edit.assert_awaited_once()
+        expected = "Approved." if state == "approved_buttons" else "Making the change…"
+        assert expected in displayed()
+    async with asyncio.timeout(4):
+        if state in (
+            "approved_claimed",
+            "approved_buttons",
+            "approved_expires",
+            "shutdown",
+            "watch_timeout",
+        ):
+            tick = await ticks.get()
+            if state != "approved_buttons":
+                message.edit.assert_not_awaited()
+            assert (await card.stored()).status == "approved"
+            if state in ("approved_claimed", "approved_buttons"):
+                claimed = await card.case.claimed(seconds=11)
+                tick.set_result(None)
+                tick = await ticks.get()
+                assert message.edit.await_count == int(state == "approved_buttons")
+                await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=12)
+                tick.set_result(None)
+            elif state == "approved_expires":
+                card.now = row.expires_at
+                tick.set_result(None)
+            elif state == "shutdown":
+                # Hold five reads open while a sixth startup watch reaches its poll.
+                entered = []
+                first_five = asyncio.Event()
+                hold = asyncio.Event()
+
+                async def hold_read(_db, *, proof, **_kwargs):
+                    entered.append(proof)
+                    if len(entered) == 5:
+                        first_five.set()
+                    await hold.wait()
+
+                read.side_effect = hold_read
+                approved = await card.stored()
+                for _ in range(5):
+                    restarted._start_settlement_refresh(
+                        approved.model_copy(update={"id": uuid4()}),
+                        sessions=card.case.factory,
+                        show=AsyncMock(),
+                        observed_at_startup=card.now,
+                        db_clock=card.db_clock,
+                    )
+                other_ticks = [await ticks.get() for _ in range(5)]
+                for resume in (tick, *other_ticks):
+                    resume.set_result(None)
+                await first_five.wait()
+                assert len(entered) == 5
+                watches = set(restarted._startup_refreshes)
+                assert len(watches) == 6
+                restarted.stop_startup_refreshes()
+                outcomes = await asyncio.gather(*watches, return_exceptions=True)
+                assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+            else:
+                assert timer is not None
+                timer.reschedule(asyncio.get_running_loop().time() - 1)
+        elif state in ("claimed", "claim_ages", "stale_claim", "unconfirmed"):
+            tick = await ticks.get()
+            if state in ("stale_claim", "unconfirmed"):
+                assert "couldn't confirm" in displayed()
+            elif state != "claim_ages":
+                message.edit.assert_not_awaited()
+            if state == "claim_ages":
+                read.reset_mock()
+                card.now = at(33)
+                tick.set_result(None)
+                tick = await ticks.get()
+                assert "couldn't confirm" in displayed()
+                assert (await card.stored()).status == "claimed"
+                read.assert_awaited_once()
+            assert claimed is not None
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=41)
+            tick.set_result(None)
+
+        if poller is not None:
+            result = (await asyncio.gather(poller, return_exceptions=True))[0]
+            if state == "shutdown":
+                assert isinstance(result, asyncio.CancelledError)
+            elif state == "watch_timeout":
+                assert isinstance(result, TimeoutError)
+            else:
+                assert result is None
+
+    assert displayed().startswith(_text(active_view).partition("\n\n")[0])
+    assert notice in displayed()
+    assert "Only the person who asked" not in displayed()
+    assert (await card.stored()).status == status
+    edits = message.edit.await_count
+    if state not in ("shutdown", "watch_timeout"):
+        await recover()
+        assert message.edit.await_count == edits
+    if state == "already_closed":
+        message.edit.assert_not_awaited()
 
 
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
