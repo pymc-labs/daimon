@@ -1195,6 +1195,14 @@ def _dropped(rule: str, where: str) -> str:
     )
 
 
+UNSERVED_REACH_CASES = {
+    "deny-elsewhere-unserved-room",
+    "ask-elsewhere-unserved-room",
+    "off-elsewhere-unserved-room",
+    "allow-elsewhere-unserved-room",
+}
+
+
 PREVIEWS = {
     "clean": (0, TOTAL_ONE),
     "merge": (1, "Rule agent agent-one room all source/send_note=ask/chat"),
@@ -1210,6 +1218,10 @@ PREVIEWS = {
     "off-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "deny-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "ask-elsewhere-room": (1, _dropped("ask", f"room {ROOM} in Space north")),
+    "deny-elsewhere-unserved-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "ask-elsewhere-unserved-room": (1, _dropped("ask", f"room {ROOM} in Space north")),
+    "off-elsewhere-unserved-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
+    "allow-elsewhere-unserved-room": (0, TOTAL_ONE),
     # Someone else answers there, but a hand-off or a routine can still run this agent there.
     "deny-elsewhere-asked": (1, _dropped("deny", "other rooms in Space north")),
     "deny-elsewhere-operator": (0, "operator deny destination/post_note"),
@@ -1272,6 +1284,7 @@ PREVIEWS = {
     "room-set": (0, "Space rooms pinned agent needs review"),
     "claim": (0, "Space rooms agent claim needs review"),
     "claim-old-rule": (1, "Space rooms agent claim needs review"),
+    "stale-claim-old-rule": (1, "Space workspace agent claim needs review"),
     "claim-other-rule": (0, "Space rooms agent claim needs review"),
     "unserved-pins": (0, TOTAL_ONE),
     "unserved-pin-rule": (1, "destination placement needs review"),
@@ -1383,6 +1396,7 @@ LOCAL = {
 PINNED_ALIAS_CASES = {"pinned-alias", "role-space-alias", "unlisted-alias"}
 SPACE_CASES = {
     *PINNED_ALIAS_CASES,
+    *UNSERVED_REACH_CASES,
     "foreign-alias",
     "unclaimed",
     "unclaimed-wide",
@@ -1394,6 +1408,7 @@ SPACE_CASES = {
     "room-set",
     "claim",
     "claim-old-rule",
+    "stale-claim-old-rule",
     "claim-other-rule",
     "unserved-pins",
     "unserved-pin-rule",
@@ -1446,6 +1461,7 @@ def _preview_tool(name: str, case: str) -> dict[str, object]:
         "gone-off",
         "off-elsewhere",
         "off-elsewhere-room",
+        "off-elsewhere-unserved-room",
     }
     overrides = [override] if case in off else []
     if case == "duplicate-config":
@@ -1694,6 +1710,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
     if case == "foreign-alias":
         servers["alias"] = {}
     pinned = {
+        *UNSERVED_REACH_CASES,
         "pinned-alias",
         "unlisted-alias",
         "room",
@@ -1754,7 +1771,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
             scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=ROOM),
             agent_name=(
                 "agent-two"
-                if case in {"room", "prepared-pin"} | PINNED_ALIAS_CASES
+                if case in {"room", "prepared-pin"} | PINNED_ALIAS_CASES | UNSERVED_REACH_CASES
                 else "agent-one"
             ),
         )
@@ -1835,6 +1852,11 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
                 ),
                 {"tenant": tenant.id, "space": held},
             )
+    if case == "stale-claim-old-rule":
+        await session.execute(
+            text("UPDATE space_agents SET agent_name = 'old-name' WHERE tenant_id = :tenant"),
+            {"tenant": tenant.id},
+        )
     if case == "different":
         await session.execute(
             text(
@@ -1890,6 +1912,10 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
         return (replace(SEND_ASK, agent="removed"),)
     if case == "claim-other-rule":
         return (Saved("unrelated/read", "ask", "https://unrelated.example/mcp", agent="removed"),)
+    if case in {"allow-elsewhere-unserved-room", "stale-claim-old-rule"}:
+        return (replace(SEND_ASK, rule="allow"),)
+    if case == "off-elsewhere-unserved-room":
+        return ()
     if case.startswith("deny-elsewhere"):
         return (SEND_DENY,)
     if case in {"no-reads", "one-read"}:
@@ -2065,7 +2091,7 @@ async def test_swap_preview(
         await db_session.execute(
             text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": other.id}
         )
-    if case == "shared" or "-elsewhere" in case:
+    if case in {"shared", "stale-claim-old-rule"} or "-elsewhere" in case:
         await _claim(db_session, tenant)
     if case == "absent-claimed":
         await _claim(db_session, tenant, "removed")
@@ -2413,6 +2439,12 @@ async def test_swap_preview(
         assert last == TOTAL_TWO
     if "-elsewhere" in case:
         assert result.stdout.count(" would be unrestricted in ") == code
+    if case in UNSERVED_REACH_CASES:
+        assert f"Room {ROOM} agent agent-two is not served by destination" in result.stdout
+    if case == "stale-claim-old-rule":
+        assert "destination/post_note would save allow/chat" in result.stdout
+        assert "blocked." not in result.stdout
+        assert "Clash " not in result.stdout
     if case == "shared":
         assert f"Space {workspace_space_id(tenant.id)} room all" in result.stdout
         assert last == TOTAL_SHARED
