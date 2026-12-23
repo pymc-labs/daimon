@@ -363,38 +363,38 @@ Retire it later, after acceptance and with a separate authorization.
 
 ## Undo the move
 
-Roll back to a release with the session connector route. Older releases can
-recover answers without checking room access. Removing the declaration blocks
-receiver calls and can interrupt Gemini turns.
+Use a release with the session connector route. Older releases can recover
+answers without checking room access. Removing the declaration blocks receiver
+calls and risks interrupting Gemini.
 
-Pause deploys and stop services (step 5). Reconcile completed external writes.
-In the command container, restore agents from each step 11 file, newest first.
+Pause deploys, stop services (step 5) and reconcile completed external writes.
+In the command container, restore agents from step 11 files newest first.
 
 <!-- step undo -->
 ```bash
 daimon cutover swap-server --restore "$COPY"
 ```
 
-The command skips agents edited after the move, names them and exits 1.
-Resolve them before restarting.
+The command names and skips agents edited after the move and exits 1.
+Resolve skips before restarting.
 
 Restore permissions, rules, routine prompts, approvals and account links from
-the step 6 backup. For local Postgres, restore into an empty database and
-repoint Daimon. Follow your managed provider's restore procedure. After work
-resumes, use targeted recovery for later changes.
-[Database restore steps](operations.md#restore-a-database).
+step 6. Restore local Postgres into an empty database and repoint Daimon, or
+follow your managed provider's procedure. Use targeted recovery after work
+resumes. [Database restore steps](operations.md#restore-a-database).
 
 Restore deployment and worker settings, event routes, Spaces and agent pins.
-Start MCP and workers needed to reattach OpenAI and Gemini connections.
-Verify the old path, start other workers and resume deploys.
-Use recorded images.
+Use recorded images. Start MCP and workers that reattach OpenAI and Gemini.
+Verify the old path, start remaining workers and resume deploys.
 
-If a Claude chat used during the outage lacks the old tools after restart,
-save its files. Use `/new` in that Discord DM. In threads Daimon started,
-`/new` resets your chat on the next message if
-[`/new` in threads](direct-messages.md#settings-for-direct-messages) is On.
+The next message in an open thread or private chat that cannot sign in to a
+restored signed server replaces the session once, as step 15 describes.
 
-For many chats, consider `daimon sessions start-fresh --tenant "$TENANT"`
-with services stopped. Every live Claude chat in the workspace starts without
-unsaved files or carried text. Failed or timed-out workflow lanes are archived.
-OpenAI and Gemini chats are unaffected.
+Save files from Claude chats missing restored tools. Use `/new` in Discord DMs.
+In threads Daimon started, [`/new`](direct-messages.md#settings-for-direct-messages)
+resets on the next message when enabled.
+
+For many chats, stop services before running `daimon sessions start-fresh --tenant "$TENANT"`.
+It resets all live Claude chats in the workspace without unsaved files or carried
+text and archives failed or timed-out workflow lanes. OpenAI and Gemini chats
+are unaffected.

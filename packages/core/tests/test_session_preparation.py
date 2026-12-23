@@ -1,6 +1,6 @@
 """What a bind does to a caller's session when their configuration moved.
 
-Every test drives the real `prepare_session_for_turn` against real Postgres and
+Integration tests drive the real `prepare_session_for_turn` against real Postgres and
 the stateful MA sessions fake, with `turn.prepare`'s own primitives injected —
 the same wiring `bind_session` builds. Nothing is stubbed at a seam daimon owns.
 """
@@ -6895,6 +6895,223 @@ async def test_failed_receiver_setup_retries_with_signed_relays(
             assert token is not None
             credential = session_credential(token.claims)
             assert credential is not None and credential.grant == reused.snapshot.chat_session_id
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        "first-pack",
+        "switch-back",
+        "switch-back-receiver-only",
+        "already-refreshed",
+        "no-vault",
+        "receiver-offer",
+    ],
+)
+async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
+    committing_sessionmaker, monkeypatch, way
+):
+    """The provider fixes a session's vaults when it is created, so a signed server attached
+    later has nowhere to keep its credential: every call would be refused. The open thread
+    moves to a new session that has one, with its work, and stays there."""
+    from daimon.core.config import SignedIdentityServer
+    from daimon.core.mcp_identity import generate_signing_key, relay_url
+    from daimon.core.session_snapshot import fingerprint_mutable
+    from daimon.core.turn.prepare import bind_session
+
+    from packages.adapters.mcp.tests.test_identity_relay import _relay, _tool_call, _Upstream
+
+    tokens: dict[tuple[str, str], str] = {}
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        if request.method == "POST" and parts[2:3] == ["vaults"] and "credentials" in parts:
+            auth = json.loads(request.content)["auth"]
+            if (address := auth.get("mcp_server_url")) is not None:
+                tokens[parts[3], address] = auth["token"]
+        raise NotHandled
+
+    now = datetime.now(UTC)
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker,
+        monkeypatch,
+        management=way not in ("no-vault", "switch-back-receiver-only"),
+        request_observer=provider,
+        now=now,
+    )
+    attached = SignedIdentityServer(
+        name="pack-0",
+        url="https://service.example/pack-0",
+        issuer="example",
+        audience="pack-0",
+        channel_scoped=False,
+    )
+    pack = relay_url(_PUBLIC_URL, attached.name)
+    before = create.args[1]
+    agent = before.agent.model_copy(
+        update={
+            "mcp_servers": [
+                *before.agent.mcp_servers,
+                BetaManagedAgentsMCPServerURLDefinition(name=attached.name, type="url", url=pack),
+            ]
+        }
+    )
+    after = replace(before, agent=agent)
+    without_doors = deps.settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings(servers=[attached])}
+    )
+    switched = replace(deps, settings=without_doors)
+    carried: list[str] = []
+    offer = AsyncMock(
+        side_effect=(
+            ReceiverOffers(),
+            ReceiverOffers(pending=(("reports", "digest", "summary"),)),
+            ReceiverOffers(),
+        )
+    )
+
+    async def transfer(**kwargs: Any) -> PreparedReplacement:
+        carried.append(kwargs["old_session_id"])
+        return _prepared_replacement(user_prefix="Earlier work")
+
+    async def bind(admission: Admission) -> PreparedTurn:
+        prepare = (
+            partial(prepare_session_for_turn, ops=_OPS, receiver_offer=offer)
+            if way == "receiver-offer"
+            else bind_session
+        )
+        prepared = await prepare(
+            switched,
+            admission,
+            tenant_id=create.keywords["tenant_id"],
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=create.keywords["session_account_id"],
+            reuse_existing=True,
+            transfer=transfer,
+            now=lambda: now,
+        )
+        assert isinstance(prepared, PreparedTurn)
+        return prepared
+
+    async def call_pack(turn: PreparedTurn) -> int:
+        """What the provider does: send the mounted credential kept for this exact URL."""
+        # The provider applies an update when the next turn starts.
+        await deps.anthropic.beta.sessions.events.send(
+            turn.ma_session_id,
+            events=[{"type": "user.message", "content": [{"type": "text", "text": "Try it"}]}],
+        )
+        native = transport.state.sessions[turn.ma_session_id]
+        assert pack in {server.url for server in native.agent.mcp_servers}
+        held = [tokens[v, pack] for v in native.vault_ids if (v, pack) in tokens]
+        async with _relay(
+            committing_sessionmaker,
+            _Upstream(),
+            generate_signing_key(),
+            attached,
+            jwt_secret=deps.mcp.jwt_secret.get_secret_value().encode(),
+        ) as client:
+            response = await client.post(
+                f"/mcp-identity/{attached.name}",
+                content=_tool_call(),
+                headers={
+                    "content-type": "application/json",
+                    **({"authorization": f"Bearer {held[0]}"} if held else {}),
+                },
+            )
+        return response.status_code
+
+    try:
+        if not way.startswith("switch-back"):
+            create.keywords["door_candidates"] = ()
+        if way == "no-vault":
+            before_mcp = replace(deps, mcp=McpSettings(), public_url=None)
+            opened = await create.func(before_mcp, before, **create.keywords)
+            assert opened.snapshot.vault_id is None
+            assert not transport.state.sessions[opened.ma_session_id].vault_ids
+        else:
+            opened = await create()
+        assert bool(opened.snapshot.receiver_bindings) is way.startswith("switch-back")
+        _register(transport.state, agent)
+        if way == "already-refreshed":
+            # A session an earlier release refreshed: the server is on it, the credential is not.
+            state = transport.state.sessions[opened.ma_session_id]
+            state.agent.mcp_servers = [
+                *state.agent.mcp_servers,
+                agent.mcp_servers[-1],
+            ]
+            snapshot = opened.snapshot.model_copy(
+                update={"mcp_servers_sha256": hash_mcp_servers(state.agent.mcp_servers)}
+            )
+            async with committing_sessionmaker.begin() as db:
+                await update_mutable_fingerprint(
+                    db,
+                    id=opened.mapping_id,
+                    snapshot=snapshot,
+                    mutable_fingerprint=fingerprint_mutable(snapshot),
+                )
+
+        with capture_logs() as logs:
+            moved = await bind(after)
+        if way == "receiver-offer":
+            assert [
+                event["trigger"]
+                for event in logs
+                if event["event"] == "session_preparation.replaced"
+            ] == ["relay_vault_missing"]
+        status = await call_pack(moved)
+        assert status == 200, f"the open thread's call to the new server answered {status}"
+        assert moved.ma_session_id != opened.ma_session_id
+        assert carried == [opened.ma_session_id], "the open thread's work moves with it"
+        assert moved.continuity.state == "replaced"
+        assert moved.continuity.user_prefix == "Earlier work"
+
+        kept = await bind(after)
+        assert kept.reused and kept.ma_session_id == moved.ma_session_id, "replaced once only"
+        assert await call_pack(kept) == 200
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    ("sessions", "retries", "succeeds"),
+    [
+        pytest.param(("old", "new"), (None, "old", "new"), True, id="session-changed"),
+        pytest.param(("old", "old"), (None, "old"), False, id="same-session"),
+        pytest.param(("old", "new", "newer"), (None, "old", "new"), False, id="retry-limit"),
+    ],
+)
+async def test_missing_relay_vault_retries_are_bounded_by_session(
+    db_session, db_session_factory, monkeypatch, sessions, retries, succeeds
+):
+    from daimon.core import session_preparation
+    from daimon.core.session_update_ops import RelayVaultMissing
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    deps = _deps(db_session_factory, _Transport())
+    busy = PreparationBusy(pending_reasons=("mcp_servers",), retry_after=_NOW)
+    locked_prepare = AsyncMock(
+        side_effect=[*(RelayVaultMissing(session_id=session_id) for session_id in sessions), busy]
+    )
+    monkeypatch.setattr(session_preparation, "_prepare_session_for_turn_locked", locked_prepare)
+
+    try:
+        admission = _admission(account=account)
+        if succeeds:
+            assert await _prepare(deps, admission, tenant=tenant, account=account) is busy
+        else:
+            with pytest.raises(RelayVaultMissing) as error:
+                await _prepare(deps, admission, tenant=tenant, account=account)
+            assert error.value.session_id == sessions[-1]
+        assert (
+            tuple(call.kwargs.get("without_relay_vault") for call in locked_prepare.await_args_list)
+            == retries
+        )
     finally:
         await deps.anthropic.close()
 
