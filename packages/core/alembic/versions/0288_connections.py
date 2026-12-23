@@ -21,8 +21,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0287_connections"
-down_revision: str | None = "0286_skill_version_created_at"
+revision: str = "0288_connections"
+down_revision: str | None = "0287_turn_hosted_receivers"
 branch_labels: str | None = None
 depends_on: str | None = None
 
