@@ -7,7 +7,7 @@ from datetime import datetime
 
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.config import Settings
-from daimon.core.github_credentials import build_multifernet, decrypt_token, encrypt_token
+from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.native_admins import AdminCaller, load_live_subject, read_stored_admin
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.github_access import (
@@ -19,7 +19,6 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_connect import (
     PINNED_AGENT_MESSAGE,
     expire_pending_invitation,
-    latest_pending_invitation,
     mint_invitation,
     require_app_eligible_agent,
     set_invitation_encrypted_token,
@@ -48,7 +47,6 @@ __all__ = [
     "connect_root",
     "connect_link",
     "sync_connect_admin",
-    "pending_connect_link",
     "can_manage_agent_github",
     "requester_manages_agent",
 ]
@@ -192,29 +190,6 @@ def connect_root(settings: Settings) -> str | None:
     ):
         return None
     return root
-
-
-async def pending_connect_link(
-    session: AsyncSession,
-    *,
-    settings: Settings,
-    tenant_id: uuid.UUID,
-    requester_account_id: uuid.UUID,
-) -> str | None:
-    """Return this admin's still-live private link for `/github` resume."""
-    root = connect_root(settings)
-    if root is None:
-        return None
-    invitation = await latest_pending_invitation(
-        session,
-        tenant_id=tenant_id,
-        requester_account_id=requester_account_id,
-    )
-    if invitation is None or invitation.encrypted_token is None:
-        return None
-    fernet = build_multifernet(tuple(key.get_secret_value() for key in settings.crypto.keys))
-    token = decrypt_token(fernet, invitation.encrypted_token)
-    return f"{root}/oauth/github/connect/{token}"
 
 
 async def connect_link(
