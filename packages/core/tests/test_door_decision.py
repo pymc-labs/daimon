@@ -914,7 +914,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
     ("case", "reason"),
     [
         ("unmounted", "incapable"),
-        ("changed-declaration", "access"),
+        ("wrong-slot-address", "access"),
         ("missing-responder", "invalid"),
         ("blank-name", "invalid"),
         ("native-agent", "changed"),
@@ -942,7 +942,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     setup = read_setup
     session = copy.deepcopy(setup.effective)
-    if case in {"unmounted", "changed-declaration", "open", "stamped-opener"}:
+    if case in {"unmounted", "wrong-slot-address", "open", "stamped-opener"}:
         data = setup.snapshot.model_dump(mode="json")
         if case == "unmounted":
             data["declared_receivers"] = []
@@ -955,7 +955,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
             if case == "open":
                 session["metadata"].pop(MA_METADATA_KEY_THREAD)
         else:
-            data["declared_receivers"][0]["digest"] = "stale"
+            data["declared_receivers"][0]["local_url"] = "https://other.example/mcp"
             await setup.change_mapping(effective_config=data)
     elif case == "missing-responder":
         await setup.change_origin(responder_ma_agent_id="")
@@ -997,7 +997,7 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
 
     before_provider = {
         "unmounted",
-        "changed-declaration",
+        "wrong-slot-address",
         "missing-responder",
         "blank-name",
         "native-agent",
