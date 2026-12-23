@@ -320,7 +320,7 @@ An earlier `gpt-5-nano` smoke returned `invalid_request`, with unknown billing
 and a retained $0.45 reservation; that earlier attempt did not establish live
 correctness.
 
-The later [partial live matrix](../../../../../CERT-M2.md) records C10/C15/C16
+The later partial live matrix records C10/C15/C16
 passing on `gpt-6-luna` after reviewed cleanup recovery; fifteen missing live
 scenarios remain typed PENDING. The idle-session tapes contain zero normalized
 Events and replay verifies request metadata and absence of unexpected writes.
