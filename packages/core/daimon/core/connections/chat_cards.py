@@ -19,7 +19,7 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.config import Settings, env_admits
-from daimon.core.connections import agents, inbox, requests, words
+from daimon.core.connections import inbox, requests, words
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
@@ -170,7 +170,6 @@ def outcome_card(
     *,
     approved: bool,
     skills: SkillsMode | None,
-    unsynced: tuple[str, ...],
     who: str | None = None,
 ) -> PostedCard:
     """What the pressed card shows once decided: who decided, and what."""
@@ -178,8 +177,6 @@ def outcome_card(
     facts.append(f"{'Approved' if approved else 'Declined'} by {decider}.")
     if approved and skills is not None:
         facts.append(f"Skills: {words.SKILLS[skills].lower()}")
-    if unsynced:
-        facts.append(words.UNSYNCED)
     return _card(f"{'✅' if approved else '🚫'} {_ask(entry)}", tuple(facts))
 
 
@@ -227,7 +224,6 @@ async def press(
         decider,
         approved=action != "decline",
         skills=skills,
-        unsynced=decided.unsynced,
         who=who,
     )
 
@@ -253,10 +249,8 @@ async def follow_connection_requests(
     """One round, by private message: each new request to its admins
     (`publish_asks.reviewers`), each decision to its requester wherever it was decided, and
     each share to the one person it names. A failed send is tried again next round, and one
-    that cannot go out yet (connections off, no admin to reach) later; the others go on. Agent
-    updates that failed and are due go first."""
+    that cannot go out yet (connections off, no admin to reach) later; the others go on."""
     sm = deps.sessions
-    await agents.retry_unsynced(deps, platform=platform, now=now)
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
         decided = await queue.claim_untold(session, platform=platform, now=now)

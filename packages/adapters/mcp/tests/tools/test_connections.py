@@ -150,7 +150,7 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert managed.address == "https://docs.example.com/mcp"
 
 
-async def test_giving_is_refused_where_the_agent_change_decision_refuses(
+async def test_giving_and_taking_are_refused_to_who_may_not_change_the_agent(
     scene: Scene, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     handle = await _added_by(scene, scene.member)
@@ -173,6 +173,19 @@ async def test_giving_is_refused_where_the_agent_change_decision_refuses(
         (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
         held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
     assert held == [], "a refused give changes nothing"
+
+    async with scene.runtime.session_factory.begin() as session:
+        await store.give_agent(
+            session, tenant_id=scene.tenant_id, connection_id=conn.id, agent_id=agent.id,
+            given_by=None,
+        )  # fmt: skip
+    with pytest.raises(ToolError, match="platform admin or this agent's owner"):
+        await tool.take_connection_from_agent_impl(
+            scene.runtime, scene.member, connection=handle, agent="helper"
+        )
+    async with scene.runtime.session_factory() as session:
+        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
+    assert [row.agent_id for row in held] == [agent.id], "a refused take changes nothing"
 
 
 async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:

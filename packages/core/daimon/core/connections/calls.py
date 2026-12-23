@@ -444,24 +444,8 @@ async def _listed(
     deps.failed.clear(asker)
     deps.tools.put(conn.tenant_id, requester, conn.url, stamp, listed)
     async with deps.upstream.sessions.begin() as session:
-        changed = await review.note_listing(session, conn, listed)
-    if changed:
-        await _sync_agents(deps, conn)
+        await review.note_listing(session, conn, listed)
     return listed
-
-
-async def _sync_agents(deps: CallDeps, conn: ConnectionRow) -> None:
-    """Tell the agents holding `conn` that a tool changed and waits for review again. Failing
-    here is logged, never the person's listing: the next changed listing tries again."""
-    try:
-        unsynced = await agents.sync(deps.changes, conn.tenant_id, conn.id)
-    except Exception as err:  # boundary: the listing succeeded, and the agents catch up later
-        log.warning(
-            "connection_agent.sync_failed", connection_id=conn.id, error_type=type(err).__name__
-        )
-        return
-    if unsynced:
-        log.warning("connection_agent.sync_incomplete", connection_id=conn.id, agents=unsynced)
 
 
 async def _tool_rows(deps: CallDeps, conn: ConnectionRow) -> list[store.ConnectionToolRow]:

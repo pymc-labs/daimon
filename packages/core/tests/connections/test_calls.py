@@ -33,7 +33,7 @@ from daimon.core.connections.calls import (
     start_sign_in,
 )
 from daimon.core.connections.model import Actor, Deps, Person
-from daimon.core.connections.upstream import NeedsSignIn, Refused, UpstreamDeps
+from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
 from daimon.core.stores.security_audit import append_event, list_events
@@ -405,38 +405,6 @@ async def test_skills_and_knowledge_follow_review_and_never_open_a_held_skill(
         ("docs/read_skill", "ran"),
         ("docs/read_skill", "skill_waiting"),
     ], "a read is recorded under its own label, never without a tool"
-
-
-async def test_a_changed_listing_reaches_the_agents_and_a_failed_sync_does_not_fail_it(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    synced: list[uuid.UUID] = []
-    failing = False
-
-    async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
-        synced.append(connection_id)
-        if failing:
-            raise RuntimeError("the agent service is down")
-        return ()
-
-    monkeypatch.setattr(calls.agents, "sync", sync)
-    await scene.build()
-    reach = await scene.reach(scene.adder)
-
-    async def listing() -> list[str]:
-        scene.deps = replace(scene.deps, tools=ToolsCache())  # a miss, so the server is asked
-        offered = await list_tools(scene.deps, scene.adder, reach)
-        assert not isinstance(offered, Refused | NeedsSignIn), f"the listing failed: {offered!r}"
-        return [t.name for t in offered]
-
-    await listing()
-    await listing()
-    assert synced == [scene.conn.id], "an unchanged listing tells no agent"
-    move = {"name": "move", "inputSchema": {}, "annotations": {"readOnlyHint": True}}
-    scene.server.tools = [*TOOLS, move]
-    failing = True
-    assert await listing() == ["search", "move"], "a failed sync leaves the listing whole"
-    assert synced == [scene.conn.id] * 2, "a changed listing is synced once"
 
 
 async def test_the_call_record_reads_back_newest_first_with_plain_reasons(scene: Scene) -> None:

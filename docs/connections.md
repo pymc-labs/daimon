@@ -67,7 +67,7 @@ A looser setting needs an admin, and a member's request for one waits like a sha
 
 Daimon hides each tool a server lists until an admin reviews it as a read or a change, or turns it off. A server may word a tool differently for each person: each wording is reviewed once, a new or changed one waits, and approved ones stay offered. A tool turned off stays off in every wording. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
 
-A server's instructions, its notes on using its tools, are reviewed like a tool. Once approved, the coding tool reads them in `what_can_i_use`. An agent holding the connection gets them as the server's words when its conversation starts or they change.
+A server's instructions, its notes on using its tools, are reviewed like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -75,19 +75,13 @@ Skills follow the connection's skills setting. With Wait for review, each skill 
 
 Pausing stops every use of a connection at once and keeps its shares and reviews. The person who added it, or an admin, pauses it. An admin resumes it; the person who added it can while it is not shared.
 
-Removing a connection takes it from its agents, then deletes it with its shares, reviews, saved key and people's sign-ins.
+Removing a connection deletes it with the agents it was given to, its shares, reviews, saved key and people's sign-ins.
 
 ## Give a connection to an agent
 
-The person who added a connection, or an admin, gives it to an agent they may change. The agent gets each tool approved in every wording, as the changes setting allows, and it asks first where the setting says so. A paused connection gives the agent no tools.
+The person who added a connection, or an admin, gives it to an agent they may change. Giving saves one record: the agent keeps no copy of the connection's address or key. A connection where each person signs in, or one signed by Daimon, cannot be given, and neither can any connection to an agent without Daimon's tools.
 
-Daimon updates the agent after each review and each change of settings. When an update fails, Daimon says so and tries again by itself every few minutes until it goes through.
-
-Daimon notices a changed tool the next time a person lists the connection's tools. Until then, an agent keeps that tool.
-
-To remove a connection from an agent, take the connection from it. Disconnecting a server does not remove one the agent holds as a connection.
-
-An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection. An agent that holds a connection cannot be [moved to OpenAI or Gemini](providers.md#convert-an-agent-in-either-direction). Take the connection from the agent first.
+To take a connection from an agent, take it from the agent. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
 
 ## Choose how an agent uses connections
 

@@ -29,7 +29,7 @@ from daimon.core.stores.connections import (
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-#: How long what could not go out yet (a card, an answer, an agent update) waits before it is
+#: How long what could not go out yet (a card, an answer) waits before it is
 #: tried again.
 RETRY_AFTER: Final = timedelta(minutes=10)
 
@@ -82,14 +82,11 @@ class Deps:
 
 @dataclass(frozen=True, slots=True)
 class Done:
-    """The change was made. `unsynced` names agents that could not be updated yet; `notice`
-    is a warning to show with the answer."""
+    """The change was made."""
 
     text: str = ""
     connection: ConnectionRow | None = None
     share: ShareRow | None = None
-    unsynced: tuple[str, ...] = ()
-    notice: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +116,6 @@ class Decided:
 
     request: ConnectionRequestRow
     told: str
-    unsynced: tuple[str, ...] = ()
 
 
 def manages(actor: Actor, conn: ConnectionRow) -> bool:

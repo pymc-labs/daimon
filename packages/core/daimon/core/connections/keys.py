@@ -1,7 +1,7 @@
 """The key a connection shares: one key for everyone who uses it, kept sealed.
 
 It is set by the person who added the connection or an admin, stored encrypted, never returned
-or logged, and copied to the agents that hold the connection.
+or logged.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ def key_refusal(actor: Actor, conn: ConnectionRow) -> Refused | None:
 
 
 async def set_key(deps: Deps, actor: Actor, connection_id: uuid.UUID, value: str) -> Outcome:
-    """Save the connection's shared key, then copy it to its agents."""
+    """Save the connection's shared key."""
     async with deps.sessions.begin() as session:
         conn = await store.get_connection(
             session, tenant_id=actor.person.tenant_id, connection_id=connection_id
@@ -42,5 +42,4 @@ async def set_key(deps: Deps, actor: Actor, connection_id: uuid.UUID, value: str
             connection_id=conn.id,
             ciphertext=encrypt_token(deps.fernet, value.strip()),
         )
-    unsynced = await agents.sync(deps, conn.tenant_id, conn.id)
-    return Done("The key is saved.", unsynced=unsynced)
+    return Done("The key is saved.")

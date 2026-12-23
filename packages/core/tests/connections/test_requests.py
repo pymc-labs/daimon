@@ -9,7 +9,7 @@ import uuid
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
-from daimon.core.connections.model import Actor, Decided, Deps, Done, Refused, Waiting
+from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -353,58 +353,15 @@ async def test_resume_is_for_an_admin_or_the_adder_while_nothing_is_shared(world
     assert isinstance(await requests.pause(world.deps, world.other_member, conn.id), Refused)
 
 
-async def test_remove_takes_an_agent_given_the_connection_while_it_ran(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn = await _add(world, world.member)
-    late = ma_agent(id="agent_02Late", name="late", tenant_id=world.tenant_id)
-    world.state.agents[late.id] = late.model_dump(mode="json")
-    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
-    detach = agents.detach
-
-    async def detach_after_a_give(deps: Deps, row: ConnectionRow, agent_id: str) -> bool:
-        if agent_id == AGENT_ID:
-            assert isinstance(await agents.give(deps, world.member, row.id, late.id), Done)
-        return await detach(deps, row, agent_id)
-
-    monkeypatch.setattr(agents, "detach", detach_after_a_give)
-
-    assert isinstance(await requests.remove(world.deps, world.member, conn.id), Done)
-
-    assert world.state.agents[AGENT_ID]["mcp_servers"] == []
-    assert world.state.agents[late.id]["mcp_servers"] == [], "the late agent was taken too"
-    assert isinstance(await agents.give(world.deps, world.member, conn.id, late.id), Refused)
-
-
-async def test_remove_cleans_an_agent_whose_give_ended_after_it_was_cleaned(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn = await _add(world, world.member)
-    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
-    late = iter([list(world.state.agents[AGENT_ID]["mcp_servers"])])
-    detach = agents.detach
-
-    async def detach_then_a_late_attach(deps: Deps, row: ConnectionRow, agent_id: str) -> bool:
-        clean = await detach(deps, row, agent_id)
-        for servers in late:  # once: a give that was attaching ends now
-            world.state.agents[agent_id]["mcp_servers"] = servers
-        return clean
-
-    monkeypatch.setattr(agents, "detach", detach_then_a_late_attach)
-
-    assert isinstance(await requests.remove(world.deps, world.member, conn.id), Done)
-    assert world.state.agents[AGENT_ID]["mcp_servers"] == []
-
-
-async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(
+async def test_remove_deletes_the_connections_agents_and_sign_ins(
     world: World,
 ) -> None:
     conn = await _add(world, world.member)
     assert isinstance(
         await requests.share(world.deps, world.admin, conn.id, audience="everyone"), Done
     )
-    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
-    assert world.state.agents[AGENT_ID]["mcp_servers"], "the agent holds the connection"
+    given = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, given), Done)
     async with world.deps.sessions.begin() as session:
         await connector_tokens.upsert_connector_token(
             session,
@@ -428,8 +385,10 @@ async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(
     assert isinstance(await requests.remove(world.deps, world.other_member, conn.id), Refused)
     assert isinstance(await requests.remove(world.deps, world.member, conn.id), Done)
 
-    assert world.state.agents[AGENT_ID]["mcp_servers"] == [], "the agent no longer holds it"
     async with world.deps.sessions() as session:
+        assert (
+            await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id) == []
+        ), "the agent no longer holds it"
         assert (
             await store.get_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
             is None
