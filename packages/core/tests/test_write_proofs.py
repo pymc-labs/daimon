@@ -71,6 +71,62 @@ async def race(
     return before, competing.result()
 
 
+@pytest.mark.parametrize("peer_case", ["over_limit", "unreadable", "indistinguishable"])
+async def test_observe_unsent_card_warns_when_a_peer_cannot_be_ruled_out(
+    case: Case, peer_case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await case.answered()
+    unsent = await case.issue_row("unsent", seconds=5)
+    claimed = await case.claimed()
+    await case.commit(proofs.Expire(unsent.id), seconds=6)
+    if peer_case == "over_limit":
+        monkeypatch.setattr(proofs, "_CARD_PEER_LIMIT", 1)
+        extra = await case.issue_row("extra")
+        async with case.factory.begin() as session:
+            await session.execute(
+                update(WriteProof)
+                .where(WriteProof.id.in_((claimed.id, extra.id)))
+                .values(arguments='{"person":{"name":"another item"}}')
+            )
+    else:
+        evidence = unsent.evidence.model_dump(mode="json")
+        evidence["authority"]["destination_key"] = "known-destination"
+        proof, values = (
+            (claimed.id, {"arguments": "{"})
+            if peer_case == "unreadable"
+            else (unsent.id, {"evidence": evidence})
+        )
+        async with case.factory.begin() as session:
+            await session.execute(update(WriteProof).where(WriteProof.id == proof).values(**values))
+    async with case.factory() as session:
+        observed = await proofs.observe_card_proof(
+            session, tenant=case.tenant, run=case.run, proof=unsent.id, clock=fixed_clock(at(7))
+        )
+    assert observed is not None
+    assert observed.row.status == "expired"
+    assert observed.check_before_retry
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_observe_unsent_card_watches_approved_twin_past_expiry(
+    case: Case, approved: bool
+) -> None:
+    twin = await (case.answered("twin") if approved else case.issue_row("twin"))
+    unsent = await case.issue_row("unsent", seconds=5)
+    await case.commit(proofs.Expire(unsent.id), seconds=6)
+    async with case.factory() as session:
+        observed = await proofs.observe_card_proof(
+            session,
+            tenant=case.tenant,
+            run=case.run,
+            proof=unsent.id,
+            clock=fixed_clock(at(21 if approved else 7)),
+            include_pending=False,
+        )
+    assert observed is not None
+    assert observed.twin_watch_at == (twin.expires_at if approved else None)
+
+
 @pytest.mark.parametrize("rollback", [False, True])
 async def test_duplicate_issue_rediscovery_preserves_original(
     case: Case,

@@ -43,8 +43,10 @@ from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 _log = structlog.get_logger(__name__)
 
@@ -53,6 +55,7 @@ CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
 _RECENT_CARD_AGE = timedelta(hours=1)
 _RECENT_CARD_LIMIT = 1000
+_CARD_PEER_LIMIT = 100
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -632,21 +635,24 @@ def _valid_identifier(value: str) -> bool:
 def _repeat_group(
     rows: Sequence[WriteProofRow], subject: Subject, arguments: ExactArguments
 ) -> list[WriteProofRow]:
+    return [
+        row
+        for row in rows
+        if (row.server, row.tool) == (subject.server, subject.tool)
+        and _matches_repeat(
+            subject, arguments, row.evidence.authority.destination_key, row.arguments
+        )
+    ]
+
+
+def _matches_repeat(subject: Subject, arguments: ExactArguments, target: str, stored: str) -> bool:
     destination = subject.evidence.authority.destination_key
-    group: list[WriteProofRow] = []
-    for row in rows:
-        if (row.server, row.tool) != (subject.server, subject.tool):
-            continue
-        target = row.evidence.authority.destination_key
-        if destination != target and INDISTINGUISHABLE_DESTINATION not in (destination, target):
-            continue
-        if arguments.matches(_stored_arguments(row)):
-            group.append(row)
-    return group
+    return (
+        destination == target or INDISTINGUISHABLE_DESTINATION in (destination, target)
+    ) and arguments.matches(prepare_arguments(subject.server, subject.tool, strict_json(stored)))
 
 
 def _stored_arguments(row: WriteProofRow) -> ExactArguments:
-    # The matcher already proved that the receiver reads these bytes with the same comparison value.
     return prepare_arguments(row.server, row.tool, strict_json(row.arguments))
 
 
@@ -1063,27 +1069,6 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
     return await _expire(session, facts, row)
 
 
-async def read_card_proof(
-    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID, clock: Clock = database_clock
-) -> tuple[WriteProofRow, datetime] | None:
-    """Read the proof and its observation time in the same polling query."""
-    observed = (
-        await session.execute(
-            select(WriteProof, func.clock_timestamp()).where(
-                WriteProof.tenant_id == tenant,
-                WriteProof.run_id == run,
-                WriteProof.id == proof,
-            )
-        )
-    ).one_or_none()
-    if observed is None:
-        return None
-    row, now = observed
-    return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
-        session
-    )
-
-
 async def _approval_execution_ended(
     session: AsyncSession,
     tenant: UUID,
@@ -1151,6 +1136,100 @@ async def recover_approved(session: AsyncSession, row: WriteProofRow, *, clock: 
         event=_RecoverApproved(row.id, compare=compare),
         clock=clock,
     )
+
+
+def unsent_card(row: WriteProofRow) -> bool:
+    return (
+        row.status == "expired"
+        or (row.status == "retired" and row.claimed_at is None)
+        or (
+            row.status == "failed"
+            and row.receipt is not None
+            and row.receipt.reason == WriteResolution.SUPPRESSED
+        )
+    )
+
+
+@dataclass(frozen=True)
+class CardObservation:
+    row: WriteProofRow
+    now: datetime
+    check_before_retry: bool = False
+    already_handled: bool = False
+    twin_watch_at: datetime | None = None
+
+
+async def observe_card_proof(
+    session: AsyncSession,
+    *,
+    tenant: UUID,
+    run: UUID,
+    proof: UUID,
+    clock: Clock = database_clock,
+    include_pending: bool = True,
+) -> CardObservation | None:
+    """Read the card and the outcomes of possible repeats in one database snapshot."""
+    peer = aliased(WriteProof)
+    states = ("approved", "claimed", "unconfirmed", "done")
+    candidates = (
+        select(
+            peer.arguments,
+            peer.evidence["authority"]["destination_key"].astext.label("destination"),
+            peer.status,
+            func.coalesce(peer.claimed_at, peer.expires_at).label("watch_at"),
+        )
+        .where(
+            or_(
+                WriteProof.status.in_(("expired", "retired")),
+                (WriteProof.status == "failed")
+                & (WriteProof.receipt["reason"].astext == WriteResolution.SUPPRESSED.value),
+            ),
+            peer.tenant_id == WriteProof.tenant_id,
+            peer.run_id == WriteProof.run_id,
+            peer.server == WriteProof.server,
+            peer.tool == WriteProof.tool,
+            peer.status.in_((*states, "pending") if include_pending else states),
+        )
+        .correlate(WriteProof)
+        .limit(_CARD_PEER_LIMIT + 1)
+        .subquery()
+    )
+    peers = select(
+        func.jsonb_agg(func.jsonb_build_array(*candidates.c), type_=JSONB)
+    ).scalar_subquery()
+    observed = (
+        await session.execute(
+            select(WriteProof, func.statement_timestamp(), peers).where(
+                WriteProof.tenant_id == tenant, WriteProof.run_id == run, WriteProof.id == proof
+            )
+        )
+    ).one_or_none()
+    if observed is None:
+        return None
+    record, now, siblings = observed
+    row = WriteProofRow.model_validate(record)
+    if clock is not database_clock:
+        now = await clock(session)
+    if not siblings or not unsent_card(row):
+        return CardObservation(row, now)
+    if len(siblings) > _CARD_PEER_LIMIT:
+        return CardObservation(row, now, check_before_retry=True)
+    warn = handled = False
+    anchors: list[datetime] = []
+    try:
+        subject, arguments = _subject(row), _stored_arguments(row)
+        for stored, target, status, timestamp in siblings:
+            if not _matches_repeat(subject, arguments, _IDENTIFIER.validate_python(target), stored):
+                continue
+            warn |= status in ("claimed", "unconfirmed")
+            handled |= status == "done"
+            watch_at = datetime.fromisoformat(timestamp)
+            # An approved twin can be claimed before expiry and commit just after it.
+            if status != "done" and (status != "pending" or watch_at > now):
+                anchors.append(watch_at)
+    except ValueError:
+        warn = True
+    return CardObservation(row, now, warn, handled, max(anchors, default=None))
 
 
 async def recent_posted_cards(
