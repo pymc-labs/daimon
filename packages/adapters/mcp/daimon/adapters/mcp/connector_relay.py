@@ -86,6 +86,7 @@ from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refu
 from daimon.core.turn.approvals import origin_rule_lookup
 from daimon.core.turn_origin import origin_place
 from daimon.core.workflows.agent_step import running_step_decider
+from daimon_door import is_write, needs_exact_card
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue
 from starlette.requests import Request
@@ -793,13 +794,19 @@ class ConnectorRelay:
         ):
             return False
         tool = params.get("name")
-        if not isinstance(tool, str) or (room_only and tool == PRIVATE_DRAFT):
+        if not isinstance(tool, str):
             return False
         workspace = frozenset({f"{claims.get('platform')}:{claims.get('external_id')}"})
         return any(
             door.name == key
             and door.workspaces == workspace
-            and dict(door.door.tools).get(tool) in ("write", "needs_a_person")
+            # A private chat saves a draft and edits a file the person allowed. Every caller
+            # that is no session (`room_only` false) is told to ask in a chat, for an edit too.
+            and (
+                needs_exact_card(dict(door.door.tools).get(tool)) and tool != PRIVATE_DRAFT
+                if room_only
+                else is_write(dict(door.door.tools).get(tool))
+            )
             for door in self._settings.mcp_identity.doors
         )
 
@@ -825,9 +832,9 @@ class ConnectorRelay:
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if served[1].workspaces == frozenset({workspace}):
-                if self._calls_declared_write(key, message, claims, room_only=True) and (
-                    self._signed_door is None or not may_send_write(credential)
-                ):
+                if self._calls_declared_write(
+                    key, message, claims, room_only=credential.routine_execution is None
+                ) and (self._signed_door is None or not may_send_write(credential)):
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:
                     return await self._signed_door(

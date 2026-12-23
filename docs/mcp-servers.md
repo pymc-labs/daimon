@@ -193,7 +193,7 @@ A relay defaults to `channel_scoped: true`. The agent posts only in its channel
 and threads, sends no DMs, and has no admin tools or long-term memory. Its
 sessions are sealed to the channel.
 
-Set `channel_scoped: false` on servers that check the asker and place on every
+Set `channel_scoped: false` when the server checks the asker and place on every
 call. Agents keep normal memory and sessions when all their relays set it, so
 what they learn can surface in other channels. Existing conversations keep
 their limits until `/new`. Remove the key before rolling back to a release that
@@ -210,7 +210,7 @@ Only agents on Anthropic Managed Agents can use the relay.
 | Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
 | Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
 | Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
-| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order, irreversible warnings and cards. Both commands check enabled registration destinations. |
+| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order, irreversible warnings, cards and `from_apps`. Both commands check enabled registration destinations. |
 | Interpret the result | Exit 0 means the entry passed or the tools matched. `--help` also exits 0 without checking. Exit 1 means a complete difference report or a registration refusal. Exit 2 means invalid input, incorrect usage, incomplete evidence or an output failure. Settings warnings appear on standard error. |
 | Handle incomplete output | Check the command's own exit code before using redirected output. If either stream fails, including a detected closed pipe, the command exits 2. Discard its output and run it again with working destinations. A failed standard error stream can leave no diagnostic. |
 | Before installation | A successful file check does not contact the receiver, verify saved connections or enable signed reads. Verify keys, live discovery, permissions, outbound protection and registration collisions separately. |
@@ -242,8 +242,18 @@ Only agents on Anthropic Managed Agents can use the relay.
 }
 ```
 
+If set, `from_apps` must classify every write.
+
+| `from_apps` value | For | Meaning |
+| --- | --- | --- |
+| `everyday`, `sensitive` | `write`, `needs_a_person` | The person confirms the change in their own app. |
+| `chat_only` | `write`, `needs_a_person` | The change needs a Daimon chat. |
+| `file` | `file_edit`, `read` | Works on one of the person's files. Required for `file_edit`. Declaring one does not enable it. |
+| `facts` | `read` | Names a file for Daimon. Hidden from agents. |
+
 | Card member | Rule |
 | --- | --- |
+| `app_note` | Optional wording for a confirmation in the person's own app, up to 120 characters. |
 | `private` | An agent is offered a write only if the write has a card and this is `false`. A card does not enable the write. |
 | `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use letters of the Latin script, accented ones included (`Zapisz zmianę?`), digits and plain punctuation. |
 | `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |

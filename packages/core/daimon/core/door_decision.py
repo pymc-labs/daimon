@@ -22,7 +22,11 @@ from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import CallPlace
-from daimon.core.caller_proof import REFUSE_PERSONAL_GOOGLE_IN_ROOM
+from daimon.core.caller_proof import (
+    REFUSE_PERSONAL_GOOGLE_IN_ROOM,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
+)
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -50,14 +54,15 @@ from daimon.core.door_execution import (
     identify_read,
     locked_read,
 )
+from daimon.core.door_private import has_verified_company_email
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import (
-    PERSONAL_GOOGLE_TOOLS,
     DoorConnections,
     declared_door_choice,
     door_connections,
     door_declaration,
     operator_permits_door_read,
+    personal_google,
     saved_agent_matches,
 )
 from daimon.core.mcp_auth import (
@@ -81,7 +86,7 @@ from daimon.core.stores import UnflushedReadState
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import Document, JsonValue, document_text, read_document, strict_json
+from daimon_door import Document, JsonValue, LiveCaller, document_text, read_document, strict_json
 from mux.errors import ProviderError, ScopeViolation
 from mux.state.lease import Lease
 from pydantic import ValidationError
@@ -409,11 +414,17 @@ async def decide_read(
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
     arguments_json, admitted_arguments = freeze_read_arguments(arguments)
+    declared = door_declaration(settings, registration)
+    app_use = declared.door.from_apps.get(tool_name) if declared is not None else None
+    if app_use == "facts":
+        raise ReadRefused("access")
+    if app_use == "file" and token.routine_execution is not None:
+        raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     if token.routine_execution is not None or token.session_kind == "private":
         from daimon.core.door_routine import decide_private_read
 
         async with read_readiness(ready_by), read_decision_io():
-            return await decide_private_read(
+            dispatch = await decide_private_read(
                 sessions,
                 settings=settings,
                 discord=discord,
@@ -425,7 +436,14 @@ async def decide_read(
                 arguments_json=arguments_json,
                 ready_by=ready_by,
             )
-    if tool_name in PERSONAL_GOOGLE_TOOLS:
+            if app_use == "file":
+                caller = dispatch.document.caller
+                if not isinstance(caller, LiveCaller) or not has_verified_company_email(
+                    caller.person
+                ):
+                    raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
+            return dispatch
+    if declared is not None and personal_google(declared.door, tool_name):
         raise ReadRefused("access", REFUSE_PERSONAL_GOOGLE_IN_ROOM)
     if settings.mcp.jwt_secret is None:
         raise ReadRefused("unavailable")

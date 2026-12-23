@@ -87,6 +87,7 @@ from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from daimon.core.stores.spaces import named_space_id, room_set_id, workspace_space_id
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon_door import (
+    CardWrite,
     Document,
     History,
     JsonValue,
@@ -200,6 +201,7 @@ class PreparedPersonalEvidence:
 
 
 _SERVER_NAME: TypeAdapter[SignedServerName] = TypeAdapter(SignedServerName)
+_READ = Read()
 _DATA_ERRORS = (
     TypeError,
     ValueError,
@@ -538,11 +540,21 @@ def personal_read_document(
     return _checked_document(evidence.scope)
 
 
+def personal_write_document(
+    evidence: ConfirmedPersonalScope, approved: CardWrite
+) -> Document | PersonalEvidenceRefusal:
+    """The same person, place and Spaces as a read, for one approved write."""
+    if type(cast(object, evidence)) is not ConfirmedPersonalScope:
+        raise TypeError("confirmed personal evidence required")
+    return _checked_document(evidence.scope, approved)
+
+
 def _checked_document(
     scope: PersonalScope,
+    operation: Read | CardWrite = _READ,
 ) -> Document | PersonalEvidenceRefusal:
     try:
-        document = _build_document(scope)
+        document = _build_document(scope, operation)
         encoded = document_text(document).encode("utf-8")
         decoded = read_document(encoded.decode("utf-8"))
         if document_text(decoded).encode("utf-8") != encoded:
@@ -560,7 +572,7 @@ def _checked_document(
         return "invalid"
 
 
-def _build_document(scope: PersonalScope) -> Document:
+def _build_document(scope: PersonalScope, operation: Read | CardWrite = _READ) -> Document:
     if not scope.spaces:
         raise ValueError("personal member attachment required")
     if type(scope.policy_rev) is not int or scope.policy_rev < 0:
@@ -569,7 +581,7 @@ def _build_document(scope: PersonalScope) -> Document:
     return Document(
         scope.registration.registration.name,
         PersonalCaller(scope.person),
-        Read(),
+        operation,
         Placed(
             kind="private",
             room=None,
@@ -580,7 +592,7 @@ def _build_document(scope: PersonalScope) -> Document:
             all_readers_internal=False,
             reader_emails=None,
             own=None,
-            private_coverage="checked",
+            private_coverage="checked" if isinstance(operation, Read) else None,
         ),
     )
 

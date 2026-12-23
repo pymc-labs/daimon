@@ -19,7 +19,16 @@ from daimon.core.door_selection import PRIVATE_DRAFT
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
-from daimon_door import Document, GateOff, JsonValue, LiveCaller, Placed, Read, strict_json
+from daimon_door import (
+    Document,
+    GateOff,
+    JsonValue,
+    LiveCaller,
+    Placed,
+    Read,
+    may_run_under_sitting,
+    strict_json,
+)
 from starlette.requests import ClientDisconnect, Request
 
 log = structlog.get_logger(__name__)
@@ -690,7 +699,11 @@ async def buffer_door_reply(
                     if kind != "read"
                     and name in listed_names
                     # `listed_session_tools` already chose the cards this place may show.
-                    and (name == PRIVATE_DRAFT or name in server.door.cards)
+                    and (
+                        name == PRIVATE_DRAFT
+                        or may_run_under_sitting(kind)
+                        or name in server.door.cards
+                    )
                 )
             _catalogue(result, names)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):

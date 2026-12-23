@@ -705,8 +705,8 @@ _OFFLINE_LIMIT = (
 )
 _OTHER_RECEIVERS = "Other receivers may already have unavailable permissions or destinations.\n"
 _FILE_ERROR = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
-_TOOLS_ERROR = "Invalid tools. List each tool once with read, write or needs_a_person."
+_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards and from_apps."
+_TOOLS_ERROR = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS_ERROR = "Invalid cannot_undo. List each irreversible write once."
 _STDIN_ERROR = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
@@ -834,7 +834,7 @@ def _assert_registration_refusal(result: Result, code: int, message: str) -> Non
 def _expected_check(declaration: dict[str, Any], count: str = "3 tools") -> str:
     digest = registration_digest(DoorServer.model_validate(declaration))
     return (
-        f"Checked {count} against the reviewed file. All names, kinds, order, warnings and cards match.\n"
+        f"Checked {count} against the reviewed file. All names, kinds, order, warnings, cards and app uses match.\n"
         f"Registration digest: {digest}\n" + _OTHER_RECEIVERS + _OFFLINE_LIMIT
     )
 
@@ -846,6 +846,7 @@ def _expected_differences(
     kinds: str = "[]",
     warnings: str = "[]",
     cards: str = "[]",
+    app_uses: str = "[]",
     order: str = "no",
 ) -> str:
     return (
@@ -855,9 +856,45 @@ def _expected_differences(
         f"Changed kinds: {kinds}\n"
         f"Changed warnings: {warnings}\n"
         f"Changed cards: {cards}\n"
+        f"Changed app uses: {app_uses}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n" + _OFFLINE_LIMIT
     )
+
+
+def test_the_app_uses_of_a_reviewed_file_are_printed_and_compared(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+) -> None:
+    uses = {"change_record": "everyday", "remove_record": "chat_only", "edit_file": "file"}
+    tools = (*_REVIEWED_TOOLS, ("edit_file", "file_edit"))
+    reviewed = _reviewed_document(tools) | {"from_apps": uses}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    _configure_receivers(monkeypatch, _ordinary_receiver())
+    given = json.dumps(registration_env).encode()
+    printed = _invoke_registration(
+        runner, "identity-entry", reviewed_file, registration_env, stdin=given
+    )
+    assert printed.exit_code == 0, printed.stderr
+    entry = json.loads(printed.stdout)
+    assert entry["door"]["from_apps"] == uses
+    assert "1 edits a file you allow for 30 minutes." in printed.stderr
+
+    entry["door"]["from_apps"] = uses | {"change_record": "sensitive"}
+    _configure_receivers(monkeypatch, entry)
+    compared = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert compared.exit_code == 1
+    assert compared.stdout == _expected_differences(app_uses='["change_record"]')
+
+    del reviewed["from_apps"]["change_record"]
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    refused = _invoke_registration(
+        runner, "identity-entry", reviewed_file, registration_env, stdin=given
+    )
+    assert refused.exit_code == 2
+    assert refused.stderr.startswith("Invalid from_apps.")
 
 
 def test_identity_entry_prints_one_loadable_receiver(

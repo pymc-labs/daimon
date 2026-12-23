@@ -17,16 +17,19 @@ def catalogue_agrees(
     declaration: DoorSettings,
     evidence: CatalogueEvidence | None,
 ) -> bool:
+    """Every tool that both sides know is described the same way. During an update one side may
+    know a tool that the other doesn't, so a name on one side only is left out of the list."""
     if evidence is None or isinstance(evidence, CatalogueUnreadable):
         return False
 
     advertised = {tool.name: tool for tool in evidence}
     reviewed = dict(declaration.tools)
-    if len(advertised) != len(evidence) or advertised.keys() != reviewed.keys():
+    if len(advertised) != len(evidence):
         return False
 
-    for name, kind in reviewed.items():
-        tool = advertised[name]
+    for name, tool in advertised.items():
+        if (kind := reviewed.get(name)) is None:
+            continue
         if kind == "read":
             if tool.read_only is False or tool.destructive is True:
                 return False
@@ -49,7 +52,8 @@ def public_personal_answer(
     if method == "tools/list":
         if not catalogue_agrees(declaration, reply.catalogue):
             raise ValueError("invalid receiver response")
-        permitted = frozenset(permitted_reads)
+        assert isinstance(reply.catalogue, tuple)
+        permitted = frozenset(permitted_reads) & {tool.name for tool in reply.catalogue}
         ordered_reads = tuple(
             name for name, kind in declaration.tools if kind == "read" and name in permitted
         )

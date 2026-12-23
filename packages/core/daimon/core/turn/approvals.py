@@ -81,6 +81,7 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon_door import needs_exact_card
 from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -482,10 +483,7 @@ def declared_write(
     for registration in eligible_door_registrations(settings):
         if registration.name == server_name:
             declaration = door_declaration(settings, registration)
-            if declaration is not None and dict(declaration.door.tools).get(tool) in (
-                "write",
-                "needs_a_person",
-            ):
+            if declaration is not None and needs_exact_card(dict(declaration.door.tools).get(tool)):
                 return registration, declaration
     return None
 

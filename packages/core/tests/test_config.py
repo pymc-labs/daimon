@@ -1525,6 +1525,10 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"door": {"tools": [["x", "write"]], "cannot_undo": ["x", "x"]}}, "cannot_undo"),
         ({"door": {"tools": [["x", "read"]], "cannot_undo": ["x"]}}, "cannot_undo"),
         ({"door": {"tools": [], "extra": True}}, "tools"),
+        ({"door": {"tools": [["x", "read"]], "from_apps": []}}, "from_apps"),
+        ({"door": {"tools": [["x", "read"]], "from_apps": {"x": "other"}}}, "from_apps"),
+        ({"door": {"tools": [["x", "write"]], "from_apps": {}}}, "from_apps"),
+        ({"door": {"tools": [["x", "file_edit"]]}}, "from_apps"),
         ({"name": "daimon-mcp"}, "name"),
         ({"name": "daimon-actions"}, "name"),
         ({"audience": "billing"}, "audience"),
@@ -2394,3 +2398,75 @@ def test_personal_root_rejects_unsafe_urls(root: str) -> None:
 
     with pytest.raises(ValueError, match="^invalid personal resource$"):
         personal_root(root)
+
+
+_APP_TOOLS = [
+    ["report", "read"],
+    ["file_outline", "read"],
+    ["file_facts", "read"],
+    ["file_insert", "file_edit"],
+    ["note_add", "write"],
+    ["note_share", "needs_a_person"],
+]
+_APP_MAP = {
+    "file_outline": "file",
+    "file_facts": "facts",
+    "file_insert": "file",
+    "note_add": "everyday",
+    "note_share": "sensitive",
+}
+
+
+def _app_door(tools: object = _APP_TOOLS, from_apps: object = _APP_MAP) -> DoorServer:
+    return DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": "records",
+            "workspaces": ["discord:19"],
+            "agents": ["item-a"],
+            "channel_scoped": False,
+            "door": {"tools": tools, **({} if from_apps is None else {"from_apps": from_apps})},
+        }
+    )
+
+
+def test_an_entry_says_for_every_change_how_it_works_from_an_app() -> None:
+    server = _app_door()
+    assert server.door.from_apps == _APP_MAP, "one map holds every classification"
+    assert DoorServer.model_validate(server.model_dump(mode="json")) == server, "and it survives"
+    assert _app_door(from_apps=_APP_MAP | {"note_share": "chat_only"}), "a change may stay in chat"
+    old = _app_door([["report", "read"], ["note_add", "write"]], None)
+    assert "from_apps" not in old.model_dump(mode="json")["door"], "an old entry keeps its bytes"
+
+
+@pytest.mark.parametrize(
+    ("tool", "use"),
+    [
+        ("note_add", None),
+        ("file_insert", None),
+        ("note_add", "file"),
+        ("note_share", "facts"),
+        ("file_insert", "everyday"),
+        ("file_insert", "chat_only"),
+        ("report", "everyday"),
+        ("file_outline", "chat_only"),
+        ("not_declared", "everyday"),
+        ("note_add", "unknown"),
+    ],
+)
+def test_an_entry_with_a_wrong_or_missing_classification_never_loads(
+    tool: str, use: str | None
+) -> None:
+    wrong = {name: value for name, value in _APP_MAP.items() if name != tool}
+    with pytest.raises(ValidationError):
+        _app_door(from_apps=wrong if use is None else wrong | {tool: use})
+
+
+def test_a_file_edit_needs_the_map() -> None:
+    with pytest.raises(ValidationError):
+        _app_door([["report", "read"], ["file_insert", "file_edit"]], None)
+    with pytest.raises(ValidationError, match="invalid door from_apps"):
+        _app_door([["report", "read"], ["note_add", "write"]], {})
+    assert "from_apps" not in _app_door([["report", "read"]], {}).model_dump(mode="json")["door"]

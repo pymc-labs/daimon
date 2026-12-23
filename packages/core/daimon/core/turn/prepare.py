@@ -2156,6 +2156,7 @@ async def bind_session_impl(
                 declared_door_choice,
                 door_declaration,
                 placed_doors,
+                private_writes,
             )
             from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 
@@ -2190,7 +2191,7 @@ async def bind_session_impl(
                 reads_offered = any(
                     (*key, marker) in history for marker in (keys.servers_hash, draft_hash)
                 )
-                retryable = (*declared_reads, PRIVATE_DRAFT) if private else declared_reads
+                retryable = (*declared_reads, *choice.writes) if private else declared_reads
                 if installed.get(item.name) is None and (
                     reads_offered or any((*key, keys.tool(tool)) in history for tool in retryable)
                 ):
@@ -2201,16 +2202,15 @@ async def bind_session_impl(
                         is not None
                     ):
                         return {}
-                    eligible = choice.reads or tuple(
-                        tool for tool in choice.writes if tool == PRIVATE_DRAFT
-                    )
+                    eligible = choice.reads or (choice.writes if private else ())
                     retry = keys.next_retry(*key, history)
                     return {eligible[0]: retry} if retry is not None and eligible else {}
                 reads = () if reads_offered else choice.reads
                 writes = (
                     tool
                     for tool in choice.writes
-                    if (*key, draft_hash if tool == PRIVATE_DRAFT else write_hash) not in history
+                    if (private and tool != PRIVATE_DRAFT)
+                    or (*key, draft_hash if tool == PRIVATE_DRAFT else write_hash) not in history
                 )
                 markers = {tool: (*key, keys.tool(tool)) for tool in (*reads, *writes)}
                 return {tool: marker for tool, marker in markers.items() if marker not in history}
@@ -2219,13 +2219,10 @@ async def bind_session_impl(
                 declaration = door_declaration(receiver_settings, item)
                 if declaration is None:
                     return False
-                declared = declared_door_choice(item, declaration)
+                attended_private = private and admission.dm_routine_relay is None
+                declared = declared_door_choice(item, declaration, private=attended_private)
                 if private:
-                    writes = (
-                        (PRIVATE_DRAFT,)
-                        if admission.dm_routine_relay is None and PRIVATE_DRAFT in declared.writes
-                        else ()
-                    )
+                    writes = private_writes(declared, declaration) if attended_private else ()
                 else:
                     writes = (
                         tuple(tool for tool in declared.writes if tool != PRIVATE_DRAFT)
@@ -2259,7 +2256,9 @@ async def bind_session_impl(
                 item = choice.registration
                 declaration = door_declaration(receiver_settings, item)
                 assert declaration is not None
-                declared = declared_door_choice(item, declaration)
+                declared = declared_door_choice(
+                    item, declaration, private=private and admission.dm_routine_relay is None
+                )
                 wanted = untried_tools(choice, declared.reads)
                 if not wanted:
                     continue

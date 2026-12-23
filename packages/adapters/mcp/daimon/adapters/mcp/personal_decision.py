@@ -189,6 +189,17 @@ def _admit(
         )
         return reads, None
 
+    if server.door.from_apps.get(tool) in ("file", "facts"):
+        # One file the person opens first from a Daimon conversation, which no app can do yet.
+        # The list leaves these out, but a caller can still name one.
+        raise PersonalRefused(
+            "tool",
+            {
+                "jsonrpc": "2.0",
+                "id": request.body["id"],
+                "error": {"code": -32000, "message": "You can't use this tool here."},
+            },
+        )
     decision = personal_tool_decision(
         server.door,
         tool,
