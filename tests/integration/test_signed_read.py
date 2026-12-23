@@ -1314,6 +1314,30 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     refused = {"refresh-failed", "refresh-raised", "timeout"}
     successful = {"read", "stored"}
     reused_thread = case in {"found", "adopted"}
+    expire_refresh = None
+
+    if case == "timeout":
+        loop = asyncio.get_running_loop()
+        call_later = loop.call_later
+        refresh_timeout = 90.0
+        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", refresh_timeout)
+
+        def schedule(delay, callback, *args, context=None):
+            if delay != refresh_timeout:
+                return call_later(delay, callback, *args, context=context)
+            # Hold the clock's timeout callback until the fake Discord request
+            # is blocked, then let asyncio.wait handle the expiry normally.
+            timer = call_later(float("inf"), callback, *args, context=context)
+
+            def expire():
+                timer.cancel()
+                loop.call_soon(callback, *args, context=context)
+
+            nonlocal expire_refresh
+            expire_refresh = expire
+            return timer
+
+        monkeypatch.setattr(loop, "call_later", schedule)
 
     def edit_message():
         bot.dispatch(
@@ -1411,8 +1435,6 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         ),
     )
     world.discord.server.hooks["threads"] = on_discord_thread_list
-    if case == "timeout":
-        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", 0.1)
     tenant_id = world.room.tenant_id
     await set_provision_status(world.sessions, tenant_id=tenant_id, status="ready")
     async with world.sessions.begin() as db:
@@ -1540,14 +1562,15 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             try:
                 state.parse_message_create(event)
                 if blocker is not None:
-                    async with asyncio.timeout(3):
-                        await http.first_post.wait()
+                    await http.first_post.wait()
                     blocker.release()
                 if case in {"stop", "timeout"}:
-                    async with asyncio.timeout(3):
-                        await refresh_entered.wait()
+                    await refresh_entered.wait()
                     another_waiter = asyncio.create_task(bot._audience_sync.reconcile(guild))
-                    if case == "stop":
+                    if case == "timeout":
+                        assert expire_refresh is not None
+                        expire_refresh()
+                    else:
                         (stop_button,) = [
                             item
                             for items in state._view_store._views.values()
@@ -1562,8 +1585,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
                         await stop_button.callback(interaction)
                         interaction.response.edit_message.assert_awaited_once()
                 # The turn must leave the refresh wait with Discord still blocked.
-                async with asyncio.timeout(3):
-                    await asyncio.gather(*bot.tasks)
+                await asyncio.gather(*bot.tasks)
             finally:
                 if blocker is not None:
                     blocker.release()
@@ -1574,8 +1596,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             assert all(row.channel_id != MESSAGE for row in facts)
             assert not another_waiter.done()
             release_refresh.set()
-            async with asyncio.timeout(3):
-                assert await another_waiter
+            assert await another_waiter
             async with world.sessions() as db:
                 facts = await audience_facts.list_channel_facts(db, tenant_id=tenant_id)
             assert any(row.channel_id == MESSAGE and row.public_thread for row in facts)
