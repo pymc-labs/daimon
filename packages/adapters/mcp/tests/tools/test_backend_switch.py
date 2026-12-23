@@ -587,7 +587,7 @@ async def test_a_no_drop_switch_on_a_provider_turn_when_in_a_direct_message_then
 async def test_chat_switch_to_a_named_model_applies_that_model(active_chat):
     """A named model is the one written, and the reply lists the provider's choices."""
     from daimon.core.channel_backend import load_backend_agent
-    from mux.profiles import selectable_models
+    from mux.profiles import offered_models
 
     runtime, auth, origin, service, trace, payload, _, _, agent, _ = active_chat
     _without_own_tools(payload)
@@ -597,22 +597,22 @@ async def test_chat_switch_to_a_named_model_applies_that_model(active_chat):
         auth,
         agent_name="Researcher",
         target_backend="gemini",
-        model="gemini-4-argon",
+        model="gemini-4-carbon",
         origin_context_id=str(origin.id),
         expected_revision=0,
     )
-    assert changed.status == "changed" and changed.model == "gemini-4-argon", "that model"
-    assert changed.models == selectable_models("gemini"), "the list is the selectable list"
-    assert "gemini-4-argon" in changed.cost_line, changed.cost_line
+    assert changed.status == "changed" and changed.model == "gemini-4-carbon", "that model"
+    assert changed.models == offered_models("gemini"), "the list is the offered list"
+    assert "gemini-4-carbon" in changed.cost_line, changed.cost_line
     # The same agent on another model, never a version or copy of it.
-    assert changed.summary.startswith("Researcher now uses Gemini 4 Argon. "), changed.summary
+    assert changed.summary.startswith("Researcher now uses Gemini 4 Carbon. "), changed.summary
     assert not {"version", "copy", "variant"} & set(changed.summary.lower().split())
     agent()
     actual = await load_backend_agent(
         runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, agent_name="Researcher"
     )
     current = await service.current(actual)
-    assert (current.backend, current.model) == ("gemini", "gemini-4-argon"), "written"
+    assert (current.backend, current.model) == ("gemini", "gemini-4-carbon"), "written"
     assert not trace.violations, "no unscripted reads"
 
 
@@ -658,7 +658,10 @@ async def test_a_switch_states_an_effort_and_a_later_settings_change_keeps_it(ac
     assert "Nothing changed" in str(refused.value), "a Gemini agent takes no effort"
 
 
-@pytest.mark.parametrize(("backend", "model"), [("gemini", "gemini-3.8-pro"), ("openai", "x")])
+@pytest.mark.parametrize(
+    ("backend", "model"),
+    [("gemini", "gemini-3.8-pro"), ("gemini", "gemini-4-argon"), ("openai", "x")],
+)
 async def test_an_unknown_model_names_the_choices_before_any_lookup(backend, model) -> None:
     from daimon.adapters.mcp.tools.agents import _require_selectable_model
 
@@ -668,7 +671,7 @@ async def test_an_unknown_model_names_the_choices_before_any_lookup(backend, mod
         await check(backend, model)
     assert "Pick one of:" in str(refused.value)
     await check("gemini", None)
-    await check("gemini", "gemini-4-argon")
+    await check("gemini", "gemini-4-carbon")
 
 
 async def test_the_agents_owner_may_request_a_switch_and_a_member_may_not(active_chat):

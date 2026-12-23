@@ -168,6 +168,14 @@ def test_catalog_model_reads_provider_and_id() -> None:
     assert catalog_model("GPT-6 Luna", offer=offer) == luna, "display name"
 
 
+def test_a_menu_posted_before_a_model_was_retired_picks_its_replacement() -> None:
+    offer = _offer("gemini")
+    carbon = ModelRef(provider="gemini", id="gemini-4-carbon")
+    assert catalog_model("gemini:gemini-4-argon", offer=offer) == carbon
+    ids = {choice.id for choice in list_model_choices(offer=offer, default=None)}
+    assert "gemini-4-argon" not in ids and "gemini-4-carbon" in ids
+
+
 @pytest.mark.parametrize("value", ["openai:gpt-6-luna", "gemini:gemini-4-argon", "nope"])
 def test_catalog_model_refuses_what_the_tenant_cannot_run(value: str) -> None:
     """A model outside this tenant's catalog is refused as not selectable."""

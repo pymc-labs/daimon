@@ -74,7 +74,7 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
-from mux.profiles import DAIMON_RECORD_PROVIDERS, open_models, selectable_models
+from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from rich.console import Console
@@ -1171,9 +1171,9 @@ async def agents_backend_change(
                 "--model applies to set with a backend; clear and revert take none."
             )
         # An open backend's models are the tenant's offer, which the service checks.
-        if not open_models(target) and model not in selectable_models(target):
+        if not open_models(target) and model not in offered_models(target):
             raise typer.BadParameter(
-                f"--model must be one of: {', '.join(selectable_models(target)) or 'none here'}."
+                f"--model must be one of: {', '.join(offered_models(target)) or 'none here'}."
             )
     if as_json and not yes and not dry_run:
         raise typer.BadParameter("Use --yes with --json after reviewing the backend preview.")

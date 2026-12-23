@@ -30,7 +30,6 @@ const MODELS: CatalogModel[] = [
   { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "openai", group: "OpenAI", in_usd: 10, out_usd: 50, efforts: LEVELS },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", backend: "openai", group: "OpenAI", in_usd: 2, out_usd: 10, efforts: LEVELS },
   { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: LEVELS },
-  { id: "gemini-4-argon", label: "Gemini 4 Argon", backend: "gemini", group: "Google", in_usd: 2, out_usd: 10, efforts: LEVELS },
   { id: "gemini-4-carbon", label: "Gemini 4 Carbon", backend: "gemini", group: "Google", in_usd: 2, out_usd: 10, efforts: LEVELS },
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", backend: "gemini", group: "Google", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", backend: "gemini", group: "Google", in_usd: 3, out_usd: 15, efforts: LEVELS },
@@ -519,13 +518,13 @@ const DATA = "/api/agents/:id/nodes/data_server"
 const PREVIEW_BASE: ModelPreview = {
   moves: false, allowed: true, skills: [], servers: [], capabilities: [], lines: [], drops: [], refusal: null,
 }
-const REFUSED = "gemini:gemini-4-argon"
+const REFUSED = "gemini:gemini-4-neon"
 
 /** The preview of a pick: no change within a provider, a refusal for one model, what is off for the rest. */
 function previewOf(from: Backend, value: string): ModelPreview {
   const [to] = value.split(":") as [Backend, string]
   if (to === from) return PREVIEW_BASE
-  if (value === REFUSED) return { ...PREVIEW_BASE, moves: true, allowed: false, refusal: { line: "Gemini 4 Argon can't run this agent here. Ask an admin.", action: null } }
+  if (value === REFUSED) return { ...PREVIEW_BASE, moves: true, allowed: false, refusal: { line: "Gemini 4 Neon can't run this agent here. Ask an admin.", action: null } }
   if (to === "openai") return { ...PREVIEW_BASE, moves: true }
   return {
     ...PREVIEW_BASE, moves: true, drops: ["memory", "skill:sk_pricing"], skills: ["Pricing playbook"],

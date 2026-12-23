@@ -33,6 +33,7 @@ from daimon.core.pricing import AGENT_MODEL_PRICING
 from daimon.core.stores.domain import TenantBackendPolicy
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import PROVIDERS, ChannelRef, ModelRef, Provider
+from mux.profiles.gemini import RETIRED_MODELS
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, ConfigDict
 
@@ -257,6 +258,8 @@ def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
         return keyed
     provider, sep, model_id = value.strip().partition(":")
     if sep and provider in PROVIDERS:
+        # A menu posted before a model was retired still names it.
+        model_id = RETIRED_MODELS.get(model_id, model_id)
         ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)
         if ref is None:
             raise AgentBackendRefused("model_not_selectable")

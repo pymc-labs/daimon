@@ -671,6 +671,7 @@ PROVIDER_PRICING_SOURCES = (
     "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
     "https://developers.openai.com/api/docs/guides/agents-api/observability",
     "https://aistudio.google.com/docs/pricing",
+    "https://aistudio.google.com/docs/caching",
     "https://ai.google.dev/gemini-api/docs/antigravity-agent",
     "https://developers.openai.com/api/docs/pricing",
     "https://developers.openai.com/api/docs/guides/tools-web-search",
@@ -680,6 +681,17 @@ _OPENAI_SEARCH = WebSearchPrice(Decimal("0.01"))
 # Gemini 3 and newer share 5,000 free Google Search queries a month per project,
 # then $14 per 1,000 queries.
 _GEMINI_SEARCH = WebSearchPrice(Decimal("0.014"), free_monthly=5_000, pool="gemini-3")
+
+
+def _writes_billed_from_2027(price: ProviderPrice) -> tuple[ProviderPrice, ProviderPrice]:
+    """A Gemini 4 tariff, and its successor: from 2027-01-12 a cache write costs 1.25x input.
+
+    Checked 2026-12-23 on the caching page; the other rates stay.
+    """
+    written = price.input * Decimal("1.25")
+    return price, replace(price, checked_on=date(2027, 1, 12), cache_write=written)
+
+
 _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
     {
         PERSISTENT_WORKSPACE.profile_id: (
@@ -781,8 +793,8 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                 Decimal("0.15"),
                 web_search=_GEMINI_SEARCH,
             ),
-            # Argon and Carbon share one tariff: intro rates through 2026-11-30,
-            # then the standard rates from 2026-12-01.
+            # Argon and Carbon share one tariff: intro rates through 2026-11-30, then the
+            # standard rates. Google has answered Argon calls with Carbon since 2026-12-15.
             *(
                 row
                 for model, checked_on in (
@@ -800,35 +812,41 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                         valid_before=date(2026, 12, 1),
                         web_search=_GEMINI_SEARCH,
                     ),
-                    ProviderPrice(
-                        INLINE_REUSE.provider,
-                        model,
-                        date(2026, 12, 1),
-                        Decimal("4.00"),
-                        Decimal("20.00"),
-                        Decimal("0.20"),
-                        web_search=_GEMINI_SEARCH,
+                    *_writes_billed_from_2027(
+                        ProviderPrice(
+                            INLINE_REUSE.provider,
+                            model,
+                            date(2026, 12, 1),
+                            Decimal("4.00"),
+                            Decimal("20.00"),
+                            Decimal("0.20"),
+                            web_search=_GEMINI_SEARCH,
+                        )
                     ),
                 )
             ),
-            ProviderPrice(
-                INLINE_REUSE.provider,
-                "gemini-4-hydrogen",
-                date(2026, 11, 15),
-                Decimal("1.50"),
-                Decimal("7.50"),
-                Decimal("0.075"),
-                web_search=_GEMINI_SEARCH,
+            *_writes_billed_from_2027(
+                ProviderPrice(
+                    INLINE_REUSE.provider,
+                    "gemini-4-hydrogen",
+                    date(2026, 11, 15),
+                    Decimal("1.50"),
+                    Decimal("7.50"),
+                    Decimal("0.075"),
+                    web_search=_GEMINI_SEARCH,
+                )
             ),
             # Neon: checked 2026-11-24 on the pricing page. One flat tariff, no intro rate.
-            ProviderPrice(
-                INLINE_REUSE.provider,
-                "gemini-4-neon",
-                date(2026, 11, 24),
-                Decimal("3.00"),
-                Decimal("15.00"),
-                Decimal("0.15"),
-                web_search=_GEMINI_SEARCH,
+            *_writes_billed_from_2027(
+                ProviderPrice(
+                    INLINE_REUSE.provider,
+                    "gemini-4-neon",
+                    date(2026, 11, 24),
+                    Decimal("3.00"),
+                    Decimal("15.00"),
+                    Decimal("0.15"),
+                    web_search=_GEMINI_SEARCH,
+                )
             ),
         ),
     }

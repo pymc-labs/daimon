@@ -11,7 +11,7 @@
     "times Sonnet. Only pass an older id (``claude-sonnet-5``, ``claude-opus-5``,",
     "…) when the user names that version themselves.",
     "Any other provider's model works the same way, by name: ``\"flash\"``,",
-    "``\"argon\"``, ``\"luna\"``, ``\"astra\"`` (or its id). The agent is created on that",
+    "``\"carbon\"``, ``\"luna\"``, ``\"astra\"`` (or its id). The agent is created on that",
     "provider directly: never create it on Claude first, and nothing else is needed",
     "afterwards. The result's ``applies`` says where it runs and what it won't have",
     "there: post it.",
