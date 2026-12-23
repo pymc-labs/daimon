@@ -98,7 +98,10 @@ def control_turn_deadlines(app: FastAPI, token: str) -> None:
         timer = timers.get(turn_id)
         if timer is None or timer.when() is None or timer.expired():
             raise HTTPException(409, "turn has no active deadline")
-        timer.reschedule(asyncio.get_running_loop().time())
+        try:
+            timer.reschedule(asyncio.get_running_loop().time())
+        except RuntimeError:  # the turn left the timer while its history is still being saved
+            raise HTTPException(409, "turn has no active deadline") from None
         return Response(status_code=204)
 
     app.add_api_route("/test/expire-deadline/{turn_id}", expire, methods=["POST"], status_code=204)
