@@ -199,6 +199,7 @@ class PurgeReport(BaseModel):
     dm_carry_overs: int = 0
     held_timers: int = 0
     tag_opt_outs: int = 0
+    door_offers: int = 0
     dm_picks: int = 0
     dm_rules: int = 0
     dm_grant_users: int = 0

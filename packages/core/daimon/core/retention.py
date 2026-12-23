@@ -29,6 +29,7 @@ from daimon.core.stores import (
     agent_chat_conversations,
     agent_posts,
     delivered_files,
+    door_offers,
     erasure_work,
     file_uploads,
     mux_erasure,
@@ -290,6 +291,13 @@ async def _chat_bundles(sm: async_sessionmaker[AsyncSession], now: datetime) -> 
         log.info("agent_chat_bundles.deleted", count=removed)
 
 
+async def _door_offers(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
+    async with sm.begin() as session:
+        removed = await door_offers.delete_expired(session, now=now)
+    if removed:
+        log.info("door_offers.deleted", count=removed)
+
+
 async def _logins(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
     removed = await _drain(sm, retention.delete_unreferenced_logins, before=now - LOGIN_GRACE)
     if removed:
@@ -362,6 +370,9 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
     ) -> None:
         await _chat_bundles(sm, now)
 
+    async def offers(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
+        await _door_offers(sm, now)
+
     async def monitored(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await sweep_monitored_events(sm, now=now, retention_days=settings.monitoring.retention_days)
 
@@ -378,6 +389,7 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         ("file_uploads", 1, uploads, RERUN_EVERY),
         ("web_logins", 1, logins, RERUN_EVERY),
         ("agent_chat_bundles", 1, chat_bundles, HOURLY),
+        ("door_offers", 1, offers, HOURLY),
         ("archived_tenants", keep.archived_tenants_days, archived, RERUN_EVERY),
         ("monitored_events", settings.monitoring.retention_days, monitored, HOURLY),
         ("ops_events", settings.ops_events.retention_days, ops, HOURLY),
