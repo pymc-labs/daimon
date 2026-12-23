@@ -23,7 +23,6 @@ from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.native_admins import read_stored_admin
 from daimon.core.place_decision import (
     Operation,
     PlaceDecision,
@@ -33,16 +32,10 @@ from daimon.core.place_decision import (
 )
 from daimon.core.stores import agent_owners, connection_consents
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.agent_files import list_key_setters
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import SignIn
-from daimon.core.stores.daimon_admins import list_admins
-from daimon.core.stores.github_access import list_agent_grants
-from daimon.core.stores.identity import list_principals_by_external_ids
 from daimon.core.stores.spaces import space_ids
-from daimon.core.stores.web_roles import list_workspace_roles
-from sqlalchemy.ext.asyncio import AsyncSession
+from daimon.core.web_roles_rules import is_admin, role_of_account
 
 log = structlog.get_logger(__name__)
 
@@ -245,7 +238,7 @@ async def _read(
         return Refused(OFF)
     allowed = False
     if (consent := turn.consent) is not None:
-        allowed = features.get("agent_connections").value == "on" and await only_admins_change(
+        allowed = features.get("agent_connections").value == "on" and await owners_are_admins(
             sessions, tenant_id=tenant_id, agent_id=turn.agent_id
         )
         if not allowed:
@@ -283,70 +276,26 @@ async def _room(sessions: Sessions, place: CallPlace, now: datetime) -> Room:
     return room_of(place, audience, decision, ids.named)
 
 
-async def only_admins_change(sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str) -> bool:
-    """Whether server admins alone can change the agent now, so that On counts. A way that
-    can't be checked counts as open to others."""
+async def owners_are_admins(sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str) -> bool:
+    """Whether On counts: the agent's owner and co-owners, if any, are all admins now, in the
+    chat workspace or the web app. An owner or role that can't be read counts as no admin.
+    It does not look at Daimon admins, who can change any agent."""
+    ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     try:
         async with sessions() as session:
-            changers = await _changers(
-                session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
-            )
-            if changers is None:
-                return False
-            for account_id in changers:
-                if not await _server_admin(session, tenant_id, account_id):
+            owners = set(await agent_owners.co_owners_of(session, tenant_id, ours))
+            if (owner := await agent_owners.owner_of(session, tenant_id, ours)) is not None:
+                owners.add(owner)
+            for account_id in owners:
+                role = await role_of_account(
+                    session, tenant_id=tenant_id, account_id=account_id, chat_admin=False
+                )
+                if role is None or not is_admin(role):
                     return False
             return True
-    except Exception:  # named boundary: an unreadable owner or admin means asking first
-        log.warning("connections.changers_unreadable", exc_info=True)
+    except Exception:  # named boundary: an unreadable owner or role means asking first
+        log.warning("connections.owners_unreadable", exc_info=True)
         return False
-
-
-async def _changers(
-    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID
-) -> set[uuid.UUID] | None:
-    """Everyone who can change the agent's prompt, tools or files: its owner and co-owners,
-    the web app's owners and admins, Daimon admins and whoever set one of its keys. None when
-    some can't be named: a role of Daimon admins, a repository it reads its skills and
-    instructions from, a key whose setter is not known."""
-    grants = await list_admins(session, tenant_id=tenant_id)
-    if any(grant.subject_kind == "role" for grant in grants):
-        return None
-    if await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id):
-        return None
-    setters = await list_key_setters(session, tenant_id=tenant_id, agent_id=agent_id)
-    known = {setter for setter in setters if setter is not None}
-    if len(known) != len(setters):
-        return None
-    principals = {
-        (row.platform, row.external_id): row.account_id
-        for row in await list_principals_by_external_ids(
-            session, tenant_id=tenant_id, external_ids={grant.subject_id for grant in grants}
-        )
-    }
-    for grant in grants:
-        account_id = principals.get((grant.platform, grant.subject_id))
-        if account_id is None:
-            return None
-        known.add(account_id)
-    known |= (await list_workspace_roles(session, tenant_id=tenant_id)).keys()
-    known.update(await agent_owners.co_owners_of(session, tenant_id, agent_id))
-    owner = await agent_owners.owner_of(session, tenant_id, agent_id)
-    return known if owner is None else known | {owner}
-
-
-async def _server_admin(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID) -> bool:
-    who = await get_account_with_tenant(session, account_id=account_id)
-    if who is None or who.platform_user_id is None or who.foreign_home_id is not None:
-        return False
-    stored = await read_stored_admin(
-        session,
-        tenant_id=tenant_id,
-        platform=who.platform,
-        account_id=account_id,
-        platform_user_id=who.platform_user_id,
-    )
-    return stored.is_admin
 
 
 __all__ = [
@@ -356,7 +305,7 @@ __all__ = [
     "AgentUse",
     "Room",
     "agent_use",
-    "only_admins_change",
+    "owners_are_admins",
     "reasons",
     "room_answer",
     "room_of",

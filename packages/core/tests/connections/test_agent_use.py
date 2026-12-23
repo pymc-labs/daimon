@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from daimon.core._models import AgentGitHubGrant
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
@@ -30,10 +29,9 @@ from daimon.core.place_decision import (
     Unreadable,
 )
 from daimon.core.spaces import WORKSPACE
-from daimon.core.stores import agent_owners, connection_consents, daimon_admins, web_roles
+from daimon.core.stores import agent_owners, connection_consents, web_roles
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.connections import Audience, ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -329,98 +327,63 @@ async def test_blocked_or_off_or_unreadable_uses_nothing(
     assert await world.use() == Refused(rule.UNCHECKED)
 
 
-async def _changer(world: World, how: str, role: Role) -> None:
-    """Someone who can change the agent in the way `how` names, holding `role` now."""
+async def _own(world: World, how: str, role: Role, *, web_admin: bool = False) -> uuid.UUID:
+    """Someone who owns the agent in the way `how` names, holding `role` in the chat workspace."""
     async with world.sessions.begin() as s:
         who = await make_account(s, tenant=world.tenant)
         await make_platform_principal(
             s, platform="discord", external_id="u2", tenant=world.tenant, account=who
         )
         await set_role(s, who.id, role)
-        ids = {"tenant_id": world.tenant.id, "agent_id": world.agent_id}
-        grant = {"tenant_id": world.tenant.id, "platform": "discord", "actor_user_id": "u9",
-                 "is_platform_admin": True}  # fmt: skip
-        match how:
-            case "owner":
-                await agent_owners.record_creator(s, **ids, account_id=who.id)
-            case "co-owner":
-                await agent_owners.add_co_owner(
-                    s, **ids, account_id=who.id, added_by_account_id=None
-                )
-            case "web admin":
-                await web_roles.set_workspace_role(
-                    s, tenant_id=world.tenant.id, account_id=who.id, role="admin",
-                    granted_by_account_id=None,
-                )  # fmt: skip
-            case "daimon admin":
-                await daimon_admins.change_grant(s, **grant, subject_kind="user", subject_id="u2")
-            case "unknown daimon admin":
-                await daimon_admins.change_grant(s, **grant, subject_kind="user", subject_id="u3")
-            case "daimon admin role":
-                await daimon_admins.change_grant(s, **grant, subject_kind="role", subject_id="r1")
-            case "key":
-                await put_agent_file(s, **ids, key="TOKEN", content="x", set_by_account_id=who.id)
-            case "key of an unknown setter":
-                await put_agent_file(s, **ids, key="TOKEN", content="x", set_by_account_id=None)
-            case "repository":
-                s.add(
-                    AgentGitHubGrant(
-                        **ids, repo_id=7, baseline_access="read", ceiling_access="read"
-                    )
-                )
-            case _:
-                assert how == "nobody"
+        if web_admin:
+            await web_roles.set_workspace_role(
+                s, tenant_id=world.tenant.id, account_id=who.id, role="admin",
+                granted_by_account_id=None,
+            )  # fmt: skip
+        ids = {"tenant_id": world.tenant.id, "agent_id": world.agent_id, "account_id": who.id}
+        if how == "owner":
+            await agent_owners.record_creator(s, **ids)
+        else:
+            await agent_owners.add_co_owner(s, **ids, added_by_account_id=None)
+    return who.id
 
 
+@pytest.mark.parametrize("how", ["owner", "co-owner"])
 @pytest.mark.parametrize(
-    ("how", "role", "counts"),
-    [
-        ("nobody", Role.USER, True),
-        ("owner", Role.ADMIN, True),
-        ("owner", Role.USER, False),
-        ("co-owner", Role.ADMIN, True),
-        ("co-owner", Role.USER, False),
-        ("web admin", Role.ADMIN, True),
-        ("web admin", Role.USER, False),
-        ("daimon admin", Role.ADMIN, True),
-        ("daimon admin", Role.USER, False),
-        ("unknown daimon admin", Role.ADMIN, False),
-        ("daimon admin role", Role.ADMIN, False),
-        ("key", Role.ADMIN, True),
-        ("key", Role.USER, False),
-        ("key of an unknown setter", Role.ADMIN, False),
-        ("repository", Role.ADMIN, False),
-    ],
+    ("role", "web_admin", "counts"),
+    [(Role.ADMIN, False, True), (Role.USER, True, True), (Role.USER, False, False)],
 )
-async def test_on_counts_only_while_admins_alone_can_change_the_agent(
-    world: World, how: str, role: Role, counts: bool
+async def test_on_counts_only_while_every_owner_is_an_admin(
+    world: World, how: str, role: Role, web_admin: bool, counts: bool
 ) -> None:
     """Claim 9: otherwise the agent asks first."""
     await world.set("agent_connections", "on")
-    await _changer(world, how, role)
+    assert (await world.ready()).allowed, "an agent with no owner is only admins' to change"
+    await _own(world, how, role, web_admin=web_admin)
     use = await world.ready()
     assert (use.allowed, use.note) == ((True, None) if counts else (False, rule.ASK_FIRST))
 
 
-async def test_on_ends_when_the_owner_stops_being_an_admin_or_cannot_be_read(
+async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Claim 9, at the next use."""
+    """Claim 9, at the next use, whatever the owner is."""
     await world.set("agent_connections", "on")
     async with world.sessions.begin() as s:
         await agent_owners.record_creator(
             s, tenant_id=world.tenant.id, agent_id=world.agent_id, account_id=world.asker.id
         )
         await set_role(s, world.asker.id, Role.ADMIN)
+    co_owner = await _own(world, "co-owner", Role.ADMIN)
     assert (await world.ready()).allowed
     async with world.sessions.begin() as s:
-        await set_role(s, world.asker.id, Role.USER)
+        await set_role(s, co_owner, Role.USER)
     assert not (await world.ready()).allowed, "demoted"
 
     async def broken(*_: object, **__: object) -> None:
         raise RuntimeError("database")
 
     async with world.sessions.begin() as s:
-        await set_role(s, world.asker.id, Role.ADMIN)
-    monkeypatch.setattr(rule, "read_stored_admin", broken)
+        await set_role(s, co_owner, Role.ADMIN)
+    monkeypatch.setattr(rule, "role_of_account", broken)
     assert (await world.ready()).note == rule.ASK_FIRST, "unreadable"

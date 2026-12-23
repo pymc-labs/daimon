@@ -89,7 +89,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 
 - **Ask first** (default): the agent asks that person once in each conversation. The answer lasts 24 hours.
 - **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
-- **On**: the agent does not ask. Only a server admin sets it, and it counts only while server admins alone can change the agent. Otherwise the agent asks first.
+- **On**: the agent does not ask. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. People who can push to a repository the agent reads can still influence it.
 
 An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
