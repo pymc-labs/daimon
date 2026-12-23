@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
+from weakref import WeakValueDictionary
 
+import aiohttp
 import structlog
 from daimon.adapters.discord.card import CardView, card_rows, notice_card
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
@@ -16,7 +18,8 @@ from daimon.core.config import DoorServer
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_issue import ApplyCardEvent, IssuedApproval
-from daimon.core.door_write_face import Card, Facts, Notice, Quote, Requester, render_write_face
+from daimon.core.door_registration import registration_digest
+from daimon.core.door_write_face import Card, Notice, Quote, write_notices
 from daimon.core.posted_controls.lifecycle import edit_card_within, queue_card_edit
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.stores import write_proofs as proofs
@@ -43,6 +46,7 @@ _EDIT_BUDGET_S = 2.0
 # Leave space in Discord's 4,000-unit message budget for the notice and its timestamp.
 _PAGE_UNITS = 3400
 _MAX_PAGES = 6
+_EDIT_RETRY_DELAYS_S = (0.25, 0.5, 1.0)
 
 
 class _Unshowable(ValueError):
@@ -97,10 +101,10 @@ def _units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _field_parts(label: str, value: Quote, first_budget: int) -> list[str]:
+def _field_parts(label: str, value: Quote, first_budget: int, page_budget: int) -> list[str]:
     # Account for the repeated label, fence and direction marks in each piece.
     overhead = _units(f"{label}\n{_literal(Quote(('',)))}")
-    capacity = _PAGE_UNITS - overhead
+    capacity = page_budget - overhead
     if capacity < 2:
         raise _Unshowable
     # Leave room for the gutter, an opening quote and a visible character.
@@ -136,15 +140,15 @@ def _field_parts(label: str, value: Quote, first_budget: int) -> list[str]:
     return parts
 
 
-def _pages(card: Card) -> list[str]:
+def _split_pages(card: Card, page_budget: int) -> list[str]:
     title = f"**{discord.utils.escape_markdown(_words(card.title))}**"
     pages = [title]
 
     def append(part: str) -> None:
-        if _units(part) > _PAGE_UNITS:
+        if _units(part) > page_budget:
             raise _Unshowable
         joined = f"{pages[-1]}\n{part}"
-        if _units(joined) <= _PAGE_UNITS:
+        if _units(joined) <= page_budget:
             pages[-1] = joined
         else:
             pages.append(part)
@@ -152,9 +156,9 @@ def _pages(card: Card) -> list[str]:
     for line in card.lines:
         label = discord.utils.escape_markdown(_words(line.label))
         field = f"{label}\n{_literal(line.value)}"
-        remaining = _PAGE_UNITS - _units(pages[-1]) - 1
-        if _units(field) > _PAGE_UNITS or (pages == [title] and _units(field) > remaining):
-            for part in _field_parts(label, line.value, remaining):
+        remaining = page_budget - _units(pages[-1]) - 1
+        if _units(field) > page_budget or (pages == [title] and _units(field) > remaining):
+            for part in _field_parts(label, line.value, remaining, page_budget):
                 append(part)
         else:
             append(field)
@@ -163,6 +167,18 @@ def _pages(card: Card) -> list[str]:
     if len(pages) > _MAX_PAGES:
         raise _Unshowable
     return pages
+
+
+def _pages(card: Card, proof: UUID) -> list[str]:
+    pages = _split_pages(card, _PAGE_UNITS)
+    if len(pages) == 1:
+        return pages
+
+    def heading(number: int, total: int) -> str:
+        return f"Request {proof.hex[:8]}. Page {number} of {total}\n"
+
+    pages = _split_pages(card, _PAGE_UNITS - _units(heading(_MAX_PAGES, _MAX_PAGES)))
+    return [heading(number, len(pages)) + page for number, page in enumerate(pages, 1)]
 
 
 def _view(
@@ -212,10 +228,9 @@ def _view(
     return view
 
 
-def _stored_notice(row: WriteProofRow, server: DoorServer, pending: Card) -> Notice:
-    # Use the name that was actually shown, even if the requester's display name changed.
-    requester = next(line.value for line in pending.lines if line.label == "Requester")
-    name = requester.rows[0].removeprefix("┃ ")
+def _stored_notice(
+    row: WriteProofRow, server: DoorServer | None, *, after_restart: bool = False
+) -> Notice:
     never_sent = row.status == "retired" and row.claimed_at is None and row.unconfirmed_at is None
     if never_sent or (
         row.status == "failed"
@@ -223,19 +238,18 @@ def _stored_notice(row: WriteProofRow, server: DoorServer, pending: Card) -> Not
         and row.receipt.reason == proofs.WriteResolution.SUPPRESSED
     ):
         return Notice("Nothing changed.", "Ask again if you still want this.")
-    status = "unconfirmed" if row.status == "retired" else row.status
-    face = render_write_face(
-        server=server,
-        tool=row.tool,
-        arguments=row.arguments,
-        facts=Facts(
-            Requester(row.platform_user_id, name),
-            status,
-            int(row.expires_at.timestamp()),
-            int(row.finished_at.timestamp()) if row.finished_at is not None else None,
-        ),
+    status = (
+        "unconfirmed"
+        if row.status == "retired" or (after_restart and row.status == "claimed")
+        else row.status
     )
-    return face.decision if isinstance(face, Card) else Notice(_ENDED)
+    words = server.door.public_card(row.tool) if server is not None else None
+    notices = write_notices(
+        words.done if words is not None else "Change saved",
+        int(row.expires_at.timestamp()),
+        int(row.finished_at.timestamp()) if row.finished_at is not None else 0,
+    )
+    return notices[status]
 
 
 async def _close_unanswered(
@@ -318,31 +332,6 @@ async def _close_unanswered(
         return None
 
 
-async def _show_notice(
-    message: discord.Message,
-    page: str,
-    proof: UUID,
-    row: WriteProofRow | None,
-    server: DoorServer,
-    card: Card,
-) -> None:
-    notice = (
-        _stored_notice(row, server, card)
-        if row is not None and row.status != "pending"
-        else Notice(_ENDED)
-    )
-    await edit_card_within(
-        message.edit(
-            view=_view(page, notice=notice, proof=proof),
-            allowed_mentions=discord.AllowedMentions.none(),
-        ),
-        card_key=("discord", message.id),
-        budget_s=_EDIT_BUDGET_S,
-        failure_errors=(discord.HTTPException,),
-        failed_event="door.approval_notice_edit_failed",
-    )
-
-
 async def _wait_for_poll() -> None:
     await asyncio.sleep(2)
 
@@ -355,12 +344,139 @@ class RoomWriteApprovals:
         *,
         timeout_at: Callable[[float], asyncio.Timeout] = asyncio.timeout_at,
         wait_for_poll: Callable[[], Awaitable[None]] = _wait_for_poll,
+        wait_for_edit_retry: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._timeout_at = timeout_at
         self._wait_for_poll = wait_for_poll
+        self._wait_for_edit_retry = wait_for_edit_retry
         self._running: set[UUID] = set()
         self._waiters: dict[UUID, _Waiter] = {}
         self._refreshing: dict[UUID, asyncio.Task[None]] = {}
+        self._posting: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+    async def _retry_edit(
+        self,
+        edit: Callable[[], Awaitable[None]],
+        *,
+        first_attempt: asyncio.Future[None] | None = None,
+    ) -> None:
+        for backoff in (*_EDIT_RETRY_DELAYS_S, None):
+            delay = backoff
+            try:
+                await edit()
+                return
+            except discord.RateLimited as error:
+                # discord.py normally waits itself and exposes this if it cannot.
+                delay = error.retry_after
+            except discord.HTTPException as error:
+                if error.status in (403, 404):
+                    return
+            except (aiohttp.ClientError, OSError):
+                pass
+            finally:
+                if first_attempt is not None:
+                    first_attempt.set_result(None)
+                    first_attempt = None
+            if backoff is None or delay is None:
+                log.warning("door.approval_notice_edit_failed")
+                return
+            await self._wait_for_edit_retry(delay)
+
+    async def _show_notice(
+        self,
+        message: discord.Message,
+        page: str,
+        proof: UUID,
+        row: WriteProofRow | None,
+        server: DoorServer,
+    ) -> None:
+        notice = (
+            _stored_notice(row, server)
+            if row is not None and row.status != "pending"
+            else Notice(_ENDED)
+        )
+        view = _view(page, notice=notice, proof=proof)
+
+        async def edit() -> None:
+            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+
+        if row is not None and row.status in ("approved", "claimed"):
+            await edit_card_within(
+                edit(),
+                card_key=("discord", message.id),
+                budget_s=_EDIT_BUDGET_S,
+                failure_errors=(discord.HTTPException, discord.RateLimited),
+                failed_event="door.approval_notice_edit_failed",
+            )
+            return
+
+        # Keep retries in the same queue so an older outcome cannot land after
+        # a later settlement. The turn only waits for the usual first edit budget.
+        first_attempt = asyncio.get_running_loop().create_future()
+        task = queue_card_edit(
+            self._retry_edit(edit, first_attempt=first_attempt),
+            card_key=("discord", message.id),
+            failure_errors=(discord.HTTPException, discord.RateLimited),
+            failed_event="door.approval_notice_edit_failed",
+        )
+        await asyncio.wait(
+            {task, first_attempt}, timeout=_EDIT_BUDGET_S, return_when=asyncio.FIRST_COMPLETED
+        )
+
+    async def reconcile_startup(
+        self,
+        rows: Sequence[WriteProofRow],
+        *,
+        client: discord.Client,
+        servers: Sequence[DoorServer],
+        may_edit: Callable[[], bool],
+    ) -> None:
+        """Close cards from the pre-gateway snapshot using only Discord message edits."""
+        registered = {server.name: (server, registration_digest(server)) for server in servers}
+
+        async def close_card(row: WriteProofRow) -> None:
+            user = client.user
+            if not may_edit() or user is None:
+                return
+            source = row.evidence.source
+            try:
+                thread_id = int(source.thread_id)
+                message_id = int(row.card.message_ids[-1])
+            except ValueError:
+                return
+            channel = client.get_partial_messageable(thread_id, guild_id=int(source.guild_id))
+            message = await channel.fetch_message(message_id)
+            if (
+                message.author.id != user.id
+                or len(message.components) != 1
+                or not isinstance(container := message.components[0], discord.Container)
+                or not container.children
+                or not isinstance(display := container.children[0], discord.TextDisplay)
+            ):
+                return
+            server, digest = registered.get(row.server, (None, None))
+            if digest != row.evidence.attachment.registration_digest:
+                server = None
+            if row.status in ("pending", "approved"):
+                notice = Notice(_ENDED)
+            else:
+                notice = _stored_notice(row, server, after_restart=True)
+            # Request pages use single newlines. The displayed outcome follows a
+            # blank line, including on cards posted before pagination labels.
+            page = display.content.partition("\n\n")[0]
+            view = _view(page, notice=notice, proof=row.id)
+            text = next(
+                item.content
+                for item in view.walk_children()
+                if isinstance(item, discord.ui.TextDisplay)
+            )
+            if may_edit() and (text != display.content or len(container.children) > 1):
+                await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+
+        for row in rows:
+            if not may_edit():
+                return
+            await self._retry_edit(lambda row=row: close_card(row))
 
     async def handle_press(self, interaction: discord.Interaction) -> bool:
         """Handle this card's controls, even if this process has no matching turn."""
@@ -446,7 +562,7 @@ class RoomWriteApprovals:
                 )
             finally:
                 if message is not None:
-                    await _show_notice(message, posted_page, row.id, closed, server, card)
+                    await self._show_notice(message, posted_page, row.id, closed, server)
             return closed
 
         async def refresh_settlement(last: WriteProofRow) -> None:
@@ -467,7 +583,7 @@ class RoomWriteApprovals:
                     if latest is None:
                         return
                     if latest.status != last.status and message is not None:
-                        await _show_notice(message, posted_page, row.id, latest, server, card)
+                        await self._show_notice(message, posted_page, row.id, latest, server)
                     last = latest
 
         def refresh_finished(task: asyncio.Task[None]) -> None:
@@ -504,7 +620,7 @@ class RoomWriteApprovals:
             try:
                 # An unshowable card, or an uncertain first send, retires the committed
                 # row below, so it does not block this person's next request.
-                pages = _pages(card)
+                pages = _pages(card, row.id)
                 disabled = _view(pages[-1], notice=card.decision, card=card, proof=row.id)
                 enabled = _view(
                     pages[-1],
@@ -519,27 +635,44 @@ class RoomWriteApprovals:
                     asyncio.get_running_loop().time() + (row.expires_at - now).total_seconds()
                 )
                 timer = self._timeout_at(deadline)
-                async with timer:
-                    for position, page in enumerate(pages):
-                        if stopped.is_set() or asyncio.get_running_loop().time() >= deadline:
-                            break
-                        last = position == len(pages) - 1
-                        message = await thread.send(
-                            view=disabled if last else _view(page, proof=row.id),
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                        posted_page = page
-                        posted = await apply_live(
-                            lambda compare, pos=position, mid=str(message.id), complete=last: (
-                                proofs.Post(row.id, pos, mid, complete, compare=compare)
+
+                async def post_pages() -> bool:
+                    nonlocal message, posted_page, current
+                    lock = self._posting.setdefault(thread.id, asyncio.Lock())
+                    async with lock:
+                        for position, page in enumerate(pages):
+                            if stopped.is_set() or asyncio.get_running_loop().time() >= deadline:
+                                return False
+                            last = position == len(pages) - 1
+                            message = await thread.send(
+                                view=disabled if last else _view(page, proof=row.id),
+                                allowed_mentions=discord.AllowedMentions.none(),
                             )
+                            posted_page = page
+                            posted = await apply_live(
+                                lambda compare, pos=position, mid=str(message.id), complete=last: (
+                                    proofs.Post(row.id, pos, mid, complete, compare=compare)
+                                )
+                            )
+                            current = posted.row or current
+                            if posted.outcome is not (
+                                proofs.Outcome.POSTED if last else proofs.Outcome.FRAGMENT_RECORDED
+                            ):
+                                return False
+                    return True
+
+                async with timer:
+                    posting = asyncio.create_task(post_pages())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (posting, stop_task), return_when=asyncio.FIRST_COMPLETED
                         )
-                        current = posted.row or current
-                        if posted.outcome is not (
-                            proofs.Outcome.POSTED if last else proofs.Outcome.FRAGMENT_RECORDED
-                        ):
-                            break
-                    else:
+                        complete = posting in done and posting.result()
+                    finally:
+                        if not posting.done():
+                            posting.cancel()
+                        await asyncio.gather(posting, return_exceptions=True)
+                    if complete:
                         assert message is not None
                         if not stopped.is_set() and asyncio.get_running_loop().time() < deadline:
                             self._waiters[row.id] = _Waiter(row, str(message.id), stopped, receive)
@@ -605,7 +738,7 @@ class RoomWriteApprovals:
                     clock=db_clock,
                 )
             if message is not None:
-                await _show_notice(message, posted_page, row.id, notice_row, server, card)
+                await self._show_notice(message, posted_page, row.id, notice_row, server)
             if allowed and stopped.is_set():
                 allowed = False
                 notice_row = await close_unsent()

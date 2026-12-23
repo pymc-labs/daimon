@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Literal, Never, cast
 
 from daimon.adapters.mcp.door_transport import (
+    REFUSED_BEFORE_RUNNING,
     BufferedDoorReply,
     DoorRequest,
     public_door_answer,
@@ -21,7 +22,7 @@ from daimon_door import UNCONFIRMED, JsonValue, strict_json
 _INVALID = "invalid write request"
 _SPACE = " \t\r\n"
 _ENVELOPE = frozenset({"jsonrpc", "id", "method", "params"})
-_PARAMS = frozenset({"name", "arguments"})
+_PARAMS = frozenset({"name", "arguments", "_meta"})
 _MAX_JSON_DEPTH = 10
 _MAX_INTEGER_DIGITS = 640
 _INTEGER_LIMIT = 10**_MAX_INTEGER_DIGITS
@@ -149,6 +150,8 @@ def _request(server: str, text: str) -> WriteRequest:
     params = _members(envelope["params"], decoder)
     if "name" not in params or params.keys() - _PARAMS:
         raise ValueError(_INVALID)
+    # The span reader validates caller metadata along with the other JSON members.
+    # Only the approved arguments and server-generated metadata go to the receiver.
     if strict_json(envelope["jsonrpc"]) != "2.0" or strict_json(envelope["method"]) != "tools/call":
         raise ValueError(_INVALID)
     request_id = strict_json(envelope["id"])
@@ -279,6 +282,8 @@ def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswe
     if public is None:
         raise ValueError("invalid receiver response")
     if isinstance(error := public.get("error"), dict):
+        if error.get("code") not in REFUSED_BEFORE_RUNNING:
+            return WriteResolution.LOST, None
         message = error.get("message")
         assert isinstance(message, str)
         return WriteResolution.REFUSED, ProofReceipt(text=message).text

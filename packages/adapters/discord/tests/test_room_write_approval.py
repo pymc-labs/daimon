@@ -341,6 +341,120 @@ async def test_last_fragment_gets_controls_and_waits_for_enable_ack(card_case):
     assert "Approved." in _text(card.transport.edits[-1])
 
 
+@pytest.mark.parametrize("interruption", [None, "stop", "failure"])
+@pytest.mark.parametrize("card_case", ["multipart"], indirect=True)
+async def test_pages_from_same_thread_are_posted_together(card_case, interruption):
+    first = RunningCard(card_case)
+    case = first.case.another_run()
+    event = replace(case.issue(), arguments={"person": {"name": "x" * 2500, "n": "y" * 2500}})
+    row = (await case.commit(event)).row
+    face = render_stored_approval(
+        row, server=first.server, facts=Facts(Requester("55", "Garden"), "pending", 1)
+    )
+    second = RunningCard((case, IssuedApproval(row, face), first.server))
+    second.cards = first.cards
+    second.transport = first.transport
+    sending_second_page = asyncio.Event()
+    release = asyncio.Event()
+    second_is_ready = asyncio.Event()
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                second_is_ready.set()
+            return await super().acquire()
+
+    lock = ObservedLock()
+    first.cards._posting[first.transport.id] = lock
+
+    async def hold_first_card(view):
+        if "x" * 2500 in _text(view):
+            second_is_ready.set()
+        if "b" * 2500 in _text(view):
+            sending_second_page.set()
+            await release.wait()
+            if interruption == "failure":
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), None)
+
+    first.transport.before_send = hold_first_card
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        first_task = tasks.create_task(first.run())
+        await sending_second_page.wait()
+        tasks.create_task(second.run())
+        await second_is_ready.wait()
+        assert len(first.transport.sent) == 1
+        if interruption == "stop":
+            first.stopped.set()
+        else:
+            release.set()
+        await second.ack.wait()
+        sent = [_text(view) for view in first.transport.sent]
+        first_pages = 2 if interruption is None else 1
+        assert ["Page 1 of 2" in page for page in sent] == (
+            [True, False, True, False] if interruption is None else [True, True, False]
+        )
+        for approval, pages in ((first, sent[:first_pages]), (second, sent[first_pages:])):
+            for number, page in enumerate(pages, start=1):
+                assert page.startswith(
+                    f"Request {approval.issued.row.id.hex[:8]}. Page {number} of 2"
+                )
+        if interruption is None:
+            await first.ack.wait()
+            assert not first_task.done()
+        first.stopped.set()
+        second.stopped.set()
+
+
+@pytest.mark.parametrize("status", [503, 429, 404, 403])
+async def test_final_edit_retries_without_holding_the_turn(card_case, status):
+    card = RunningCard(card_case)
+    delays = asyncio.Queue()
+    sleeps = []
+    attempts = 0
+
+    async def wait_for_edit_retry(delay):
+        sleeps.append(delay)
+        resume = asyncio.get_running_loop().create_future()
+        delays.put_nowait(resume)
+        await resume
+
+    card.cards = RoomWriteApprovals(wait_for_edit_retry=wait_for_edit_retry)
+    finished = asyncio.Event()
+    retry_after = 1.75
+
+    async def fail_final_edit(view):
+        nonlocal attempts
+        if _buttons(view):
+            return
+        attempts += 1
+        if attempts < 3:
+            if status == 429:
+                raise discord.RateLimited(retry_after)
+            raise discord.HTTPException(SimpleNamespace(status=status, reason="Test"), None)
+        finished.set()
+
+    card.transport.before_edit = fail_final_edit
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
+        card.stopped.set()
+        assert not (await running).allow
+        assert (await card.stored()).status == "retired"
+        if status in (403, 404):
+            assert attempts == 1 and sleeps == []
+        else:
+            for _ in range(2):
+                (await delays.get()).set_result(None)
+            await finished.wait()
+            assert attempts == 3
+            if status == 429:
+                assert sleeps == [retry_after, retry_after]
+            else:
+                assert 0 < sleeps[0] < sleeps[1]
+            assert "Nothing changed." in _text(card.transport.edits[-1])
+            assert not _buttons(card.transport.edits[-1])
+
+
 @pytest.mark.parametrize("end", ["stop", "already_expired", "database_unavailable", "contended"])
 async def test_retire_unsent_always_replaces_approved(
     card_case, end, db_committing_engine, monkeypatch
@@ -619,6 +733,8 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         )
         assert copied == '┃ "' + value + '"'
     assert 2 <= len(card.transport.sent) <= 6
+    for view in card.transport.sent[:-1]:
+        assert len(_text(view).encode("utf-16-le")) // 2 <= 3400
 
 
 @pytest.mark.parametrize("state", ["done", "unknown_retirement"])
@@ -632,13 +748,82 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
             "finished_at": at(2),
         }
     )
-    notice = _stored_notice(row, server, issued.approval.card)
+    notice = _stored_notice(row, server)
     text = _text(_view("Request", notice=notice, proof=row.id))
     if state == "done":
         assert f"at <t:{int(at(2).timestamp())}:F>" in text
     else:
         assert "I couldn't confirm whether the change was saved." in text
         assert "Nothing changed." not in text
+
+
+@pytest.mark.parametrize(
+    ("state", "notice"),
+    [
+        ("pending", "This request has ended."),
+        ("approved", "This request has ended."),
+        ("claimed", "Check whether it was saved before asking again."),
+        ("done", "Change saved"),
+    ],
+)
+async def test_startup_closes_recent_cards_from_stored_message_ids(card_case, state, notice):
+    from packages.core.tests.write_proof_support import settlement
+
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    assert approval is not None
+    if state == "pending":
+        await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+        active_view = _view(
+            "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+        )
+    else:
+        card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
+        async with asyncio.timeout(4):
+            assert (await card.run()).allow
+        active_view = card.transport.edits[0]
+    if state in ("claimed", "done"):
+        claimed = await card.case.claimed()
+        if state == "done":
+            await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
+
+    message = SimpleNamespace(
+        id=44,
+        author=SimpleNamespace(id=12),
+        components=[discord.Container(active_view.to_components()[0], None)],
+    )
+
+    async def edit(*, view, allowed_mentions):
+        DiscordTransport.check_payload(view)
+        assert allowed_mentions.to_dict()["parse"] == []
+        message.components = [discord.Container(view.to_components()[0], None)]
+
+    message.edit = AsyncMock(side_effect=edit)
+    fetch = AsyncMock(return_value=message)
+    channel = SimpleNamespace(fetch_message=fetch)
+    client = SimpleNamespace(user=message.author, get_partial_messageable=lambda *_, **__: channel)
+    restarted = RoomWriteApprovals()
+    async with card.case.factory() as db:
+        older = await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601)))
+        assert older == []
+        candidates = await proofs.recent_posted_cards(db, clock=fixed_clock(at(10)))
+    assert [row.id for row in candidates] == [card.issued.row.id]
+
+    async def recover():
+        await restarted.reconcile_startup(
+            candidates, client=client, servers=(card.server,), may_edit=lambda: True
+        )
+
+    await recover()
+    fetch.assert_awaited_once_with(44)
+    (container,) = message.components
+    (display,) = container.children
+    assert display.content.startswith(_text(active_view).partition("\n\n")[0])
+    assert notice in display.content
+    assert "Only the person who asked" not in display.content
+    await recover()
+    message.edit.assert_awaited_once()
+    assert (await card.stored()).status == state
 
 
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(

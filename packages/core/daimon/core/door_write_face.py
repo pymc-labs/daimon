@@ -121,14 +121,17 @@ def _refusal(server: DoorServer, tool: str, reason: Reason) -> Refusal:
 _LAST_INSTANT = 253402300799
 
 
-def _notices(done: str, expires_at: int, finished_at: int) -> dict[WriteProofStatus, Notice]:
+def write_notices(done: str, expires_at: int, finished_at: int) -> dict[WriteProofStatus, Notice]:
     return {
         "pending": Notice("", "Only the person who asked can answer. Expires", expires_at),
         "approved": Notice("Approved.", "The change will start in a moment."),
         "claimed": Notice("Making the change…"),
         "done": Notice(_quote(done), "at", finished_at),
         "failed": Notice("Couldn't save the change.", "Ask again to retry."),
-        "unconfirmed": Notice("I couldn't confirm whether the change was saved."),
+        "unconfirmed": Notice(
+            "I couldn't confirm whether the change was saved.",
+            "Check whether it was saved before asking again.",
+        ),
         "denied": Notice("Cancelled"),
         "expired": Notice("Expired", "Nothing changed. Ask again if you still want this."),
         "retired": Notice("", "This approval is no longer available."),
@@ -278,7 +281,7 @@ def render_write_face(
         exact = False
     try:
         _require(exact, "The recorded arguments can’t be read back exactly.")
-        notices = _notices(words.done, facts.expires_at, facts.finished_at or 0)
+        notices = write_notices(words.done, facts.expires_at, facts.finished_at or 0)
         decision = notices[facts.status]
         _require(
             decision.when is None or 0 < decision.when <= _LAST_INSTANT,

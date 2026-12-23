@@ -47,6 +47,8 @@ _log = structlog.get_logger(__name__)
 _UNUSED = ("pending", "approved")
 _ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
+_RECENT_CARD_AGE = timedelta(hours=1)
+_RECENT_CARD_LIMIT = 50
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -1005,6 +1007,23 @@ async def read_card_proof(
         )
     )
     return WriteProofRow.model_validate(row) if row is not None else None
+
+
+async def recent_posted_cards(
+    session: AsyncSession, *, clock: Clock = database_clock
+) -> list[WriteProofRow]:
+    """Snapshot recent approval locators before a new Discord gateway accepts turns."""
+    now = await clock(session)
+    rows = await session.scalars(
+        select(WriteProof)
+        .where(
+            WriteProof.created_at.between(now - _RECENT_CARD_AGE, now),
+            WriteProof.card["message_ids"][0].astext.is_not(None),
+        )
+        .order_by(WriteProof.created_at.desc(), WriteProof.id)
+        .limit(_RECENT_CARD_LIMIT)
+    )
+    return [WriteProofRow.model_validate(row) for row in rows]
 
 
 async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
