@@ -86,6 +86,7 @@ from mux.drivers.openai import (
     OpenAIDriver,
     SessionControls,
     Transport,
+    artifact_route,
 )
 from mux.errors import (
     ContinuityLost,
@@ -191,6 +192,21 @@ def driver(
             binding if binding is not None and binding.native_refs.get("session") == id_ else None
         )
 
+    def authorize(request_scope: Scope, kind: str, id_: str | None) -> bool:
+        if runtime.authorization(request_scope, kind, id_):
+            return True
+        if request_scope != scope or kind != "artifact" or id_ is None:
+            return False
+        # Published artifacts are owned by the persisted session. Uploaded input
+        # files have a separate authority and cannot be resolved as session artifacts.
+        try:
+            session_id, _ = artifact_route(id_)
+        except ValueError:
+            return False
+        return lookup(request_scope, session_id) is not None and runtime.authorization(
+            request_scope, "session", session_id
+        )
+
     # Each turn rewrites the session's MCP bearer in place. It keeps the slot grant
     # the session was created with, so the bearer matches the grant the executing
     # driver binds to its origin; it never takes the origin's own id.
@@ -211,7 +227,7 @@ def driver(
         profile_id=revision.profile,
         journal=cast(OpenAIRecoveryJournal, runtime.journal),
         usage_revisions=cast(OpenAIUsageRevisions, runtime.usage_store),
-        authorization=runtime.authorization,
+        authorization=authorize,
         binding_lookup=lookup,
         session_controls=runtime.controls,
         mcp_secrets=mcp_secrets,
