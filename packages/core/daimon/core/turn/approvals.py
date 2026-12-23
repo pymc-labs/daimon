@@ -486,7 +486,7 @@ def declared_write(
 
 def _temporary(error: Exception) -> bool:
     if isinstance(error, APIStatusError):
-        return error.status_code == 429 or error.status_code >= 500
+        return error.status_code in (408, 429) or error.status_code >= 500
     return isinstance(error, APIConnectionError) or is_database_io_failure(error)
 
 

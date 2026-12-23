@@ -569,10 +569,10 @@ async def write_comparison(
         thread_id=p.thread_id,
         ready_by=deadline,
     )
-    if turn_ends_at <= loop.time():
-        raise ExecutionRefused("expired")
     if isinstance(live, str):
         raise WriteAuthorityRefused(live)
+    if turn_ends_at <= loop.time():
+        raise ExecutionRefused("expired")
 
     operation = Operation(p.ma_agent_id, registration.name, registration.local_url, tool)
 

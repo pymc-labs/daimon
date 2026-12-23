@@ -85,7 +85,6 @@ async def claim_write(
     ready_by = min(deadline, asyncio.get_running_loop().time() + FACTS_WAIT_S)
     confirmed: tuple[SignedEvidence, float, ExecutionFacts] | None = None
     acknowledged: WriteProofRow | None = None
-    claiming = False
 
     def remember(evidence: SignedEvidence, cutoff: float, current: ExecutionFacts) -> None:
         nonlocal confirmed
@@ -120,7 +119,6 @@ async def claim_write(
         def build(compare: write_proofs.CompareAuthority) -> write_proofs.Claim:
             return write_proofs.Claim(target.subject, arguments.ordered.encode(), compare=compare)
 
-        claiming = True
         result = await run_proof_transaction(
             sessions,
             pin=target.pin,
@@ -185,10 +183,8 @@ async def claim_write(
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)
         if is_database_io_failure(error):
-            return refuse_write(
-                "unavailable",
-                WRITE_CHECK_FIRST if claiming else REFUSE_DISCORD_ACCESS_UNAVAILABLE,
-            )
+            # Nothing is sent before the claim's commit is acknowledged.
+            return refuse_write("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
         raise
 
 
