@@ -246,6 +246,7 @@ class RunningCard:
         self.stopped = asyncio.Event()
         self.now: datetime = at(1)
         self.db_available = True
+        self.db_failures = 0
         self.events = []
         self.ack = asyncio.Event()
 
@@ -268,7 +269,8 @@ class RunningCard:
         return result
 
     async def db_clock(self, db):
-        if not self.db_available:
+        if not self.db_available or self.db_failures:
+            self.db_failures = max(0, self.db_failures - 1)
             raise OSError("database unavailable")
         return await fixed_clock(self.now)(db)
 
@@ -929,11 +931,15 @@ async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(c
     assert "Nothing changed." in _text(card.transport.edits[-1])
 
 
-@pytest.mark.parametrize("during", ["enable", "approved"])
+@pytest.mark.parametrize(
+    "during", ["enable", "approved", "approved_outage", "approved_brief_outage"]
+)
 async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
     card = RunningCard(card_case)
     approved_edit = asyncio.Event()
     release_edit = asyncio.Event()
+    database_recovered = asyncio.Event()
+    card.cards = RoomWriteApprovals(wait_for_poll=database_recovered.wait)
 
     async def delay_approved(view):
         reached = bool(_buttons(view)) if during == "enable" else "Approved." in _text(view)
@@ -944,19 +950,68 @@ async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
     card.transport.before_edit = delay_approved
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
-        if during == "approved":
+        if during != "enable":
             await card.ack.wait()
             await card.press(_buttons(card.transport.edits[0])[0])
         await approved_edit.wait()
         assert (await card.stored()).status == ("pending" if during == "enable" else "approved")
+        if during == "approved_outage":
+            card.db_available = False
+        elif during == "approved_brief_outage":
+            card.db_failures = 1  # the cancellation isn't stored, and the next read works
         running.cancel()
         release_edit.set()
 
     assert running.cancelled()
     assert _buttons(card.transport.edits[0])
-    assert (await card.stored()).status == "retired"
-    assert "Nothing changed." in _text(card.transport.edits[-1])
+    if during == "approved_outage":
+        assert (await card.stored()).status == "approved"
+        assert "This request has ended." in _text(card.transport.edits[-1])
+        card.db_available = True
+        database_recovered.set()
+        async with asyncio.timeout(4):
+            await asyncio.gather(*card.cards._refreshing.values())
+        assert "This request has ended." in _text(card.transport.edits[-1])
+    elif during == "approved_brief_outage":
+        assert (await card.stored()).status == "approved"
+        assert "This request has ended." in _text(card.transport.edits[-1])
+        assert not card.cards._refreshing
+    else:
+        assert (await card.stored()).status == "retired"
+        assert "Nothing changed." in _text(card.transport.edits[-1])
     assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("loss", ["before_press", "after_acknowledgement"])
+async def test_gateway_lease_loss_drops_approval_press(card_case, loss):
+    card = RunningCard(card_case)
+    held = True
+    card.cards = RoomWriteApprovals(may_edit=lambda: held)
+
+    async def lose_lease():
+        nonlocal held
+        held = False
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
+        click = card.transport.click(_buttons(card.transport.edits[0])[0])
+        if loss == "before_press":
+            await lose_lease()
+        else:
+            click.response.defer.side_effect = lose_lease
+        assert await card.cards.handle_press(click)
+        if loss == "before_press":
+            # With no press delivered, the turn still waits for its stop signal.
+            card.stopped.set()
+
+    if loss == "before_press":
+        click.response.defer.assert_not_awaited()
+    else:
+        click.response.defer.assert_awaited_once()
+    click.response.send_message.assert_not_awaited()
+    assert not running.result().allow
+    assert not any(isinstance(event, proofs.Press) for event in card.events)
 
 
 @pytest.mark.parametrize("card_case", ["multipart"], indirect=True)
@@ -1395,12 +1450,12 @@ async def _start_card_lease(card: RunningCard, *, ttl: int) -> Lease:
 
 
 @pytest.mark.parametrize("card_case", [None, "private"], indirect=True)
-@pytest.mark.parametrize("loss", ["lease_expires", "new_turn", "origin_gone"])
+@pytest.mark.parametrize("loss", ["lease_expires", "new_turn", "origin_gone", "long_expired"])
 async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss):
     card = RunningCard(card_case)
     row, approval = card.issued.row, card.issued.approval
     lease = await _start_card_lease(card, ttl=20)
-    card.now = at(10)
+    card.now = at(200 if loss == "long_expired" else 10)
     guild, place = proofs.press_route(row.evidence.source)
     await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
     held = await card.case.commit(
@@ -1410,9 +1465,9 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
         seconds=2,
     )
     assert held.row is not None and held.row.expires_at == at(60)
-    sibling = await card.case.issue_row("second")
+    sibling = await card.case.issue_row("second", created=3)
     posted = await card.case.commit(
-        proofs.Post(sibling.id, 0, "45", True, compare=compare), seconds=3
+        proofs.Post(sibling.id, 0, "45", True, compare=compare), seconds=4
     )
     assert posted.row is not None
 
@@ -1467,9 +1522,13 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
         async with card.case.factory.begin() as db:
             await turn_origins.delete_origin(db, origin_id=UUID(row.evidence.execution.origin_id))
 
+    async with card.case.factory() as db:
+        rows = await proofs.recent_posted_cards(db, clock=card.db_clock)
+    assert [item.id for item in rows] == [sibling.id, row.id]
+
     try:
         await restarted.reconcile_startup(
-            [held.row, posted.row],
+            rows,
             client=SimpleNamespace(
                 user=held_message.author,
                 get_partial_messageable=lambda *_, **__: SimpleNamespace(
@@ -1492,7 +1551,7 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
                     polling[watch].set_result(None)
                     await asyncio.shield(watch)
         assert "This request has ended." in _text(open_message.edit.await_args.kwargs["view"])
-        assert (await card.stored()).status == "retired"
+        assert (await card.stored()).status == ("expired" if loss == "long_expired" else "retired")
         assert "Nothing changed." in _text(held_message.edit.await_args.kwargs["view"])
     finally:
         watches = list(restarted._refreshing.values())

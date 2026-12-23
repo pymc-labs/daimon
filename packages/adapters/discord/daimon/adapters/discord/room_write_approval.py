@@ -582,8 +582,11 @@ class RoomWriteApprovals:
                 raise
             log.info("door.approval_notice_read_failed", error_type=type(error).__name__)
             now = datetime.now(UTC)
+            unsent = proofs.unsent_card(row)
+            # A stale pending row stands in for an ended card during an outage.
+            watch = unsent or row.status in ("claimed", "unconfirmed")
             return proofs.CardObservation(
-                row, now, check_before_retry=proofs.unsent_card(row), twin_watch_at=now
+                row, now, check_before_retry=unsent, twin_watch_at=now if watch else None
             )
 
     def stop_refreshes(self) -> None:
@@ -767,7 +770,8 @@ class RoomWriteApprovals:
                 observed, sessions=sessions, show=show, startup=True, db_clock=db_clock
             )
 
-        for row in rows:
+        # Settle interrupted approvals before repeats read their outcomes.
+        for row in sorted(rows, key=lambda candidate: candidate.status != "approved"):
             if not self._may_edit():
                 return
             await self._retry_edit(lambda row=row: close_card(row))
@@ -781,6 +785,8 @@ class RoomWriteApprovals:
         match = _CONTROL.fullmatch(custom_id) if isinstance(custom_id, str) else None
         if match is None:
             return False
+        if not self._may_edit():
+            return True
 
         waiter = self._waiters.get(UUID(hex=match[1]))
         user = str(interaction.user.id)
@@ -874,6 +880,9 @@ class RoomWriteApprovals:
                 )
                 if observation is None:
                     return
+                if current_row is None and observation.row.status == "approved":
+                    # The end couldn't be stored, but this request has ended all the same.
+                    observation = None
             await self._show_notice(
                 message, posted_page, row.id, observation or current_row, server, waiting=waiting
             )
@@ -1040,6 +1049,7 @@ class RoomWriteApprovals:
                                 )
                                 if (
                                     receive.done()
+                                    and self._may_edit()
                                     and not stopped.is_set()
                                     and asyncio.get_running_loop().time() < deadline
                                 ):
