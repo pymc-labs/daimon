@@ -156,8 +156,6 @@ async def _subject(
         token = await _routine_token(
             factory, person, routine, owner="user-1", destination=destination
         )
-    elif case == "gone":
-        token = await _token(factory, person, RelayBinding("Agent A", session_key=uuid.uuid4()))
     elif case == "agent-chat":
         token = await _agent_chat(factory, person, signed_in=True)
     elif case == "creation":
@@ -203,7 +201,6 @@ async def _subject(
         *[
             (case, "on", "on", BY_MARK, True)
             for case in (
-                "gone",
                 "no-parent",
                 "missing-destination",
                 "thread-indexed",
@@ -252,17 +249,32 @@ async def test_room_credentials_at_the_identity_relay(
             update={"requester_meta": False, "agents": ("Agent A", "helper")}
         )
     )
-    # Only a room that never appears waits out its limit; a found one answers at once.
-    wait = QUICK if case == "gone" else SLOW
     async with _relay(
-        factory, upstream, generate_signing_key(), server, bearers=_BEARERS, turn_wait=wait
+        factory, upstream, generate_signing_key(), server, bearers=_BEARERS, turn_wait=SLOW
     ) as client:
-        if case == "gone":
-            listing = await _post(client, token, _rpc("tools/list"))
-            assert (listing.status_code, listing.headers.get("retry-after")) == (503, "5")
-            assert (await _post(client, token, _tool_call())).json()["result"]["isError"]
-        else:
-            await _expect(client, token, closed=closed)
+        await _expect(client, token, closed=closed)
+
+
+@pytest.mark.parametrize("auth", ["signed", "bearer"])
+async def test_a_session_whose_room_never_appears_is_told_to_retry(
+    committing_sessionmaker: Sessions, auth: str
+) -> None:
+    # The limit can end inside a query, which costs that request its own pooled connection.
+    factory = committing_sessionmaker
+    person = await _person(factory)
+    await _switch(factory, person, "spaces", "on")
+    await _switch(factory, person, "audience_hold", "on")
+    token = await _token(factory, person, RelayBinding("Agent A", session_key=uuid.uuid4()))
+    server = SERVER if auth == "signed" else BEARER_SERVER
+    upstream = _UpstreamWithoutTools()
+    async with _relay(
+        factory, upstream, generate_signing_key(), server, bearers=_BEARERS, turn_wait=QUICK
+    ) as client:
+        listing = await _post(client, token, _rpc("tools/list"))
+        assert (listing.status_code, listing.headers.get("retry-after")) == (503, "5")
+        call = await _post(client, token, _tool_call())
+    assert call.json()["result"]["isError"]
+    assert upstream.requests == []
 
 
 @pytest.mark.parametrize(
