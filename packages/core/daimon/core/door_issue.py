@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import isfinite
 from typing import Any
 from uuid import UUID
@@ -116,7 +116,11 @@ log = structlog.get_logger(__name__)
 
 
 type CardEvent = (
-    write_proofs.BeforePost | write_proofs.Post | write_proofs.EnableAck | write_proofs.Press
+    write_proofs.BeforePost
+    | write_proofs.Post
+    | write_proofs.EnableAck
+    | write_proofs.Press
+    | write_proofs.CheckApproved
 )
 type ApplyCardEvent = Callable[
     [Callable[[write_proofs.CompareAuthority], CardEvent]], Awaitable[write_proofs.Result]
@@ -128,6 +132,7 @@ class IssuedApproval:
     row: WriteProofRow
     approval: ThreadApproval | PrivateApproval | None
     apply_live: ApplyCardEvent | None = None
+    hold_until: datetime | None = None
 
 
 #: Private writes stay shut until the offer ships. Issue, claim and the relay all read this,
@@ -427,6 +432,7 @@ async def _issue(
     )
 
     async with read_only_snapshot(sessions) as db:
+        sampled_at = loop.time()
         now = await mux_state.database_clock(db)
 
     def build(compare: write_proofs.CompareAuthority) -> write_proofs.Issue:
@@ -505,7 +511,8 @@ async def _issue(
             log.info("door.approval_refused", reason=refused.reason)
             raise ExecutionRefused("changed") from refused
 
-    return IssuedApproval(row, approval, apply_live)
+    hold_until = min(credential.expires_at, now + timedelta(seconds=turn_ends_at - sampled_at))
+    return IssuedApproval(row, approval, apply_live, hold_until)
 
 
 # The two callbacks share one candidate type, a room's evidence or a private scope.

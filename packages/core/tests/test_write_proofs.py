@@ -848,6 +848,80 @@ async def test_locked_lease_expires_before_mutation(case: Case, expires: str) ->
     assert state.status == "retired" and state.claimed_at is None
 
 
+@pytest.mark.parametrize(
+    ("hold", "origin", "pressed", "deadline", "outcome"),
+    [
+        (60, 180, 19, 60, proofs.Outcome.ANSWERED),
+        (600, 600, 19, 295, proofs.Outcome.ANSWERED),
+        (600, 45, 19, 45, proofs.Outcome.ANSWERED),
+        (60, 180, 20, 20, proofs.Outcome.EXPIRED),
+    ],
+    ids=["requested", "recovery-margin", "origin", "late-press"],
+)
+async def test_press_holds_only_a_timely_approval_within_its_bounds(
+    case: Case, hold: int, origin: int, pressed: int, deadline: int, outcome: proofs.Outcome
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    authority = proofs.Live(at(origin), at(180))
+    result = await case.commit(
+        replace(
+            press(row),
+            hold_until=at(hold),
+            compare=only(authority, {row.id: authority}),
+        ),
+        seconds=pressed,
+    )
+    assert result.outcome is outcome
+    assert result.row is not None and result.row.expires_at == at(deadline)
+    assert result.row.status == ("expired" if outcome is proofs.Outcome.EXPIRED else "approved")
+    assert result.row.answered_at == (None if outcome is proofs.Outcome.EXPIRED else at(pressed))
+
+
+@pytest.mark.parametrize(
+    ("authority", "checked", "outcome", "status"),
+    [
+        (LIVE, 10, proofs.Outcome.UNCHANGED, "approved"),
+        (LIVE, 20, proofs.Outcome.EXPIRED, "expired"),
+        (proofs.Unavailable.INVALIDATED, 10, proofs.Outcome.RETIRED, "retired"),
+        (proofs.Unavailable.UNKNOWN, 10, proofs.Outcome.REFUSED, "approved"),
+    ],
+    ids=["live", "expired", "retired", "unreadable"],
+)
+async def test_check_approved_requires_current_readable_authority(
+    case: Case,
+    authority: proofs.Authority,
+    checked: int,
+    outcome: proofs.Outcome,
+    status: str,
+) -> None:
+    row = await case.answered()
+    result = await case.commit(
+        proofs.CheckApproved(row.id, compare=only(LIVE, {row.id: authority})),
+        seconds=checked,
+    )
+    assert result.outcome is outcome
+    stored = (await case.rows())[row.id]
+    assert result.row == (None if outcome is proofs.Outcome.REFUSED else stored)
+    assert stored.status == status
+    if status in ("expired", "retired"):
+        repeated = await case.commit(
+            proofs.CheckApproved(row.id, compare=compare), seconds=checked + 1
+        )
+        assert repeated == proofs.Result(proofs.Outcome.REFUSED)
+        assert (await case.rows())[row.id] == stored
+
+
+async def test_startup_recovery_keeps_a_claim_committed_after_the_card_read(case: Case) -> None:
+    approved = await case.answered()
+    claimed = await case.claimed()
+    async with case.factory.begin() as db:
+        result = await proofs.recover_approved(db, approved, clock=fixed_clock(at(21)))
+    assert result.outcome is proofs.Outcome.UNCHANGED
+    assert result.row == claimed
+    assert (await case.rows())[approved.id] == claimed
+
+
 async def test_invalid_or_unknown_proof_check_cannot_consume(case: Case) -> None:
     row = await case.answered()
     arrival = replace(case.claim(), compare=only(LIVE, {}))

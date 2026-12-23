@@ -1,0 +1,1 @@
+- **Approvals stay ready while another card is open.** In Discord rooms and private chats, an approved change waits until the other cards from the same reply are answered or expire. The card tells you when it is waiting. If Daimon restarts and can no longer make an approved change, the card tells you that nothing changed.

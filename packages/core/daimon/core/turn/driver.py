@@ -121,6 +121,8 @@ from daimon.core.turn.posture import (
     ToolConfirmation,
     ToolConfirmationResult,
     approved_on_card,
+    other_tool_decisions_pending,
+    tool_approval_may_wait,
 )
 from daimon.core.turn.provider_actions import ProviderActionApproval
 from daimon.core.turn.reducers import apply, apply_usage_observation
@@ -271,14 +273,48 @@ async def _decide_blocked(
             if observe is not None:
                 observe(state)
             calls = tool_calls_for(state, fresh)
+            pending = set(fresh)
 
             async def decide_one(call: ToolCall) -> ToolConfirmationResult:
-                result = await decide(call)
-                answered[call.tool_use_id] = result
-                return result
+                def others_pending() -> bool:
+                    return bool(pending.difference((call.tool_use_id,)))
+
+                pending_token = other_tool_decisions_pending.set(others_pending)
+                wait_token = tool_approval_may_wait.set(
+                    lambda: (
+                        others_pending()
+                        or any(
+                            result.recheck_before_send is not None for result in answered.values()
+                        )
+                    )
+                )
+                try:
+                    result = await decide(call)
+                    answered[call.tool_use_id] = result
+                    return result
+                finally:
+                    pending.discard(call.tool_use_id)
+                    tool_approval_may_wait.reset(wait_token)
+                    other_tool_decisions_pending.reset(pending_token)
 
             results = await asyncio.gather(*(decide_one(call) for call in calls))
-            return build_decision_events(zip(fresh, results, strict=True))
+
+            async def recheck(tool_use_id: str, result: ToolConfirmationResult) -> None:
+                if result.recheck_before_send is not None:
+                    reason = await result.recheck_before_send()
+                    if reason is not None:
+                        answered[tool_use_id] = dataclasses.replace(
+                            result, allow=False, deny_message=reason
+                        )
+
+            # Keep these checks inside the Stop/turn-end race that owns the deciders.
+            async with asyncio.TaskGroup() as checks:
+                for tool_use_id, result in zip(fresh, results, strict=True):
+                    if result.recheck_before_send is not None:
+                        checks.create_task(recheck(tool_use_id, result))
+            return build_decision_events(
+                (tool_use_id, answered[tool_use_id]) for tool_use_id in fresh
+            )
 
 
 @dataclasses.dataclass(frozen=True)

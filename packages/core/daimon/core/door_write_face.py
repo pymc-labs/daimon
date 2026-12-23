@@ -128,6 +128,9 @@ def _refusal(server: DoorServer, tool: str, reason: Reason) -> Refusal:
 
 
 _LAST_INSTANT = 253402300799
+WAITING_APPROVAL_NOTICE = Notice(
+    "Approved.", "It starts when every other request is answered or expires."
+)
 
 
 def write_notices(done: str, expires_at: int, finished_at: int) -> dict[WriteProofStatus, Notice]:
@@ -266,12 +269,14 @@ def _largest(card: Card, notices: Mapping[WriteProofStatus, Notice]) -> int:
     parts = (part for line in card.lines for part in (line.label, line.value))
     buttons = _units(*(button.label for button in card.buttons))
     when = _units(f"<t:{_LAST_INSTANT}:F>")
-    return _units(card.title, card.warning, *parts) + max(
+    notice_sizes = (
         _units(notice.lead, notice.detail)
         + (buttons if status == "pending" else 0)
         + (when if notice.when is not None else 0)
         for status, notice in notices.items()
     )
+    waiting_size = _units(WAITING_APPROVAL_NOTICE.lead, WAITING_APPROVAL_NOTICE.detail)
+    return _units(card.title, card.warning, *parts) + max(waiting_size, max(notice_sizes))
 
 
 def render_write_face(

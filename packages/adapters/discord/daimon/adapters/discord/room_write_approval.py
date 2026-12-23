@@ -22,6 +22,7 @@ from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_issue import ApplyCardEvent, IssuedApproval
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_write_face import (
+    WAITING_APPROVAL_NOTICE,
     Card,
     Notice,
     PrivateApproval,
@@ -37,7 +38,11 @@ from daimon.core.stores.domain import ProofSource, WriteProofRow
 from daimon.core.stores.mux_state import Clock, database_clock
 from daimon.core.turn.approvals import not_approved_message
 from daimon.core.turn.errors import SessionBusyError
-from daimon.core.turn.posture import ToolConfirmationResult
+from daimon.core.turn.posture import (
+    ToolConfirmationResult,
+    other_tool_decisions_pending,
+    tool_approval_may_wait,
+)
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -71,7 +76,9 @@ class _Press:
     message: str
     answer: proofs.Answer
 
-    def event(self, proof: UUID, compare: proofs.CompareAuthority) -> proofs.Press:
+    def event(
+        self, proof: UUID, compare: proofs.CompareAuthority, hold_until: datetime | None
+    ) -> proofs.Press:
         return proofs.Press(
             proof,
             self.user,
@@ -80,6 +87,7 @@ class _Press:
             self.message,
             True,
             self.answer,
+            hold_until,
             compare=compare,
         )
 
@@ -308,6 +316,7 @@ async def _close_unanswered(
     stop: bool = False,
     expired: bool = False,
     confirmation_failed: bool = False,
+    recover_approved: bool = False,
     clock: Clock,
 ) -> WriteProofRow | None:
     async def attempt() -> tuple[WriteProofRow | None, float]:
@@ -350,6 +359,9 @@ async def _close_unanswered(
                 )
                 if result.row is not None:
                     return result.row, 0
+            elif recover_approved:
+                result = await proofs.recover_approved(db, row, clock=clock)
+                return result.row, 0
             # Disable the controls and get the stored outcome if another event
             # (Stop, the expiry sweep, or an earlier retirement) already ended it.
             result = await proofs.apply(
@@ -478,12 +490,15 @@ class RoomWriteApprovals:
         proof: UUID,
         row: WriteProofRow | None,
         server: DoorServer,
+        *,
+        waiting: bool = False,
     ) -> None:
-        notice = (
-            _stored_notice(row, server)
-            if row is not None and row.status != "pending"
-            else Notice(_ENDED)
-        )
+        if waiting and row is not None and row.status == "approved":
+            notice = WAITING_APPROVAL_NOTICE
+        elif row is not None and row.status != "pending":
+            notice = _stored_notice(row, server)
+        else:
+            notice = Notice(_ENDED)
         view = _view(page, notice=notice, proof=proof)
 
         async def edit() -> None:
@@ -515,13 +530,18 @@ class RoomWriteApprovals:
                 proof=row.id,
                 clock=startup_clock or database_clock,
             )
-        if observed is None:
-            return None
-        current, now = observed
-        if startup_clock is not None and current.status == "approved" and now >= current.expires_at:
-            # Expire under the store's locks. A relay that claimed first keeps its claim.
-            expired = await _close_unanswered(sessions, current, expired=True, clock=startup_clock)
-            return expired or current, now
+            if observed is None or startup_clock is None:
+                return observed
+            current, now = observed
+            needs_recovery = await proofs.startup_approval_needs_recovery(
+                db, current, now=now, clock=startup_clock
+            )
+        if needs_recovery:
+            # Recheck under the store's locks. A relay that claimed first keeps its claim.
+            recovered = await _close_unanswered(
+                sessions, current, recover_approved=True, clock=startup_clock
+            )
+            return recovered or current, now
         return observed
 
     def stop_startup_refreshes(self) -> None:
@@ -781,6 +801,7 @@ class RoomWriteApprovals:
         current = row
         allowed = False
         press_started = False
+        hold_until: datetime | None = None
         timer: asyncio.Timeout | None = None
         deadline: float | None = None
 
@@ -811,6 +832,24 @@ class RoomWriteApprovals:
                 retired = closed is not None
                 if closed is not None:
                     self._start_settlement_refresh(closed, sessions=sessions, show=show_settlement)
+
+        async def recheck_before_send() -> str | None:
+            try:
+                checked = await apply_live(
+                    lambda compare: proofs.CheckApproved(row.id, compare=compare)
+                )
+            except Exception as error:
+                if not isinstance(error, ExecutionRefused | TimeoutError) and not (
+                    is_database_io_failure(error)
+                ):
+                    raise
+                log.info("door.approval_card_interrupted", error_type=type(error).__name__)
+            else:
+                if checked.row is not None and checked.row.status == "approved":
+                    await show_settlement(checked.row)
+                    return None
+            await retire_unsent()
+            return REFUSE_WRITE_NEEDS_PERSON
 
         try:
             try:
@@ -918,9 +957,14 @@ class RoomWriteApprovals:
                                 ):
                                     press = receive.result()
                                     press_started = True
+                                    if (
+                                        press.answer is proofs.Answer.APPROVE
+                                        and tool_approval_may_wait.get()()
+                                    ):
+                                        hold_until = issued.hold_until
                                     answer = await apply_live(
                                         lambda compare, pressed=press: pressed.event(
-                                            row.id, compare
+                                            row.id, compare, hold_until
                                         )
                                     )
                                     current = answer.row or current
@@ -954,7 +998,16 @@ class RoomWriteApprovals:
                     clock=db_clock,
                 )
             if message is not None and not posting_refused:
-                await self._show_notice(message, posted_page, row.id, notice_row, server)
+                await self._show_notice(
+                    message,
+                    posted_page,
+                    row.id,
+                    notice_row,
+                    server,
+                    waiting=allowed
+                    and hold_until is not None
+                    and other_tool_decisions_pending.get()(),
+                )
             if allowed and stopped.is_set():
                 allowed = False
                 notice_row = await close_unsent()
@@ -998,7 +1051,12 @@ class RoomWriteApprovals:
                 self._running.remove(row.id)
 
         if allowed:
-            return ToolConfirmationResult(allow=True, on_card=True, retire_unsent=retire_unsent)
+            return ToolConfirmationResult(
+                allow=True,
+                on_card=True,
+                retire_unsent=retire_unsent,
+                recheck_before_send=recheck_before_send if hold_until is not None else None,
+            )
         if notice_row is None:
             if press_started and stopped.is_set():
                 return ToolConfirmationResult(
