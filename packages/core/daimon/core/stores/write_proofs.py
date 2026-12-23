@@ -45,8 +45,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 
 _UNUSED = ("pending", "approved")
-_ABANDON_AFTER = timedelta(seconds=30)
+CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
+_RECENT_CARD_AGE = timedelta(hours=1)
+_RECENT_CARD_LIMIT = 50
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -924,7 +926,7 @@ async def _settle(
                 # Lost write answer or abandonment, with atomic repeat prohibition.
                 if (
                     resolution == WriteResolution.ABANDONED
-                    and facts.now < event.claimed_at + _ABANDON_AFTER
+                    and facts.now < event.claimed_at + CLAIM_ABANDON_AFTER
                 ):
                     return Result(Outcome.UNCHANGED)
                 finish = _transition_time(facts.now, row)
@@ -995,16 +997,41 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
 
 
 async def read_card_proof(
-    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID
-) -> WriteProofRow | None:
-    row = await session.scalar(
-        select(WriteProof).where(
-            WriteProof.tenant_id == tenant,
-            WriteProof.run_id == run,
-            WriteProof.id == proof,
+    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID, clock: Clock = database_clock
+) -> tuple[WriteProofRow, datetime] | None:
+    """Read the proof and its observation time in the same polling query."""
+    observed = (
+        await session.execute(
+            select(WriteProof, func.clock_timestamp()).where(
+                WriteProof.tenant_id == tenant,
+                WriteProof.run_id == run,
+                WriteProof.id == proof,
+            )
         )
+    ).one_or_none()
+    if observed is None:
+        return None
+    row, now = observed
+    return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
+        session
     )
-    return WriteProofRow.model_validate(row) if row is not None else None
+
+
+async def recent_posted_cards(
+    session: AsyncSession, *, clock: Clock = database_clock
+) -> list[WriteProofRow]:
+    """Snapshot recent approval locators before a new Discord gateway accepts turns."""
+    now = await clock(session)
+    rows = await session.scalars(
+        select(WriteProof)
+        .where(
+            WriteProof.created_at.between(now - _RECENT_CARD_AGE, now),
+            WriteProof.card["message_ids"][0].astext.is_not(None),
+        )
+        .order_by(WriteProof.created_at.desc(), WriteProof.id)
+        .limit(_RECENT_CARD_LIMIT)
+    )
+    return [WriteProofRow.model_validate(row) for row in rows]
 
 
 async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
@@ -1025,7 +1052,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
                             or_(
                                 WriteProof.status.in_(_UNUSED) & (WriteProof.expires_at <= now),
                                 (WriteProof.status == "claimed")
-                                & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
+                                & (WriteProof.claimed_at <= now - CLAIM_ABANDON_AFTER),
                             )
                         )
                         .order_by(WriteProof.id)

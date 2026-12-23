@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from traceback import walk_tb
-from typing import Final, Literal, assert_never, cast
+from typing import Literal, assert_never, cast
 from uuid import UUID
 
 import structlog
@@ -21,6 +21,7 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
 )
 from daimon.adapters.mcp.door_send import send_approved_write
 from daimon.adapters.mcp.door_transport import (
+    REFUSED_BEFORE_RUNNING,
     BufferedDoorReply,
     DoorRequest,
     buffer_door_reply,
@@ -88,8 +89,6 @@ log = structlog.get_logger(__name__)
 
 _CONTRADICTORY_DATA = (ValidationError, UnflushedReadState, MultipleResultsFound)
 _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
-#: JSON-RPC: invalid request, method not found, invalid params.
-_REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
 _DRAFT_STOPPED = "This run was stopped before saving your draft."
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
 # Only these resolver operations perform local database I/O.
@@ -707,7 +706,7 @@ def build_door_handler(
                             # any other error the draft may exist.
                             if (
                                 not draft_exchange_started
-                                or code not in _REFUSED_BEFORE_RUNNING
+                                or code not in REFUSED_BEFORE_RUNNING
                                 or not isinstance(message, str)
                                 or not message.strip()
                             ):

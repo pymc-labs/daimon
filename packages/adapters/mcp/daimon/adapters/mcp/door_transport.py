@@ -9,7 +9,7 @@ import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import cast
+from typing import Final, cast
 
 import httpx
 import structlog
@@ -28,6 +28,8 @@ _METHODS = frozenset(
 )
 _PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 _NEWEST_PROTOCOL = max(_PROTOCOLS)
+# JSON-RPC invalid request, method not found, and invalid params.
+REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
 
 
 @dataclass(frozen=True, slots=True)
