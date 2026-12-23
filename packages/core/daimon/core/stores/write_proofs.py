@@ -1171,6 +1171,7 @@ async def observe_card_proof(
     """Read the card and the outcomes of possible repeats in one database snapshot."""
     peer = aliased(WriteProof)
     states = ("approved", "claimed", "unconfirmed", "done")
+    unsent_states = ("expired", "retired") if include_pending else ("expired", "retired", "pending")
     candidates = (
         select(
             peer.arguments,
@@ -1180,7 +1181,7 @@ async def observe_card_proof(
         )
         .where(
             or_(
-                WriteProof.status.in_(("expired", "retired")),
+                WriteProof.status.in_(unsent_states),
                 (WriteProof.status == "failed")
                 & (WriteProof.receipt["reason"].astext == WriteResolution.SUPPRESSED.value),
             ),
@@ -1210,7 +1211,7 @@ async def observe_card_proof(
     row = WriteProofRow.model_validate(record)
     if clock is not database_clock:
         now = await clock(session)
-    if not siblings or not unsent_card(row):
+    if not siblings or not (unsent_card(row) or (not include_pending and row.status == "pending")):
         return CardObservation(row, now)
     if len(siblings) > _CARD_PEER_LIMIT:
         return CardObservation(row, now, check_before_retry=True)
@@ -1221,7 +1222,9 @@ async def observe_card_proof(
         for stored, target, status, timestamp in siblings:
             if not _matches_repeat(subject, arguments, _IDENTIFIER.validate_python(target), stored):
                 continue
-            warn |= status in ("claimed", "unconfirmed")
+            warn |= status in ("claimed", "unconfirmed") or (
+                row.status == "pending" and status == "approved"
+            )
             handled |= status == "done"
             watch_at = datetime.fromisoformat(timestamp)
             # An approved twin can be claimed before expiry and commit just after it.

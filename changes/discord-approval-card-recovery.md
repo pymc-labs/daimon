@@ -1,0 +1,1 @@
+- **Discord approval cards stay current during shutdown and after a restart.** Answers can still update cards while the bot finishes running requests. After a restart or a brief database outage, a second card can show that the same change was already handled or that you should check whether it was saved.

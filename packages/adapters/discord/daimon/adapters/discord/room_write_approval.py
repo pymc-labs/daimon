@@ -7,7 +7,7 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -283,11 +283,13 @@ def _stored_notice(
     observation: proofs.CardObservation | None = None,
 ) -> Notice:
     status = row.status
-    if proofs.unsent_card(row):
+    if proofs.unsent_card(row) or status == "pending":
         if observation is not None and observation.check_before_retry:
             status = "unconfirmed"
         elif observation is not None and observation.already_handled:
             return Notice("Already handled.", "This request was not sent again.")
+        elif status == "pending":
+            return Notice(_ENDED)
         elif status != "expired":
             return Notice("Nothing changed.", "Ask again if you still want this.")
     elif status == "retired" or (after_restart and status == "claimed"):
@@ -417,6 +419,7 @@ class RoomWriteApprovals:
         self._running: set[UUID] = set()
         self._waiters: dict[UUID, _Waiter] = {}
         self._refreshing: dict[UUID, asyncio.Task[None]] = {}
+        self._refreshes_stopped = False
         self._startup_reads = asyncio.Semaphore(5)
         self._posting: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
@@ -454,6 +457,8 @@ class RoomWriteApprovals:
             await self._wait_for_edit_retry(delay)
 
     async def _remove_refused_page(self, message: discord.Message) -> None:
+        if not self._may_edit():
+            return
         try:
             async with asyncio.timeout(_EDIT_BUDGET_S):
                 await message.delete()
@@ -467,7 +472,8 @@ class RoomWriteApprovals:
         view.stop()
 
         async def edit() -> None:
-            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+            if self._may_edit():
+                await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
 
         await self._queued_edit_with_retry(message, edit, "door.approval_page_cleanup_failed")
 
@@ -571,18 +577,17 @@ class RoomWriteApprovals:
                     await _close_unanswered(sessions, row, recover_approved=True, clock=clock)
                     or row
                 )
-                fallback = True
         except Exception as error:
-            unsent = proofs.unsent_card(row)
-            if not fallback or not is_database_io_failure(error) or (startup and not unsent):
+            if not fallback or not is_database_io_failure(error):
                 raise
             log.info("door.approval_notice_read_failed", error_type=type(error).__name__)
+            now = datetime.now(UTC)
             return proofs.CardObservation(
-                row, row.claimed_at or row.finished_at or row.created_at, check_before_retry=unsent
+                row, now, check_before_retry=proofs.unsent_card(row), twin_watch_at=now
             )
 
     def stop_refreshes(self) -> None:
-        self._may_edit = lambda: False
+        self._refreshes_stopped = True
         for task in self._refreshing.values():
             task.cancel()
 
@@ -609,7 +614,13 @@ class RoomWriteApprovals:
             return latest + watch_window if latest is not None else None
 
         end = watch_end(initial)
-        if end is None or end <= initial.now or row.id in self._refreshing or not self._may_edit():
+        if (
+            self._refreshes_stopped
+            or end is None
+            or end <= initial.now
+            or row.id in self._refreshing
+            or not self._may_edit()
+        ):
             return
 
         async def refresh(watch_until: datetime) -> None:
@@ -699,9 +710,7 @@ class RoomWriteApprovals:
             ):
                 return
 
-            observed = await self._observe_card(
-                sessions, candidate, clock=db_clock, startup=True, fallback=True
-            )
+            observed = await self._observe_card(sessions, candidate, clock=db_clock, startup=True)
             if observed is None or not self._may_edit():
                 return
             row, now = observed.row, observed.now
@@ -728,15 +737,8 @@ class RoomWriteApprovals:
                 ):
                     # The original registration may be gone, but its receipt is still on the card.
                     return
-                notice = (
-                    Notice(_ENDED)
-                    if latest.status == "pending"
-                    else _stored_notice(
-                        latest,
-                        server,
-                        after_restart=after_restart,
-                        observation=observation,
-                    )
+                notice = _stored_notice(
+                    latest, server, after_restart=after_restart, observation=observation
                 )
                 view = _view(page, notice=notice, proof=latest.id)
                 text = next(
@@ -948,7 +950,11 @@ class RoomWriteApprovals:
                     lock = self._posting.setdefault(thread.id, asyncio.Lock())
                     async with lock:
                         for position, page in enumerate(pages):
-                            if stopped.is_set() or asyncio.get_running_loop().time() >= deadline:
+                            if (
+                                not self._may_edit()
+                                or stopped.is_set()
+                                or asyncio.get_running_loop().time() >= deadline
+                            ):
                                 return False
                             # Issuing the card established authority for the first page.
                             if position:
@@ -963,7 +969,8 @@ class RoomWriteApprovals:
                                     return False
                                 posting_refused = False
                                 if (
-                                    stopped.is_set()
+                                    not self._may_edit()
+                                    or stopped.is_set()
                                     or asyncio.get_running_loop().time() >= deadline
                                 ):
                                     return False
@@ -988,6 +995,12 @@ class RoomWriteApprovals:
                             posting_refused = False
                     return True
 
+                async def enable(posted: discord.Message) -> bool:
+                    if not self._may_edit():
+                        return False
+                    await posted.edit(view=enabled, allowed_mentions=discord.AllowedMentions.none())
+                    return True
+
                 async with timer:
                     posting = asyncio.create_task(post_pages())
                     try:
@@ -1001,19 +1014,22 @@ class RoomWriteApprovals:
                         await asyncio.gather(posting, return_exceptions=True)
                     if complete:
                         assert message is not None
-                        if not stopped.is_set() and asyncio.get_running_loop().time() < deadline:
+                        if (
+                            self._may_edit()
+                            and not stopped.is_set()
+                            and asyncio.get_running_loop().time() < deadline
+                        ):
                             self._waiters[row.id] = _Waiter(row, str(message.id), stopped, receive)
-                            await asyncio.shield(
+                            enabled_on_card = await asyncio.shield(
                                 queue_card_edit(
-                                    message.edit(
-                                        view=enabled,
-                                        allowed_mentions=discord.AllowedMentions.none(),
-                                    ),
+                                    enable(message),
                                     card_key=("discord", message.id),
                                     failure_errors=(discord.HTTPException,),
                                     failed_event="door.approval_enable_edit_failed",
                                 )
                             )
+                            if not enabled_on_card or not self._may_edit():
+                                raise ExecutionRefused("changed")
                             ack = await apply_live(
                                 lambda compare: proofs.EnableAck(row.id, compare=compare)
                             )
