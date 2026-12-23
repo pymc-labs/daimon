@@ -335,11 +335,14 @@ def cost(input_tokens: int, output_tokens: int) -> Decimal:
 
 @contextmanager
 def _reserved_port() -> Iterator[int]:
-    """A loopback port no other socket is given before its server listens on it."""
+    """A free loopback port. On Linux no other socket is given it before its server listens."""
     with socket.socket() as reserved:
         reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # shared with `serve_app`
         reserved.bind(("127.0.0.1", 0))
-        yield reserved.getsockname()[1]
+        port = reserved.getsockname()[1]
+        if sys.platform != "linux":
+            reserved.close()  # elsewhere a held port refuses the server too
+        yield port
 
 
 @asynccontextmanager
