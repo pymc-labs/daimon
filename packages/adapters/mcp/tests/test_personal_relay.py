@@ -330,7 +330,13 @@ async def test_bad_reply_never_reenters_admission(fault):
         await _verify(wire, post)
         if fault == "id":
             return _response(9, _RESULT)
-        return _response("09", _RESULT | {"isError": True})
+        return _response(
+            "09",
+            {
+                "isError": True,
+                "content": [{"type": "image", "data": "AQ==", "mimeType": "image/png"}],
+            },
+        )
 
     handler = _handler(wire, decide, receive)
     response = await _post(handler, _CALL)

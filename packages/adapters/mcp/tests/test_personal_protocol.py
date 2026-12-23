@@ -677,9 +677,30 @@ BUSINESS_ROW = {
             id="resource-link",
         ),
         pytest.param(
-            {"result": {"isError": True, "content": [{"type": "text", "text": "private-error"}]}},
-            None,
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Not in this run."}],
+                    "structuredContent": {"note": "private-note"},
+                }
+            },
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Not in this run."}],
+                }
+            },
             id="unsuccessful-result",
+        ),
+        pytest.param(
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "image", "data": "AQ==", "mimeType": "image/png"}],
+                }
+            },
+            None,
+            id="unsuccessful-result-with-an-image",
         ),
         pytest.param(
             {"error": {"code": -32000, "message": "private-error", "data": {"private": True}}},

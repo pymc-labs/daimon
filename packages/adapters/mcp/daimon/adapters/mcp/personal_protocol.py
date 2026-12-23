@@ -105,7 +105,8 @@ def public_personal_answer(
     assert reply.answer is not None
     upstream_result = reply.answer["result"]
     assert isinstance(upstream_result, dict)
-    if upstream_result.get("isError") is True:
+    is_error = upstream_result.get("isError") is True
+    if is_error and method != "tools/call":
         raise ValueError("invalid receiver response")
 
     result = public["result"]
@@ -115,6 +116,9 @@ def public_personal_answer(
         assert isinstance(content, list)
         for block in content:
             assert isinstance(block, dict)
-            if block["type"] in ("resource", "resource_link"):
+            block_type = block["type"]
+            if block_type in ("resource", "resource_link") or (is_error and block_type != "text"):
                 raise ValueError("invalid receiver response")
+        if is_error:
+            public["result"] = {"content": content, "isError": True}
     return public

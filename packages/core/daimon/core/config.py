@@ -3072,11 +3072,12 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_agent_chat_requester(self) -> bool:
         """Whether any server is sent the person behind an agent-chat turn: stamped
-        (`agent_chat_requester`) or signed (every signed server)."""
+        (`agent_chat_requester`), signed (every signed server), or named to a door that
+        takes `personal_claims`."""
         return any(
             server.agent_chat_requester or server.auth == "signed"
             for server in self.ordinary_servers
-        )
+        ) or any(door.door.personal_claims for door in self.doors)
 
     @property
     def needs_signing_key(self) -> bool:
