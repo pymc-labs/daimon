@@ -1,6 +1,6 @@
 # Connections
 
-A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool, and an agent can be given it. Admins decide who reaches each connection and what it may do.
+A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, and an agent can be given it. Admins decide who reaches each connection and what it may do.
 
 ## Turn Connections on
 
@@ -90,6 +90,10 @@ The setting `agent_connections` says whether an agent may use the connections of
 - **Ask first** (default): the agent asks that person once in each conversation. The answer lasts 24 hours.
 - **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
 - **On**: the agent does not ask. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. People who can push to a repository the agent reads can still influence it.
+
+In a conversation the agent looks things up with the access of the person it answers. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
+
+In a room, the agent uses and names only connections that everyone there has. Connections for one person work in a private chat with it. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
 
 An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
 

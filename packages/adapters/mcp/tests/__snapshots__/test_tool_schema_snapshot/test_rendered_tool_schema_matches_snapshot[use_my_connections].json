@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Ask the person to let you use their own connections in this conversation, then show",
+    "them. They answer on a card, and their yes lasts a day at most. Call it when a tool",
+    "says to ask first and the request needs one; each change still asks them."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "origin_context_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "origin_context_id"
+    ],
+    "type": "object"
+  }
+}

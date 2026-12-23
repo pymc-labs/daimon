@@ -30,6 +30,14 @@ async def require_card(
     runtime: McpRuntime, auth: AuthIdentity, *, tool_name: str, origin_context_id: str | None
 ) -> None:
     """Return only when a person confirmed this very call on a card; else refuse it."""
+    origin = await get_verified_origin(runtime, auth, origin_context_id)
+    await require_card_in(runtime, auth, origin, tool_name=tool_name)
+
+
+async def require_card_in(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow | None, *, tool_name: str
+) -> None:
+    """`require_card` in the turn `origin` records, for a caller that found it itself."""
     if (
         auth.agent_id is not None
         or auth.fire_bound
@@ -43,7 +51,6 @@ async def require_card(
     if tool_name not in CARDED_TOOLS and not runtime.settings.tool_safety.enabled:
         # Only the always-carded tools still get a card with the policy off.
         raise ToolError(CARDS_OFF)
-    origin = await get_verified_origin(runtime, auth, origin_context_id)
     if origin is None or not origin.attended:
         raise ToolError(NEEDS_CARD)
     if await session_card_gap(runtime, auth, origin, tool_name=tool_name) is not None:

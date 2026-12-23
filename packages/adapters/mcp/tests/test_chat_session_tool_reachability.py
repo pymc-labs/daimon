@@ -46,7 +46,10 @@ from daimon.core.config import (
 )
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_jwt
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
     DELETE_APPROVAL_TOOLS,
     REACH_APPROVAL_TOOLS,
     backend_switch_tools,
@@ -327,6 +330,42 @@ async def test_agent_id_claim_session_discovers_agent_chat_and_self_edit_tools_o
     )
 
 
+async def test_a_chat_credential_lists_the_connection_cards_only_where_connections_are_on(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A provider set up before connections keeps its catalogue; the other connection tools are
+    found by search, so turning connections on lists two names, however many there are."""
+    async with sessionmaker() as session, session.begin():
+        tenant = await make_tenant(session, platform="discord", workspace_id="chat-cards")
+        account = await make_account(session, tenant=tenant)
+        token, _, _ = await mint_chat_mcp_token(
+            session,
+            account_id=account.id,
+            agent_id=uuid.uuid4(),
+            secret=SECRET.encode(),
+            now=dt.datetime.now(dt.UTC),
+        )
+    app = _make_app(sessionmaker, _build_client())
+
+    async def names() -> set[str]:
+        listed = await mcp_session(app, token=token, method="tools/list")
+        return {tool["name"] for tool in listed["result"]["tools"]}
+
+    before = await names()
+    async with sessionmaker() as session, session.begin():
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    assert await names() == before | CONNECTION_CARD_TOOLS, "exactly the two carded tools join"
+    assert not before & CONNECTION_CARD_TOOLS, "neither was listed while connections were off"
+
+
 async def test_chat_execution_identity_preserves_exact_tools_list(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -384,5 +423,7 @@ async def test_chat_execution_identity_preserves_exact_tools_list(
             - DELETE_APPROVAL_TOOLS
             # This server has no cloud computer, notebook or report host setup.
             - gated_tools(("compute", "notebooks", "report_publish"))
+            # Where connections are off a provider's catalogue stays as it was before them.
+            - CONNECTION_CARD_TOOLS
         ),
     }

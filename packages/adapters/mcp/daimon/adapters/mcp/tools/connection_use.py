@@ -1,0 +1,134 @@
+"""Connections for an agent in its running turn: what it may use for the person who asks now,
+and what was given to it.
+
+The tools are the hub's own (`connection_tools`). This side says who is asking, from
+`live_asker`, and adds the two things only a person can do here: say yes to their connections
+being used in this conversation, and approve each change. Both are a press on a card, and
+both are proven again here before anything runs, whatever the agent says. Everything else is
+read afresh for each call, so nothing outlives a share, a setting or a yes that ended.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.connection_tools import (
+    CHANGES,
+    NONE,
+    Connection,
+    Found,
+    overview,
+    register_connection_tools,
+)
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._card import require_card_in
+from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.core.connections.agent_safety import inner_verdict
+from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
+from daimon.core.connections.calls import ByAgent, CallDeps, Result
+from daimon.core.connections.decide import Via
+from daimon.core.stores import connection_consents
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import JsonValue
+
+NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
+NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Approved(Connection):
+    """A connection an agent uses. A change goes on only where the person who asks approved
+    this call on its card: `calls` takes that as proven."""
+
+    runtime: McpRuntime
+    auth: AuthIdentity
+    asking: Asking
+
+    async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
+        # With nobody there to approve, `calls` refuses every change itself.
+        if via == "make_change" and self.asking.turn.person is not None:
+            await require_card_in(
+                self.runtime, self.auth, self.asking.origin, tool_name="make_change"
+            )
+        return await Connection.call(self, tool, arguments, via)
+
+
+async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Asking]:
+    if runtime.connections is None:
+        raise ToolError(NOT_SET_UP)
+    asking = await live_asker(runtime, auth)
+    if asking is None:
+        raise ToolError(NOT_AN_AGENT)
+    return runtime.connections, asking
+
+
+async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
+    now = deps.upstream.clock()
+    use = await agent_use(deps.upstream.sessions, deps.settings, asking.turn, now=now)
+    if not isinstance(use, AgentUse):
+        raise ToolError(use.text)
+    return use
+
+
+async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
+    """What the calling agent may use now."""
+    deps, asking = await _asks(runtime, auth)
+    use = await _use(deps, asking)
+    policy = runtime.settings.tool_safety
+    caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    return Found(
+        [
+            _Approved(deps, caller, reach, reach.handle, runtime=runtime, auth=auth, asking=asking)
+            for reach in use.usable
+        ],
+        missing=use.missing,
+        # In a room or before a yes the closing line alone answers: "none" would be a guess.
+        empty="" if use.note else NONE,
+        notes=() if use.note is None else (use.note,),
+    )
+
+
+async def use_my_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> str:
+    """Keep the person's yes for this conversation, once their press on the card is proven."""
+    deps, asking = await _asks(runtime, auth)
+    use = await _use(deps, asking)
+    if (closed := use.closed) not in (None, ASK_FIRST):
+        raise ToolError(closed or UNCHECKED)
+    if closed is not None:
+        await require_card_in(runtime, auth, asking.origin, tool_name="use_my_connections")
+        consent = asking.turn.consent
+        assert consent is not None, "a turn nobody asks in is closed"
+        async with runtime.session_factory.begin() as session:
+            await connection_consents.allow(session, consent)
+    return await overview(await look(runtime, auth))
+
+
+def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
+    async def found(ctx: Context) -> Found:
+        return await look(runtime, await _auth(ctx))
+
+    register_connection_tools(mcp, found, tags={"discord"})
+
+    @mcp.tool(annotations=CHANGES, tags={"discord"})
+    async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, origin_context_id: str
+    ) -> str:
+        """Ask the person to let you use their own connections in this conversation, then show
+        them. They answer on a card, and their yes lasts a day at most. Call it when a tool
+        says to ask first and the request needs one; each change still asks them."""
+        # Who asks is read from the running turn, never from the id the agent sends.
+        del origin_context_id
+        return await use_my_connections_impl(runtime, await _auth(ctx))
+
+
+__all__ = [
+    "NOT_AN_AGENT",
+    "NOT_SET_UP",
+    "look",
+    "register_connection_use_tools",
+    "use_my_connections_impl",
+]

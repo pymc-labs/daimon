@@ -1,0 +1,779 @@
+"""An agent using connections in its running turn, on every provider: what it is shown, what
+waits for a person, and what is refused however it is asked. The numbers are the claims each
+test guards."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any, Literal, cast
+
+import httpx
+import pytest
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HUB_NOTE
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
+from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
+from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.tools import _conversation_calls
+from daimon.adapters.mcp.tools._card import NEEDS_CARD
+from daimon.adapters.mcp.tools.connection_forms import sign_in_to_connection_impl
+from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.core import host_calls
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpIdentitySettings,
+    McpSettings,
+    Settings,
+)
+from daimon.core.connections import agent_use as rule
+from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
+from daimon.core.connections.model import Deps
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connector_relay import ToolsCache
+from daimon.core.hub_identity import HubTenant
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import connection_consents, mux_state
+from daimon.core.stores import connections as store
+from daimon.core.stores.domain import AccountRow, TurnOriginRow
+from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
+from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.stores.turn_origins import delete_origin
+from daimon.core.thread_release import caller_slot
+from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn.selfhosted_state import decision_event
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from mux.contracts.actions import UserToolConfirmation
+from mux.contracts.events import Event, NativeProvenance
+from mux.contracts.ids import ResourceRef
+from mux.contracts.resources import ProviderBinding
+from mux.drivers.selfhosted import wire
+from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..hub.test_connections import FERNET, Hub, Server
+from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
+
+Provider = Literal["claude", "hosted", "selfhosted"]
+PROVIDERS: tuple[Provider, ...] = ("claude", "hosted", "selfhosted")
+CARDED = ["use_my_connections", "make_change"]
+_URL = "https://mcp.example.com/mcp"
+_CARD_MESSAGE = "msg-1"
+
+
+async def _public(_host: str, _port: int) -> str:
+    return "93.184.216.34"
+
+
+async def _none(_: MiddlewareContext) -> str | None:
+    return None
+
+
+def _settings(policy: ToolSafetyPolicy | None = None, **features: str) -> Settings:
+    return Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+        mcp=McpSettings(jwt_secret=SecretStr("s" * 32), public_url=HttpUrl(_URL)),
+        features={"tool_safety": "on"} | features,
+        tool_safety=policy or ToolSafetyPolicy(),
+    )
+
+
+@dataclass
+class _As(Middleware):
+    """Stands in for the identity edge: every request is `identity`'s, for one harness call."""
+
+    edge: IdentityMiddleware
+    identity: AuthIdentity
+    harness: HarnessCall | None = None
+
+    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
+        assert context.fastmcp_context is not None, "every request has a context"
+        await context.fastmcp_context.set_state("auth", self.identity, serializable=False)
+        token = harness_call.set(self.harness)
+        try:
+            return await self.edge._dispatch_for_backend(  # pyright: ignore[reportPrivateUsage]
+                context, call_next, self.identity
+            )
+        finally:
+            harness_call.reset(token)
+
+
+@dataclass
+class Scene:
+    """Ana's private chat with Analyst, on a workspace with connections on. She added Tracker,
+    a server with one tool that reads and one that changes."""
+
+    turns: Turns
+    server: Server
+    posted: list[object] = field(default_factory=list)
+    journal: list[Event] = field(default_factory=list)
+
+    @property
+    def sessions(self) -> async_sessionmaker[AsyncSession]:
+        return self.turns.runtime.session_factory
+
+    def configure(self, settings: Settings) -> None:
+        runtime = self.turns.runtime
+        changes = Deps(
+            sessions=self.sessions, client=runtime.client, fernet=FERNET,
+            identity=McpIdentitySettings(), public_url=None, clock=lambda: datetime.now(UTC),
+        )  # fmt: skip
+        upstream = UpstreamDeps(
+            sessions=self.sessions, fernet=FERNET, identity=McpIdentitySettings(),
+            resolve=_public, wire=httpx.MockTransport(self.server),
+        )  # fmt: skip
+        deps = CallDeps(
+            upstream=upstream, settings=settings, tools=ToolsCache(),
+            app_root_url="https://daimon.example.com", changes=changes,
+        )  # fmt: skip
+        self.turns.runtime = replace(runtime, settings=settings, connections=deps)
+
+    def identity(self, provider: Provider = "claude", **changes: Any) -> AuthIdentity:
+        kind: dict[str, Any] = {
+            "claude": {},
+            "hosted": {"no_confirmation_surface": True},
+            "selfhosted": {"anthropic_disabled": True},
+        }[provider]
+        return self.turns.auth(is_chat_execution=True, **(kind | changes))
+
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        identity: AuthIdentity | None = None,
+        harness: HarnessCall | None = None,
+        proxy: bool = False,
+    ) -> str:
+        """Call one tool of Daimon's own server as the agent's session would."""
+        runtime = self.turns.runtime
+        edge = IdentityMiddleware(
+            subject_resolver=_none, tenant_resolver=_none, role_resolver=_none,
+            agent_id_resolver=_none, is_admin_resolver=_none, internal_resolver=_none,
+            sessionmaker=self.sessions,
+        )  # fmt: skip
+        edge.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))
+        mcp = FastMCP("test")
+        register_connection_use_tools(mcp, runtime)
+        mcp.add_transform(AgentChatAwareBM25SearchTransform())
+        mcp.add_middleware(_As(edge, identity or self.identity(), harness))
+        sent = arguments or {}
+        async with Client(mcp) as client:
+            if proxy:
+                name, sent = "call_tool", {"name": name, "arguments": sent}
+            done = await client.call_tool(name, sent)
+        text = "".join(getattr(part, "text", "") for part in done.content)
+        assert "tracker.example.com" not in text, f"claim 12, no address reaches the model: {text}"
+        return text
+
+    async def change(self, **kwargs: Any) -> str:
+        return await self.call("make_change", CHANGE, **kwargs)
+
+    async def allow(self, conversation: str = DM) -> None:
+        """Ana's yes, as a press on the first question keeps it."""
+        async with self.sessions.begin() as session:
+            await connection_consents.allow(
+                session,
+                connection_consents.ConsentKey(
+                    self.turns.tenant.id, self.turns.ana.id, AGENT, "discord", conversation
+                ),
+            )
+
+    async def share(self) -> None:
+        """Share Tracker with everyone, both of its tools checked by an admin."""
+        conn, now, by = await self.connection(), datetime.now(UTC), self.turns.ana.id
+        ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
+        kinds: dict[str, store.ToolKind] = {"create_issue": "change", "list_issues": "read"}
+        async with self.sessions.begin() as session:
+            await store.add_share(
+                session, **ids, audience="everyone", state="approved", requested_by=by
+            )
+        # A listing records its tools, which an admin then checks.
+        origin = await self.turns.turn()
+        await self.allow()
+        await self.call("what_can_i_use")
+        await _ended(self, origin)
+        async with self.sessions.begin() as session:
+            for name, kind in kinds.items():
+                checked = await store.set_tool(
+                    session, **ids, name=name, state="approved", kind=kind, by=by, now=now
+                )
+                assert checked, f"{name} was listed"
+
+    async def connection(self) -> store.ConnectionRow:
+        async with self.sessions() as session:
+            rows = await store.list_connections(session, tenant_id=self.turns.tenant.id)
+        return next(row for row in rows if row.key == "tracker")
+
+    async def cards(self) -> list[HostCallCardRow]:
+        async with self.sessions() as session:
+            return await list_cards(session, tenant_id=self.turns.tenant.id)
+
+
+CHANGE: dict[str, Any] = {
+    "connection": "Tracker",
+    "tool": "create_issue",
+    "arguments": {"title": "Late"},
+}
+READ: dict[str, Any] = {"connection": "Tracker", "tool": "list_issues", "arguments": {}}
+
+
+@pytest.fixture
+async def scene(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> Scene:
+    turns = await agent_turns(committing_sessionmaker)
+    server = Server(["create_issue", "list_issues"])
+    server.unmarked = {"create_issue"}
+    scene = Scene(turns, server)
+    scene.configure(_settings())
+    await turns.feature("connections", "on")
+    async with committing_sessionmaker.begin() as session:
+        made = await store.create_connection(
+            session, tenant_id=turns.tenant.id, key="tracker", name="Tracker", sign_in="none",
+            url="https://tracker.example.com/mcp", signed_server=None, added_by=turns.ana.id,
+        )  # fmt: skip
+        await store.set_changes(
+            session, tenant_id=turns.tenant.id, connection_id=made.id, changes="ask"
+        )
+
+    async def post(*_: object, card: object, **__: object) -> str:
+        scene.posted.append(card)
+        return _CARD_MESSAGE
+
+    async def journal(_db: object, _session_id: str, *, after: int = -1) -> list[Event]:
+        numbered = [e.model_copy(update={"sequence": n}) for n, e in enumerate(scene.journal)]
+        return [e for e in numbered if e.sequence > after]
+
+    monkeypatch.setattr("daimon.adapters.mcp.tools.discord._switch_card.post_switch_card", post)
+    monkeypatch.setattr(mux_state, "read_events", journal)
+    return scene
+
+
+# --- A person's press, on every provider ----------------------------------------------
+
+
+async def _claude_session(scene: Scene, *, gated: bool) -> None:
+    """The conversation's live session, holding the carded tools on `always_ask` or not."""
+    ask = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+    tools = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        "configs": [{"name": name} | ask for name in CARDED] if gated else [],
+    }
+    agent = ma_session_agent(id=AGENT, name="Analyst", tools=[tools])
+    scene.turns.router.add_session(ma_session(id="sesn_1", agent=agent))
+    async with scene.sessions.begin() as session:
+        await create_thread_session(
+            session, tenant_id=scene.turns.tenant.id, platform="discord", thread_id=DM,
+            account_id=scene.turns.ana.id, ma_session_id="sesn_1", ma_agent_id=AGENT,
+        )  # fmt: skip
+
+
+async def _selfhosted_session(scene: Scene) -> None:
+    slot = caller_slot(
+        tenant_id=scene.turns.tenant.id, platform="discord", channel_id="D1", thread_id=DM,
+        account_id=scene.turns.ana.id,
+    )  # fmt: skip
+    binding = ProviderBinding(
+        id="binding", thread=slot.thread, legacy_account_id=slot.account_id,
+        provider="selfhosted", profile="selfhosted.harness",
+        native_refs={"session": "sh-1", "agent": AGENT}, generation=1, config_revision=0,
+    )  # fmt: skip
+    async with scene.sessions.begin() as session:
+        await mux_state.put_binding(session, binding, expected_generation=0)
+
+
+async def _session(scene: Scene, provider: Provider) -> None:
+    """The conversation's session; a yes given before a newer one ends with it."""
+    if provider == "claude":
+        await _claude_session(scene, gated=True)
+    if provider == "selfhosted":
+        await _selfhosted_session(scene)
+
+
+def _journaled(name: str, arguments: dict[str, Any], *, press: str | None) -> list[Event]:
+    """The harness's call to `name`, then the host's record of its answer. `press` is
+    "allow" or "deny" on a card, "host" where the host allowed it alone, None for no answer."""
+    call = Event(
+        id=uuid.uuid4().hex, session_id="sh-1", sequence=0, type="agent.tool_use",
+        observed_at=datetime.now(UTC), authority="record",
+        payload={
+            "call_id": "call-1", "tool_name": f"{_conversation_calls.DAIMON_SERVER_NAME}/{name}",
+            "input": arguments, "executor": "mcp", "permission": "ask",
+        },
+        native=NativeProvenance(provider="selfhosted", api_revision=wire.PROTOCOL),
+    )  # fmt: skip
+    if press is None:
+        return [call]
+    session = ResourceRef(
+        id="sh-1", kind="session", provider="selfhosted", tenant_id="t", account_scope_id="t"
+    )
+    answer = UserToolConfirmation(
+        action_id="act-1", decision="deny" if press == "deny" else "allow"
+    )
+    return [call, decision_event(session, "call-1", answer, cursor=None, on_card=press == "allow")]
+
+
+async def _press(scene: Scene) -> uuid.UUID:
+    """Ana presses Approve on the one hosted card that was posted."""
+    (card,) = await scene.cards()
+
+    async def admin(_: str) -> bool:
+        return False
+
+    pressed = await host_calls.press_host_call(
+        sessionmaker=scene.sessions, enabled=True, tenant_id=scene.turns.tenant.id,
+        card_id=card.id, action="approve", clicker="u-ana", message_id=_CARD_MESSAGE,
+        current_admin=admin, now=datetime.now(UTC),
+    )  # fmt: skip
+    assert pressed is not None and pressed.approved, f"her press approves it: {pressed}"
+    return card.id
+
+
+async def _approved(
+    scene: Scene,
+    provider: Provider,
+    name: str,
+    arguments: dict[str, Any],
+    between: Callable[[], Awaitable[object]] | None = None,
+) -> str:
+    """Run `name` as `provider` runs a call its person approved, after `between` happened. Its
+    session is there already (`_session`)."""
+    if provider == "claude":
+        if between:
+            await between()
+        return await scene.call(name, arguments)
+    if provider == "selfhosted":
+        scene.journal = _journaled(name, arguments, press="allow")
+        if between:
+            await between()
+        return await scene.call(
+            name,
+            arguments,
+            identity=scene.identity("selfhosted"),
+            harness=HarnessCall("call-1", name, arguments),
+        )
+    asked = await scene.call(name, arguments, identity=scene.identity("hosted"))
+    assert asked == host_calls.waiting_text("the person who asked"), f"it waits: {asked}"
+    card_id = await _press(scene)
+    if between:
+        await between()
+    confirmed = scene.identity("hosted", confirmed_call_id=card_id, no_confirmation_surface=False)
+    return await scene.call(name, arguments, identity=confirmed)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
+    scene: Scene, provider: Provider
+) -> None:
+    """Claims 3 and 4: the press is what lets each of them through, on any provider."""
+    origin = await scene.turns.turn()
+    first = {"origin_context_id": str(origin.id)}
+    await _session(scene, provider)
+    shown = await _approved(scene, provider, "use_my_connections", first)
+    assert "- Tracker (tracker)" in shown, f"after the yes it lists what she has: {shown}"
+    assert "create_issue (changes things)" in shown, "with what each tool does"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_an_approved_change_runs(scene: Scene, provider: Provider) -> None:
+    """Claim 4: and nothing reaches the server before the press."""
+    await scene.turns.turn()
+    await _session(scene, provider)
+    await scene.allow()
+
+    async def untouched() -> None:
+        assert scene.server.called == [], "the server saw nothing before the press"
+
+    ran = await _approved(scene, provider, "make_change", CHANGE, untouched)
+    assert ran == "ran create_issue" and scene.server.called == ["create_issue"]
+    async with scene.sessions() as session:
+        (event,) = await list_events(session, tenant_id=scene.turns.tenant.id)
+    assert "Late" not in str(event), "the record keeps no value of the call"
+
+
+@pytest.mark.parametrize("name", CARDED)
+@pytest.mark.parametrize(
+    "how", ["claude_no_session", "claude_not_held", "no_record", "no_answer", "denied", "host"]
+)
+async def test_a_call_that_did_not_pause_for_a_person_is_refused(
+    scene: Scene, name: str, how: str
+) -> None:
+    """Claims 3 and 4: no model can skip the card, whatever its provider let through. OpenAI
+    and Gemini have no case here: their every call becomes a card (the next test)."""
+    origin = await scene.turns.turn()
+    first = {"origin_context_id": str(origin.id)}
+    arguments = CHANGE if name == "make_change" else first
+    identity, harness = scene.identity(), None
+    if how == "claude_not_held":
+        await _claude_session(scene, gated=False)
+    elif not how.startswith("claude"):
+        await _selfhosted_session(scene)
+        identity = scene.identity("selfhosted")
+        press = {"no_answer": None, "denied": "deny", "host": "host"}.get(how)
+        scene.journal = [] if how == "no_record" else _journaled(name, arguments, press=press)
+        harness = HarnessCall("call-1", name, arguments)
+    if name == "make_change":
+        await scene.allow()
+    with pytest.raises(ToolError, match=NEEDS_CARD):
+        await scene.call(name, arguments, identity=identity, harness=harness)
+    assert scene.server.called == [], "nothing reached the server"
+    if name == "use_my_connections":
+        with pytest.raises(ToolError, match=rule.ASK_FIRST):
+            await scene.call("use_tool", READ, identity=identity)
+
+
+async def test_an_approval_of_one_change_is_not_one_of_another(scene: Scene) -> None:
+    """Claim 4, self-hosted and hosted: the press covers the tool and values on the card."""
+    await scene.turns.turn()
+    await scene.allow()
+    other = CHANGE | {"arguments": {"title": "Something else"}}
+    await _selfhosted_session(scene)
+    scene.journal = _journaled("make_change", CHANGE, press="allow")
+    with pytest.raises(ToolError, match=NEEDS_CARD):
+        await scene.call(
+            "make_change",
+            other,
+            identity=scene.identity("selfhosted"),
+            harness=HarnessCall("call-1", "make_change", other),
+        )
+    await scene.change(identity=scene.identity("hosted"))
+    confirmed = scene.identity(
+        "hosted", confirmed_call_id=await _press(scene), no_confirmation_surface=False
+    )
+    with pytest.raises(ToolError, match="isn't the one that was approved"):
+        await scene.call("make_change", other, identity=confirmed)
+    assert scene.server.called == [], "neither ran"
+    await scene.change(identity=confirmed)
+    with pytest.raises(ToolError, match="isn't the one that was approved"):
+        await scene.change(identity=confirmed)
+    assert scene.server.called == ["create_issue"], "and one press runs it once"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("name", CARDED)
+async def test_neither_runs_through_the_proxy(scene: Scene, provider: Provider, name: str) -> None:
+    """Claim 3: a pause on `call_tool` would approve nothing a person can read."""
+    await scene.turns.turn()
+    await _claude_session(scene, gated=True)
+    await scene.allow()
+    with pytest.raises(ToolError, match=f"Call {name} directly"):
+        await scene.call(name, CHANGE, identity=scene.identity(provider), proxy=True)
+    assert scene.posted == [] and scene.server.called == [], "no card and no call"
+
+
+@pytest.mark.parametrize("sent", [{}, {"origin_context_id": None}])
+async def test_a_first_question_without_its_id_never_gives_a_yes(
+    scene: Scene, sent: dict[str, Any]
+) -> None:
+    """Claim 3: Claude's session pauses only on a call that has it, so one without is refused."""
+    await scene.turns.turn()
+    await _claude_session(scene, gated=True)
+    with pytest.raises(ToolError, match="origin_context_id"):
+        await scene.call("use_my_connections", sent)
+    with pytest.raises(ToolError, match="tool"):
+        await scene.call("make_change", CHANGE | {"tool": None})
+    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+        await scene.call("use_tool", READ)
+
+
+# --- OpenAI and Gemini ------------------------------------------------------------------
+
+
+async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
+    await scene.turns.turn()
+    hosted = scene.identity("hosted")
+    await scene.call("use_my_connections", {"origin_context_id": "x"}, identity=hosted)
+    first = cast(Any, scene.posted[0])
+    assert first.headline == "Let Analyst use your connections in this conversation?"
+    note = "It can look things up with your access until tomorrow. Changes ask you each time."
+    assert first.facts[0] == note, "the same words on every provider"
+    await scene.allow()
+    await scene.change(identity=hosted)
+    change = cast(Any, scene.posted[1])
+    assert change.headline == "Create issue on Tracker?"
+    assert change.facts[0] == "It needs no sign-in.", "whose access, from the database"
+    assert '"title": "Late"' in change.facts[1], "and the exact values"
+
+
+async def test_a_hosted_agent_needs_approvals_turned_on(scene: Scene) -> None:
+    """With no way to show a card there is no yes, and the words name who can help."""
+    scene.configure(_settings(host_call_gate="off"))
+    await scene.turns.turn()
+    await scene.allow()
+    for name, sent in (("use_my_connections", {"origin_context_id": "x"}), ("make_change", CHANGE)):
+        with pytest.raises(ToolError, match=APPROVALS_OFF_TEXT):
+            await scene.call(name, sent, identity=scene.identity("hosted"))
+    assert scene.posted == [] and scene.server.called == []
+
+
+async def test_a_hosted_card_is_refused_where_the_call_could_not_run(scene: Scene) -> None:
+    """Claims 6 and 10: no card names a connection the agent cannot use here."""
+    hosted = scene.identity("hosted")
+    await scene.turns.turn()
+    with pytest.raises(ToolError, match=rule.ASK_FIRST):
+        await scene.change(identity=hosted)
+    await scene.allow()
+    with pytest.raises(ToolError, match=rule.UNKNOWN):
+        await scene.call("make_change", CHANGE | {"connection": "nothing"}, identity=hosted)
+    await scene.turns.feature("agent_connections", "off")
+    with pytest.raises(ToolError, match=rule.OFF):
+        await scene.change(identity=hosted)
+    assert scene.posted == [], "and nobody was asked"
+
+
+# --- After the press everything is read again -----------------------------------------
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("lost", ["access", "setting", "yes", "verdict", "turn", "room"])
+async def test_what_changed_between_the_card_and_the_run_stops_it(
+    scene: Scene, provider: Provider, lost: str
+) -> None:
+    """Claim 11: the press approves the call, not what was true when the card was shown."""
+    origin = await scene.turns.turn()
+    await _session(scene, provider)
+    await scene.allow()
+
+    happened: list[str] = []
+
+    async def gone() -> None:
+        happened.append(lost)
+        if lost == "yes":
+            async with scene.sessions.begin() as session:
+                await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
+        elif lost == "verdict":
+            scene.configure(_settings(ToolSafetyPolicy(denied=("tracker",))))
+        elif lost == "setting":
+            await scene.turns.feature("agent_connections", "off")
+        elif lost == "access":
+            conn = await scene.connection()
+            async with scene.sessions.begin() as session:
+                await store.delete_connection(
+                    session, tenant_id=conn.tenant_id, connection_id=conn.id
+                )
+        else:
+            await _ended(scene, origin)
+            if lost == "room":
+                await scene.turns.turn(dm=False)
+
+    with pytest.raises(ToolError) as refused:
+        await _approved(scene, provider, "make_change", CHANGE, gone)
+    words = {
+        "access": rule.UNKNOWN, "setting": rule.OFF, "yes": rule.ASK_FIRST, "verdict": "A rule stops this tool here.",
+        "turn": rule.TRY_AGAIN, "room": rule.ASK_FIRST,
+    }  # fmt: skip
+    assert words[lost] in str(refused.value), f"{lost}: {refused.value}"
+    assert happened == [lost], "it was approved before that"
+    assert scene.server.called == [], f"{lost} is gone, so nothing ran"
+
+
+async def _ended(scene: Scene, origin: TurnOriginRow) -> None:
+    async with scene.sessions.begin() as session:
+        await delete_origin(session, origin_id=origin.id)
+
+
+# --- Whose connections, and where -----------------------------------------------------
+
+
+async def test_a_yes_is_for_one_person_one_agent_and_one_conversation(scene: Scene) -> None:
+    """Claims 1 and 14: in one shared session, Ana's yes is not Ben's, and it ends there."""
+    await scene.share()
+    await scene.allow("T1")
+    thread = uuid.uuid4()
+
+    async def runs(asker: AccountRow, **where: Any) -> str:
+        origin = await scene.turns.turn(asker, dm=False, **where)
+        works = where.get("responder_ma_agent_id", AGENT)
+        identity = scene.turns.auth(
+            thread, is_chat_execution=True, requester_account_id=asker.id, platform_user_id=None,
+            chat_agent_id=derive_agent_uuid(tenant_id=scene.turns.tenant.id, ma_agent_id=works),
+        )  # fmt: skip
+        try:
+            return await scene.call("use_tool", READ, identity=identity)
+        except ToolError as refused:
+            return str(refused)
+        finally:
+            await _ended(scene, origin)
+
+    ana, ben = scene.turns.ana, scene.turns.ben
+    assert await runs(ana) == "ran list_issues", "her yes, in this conversation"
+    assert await runs(ben) == rule.ASK_FIRST, "Ben asks in the same session, with no yes"
+    assert await runs(ana, thread_id="T2") == rule.ASK_FIRST, "nor hers in another thread"
+    assert await runs(ana, responder_ma_agent_id="agent_other") == rule.ASK_FIRST, "or agent"
+    assert scene.server.called == ["list_issues"], "one call in all"
+
+
+async def test_nobody_s_connections_are_used_where_nobody_asks(scene: Scene) -> None:
+    """Claim 2: an unattended turn uses only what the agent was given, and changes nothing with
+    tool safety on and no change listed for unattended runs."""
+    await scene.allow()
+    routine = await scene.turns.turn(attended=False)
+    assert "Tracker" not in await scene.call("what_can_i_use"), "Ana's own is not there"
+    conn = await scene.connection()
+    await _ended(scene, routine)
+    await scene.share()
+    await scene.turns.turn(attended=False)
+    async with scene.sessions.begin() as session:
+        await store.give_agent(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=AGENT, given_by=None
+        )
+    assert "Tracker" in await scene.call("what_can_i_use"), "given to the agent, it is"
+    assert await scene.call("use_tool", READ) == "ran list_issues", "it looks things up"
+    with pytest.raises(ToolError):
+        await scene.change()
+    assert scene.server.called == ["list_issues"], "and changes nothing"
+
+
+async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) -> None:
+    """Claim 6: listing, searching, running and changing all read as if it were not there."""
+    await scene.turns.turn(dm=False)
+    await scene.allow("T1")
+    for name, sent in (("what_can_i_use", {}), ("find_tools", {"query": "issue"})):
+        shown = await scene.call(name, sent)
+        assert "racker" not in shown and "issue" not in shown.lower(), f"{name} names it: {shown}"
+    for connection in ("Tracker", "nothing"):
+        with pytest.raises(ToolError, match=rule.PRIVATE_ONLY):
+            await scene.call("use_tool", READ | {"connection": connection})
+        with pytest.raises(ToolError, match=rule.PRIVATE_ONLY):
+            await scene.call("make_change", CHANGE | {"connection": connection})
+
+
+async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(scene: Scene) -> None:
+    """Claim 10: the setting is read for every call, so an open conversation loses it too."""
+    origin = await scene.turns.turn()
+    await scene.allow()
+    assert await scene.call("use_tool", READ) == "ran list_issues", "before"
+    await scene.turns.feature("agent_connections", "off")
+    calls: dict[str, dict[str, Any]] = {
+        "what_can_i_use": {},
+        "find_tools": {"query": "issue"},
+        "use_tool": READ,
+        "make_change": CHANGE,
+        "read_skill": {"connection": "Tracker", "skill": "s"},
+        "read_knowledge": {"connection": "Tracker", "uri": "docs://x"},
+        "use_my_connections": {"origin_context_id": str(origin.id)},
+    }
+    for name, sent in calls.items():
+        with pytest.raises(ToolError, match=rule.OFF):
+            await scene.call(name, sent)
+    assert scene.server.called == ["list_issues"], "nothing after"
+
+
+# --- Tool safety on the tool behind the call ------------------------------------------
+
+
+async def test_a_read_tool_safety_would_ask_about_never_runs_with_use_tool(scene: Scene) -> None:
+    """Claim 5: the operator says every tool of Tracker is a change, so it needs the card."""
+    scene.configure(_settings(ToolSafetyPolicy(effects={"tracker": "write"})))
+    await scene.turns.turn()
+    await scene.allow()
+    with pytest.raises(ToolError, match="make_change"):
+        await scene.call("use_tool", READ)
+    assert scene.server.called == [], "it did not run"
+    with pytest.raises(ToolError, match="make_change"):
+        await scene.call("use_tool", CHANGE)
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"chat_agent_id": None},
+        {"chat_agent_id": None, "agent_id": uuid.uuid4()},
+        {"token_kind": "operator"},
+    ],
+    ids=["a_person", "agent_key", "operator"],
+)
+async def test_only_an_agent_at_work_has_these_tools(
+    scene: Scene, identity: dict[str, Any]
+) -> None:
+    """Claim 2: a coding key or a person at `/mcp` has the hub, not an agent's use."""
+    await scene.turns.turn()
+    await scene.allow()
+    with pytest.raises(ToolError, match="Only an agent in a conversation"):
+        await scene.call("what_can_i_use", identity=replace(scene.identity(), **identity))
+    assert scene.identity().chat_session_id == GRANT, "the turn itself was there"
+
+
+# --- The rest of the agent's side -----------------------------------------------------
+
+
+def _lines(text: str) -> list[str]:
+    return [line.strip() for line in text.strip().splitlines()]
+
+
+async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: Scene) -> None:
+    """One set of tools on both servers: names, texts, schemas and results never drift."""
+    await scene.turns.turn()
+    await scene.allow()
+    mcp = FastMCP("test")
+    register_connection_use_tools(mcp, scene.turns.runtime)
+    ours = {
+        tool.name: tool.to_mcp_tool().model_dump(mode="json", by_alias=True, exclude_none=True)
+        for tool in await mcp.list_tools()
+    }
+    assert set(ours) == CONNECTION_TOOLS | {"use_my_connections"}, "only the first yes is extra"
+    turns = scene.turns
+    hub = Hub(scene.sessions, scene.server)
+    hub.people["ana"] = [
+        HubTenant(
+            tenant_id=turns.tenant.id, account_id=turns.ana.id,
+            workspace_id=turns.tenant.external_id, workspace_name="Acme",
+        )
+    ]  # fmt: skip
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("what_can_i_use", {}),
+        ("find_tools", {"query": "issue"}),
+        ("use_tool", READ),
+        ("use_tool", CHANGE),
+        ("use_tool", READ | {"tool": "nothing"}),
+        ("read_skill", {"connection": "Tracker", "skill": "nothing"}),
+        ("read_knowledge", {"connection": "Tracker", "uri": "docs://nothing"}),
+        ("use_tool", READ | {"connection": "nothing"}),
+    ]
+    async with hub.serving():
+        theirs = await hub.tools("ana")
+        for name in CONNECTION_TOOLS:
+            for part in ("description", "inputSchema", "outputSchema", "annotations"):
+                assert ours[name].get(part) == theirs[name].get(part), f"{name}: {part}"
+        for name, sent in calls:
+            there, _ = await hub.call("ana", name, sent)
+            try:
+                here = await scene.call(name, sent)
+            except ToolError as refused:
+                here = str(refused)
+            # A coding tool may reach several workspaces, so its list alone names them.
+            there = there.removeprefix("Acme\n").removesuffix(HUB_NOTE)
+            assert _lines(here) == _lines(there), f"{name} {sent}"
+
+
+async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scene: Scene) -> None:
+    """Claims 1, 6 and 12: the same words in a room whatever the name, and never a link."""
+
+    async def sign_in(connection: str) -> str:
+        with pytest.raises(ToolError) as refused:
+            await sign_in_to_connection_impl(
+                scene.turns.runtime, scene.identity(), connection=connection, sign_out=False,
+                origin_context_id=str(origin.id),
+            )  # fmt: skip
+        return str(refused.value)
+
+    origin = await scene.turns.turn(dm=False)
+    assert await sign_in("Tracker") == await sign_in("nothing") == rule.PRIVATE_ONLY
+    await _ended(scene, origin)
+    origin = await scene.turns.turn(scene.turns.ben)
+    assert await sign_in("Tracker") == "Ask for this in your own conversation with me."
+    await _ended(scene, origin)
+    origin = await scene.turns.turn()
+    assert await sign_in("Tracker") == NO_OWN_SIGN_IN, "hers, in private, is looked at"

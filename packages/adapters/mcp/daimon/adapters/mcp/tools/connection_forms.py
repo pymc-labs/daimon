@@ -13,6 +13,7 @@ from typing import Annotated
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.adapters.mcp.tools.connections import (
     SIGN_IN_HELP,
     Handle,
@@ -28,6 +29,7 @@ from daimon.adapters.mcp.tools.credential_requests import (
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core.connections import calls, keys
+from daimon.core.connections.agent_use import PRIVATE_ONLY
 from daimon.core.connections.model import SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
@@ -141,6 +143,13 @@ async def sign_in_to_connection_impl(
     origin_context_id: str | None,
 ) -> str:
     deps, actor = await _asker(runtime, auth)
+    if (asking := await live_asker(runtime, auth)) is not None:
+        # An agent asks only for the person who asks it now, and in a room it never names a
+        # connection the others there may not have.
+        if asking.turn.person is None or asking.turn.person.account_id != auth.account_id:
+            raise ToolError("Ask for this in your own conversation with me.")
+        if asking.turn.place.hide_personal:
+            raise ToolError(PRIVATE_ONLY)
     conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
         gone = await calls.end_sign_in(deps, actor.person, conn.id)

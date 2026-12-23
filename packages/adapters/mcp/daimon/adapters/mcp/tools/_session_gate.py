@@ -21,6 +21,7 @@ from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._conversation_calls import journal_calls
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes, backend_selection_enabled
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import (
@@ -242,6 +243,13 @@ async def _journal_gap(
 #: Gated by sessions bound after server skills reached chat. A bind from before holds
 #: neither, yet it still proves every other card it gated.
 _SERVER_SKILL_TOOLS = frozenset({"add_server_skill", "approve_server_skill_update"})
+#: What a bind may predate, newest first: the connection tools (hidden or gated), then the
+#: server skill tools too. It proves only a call to some other tool.
+_NEWER_TOOLS = (
+    frozenset[str](),
+    CAPABILITY_TOOLS["connections"],
+    CAPABILITY_TOOLS["connections"] | _SERVER_SKILL_TOOLS,
+)
 
 
 def _without_configs(tools: Sequence[MaTool], names: frozenset[str]) -> list[MaTool]:
@@ -298,8 +306,8 @@ async def _recorded_as_gated(
     exact recorded template. Watch enrollment never uses this compatibility path.
     A session bound before `update_watch` was gated proves every other card it
     gated, never an edit. Likewise one bound before `CARDED_TOOLS` proves the
-    other cards, never a carded tool, and one bound before the server skill
-    tools were gated proves every card but theirs.
+    other cards, never a carded tool, and one bound before the connection tools or the
+    server skill tools were gated proves every card but theirs.
     """
     recorded = live.effective_config
     if recorded is None:
@@ -424,7 +432,7 @@ async def _recorded_as_gated_for(
     # A session with skills keeps read on; one bound before that rule had it stripped.
     skill_variants = dict.fromkeys((snapshot_has_skills(recorded), False))
     every_turn = REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
-    for confirmed_tools, pre_watch, pre_gates, pre_carded, pre_skills in dict.fromkeys(
+    for confirmed_tools, pre_watch, pre_gates, pre_carded, newer in dict.fromkeys(
         (
             (candidate - carded if pre_carded else candidate)
             | lead_tools
@@ -433,13 +441,13 @@ async def _recorded_as_gated_for(
             not watch_tools,
             every_turn - reach_tools,
             pre_carded,
-            pre_skills,
+            newer,
         )
         for candidate in candidates
         for pre_carded in (False, True)
         if pre_carded_ok or not pre_carded
-        for pre_skills in (False, True)
-        if tool_name not in _SERVER_SKILL_TOOLS or not pre_skills
+        for newer in _NEWER_TOOLS
+        if tool_name not in newer
         for watch_tools in (
             WATCH_CONFIRMED_TOOLS,
             WATCH_CONFIRMED_TOOLS - {"update_watch"},
@@ -480,7 +488,7 @@ async def _recorded_as_gated_for(
                     (WATCH_CONFIRMED_TOOLS if pre_watch else frozenset[str]())
                     | pre_gates
                     | (carded if pre_carded else frozenset[str]())
-                    | (_SERVER_SKILL_TOOLS if pre_skills else frozenset[str]())
+                    | newer
                 )
                 if stripped:
                     # Policy-on sessions add these gates implicitly too. Rebuild the exact

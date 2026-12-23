@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT = "agent_analyst"
 GRANT = "grant-1"
+#: Ana's private chat with the agent, as Daimon records one.
+DM = "dm:ana"
 
 
 @dataclass
@@ -65,7 +67,7 @@ class Turns:
             "account_id": (asker or self.ana).id,
             "platform": "discord",
             "parent_channel_id": room,
-            "thread_id": room if dm else "T1",
+            "thread_id": DM if dm else "T1",
             "responder_ma_agent_id": AGENT,
             "responder_name": "Analyst",
             "configuration_target_ma_agent_id": None,

@@ -25,6 +25,7 @@ from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
     OPERATOR_DENIAL_REASON,
@@ -47,6 +48,7 @@ log = structlog.get_logger()
 
 MISMATCH_TEXT = "This call isn't the one that was approved. Nothing ran."
 REACH_PLAN_TEXT = "Nothing was asked: threads, places and people must be whole numbers."
+APPROVALS_OFF_TEXT = "An admin must turn on approvals for this agent."
 _OUTCOME_MAX = 2000
 
 
@@ -165,8 +167,11 @@ class HostCallGate:
         """Record the gated call and post its card; fail closed on anything missing.
         A call Claude's session runs without a card runs through `run` here too, and so
         does a call that only an agent tool rule sent here, where the rule allows it."""
+        from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
+        from daimon.core.connections.agent_safety import connection_card
+        from daimon.core.connections.model import Refused
         from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
             origin_rule_lookup,
@@ -184,6 +189,8 @@ class HostCallGate:
         # here still runs where its rule allows it.
         off = self.off_for(identity)
         if off and name in confirmation_gated_tools():
+            if name in CONNECTION_CARD_TOOLS:
+                raise _refuse("off", APPROVALS_OFF_TEXT)
             raise _refuse("off")
         # A held turn gets here only with a held-allowlisted tool, as Claude's card asks.
         if (
@@ -222,6 +229,7 @@ class HostCallGate:
                 title = reach_title(args)
             except ValueError:
                 raise ToolError(REACH_PLAN_TEXT) from None
+        note = None
         policy = settings.tool_safety
         call = ToolCall(
             tool_use_id=f"host-{uuid.uuid4()}",
@@ -271,6 +279,16 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
             raise _refuse("off")
+        if name in CONNECTION_CARD_TOOLS:
+            asking = await live_asker(self._runtime, identity)
+            if asking is None:
+                raise _refuse("no_origin")
+            card = await connection_card(
+                self._runtime.session_factory, settings, asking.turn, origin.responder_name, call
+            )
+            if isinstance(card, Refused):
+                raise _refuse("no_connection_card", card.text)
+            title, note = host_calls.headline_words(card.title), card.note
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
         async with self._runtime.session_factory.begin() as session:
             created = await cards.create_card(
@@ -292,6 +310,7 @@ class HostCallGate:
                     "server": self._server,
                     "args": args,
                     "title": title,
+                    "note": note,
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     # The confirmed call's credential answers for the same eval item.
@@ -311,4 +330,11 @@ class HostCallGate:
             if not posted:
                 raise _refuse("post_failed", host_calls.NOT_RUN_TEXT)
         log.info("host_call.recorded", card_id=str(created.row.id), tool=name)
-        return ToolResult(content=[TextContent(type="text", text=host_calls.waiting_text(person))])
+        waiting = host_calls.waiting_text(person)
+        # Listed tools are checked against their result's schema: this is what one that returns
+        # text gives, and `meta` keeps a waiting line out of the check for every other.
+        return ToolResult(
+            content=[TextContent(type="text", text=waiting)],
+            structured_content={"result": waiting},
+            meta={},
+        )

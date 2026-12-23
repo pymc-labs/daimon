@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Final, Protocol
 
 from daimon.core.connections import calls
-from daimon.core.connections.agent_use import UNKNOWN
+from daimon.core.connections.agent_use import UNKNOWN, Named, pick
 from daimon.core.connections.calls import CallDeps, Caller, Result
 from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Reach
+from daimon.core.connections.model import Refused as NotPicked
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import NeedsSignIn, Refused
 from fastmcp import Context, FastMCP
@@ -55,18 +56,8 @@ _HOW: Final = (
 _FOUND_AT_MOST: Final = 10
 
 
-class Source(Protocol):
+class Source(Named, Protocol):
     """One server in the list. `Connection` is the only kind; company data can be another."""
-
-    @property
-    def names(self) -> tuple[str, ...]:
-        """What the caller may call it, besides `handle`."""
-        ...
-
-    @property
-    def handle(self) -> str:
-        """The one name that is only its own in this list."""
-        ...
 
     @property
     def workspace(self) -> str:
@@ -115,7 +106,7 @@ class Connection:
 
     @property
     def names(self) -> tuple[str, ...]:
-        return (self.reach.connection.name, self.reach.connection.key)
+        return self.reach.names
 
     async def tools(self) -> list[Offered]:
         listed = await calls.list_tools(self.deps, self.caller, self.reach)
@@ -182,20 +173,11 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
     return f"{name} ({description})" if isinstance(description, str) and description else name
 
 
-def _pick(found: Found, named: str) -> Source:
-    """The connection the caller names. Its handle is its own; a name or key that is not only
-    one connection's is refused, never guessed."""
-    if own := next((s for s in found.sources if s.handle == named), None):
-        return own
-    wanted = named.strip().casefold()
-    match [s for s in found.sources if wanted in (name.casefold() for name in s.names)]:
-        case []:
-            raise ToolError(found.missing)
-        case [one]:
-            return one
-        case many:
-            handles = ", ".join(s.handle for s in many)
-            raise ToolError(f"More than one connection has that name. Use one of: {handles}.")
+def _pick(found: Found, wanted: str) -> Source:
+    picked = pick(found.sources, wanted, missing=found.missing)
+    if isinstance(picked, NotPicked):
+        raise ToolError(picked.text)
+    return picked
 
 
 class _Verbatim(ToolResult):
@@ -229,24 +211,29 @@ _Arguments = Annotated[
 ]
 
 
-def register_connection_tools(mcp: FastMCP, look: Look) -> None:
-    """The one set of tools, for whoever `look` finds."""
+async def overview(found: Found) -> str:
+    """Everything the caller may use here, for them to choose from."""
+    if not found.sources:
+        return "\n\n".join(filter(None, [found.empty, *found.notes]))
+    parts: list[str] = []
+    for workspace in dict.fromkeys(s.workspace for s in found.sources):
+        mine = [s for s in found.sources if s.workspace == workspace]
+        blocks = await asyncio.gather(*(s.overview() for s in mine))
+        parts.append("\n".join(filter(None, [workspace, *blocks])))
+    return "\n\n".join([*parts, _HOW, *found.notes])
 
-    @mcp.tool(annotations=READS)
+
+def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None = None) -> None:
+    """The one set of tools, for whoever `look` finds. `tags` name the chat apps that have
+    them, where that matters."""
+
+    @mcp.tool(annotations=READS, tags=tags)
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections that can be used here: their tools (and which change things),
         skills, knowledge and server instructions, and where a sign-in is needed first."""
-        found = await look(ctx)
-        if not found.sources:
-            return "\n\n".join(filter(None, [found.empty, *found.notes]))
-        parts: list[str] = []
-        for workspace in dict.fromkeys(s.workspace for s in found.sources):
-            mine = [s for s in found.sources if s.workspace == workspace]
-            blocks = await asyncio.gather(*(s.overview() for s in mine))
-            parts.append("\n".join(filter(None, [workspace, *blocks])))
-        return "\n\n".join([*parts, _HOW, *found.notes])
+        return await overview(await look(ctx))
 
-    @mcp.tool(annotations=READS)
+    @mcp.tool(annotations=READS, tags=tags)
     async def find_tools(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, query: Annotated[str, Field(description="What you want to do")]
     ) -> str:
@@ -261,7 +248,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
         hits = [_described(*entries[i]) for i in index.query(query, _FOUND_AT_MOST)]
         return "\n\n".join([*(hits or ["No tool matches. Try other words."]), *found.notes])
 
-    @mcp.tool(annotations=READS)
+    @mcp.tool(annotations=READS, tags=tags)
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
@@ -269,7 +256,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
         with make_change."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "use_tool")
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=CHANGES, tags=tags)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
@@ -277,7 +264,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
         approval. One that only reads runs with use_tool."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "make_change")
 
-    @mcp.tool(annotations=READS)
+    @mcp.tool(annotations=READS, tags=tags)
     async def read_skill(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: _ConnectionName,
@@ -289,7 +276,7 @@ def register_connection_tools(mcp: FastMCP, look: Look) -> None:
         """Read a skill of a connection: its main file, or another file by its path."""
         return await _pick(await look(ctx), connection).read_skill(skill, path)
 
-    @mcp.tool(annotations=READS)
+    @mcp.tool(annotations=READS, tags=tags)
     async def read_knowledge(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: _ConnectionName,
@@ -317,6 +304,7 @@ __all__ = [
     "Found",
     "Look",
     "Source",
+    "overview",
     "register_connection_tools",
     "run",
 ]

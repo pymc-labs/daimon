@@ -262,6 +262,10 @@ _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
 _PAGES = "a workspace page of the caller: tenant-scoped, a person-gated publish or a page-data read or write; no channel or agent setting"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
+_CONNECTION_USE = (
+    "an outside server, for the person who asks in the running turn (`agent_use`); no "
+    "channel's or agent's own setting"
+)
 _CONNECTIONS = (
     "a workspace connection or its people: tenant-scoped, no channel's or agent's own setting"
 )
@@ -444,6 +448,13 @@ EXEMPT: dict[str, str] = {
     "set_connection_key": _CONNECTIONS,
     "sign_in_to_connection": _CONNECTIONS,
     "decide_connection_request": _CONNECTIONS,
+    "what_can_i_use": _READS,
+    "find_tools": _READS,
+    "read_skill": _READS,
+    "read_knowledge": _READS,
+    "use_tool": _CONNECTION_USE,
+    "make_change": _CONNECTION_USE,
+    "use_my_connections": _CONNECTION_USE,
     "list_web_groups": _READS,
     "list_web_invites": _READS,
     "list_web_people": _READS,

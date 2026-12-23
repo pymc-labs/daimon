@@ -36,7 +36,12 @@ from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
-from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
+from daimon.core.features.snapshot import (
+    FeaturePlace,
+    feature_in,
+    resolve_features,
+    server_setup_met,
+)
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
@@ -55,7 +60,12 @@ from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
+from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
+    DAIMON_SERVER_NAME,
+    RENAMED_DAIMON_TOOLS,
+    ToolCall,
+)
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
@@ -264,6 +274,21 @@ def _lists_everything(auth: AuthIdentity) -> bool:
     return auth.chat_agent_id is not None and auth.agent_id is None
 
 
+async def _connection_cards_off(runtime: McpRuntime, auth: AuthIdentity) -> frozenset[str]:
+    """The connection cards' tools, where the workspace has connections off: there the
+    catalogue a provider was set up with stays as it was before connections."""
+    if (platform := auth.platform) is None:
+        return CONNECTION_CARD_TOOLS
+    place = FeaturePlace(auth.tenant_id, platform)
+    try:
+        async with runtime.session_factory() as session:
+            found = await feature_in(session, runtime.settings, place, "connections")
+    except Exception:  # named boundary: the list stays whole; every call is still checked
+        log.warning("capability_gate.list_read_failed", exc_info=True)
+        return frozenset()
+    return CONNECTION_CARD_TOOLS if hides_tools(found) else frozenset()
+
+
 async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
     """Whether the calling session has skills left to load; no read without a session grant,
     and False when the read fails."""
@@ -453,7 +478,8 @@ class CapabilityGateMiddleware(Middleware):
             tools = [t for t in tools if t.name not in WATCH_TOOLS]
         if _lists_everything(auth) and not _SEARCHING.get():
             # The skill loader is found by search only, so the catalogue stays as it was.
-            tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
+            absent = SKILL_LOADER_TOOLS | await _connection_cards_off(self._runtime, auth)
+            tools = [t for t in tools if t.name not in absent]
             return [without_pages(t) for t in tools] if pageless else tools
         try:
             places = await caller_places(self._runtime, auth, None)

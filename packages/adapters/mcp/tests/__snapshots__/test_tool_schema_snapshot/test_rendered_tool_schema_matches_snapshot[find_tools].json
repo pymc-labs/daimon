@@ -1,0 +1,20 @@
+{
+  "description": [
+    "Search the tools of your connections by what you want to do. Each match shows its",
+    "connection, its name and what it takes. Run one that reads with use_tool, and any other",
+    "with make_change."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "query": {
+        "description": "What you want to do",
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  }
+}
