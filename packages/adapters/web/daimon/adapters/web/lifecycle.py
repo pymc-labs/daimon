@@ -132,7 +132,7 @@ class WebTurnLifecycle(TurnLifecycle):
         """The card was answered: what follows goes into a new reply."""
         finished = (b.id for b in self._state.content if isinstance(b, ToolUseBlock))
         self._hidden = frozenset(i for i in finished if i in self._took_ms)
-        self._shown_text = extract_final_response(self._state.content)
+        self._shown_text = extract_final_response(self._state.content, display=True)
         self._view = ReplyView()  # the new reply starts empty in the browser
         self.reply_id = self.stream.reply_id = uuid.uuid4()
         self.stream.waiting = False

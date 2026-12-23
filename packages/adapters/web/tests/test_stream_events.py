@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import uuid
+from unittest.mock import AsyncMock
+
+from daimon.adapters.web.lifecycle import WebTurnLifecycle
+from daimon.adapters.web.stream import TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, view_of
 from daimon.core.stores.domain import WebStep
-from daimon.core.turn.state import TextBlock, ToolUseBlock
+from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 
 
 def _tool(status: str = "pending") -> ToolUseBlock:
@@ -46,7 +51,7 @@ def test_a_running_step_has_no_duration() -> None:
     assert (step.status, step.ms) == ("running", None)
 
 
-def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
+async def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
     assert events_between(ReplyView(text="Hel"), ReplyView(text="Hello")) == [
         {"type": "delta", "text": "lo"}
     ]
@@ -54,6 +59,23 @@ def test_growing_text_is_a_delta_and_a_rewrite_is_text() -> None:
         {"type": "text", "text": "Found"}
     ]
     assert events_between(ReplyView(text="same"), ReplyView(text="same")) == []
+
+    stream = TurnStream(uuid.uuid4())
+    lifecycle = WebTurnLifecycle(stream, AsyncMock(), clock=lambda: 0.0)
+    partial = "Created [report](/workspace/outputs/report.txt"
+    await lifecycle.on_render(TurnState(content=[TextBlock(kind="text", text=partial)]))
+    await lifecycle.on_render(TurnState(content=[TextBlock(kind="text", text=partial + ").")]))
+    lifecycle.next_segment()
+    await lifecycle.on_render(
+        TurnState(content=[TextBlock(kind="text", text=partial + "). More follows.")])
+    )
+    await stream.close()
+
+    assert [event async for _, event in stream.segment(0)] == [
+        {"type": "delta", "text": partial},
+        {"type": "text", "text": "Created report."},
+        {"type": "delta", "text": "More follows."},
+    ]
 
 
 def test_only_new_or_changed_steps_are_sent() -> None:

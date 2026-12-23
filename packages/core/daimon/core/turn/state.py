@@ -26,6 +26,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from daimon.core.errors import TurnError
 from daimon.core.pricing import uncached_input_tokens
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.termination import TerminationReason
 from mux.contracts.usage import UsageObservation
 from mux.profiles import accounting_mode_for
@@ -208,8 +209,8 @@ class TurnState:
 
 
 def join_messages(texts: list[str]) -> str:
-    """Join the messages of one answer as they are."""
-    return "".join(texts)
+    """Join the messages of one answer for display."""
+    return display_reply_links("".join(texts))
 
 
 def _last_tool_index(content: list[ContentBlock]) -> int:
@@ -227,14 +228,16 @@ def final_answer_texts(content: list[ContentBlock]) -> list[str]:
     ]
 
 
-def extract_final_response(content: list[ContentBlock]) -> str:
+def extract_final_response(content: list[ContentBlock], *, display: bool = False) -> str:
     """Extract text after the last ToolUseBlock, or all text if no tools.
 
     In multi-tool turns, intermediate agent.message text (pre-tool narration)
     is positionally before ToolUseBlocks. Only text AFTER the last tool use
     is the actual response. When no tools were used, all text is final.
+    Use `display` when showing the reply to someone.
     """
-    return join_messages(final_answer_texts(content))
+    texts = final_answer_texts(content)
+    return join_messages(texts) if display else "".join(texts)
 
 
 def extract_sealed_responses(
@@ -258,5 +261,5 @@ def extract_sealed_responses(
         if index >= last_tool_idx:
             break
         if len(block.text) >= min_chars:
-            sealed.append((index, block.text))
+            sealed.append((index, display_reply_links(block.text)))
     return sealed
