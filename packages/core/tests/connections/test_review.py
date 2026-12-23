@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 from daimon.core.connections.model import Reach
 from daimon.core.connections.review import digest, note_listing, offered, one_per_name
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.domain import Role
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,6 +69,52 @@ async def test_tools_waiting_on_a_shared_connection_are_one_request_for_an_admin
     )
     await note_listing(db_session, shared, [_tool("a"), _tool("d")])
     assert await requests.count_pending(db_session, tenant_id=tenant.id) == 1, "a new tool does"
+
+
+@pytest.mark.parametrize(
+    ("giver", "first"),
+    [("admin", False), ("member", True), ("request", True)],
+)
+async def test_tools_waiting_on_a_given_connection_are_one_request_too(
+    db_session: AsyncSession, giver: str, first: bool
+) -> None:
+    """An admin who gives it has its list in front of them; a reworded tool asks either way."""
+    tenant = await make_tenant(db_session)
+    conn = await _connection(db_session, tenant.id, "given")
+    ids = {"tenant_id": tenant.id, "connection_id": conn.id}
+    by = await make_account(db_session, tenant=tenant)
+    if giver != "member":
+        await set_role(db_session, by.id, Role.ADMIN)
+
+    async def asked() -> list[tuple[str, dict[str, object]]]:
+        open_ = await requests.list_open(db_session, tenant_id=tenant.id)
+        return [(r.kind, r.payload) for r in open_]
+
+    if giver == "request":
+        wanted = await requests.open_request(
+            db_session, **ids, kind="agent", agent_id="agent_1", payload={"tools": {}},
+            requested_by=by.id,
+        )  # fmt: skip
+        await note_listing(db_session, conn, [_tool("a")])
+        assert await asked() == [("agent", {"tools": {}})], "no second card beside the giving's"
+        await requests.decide_request(
+            db_session, tenant_id=tenant.id, request_id=wanted.id, state="approved", by=by.id,
+            now=NOW,
+        )  # fmt: skip
+    await store.give_agent(db_session, **ids, agent_id="agent_1", name="given", given_by=by.id)
+
+    await note_listing(db_session, conn, [_tool("b")])
+    waits = {digest(_tool(n)): n for n in ("ab" if giver == "request" else "b")}
+    assert await asked() == ([("tools", {"tools": waits})] if first else [])
+
+    await store.set_tool(
+        db_session, **ids, name="b", state="approved", kind="read", by=by.id, now=NOW
+    )
+    conn = await store.get_connection(db_session, **ids)
+    assert conn is not None
+    await note_listing(db_session, conn, [reworded := {**_tool("b"), "description": "new"}])
+    waits = {k: n for k, n in waits.items() if n != "b"} | {digest(reworded): "b"}
+    assert await asked() == [("tools", {"tools": waits})]
 
 
 async def test_each_wording_of_a_tool_is_reviewed_once_and_stays_offered_once_approved(

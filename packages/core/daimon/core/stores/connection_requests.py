@@ -217,6 +217,21 @@ async def drop_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_i
     )
 
 
+async def approved_agents(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> set[str]:
+    """The agents an approved request gave the connection to."""
+    rows = await session.scalars(
+        select(ConnectionRequest.agent_id).where(
+            ConnectionRequest.tenant_id == tenant_id,
+            ConnectionRequest.connection_id == connection_id,
+            ConnectionRequest.kind == "agent",
+            ConnectionRequest.state == "approved",
+        )
+    )
+    return {agent_id for agent_id in rows if agent_id is not None}
+
+
 async def list_open(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[ConnectionRequestRow]:
     """Open requests, oldest first."""
     rows = await session.scalars(

@@ -30,6 +30,7 @@ from daimon.core.stores.connections import (
     ToolNote,
 )
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
+from daimon.core.web_roles_rules import is_admin, role_of_account
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -218,24 +219,43 @@ def instructions(
     return standing.description if isinstance(standing, Offered) else None
 
 
-async def _shared(session: AsyncSession, conn: ConnectionRow) -> bool:
-    return any(
+async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
+    """Whether admins are asked about what waits: once others rely on the connection, by an
+    approved share or because an agent was given it. While no tool or skill was ever decided, an
+    admin who gave it to the agent themself still has the whole list in front of them, so
+    another card is only for a giving by a member, or by a request that named no tools yet."""
+    tenant_id = conn.tenant_id
+    if any(
         share.connection_id == conn.id and share.state == "approved"
-        for share in await store.list_shares(session, tenant_id=conn.tenant_id)
-    )
+        for share in await store.list_shares(session, tenant_id=tenant_id)
+    ):
+        return True
+    ids = {"tenant_id": tenant_id, "connection_id": conn.id}
+    given = await store.list_agents(session, **ids)
+    skills = await store.list_skills(session, **ids)
+    if not given or conn.reviewed or any(skill.state != "waiting" for skill in skills):
+        return bool(given)
+    asked = await requests.approved_agents(session, **ids)
+    for row in given:
+        role = row.given_by and await role_of_account(
+            session, tenant_id=tenant_id, account_id=row.given_by, chat_admin=False
+        )
+        if row.agent_id in asked or not role or not is_admin(role):
+            return True
+    return False
 
 
 async def note_listing(
     session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
 ) -> list[str]:
     """Record what the server lists now, and return the names with a new wording (it waits).
-    When that brings a new wording on a shared connection, every wording waiting for an admin's
+    When that brings a new wording and `_asks_admins`, every wording waiting for an admin's
     check goes into one open request (by digest), which Daimon raises itself. A listing of known
     wordings raises nothing, so a declined request is not asked again."""
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
-    if not changed or not await _shared(session, conn):
+    if not changed or not await _asks_admins(session, conn):
         return changed
     waiting = {
         row.digest: row.name
@@ -278,7 +298,7 @@ async def note_skills(
     changed = await store.note_skills(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=skill_notes(entries)
     )
-    if not changed or conn.skills != "review" or not await _shared(session, conn):
+    if not changed or conn.skills != "review" or not await _asks_admins(session, conn):
         return
     waiting = {
         row.uri: row.digest
