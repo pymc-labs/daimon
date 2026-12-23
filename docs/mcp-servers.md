@@ -1,23 +1,19 @@
 # MCP servers
 
-Connect Notion, Linear and other MCP servers to an agent, and set up sign-in for
-servers that need extra configuration. Read this if you administer agents or run
-the deployment.
+Agent and deployment admins can connect Notion, Linear and other MCP servers and configure
+sign-in where needed.
 
 ## Connect a server
 
-Ask the agent to connect a server. It posts a card only you can open. Adding a
-server to an agent that other people use needs a server admin, but anyone can
-sign in to a server the agent already has. GitHub repos use
-[GitHub](github.md), not a token.
+Ask the agent to connect a server. Only you can open its card. A server admin adds servers to
+shared agents. Anyone can sign in to a server already connected. Connect repos through
+[GitHub](github.md) without a token.
 
 - **Servers that take a bearer token (Linear).** You get a private token form.
-  Daimon checks the token against the server before storing it, and everyone who
-  talks to that agent shares it.
+  Daimon checks the token with the server before storing it. Everyone using that agent shares it.
 - **Servers that sign people in through a browser (Notion, Slack, Atlassian).**
-  You get a sign-in link. Daimon registers itself as an OAuth client, or uses
-  one you registered (see below). You approve in the browser, and the grant
-  lands in your own vault. Each person connects their own account.
+  Follow the sign-in link. Daimon registers an OAuth client or uses yours (see below).
+  Approve in the browser to save the grant in your vault. Each person connects their own account.
 
 The sign-in routes are `{origin}/oauth/mcp/start` and
 `{origin}/oauth/mcp/callback`. [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)
@@ -28,9 +24,8 @@ Ask it to disconnect the server or connect again.
 
 ## Register a client for servers without dynamic registration
 
-Some authorization servers, including Microsoft Entra ID, do not let Daimon
-register itself. The sign-in page then says the server does not offer sign-in
-Daimon can drive. Register a client by hand and list it in
+Some authorization servers, including Microsoft Entra ID, block dynamic registration.
+The sign-in page reports that Daimon cannot drive sign-in. Register a client by hand and list it in
 [`DAIMON_MCP_OAUTH__CLIENTS`](configuration.md#daimon_mcp_oauth__clients) with
 the MCP servers it may serve. A sign-in uses the client only when the MCP server
 URL is listed (compared exactly, ignoring host case, a default port and a
@@ -79,8 +74,7 @@ to ask the operator. The log records `mcp_oauth.callback_failed` or
 
 A remote MCP server can ask Daimon to sign each request with the calling agent,
 the workspace and, for a person's turn, who asked and from which channel and
-message. Daimon signs on its own side, so the key never reaches the agent's
-sandbox.
+message. Daimon signs and keeps the key outside the agent's sandbox.
 
 1. Run `daimon mcp identity-keygen`. Store the printed
    `DAIMON_MCP_IDENTITY__SIGNING_KEY` line as a secret on the MCP service, and
@@ -123,9 +117,8 @@ a registered agent and a tool declared as `read`. List one workspace as
 `discord:<workspace_id>`. Use its external Discord ID in decimal digits without
 a leading zero and the receiver's exact name for `server`.
 
-An agent reads as the person who asks it from a coding tool. The person must be
-signed in to the hub, be a current workspace member and belong to a Space that
-attaches the receiver.
+In a coding tool, the agent reads as the requester. They must be signed in to the hub, belong
+to the workspace and belong to a Space that attaches the receiver.
 
 Doors are hidden from listings and the public settings dump. Keep the original
 configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always
@@ -156,15 +149,13 @@ The token carries these claims:
 Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
 and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
-is `contained`. Daimon judges the room again on every request, whatever that feature's
-setting.
+is `contained`. Daimon checks the room on every request with Spaces on or off.
 
 When Daimon opens a thread for its answer, `room` judges that thread while `channel` stays
 the message's channel; a new public thread reads as its channel. A routine that posts to a
 thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
 
-Every signed server gets each claim that applies to a call, so it must ignore claims it
-does not use. A live routine run posting to a Discord room signs `routine`, `channel`,
+Signed servers receive every applicable claim and must ignore unused ones. A live routine run posting to a Discord room signs `routine`, `channel`,
 `room` and `owner`. A run in its owner's DM signs
 [as the owner](unattended.md#a-routine-in-its-owners-dm). Outsiders name no person.
 
@@ -181,10 +172,9 @@ Daimon signs `wake` only for these turns:
 | A watch report in its owner's DM | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
 | A person's turn without that grant, a helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
 
-A claim describes the caller and grants nothing. Daimon refuses no call, writes
-included, for its claims. The server decides what each caller may read,
-write or list; [Upgrade a signed server](unattended.md#upgrade-a-signed-server) shows
-which calls carry different claims.
+Claims describe callers and grant nothing. Daimon forwards calls including writes regardless of claims.
+The server authorizes reads, writes and listings. See which claims each call carries in
+[Upgrade a signed server](unattended.md#upgrade-a-signed-server).
 
 Without `workspaces`, every workspace's agents reach the server. Request bodies over 4 MiB
 are refused.
@@ -193,11 +183,9 @@ A relay defaults to `channel_scoped: true`. The agent posts only in its channel
 and threads, sends no DMs, and has no admin tools or long-term memory. Its
 sessions are sealed to the channel.
 
-Set `channel_scoped: false` when the server checks the asker and place on every
-call. Agents keep normal memory and sessions when all their relays set it, so
-what they learn can surface in other channels. Existing conversations keep
-their limits until `/new`. Remove the key before rolling back to a release that
-rejects it.
+Set `channel_scoped: false` when the server checks the asker and place on every call.
+When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
+Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
 Only agents on Anthropic Managed Agents can use the relay.
 
@@ -260,6 +248,12 @@ If set, `from_apps` must classify every write.
 | Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
 | Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. So does a request too long for the card in any later state. The refusal names the write and the reason, never a value. |
 | Reserved words | Daimon adds a Requester line and a Cancel button. No label can read `Requester` and no button can read `Cancel`. |
+
+For changes using a team's saved connection, put `team` on the private approval card. Declare
+`connected_teams` as a read taking `tool` and returning structured content
+`{"tool": "<the tool asked>", "connection": "<service name>", "teams": ["<name>"]}`.
+In private chat, the change must name a current team returned by that read in the last 30 minutes.
+Without this read, approval works as usual.
 
 ```json
 {
@@ -367,10 +361,8 @@ It needs the `watches` feature and `DAIMON_WATCHES__CALLBACK_BASE_URL`. In a Dis
 DM each post runs as a fresh private turn in that DM. A Slack DM, a helper or an owner
 at the watch limit gets none.
 
-A request body that is not JSON, repeats a key, cannot be re-encoded, or holds
-a tool call without object `params` is refused with a 400. GET and DELETE
-requests are forwarded without a body. Rotating
-the key means changing the secret and restarting the MCP service.
+Daimon returns 400 for non-JSON, duplicate keys, failed re-encoding or tool calls without object `params`.
+It forwards GET and DELETE without a body. To rotate the key, change the secret and restart the MCP service.
 
 For server-provided skills, see [Skills served by MCP servers](mcp-skills.md).
 

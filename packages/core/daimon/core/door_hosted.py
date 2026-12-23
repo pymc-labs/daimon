@@ -150,7 +150,7 @@ async def _offered_reads(
         normalize_name=native_server_name if pin.binding.provider == INLINE_REUSE.provider else str,
     ):
         return (), "receiver_conflict"
-    reads = declared_door_choice(registration, declaration, private=True).reads
+    reads = declared_door_choice(registration, declaration, private=True, hosted=True).reads
     return reads, None if reads else "no_declared_reads"
 
 

@@ -84,6 +84,7 @@ from .test_signed_read import wire as wire
 from .test_signed_read import world as world
 
 _PERSONAL = "google_mail_find"
+_TEAMS = "connected_teams"
 _ROOM_SPACE = {
     "member": {
         "member_roles": [TEAM],
@@ -95,7 +96,9 @@ _ROOM_SPACE = {
 
 async def _start(world: World, *, declared: bool = True) -> None:
     world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
-    await world.start(management=True, dm=True, declared=declared, reads=("read", _PERSONAL))
+    await world.start(
+        management=True, dm=True, declared=declared, reads=("read", _PERSONAL, _TEAMS)
+    )
     world.deps.settings.anthropic.api_key = SecretStr("sk-test")
     world.catalogue = json.dumps(
         {
@@ -104,7 +107,7 @@ async def _start(world: World, *, declared: bool = True) -> None:
             "result": {
                 "tools": [
                     {"name": name, "inputSchema": {"type": "object"}}
-                    for name in ("read", _PERSONAL)
+                    for name in ("read", _PERSONAL, _TEAMS)
                 ]
             },
         }
@@ -298,6 +301,8 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         world.deps = replace(world.deps, settings=world.settings.model_copy())
     _script_read(world, refresh_after_create=scenario == "new declaration")
 
+    team_results = []
+
     async def read_after_confirmation() -> None:
         credential = await _credential(world)
         assert credential.account_id == world.admission.account_id
@@ -309,6 +314,16 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
             await _assert_refused(
                 world, credential, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=_PERSONAL
             )
+        if scenario == "channel":
+            reply = relay._json_reply(relay.RESULT)
+            world.wire.replies.append(reply)
+            status, body = await world.at_relay(
+                relay.CALL | {"params": {"name": _TEAMS, "arguments": {"tool": "note"}}},
+                token=world.shared_auth["token"],
+            )
+            if reply in world.wire.replies:
+                world.wire.replies.remove(reply)
+            team_results.append((status, json.loads(body)["result"].get("isError")))
         before = len(world.discord.thread_reads)
         await world._read()
         assert world.discord.thread_reads[before:] == ([THREAD] if archived else [])
@@ -358,6 +373,8 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     with statements(world.sessions.kw["bind"]) as sql:
         await _tick(world)
 
+    if scenario == "channel":
+        assert team_results == [(200, True)]
     finished = await _finished(world, routine)
     assert finished.delivery_payload is not None
     assert "There are 28." in str(finished.delivery_payload)

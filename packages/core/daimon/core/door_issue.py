@@ -72,6 +72,14 @@ from daimon.core.door_selection import (
     personal_google,
     write_may_be_asked,
 )
+from daimon.core.door_teams import (
+    TEAM_LEFT,
+    asks_for_team,
+    named_team,
+    read_teams,
+    team_refusal,
+    teams_key,
+)
 from daimon.core.door_write_face import (
     Facts,
     PrivateApproval,
@@ -95,7 +103,7 @@ from daimon.core.signed_evidence import (
     confirm_signed_evidence,
     signed_write_evidence_in,
 )
-from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
+from daimon.core.stores import UnflushedReadState, door_offers, mux_state, write_proofs
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.direct_messages import DirectMessageRow
@@ -156,6 +164,7 @@ NO_COMPANY_EMAIL: Final = "unverified_company_email"
 _SAID: Final = {
     "unavailable": REFUSE_WRITE_RETRY,
     NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+    "team_left": TEAM_LEFT,
 }
 """What the person reads for a reason with words of its own."""
 
@@ -409,6 +418,25 @@ async def _issue(
         )
         pin, server = target.pin, target.server
         p = pin.execution
+        if p.private and asks_for_team(server, tool):
+            offer = await door_offers.fresh(
+                db,
+                teams_key(
+                    tenant_id=p.tenant_id,
+                    account_id=p.account_id,
+                    conversation=p.thread_id,
+                    agent_id=p.agent_id,
+                    server=server.name,
+                    tool=tool,
+                ),
+            )
+            unsettled = team_refusal(
+                None if offer is None else read_teams(offer.facts, tool=tool),
+                tool=tool,
+                team=named_team(arguments.ordered),
+            )
+            if unsettled is not None:
+                return _refuse("team", unsettled)
         execution = target.subject.evidence.execution
         author_id = pin.stamp.author_id
         expires_at = int(execution.recovery_deadline.timestamp())
@@ -548,6 +576,8 @@ class WriteIdentity:
     snapshot: SessionSnapshot
     facts: DoorTokenFacts
     subject: write_proofs.Subject
+    #: The team a private change names, when its receiver settles teams first.
+    team: str | None = None
 
     @property
     def run(self) -> UUID:
@@ -612,8 +642,18 @@ async def identify_write(
         raise ExecutionRefused("changed")
 
     subject = write_subject(pin, execution, installed, server, guild_id, tool, arguments)
+    team = named_team(arguments.ordered) if p.private and asks_for_team(server, tool) else None
     return WriteIdentity(
-        pin, original, credential, server, registration, installed, snapshot, facts, subject
+        pin,
+        original,
+        credential,
+        server,
+        registration,
+        installed,
+        snapshot,
+        facts,
+        subject,
+        team if isinstance(team, str) else None,
     )
 
 
@@ -796,8 +836,12 @@ async def _private_write_comparison(
             db, live=live, proof=proof, server=registration.name, keep_rules=True
         )
         if isinstance(scope, CallerRefused):
+            if scope.code == "no_eligible_space" and target.team is not None:
+                raise WriteAuthorityRefused("team_left")
             passing = scope.code == "discord_access_unavailable"
             raise WriteAuthorityRefused("unavailable" if passing else scope.code)
+        if target.team is not None and target.team not in {space.name for space in scope.spaces}:
+            raise WriteAuthorityRefused("team_left")
         if tool in PERSONAL_GOOGLE_TOOLS and not has_verified_company_email(scope.person):
             raise WriteAuthorityRefused(NO_COMPANY_EMAIL)
         connections = await door_connections(

@@ -216,6 +216,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     # Only a private Discord chat shows the file permission card.
     "packages/core/daimon/core/turn/file_edits.py": frozenset({"discord"}),
     "packages/core/daimon/core/skills/add.py": frozenset({"teams"}),
+    # `teams` are the company's own teams, as the data server names them.
+    "packages/core/daimon/core/door_teams.py": frozenset({"teams"}),
     # A platform's destination check words its own refusals.
     "packages/core/daimon/core/slack_destination.py": frozenset({"slack"}),
     "packages/core/daimon/core/teams_destination.py": frozenset({"teams"}),

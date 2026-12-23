@@ -499,7 +499,7 @@ async def _stop(world, chat):
         await revoke_origin_read_stamp(db, origin_id=stamp[0], expected_binding=tuple(stamp[1:]))
 
 
-async def _issue(world: World, tool, arguments=ARGUMENTS):
+async def _issue(world: World, tool, arguments=ARGUMENTS, *, tool_use_id="ask"):
     """Ask for one approval, as the provider pause of this live turn does."""
     credential = await _verified_dm_credential(world)
     async with world.sessions() as db:
@@ -515,20 +515,22 @@ async def _issue(world: World, tool, arguments=ARGUMENTS):
         credential=credential,
         origin_id=pin.execution.origin_id,
         registration=registration,
-        call=ToolCall(tool_use_id="ask", server_name="tools", tool_name=tool, input=arguments),
+        call=ToolCall(
+            tool_use_id=tool_use_id, server_name="tools", tool_name=tool, input=arguments
+        ),
         turn_ends_at=asyncio.get_running_loop().time() + 30,
         requester=KnownName("Garden"),
     )
 
 
-async def _approve(world: World, chat, tool, relay_calls, *, suffix=1):
+async def _approve(world: World, chat, tool, relay_calls, *, suffix=1, arguments=ARGUMENTS):
     """Issue, press, and run `relay_calls`, all while the person's own turn is live."""
 
     async def press_then_call():
-        issued = await _issue(world, tool)
+        issued = await _issue(world, tool, arguments)
         assert isinstance(issued, IssuedApproval), issued
         row, live = issued.row, issued.apply_live
-        assert row.status == "pending" and json.loads(row.arguments) == ARGUMENTS
+        assert row.status == "pending" and json.loads(row.arguments) == arguments
         assert row.evidence.source.private
         assert row.evidence.source.thread_id == chat.scope_id
         assert isinstance(issued.approval, PrivateApproval)
