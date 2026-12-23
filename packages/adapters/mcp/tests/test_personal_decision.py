@@ -580,6 +580,7 @@ async def test_live_discord_private_admission(
     monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 60.0)
     monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 60.0)
     monkeypatch.setattr(discord_admission, "_SCAN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_CLAIM_TTL", timedelta(seconds=70))
     monkeypatch.setattr(api, "FACTS_WAIT_S", 60.0)
     room = certified_room
     identity = pinned_identity
