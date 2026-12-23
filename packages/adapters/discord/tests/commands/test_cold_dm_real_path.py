@@ -382,6 +382,128 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
     two.channel.send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("cancelled", [False, True], ids=["refused", "cancelled"])
+async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkeypatch, cancelled):
+    opened = message(101)
+    await real_dm.cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    before = await active(real_dm)
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    await switch.children[0].callback(interaction(channel=opened.channel))
+    view = selector(opened)
+    picking, release, arrived = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    queued = _typed("question for the new server", 102)
+    marked = asyncio.Event()
+    queued.add_reaction.side_effect = lambda _: marked.set()
+    opened.channel.send.reset_mock()
+
+    async def close_selector(**_kwargs):
+        picking.set()
+        await release.wait()
+
+    claim = module.claim_message
+
+    async def seen(*args):
+        result = await claim(*args)
+        arrived.set()
+        return result
+
+    monkeypatch.setattr(module, "claim_message", seen)
+    click = interaction()
+    click.edit_original_response.side_effect = close_selector
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            picked = tasks.create_task(view.choose(click, str(target.id)))
+            await clock.finish(picking.wait())
+            waiting = tasks.create_task(real_dm.cog.on_message(queued))
+            await clock.finish(arrived.wait())
+            if cancelled:
+                await clock.finish(marked.wait())
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await clock.finish(waiting)
+                real_dm.fetch.return_value = Membership()
+            else:
+                real_dm.fetch.side_effect = lambda _tenant, workspace, _user: (
+                    Membership(is_member=False)
+                    if workspace == target.external_id
+                    else Membership(is_member=True, role_ids=("123",))
+                )
+            release.set()
+            await clock.finish(picked)
+            if not cancelled:
+                await clock.finish(waiting)
+
+    assert (await active(real_dm)).scope_id == before.scope_id
+    assert len(real_dm.provider.submissions) == 1
+    queued.channel.send.assert_awaited_once()
+    assert "Your message wasn't sent." in sent_text(queued.channel.send.await_args)
+    assert real_dm.fetch.await_args.args[1] == target.external_id
+    if cancelled:
+        opened.channel.send.assert_awaited_once()
+        assert "Try again in a minute." in sent_text(opened.channel.send.await_args)
+    else:
+        opened.channel.send.assert_not_awaited()
+
+
+async def test_expired_first_selector_cannot_send_into_a_moved_chat(real_dm):
+    from daimon.core.direct_messages import start_dm
+    from daimon.core.stores.domain import Role
+
+    tenant = real_dm.tenants[0]
+    deps = real_dm.cog.bot.runtime.turn_deps
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+
+    msg = _typed("question for a server I haven't picked", 101)
+    waiting = asyncio.Event()
+    msg.add_reaction.side_effect = lambda _: waiting.set()
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            held = tasks.create_task(real_dm.cog.on_message(msg))
+            await clock.finish(waiting.wait())
+            view = selector(msg)
+            admission = await admit_chat(
+                deps,
+                tenant,
+                external_user_id="999",
+                channel_id="123",
+                now=datetime.now(UTC),
+                role=Role.USER,
+                verified_membership=True,
+                is_dm=True,
+                dm_source_channel_id="123",
+            )
+            moved = await start_dm(
+                deps,
+                admission,
+                tenant_id=tenant.id,
+                platform="discord",
+                workspace_id=tenant.external_id,
+                route_key="555",
+                channel_id="555",
+                external_user_id="999",
+                source_url="https://discord.com/source",
+                source_channel_id="123",
+                source_thread_id=None,
+                context=[],
+            )
+            await view.on_timeout()
+            view.stop()
+            await clock.finish(held)
+
+    assert (await active(real_dm)).scope_id == moved.scope_id
+    assert not real_dm.provider.submissions
+    msg.channel.send.assert_awaited_once()  # The expired selector edit is the only notice.
+
+
 @pytest.mark.parametrize("seal_during_turn", [False, True], ids=["turn-start", "delivery"])
 async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_during_turn):
     from daimon.core.direct_messages import start_dm

@@ -84,7 +84,7 @@ from daimon.core.dm_access import (
     list_dm_agents,
     list_routable_dm_agents,
 )
-from daimon.core.dm_debounce import DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmRefused, DmUnchecked
 from daimon.core.dm_settings import DmActor, set_default
@@ -526,16 +526,50 @@ class DirectMessageCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-        async def choose(interaction: discord.Interaction, selected: str) -> None:
-            try:
-                await pick(interaction, selected)
-            finally:
-                self._bursts.wake(key)  # after the lock: the held burst answers in the pick
+        async def start_pick(interaction: discord.Interaction, selected: str) -> None:
+            await interaction.response.defer()
+            await interaction.edit_original_response(view=None)
+            tenant_part, _, agent_part = selected.partition("/")
+            agent = agent_part or None
+            async with self.bot.runtime.sessionmaker() as session:
+                tenant = await get_tenant(session, uuid.UUID(tenant_part))
+                current = await get_conversation(
+                    session,
+                    platform="discord",
+                    route_key=str(key[1]),
+                    external_user_id=str(key[0]),
+                )
+            if (current.scope_id if current else None) != expected_scope_id:
+                self._suppress(message, "selection_superseded")
+                return
+            if tenant is None:
+                self._suppress(message, "tenant_unavailable")
+                return
+            found = await self._eligible(tenant, message, agent=agent, tell_failure=tell_failure)
+            if found.failed:
+                return
+            if found.unknown:
+                await tell_failure(
+                    admission_refusal_message("membership_unavailable", self.bot.runtime.settings)
+                )
+                return
+            if found.admission is None:
+                return
+            started = await self._start(
+                message,
+                tenant,
+                found.admission,
+                expected_scope_id=expected_scope_id,
+                remember_pick=agent is not None,
+            )
+            if started is not None:
+                pending.started_scope_id = started.scope_id
 
-        async def pick(interaction: discord.Interaction, selected: str) -> None:
+        async def choose(interaction: discord.Interaction, selected: str) -> None:
             async with self._lock(key):
                 if (
                     self._pending.get(key) is not pending
+                    or pending.consumed
                     or monotonic() >= pending.expires_at
                     or interaction.message is None
                     or interaction.message.id != pending.selector_id
@@ -548,51 +582,15 @@ class DirectMessageCog(commands.Cog):
                     await interaction.response.defer()
                     self._suppress(message, "invalid_selection")
                     return
-                await interaction.response.defer()
-                # Consume before checking: duplicate clicks cannot answer the retained text twice.
-                del self._pending[key]
+                # Keep the consumed selector visible to arriving messages until it settles.
                 pending.consumed = True
-                view.complete()
-                await interaction.edit_original_response(view=None)
-                tenant_part, _, agent_part = selected.partition("/")
-                agent = agent_part or None
-                async with self.bot.runtime.sessionmaker() as session:
-                    tenant = await get_tenant(session, uuid.UUID(tenant_part))
-                    current = await get_conversation(
-                        session,
-                        platform="discord",
-                        route_key=str(key[1]),
-                        external_user_id=str(key[0]),
-                    )
-                if (current.scope_id if current else None) != expected_scope_id:
-                    self._suppress(message, "selection_superseded")
-                    return
-                if tenant is None:
-                    self._suppress(message, "tenant_unavailable")
-                    return
-                found = await self._eligible(
-                    tenant, message, agent=agent, tell_failure=tell_failure
-                )
-                if found.failed:
-                    return
-                if found.unknown:
-                    await tell_failure(
-                        admission_refusal_message(
-                            "membership_unavailable", self.bot.runtime.settings
-                        )
-                    )
-                    return
-                if found.admission is None:
-                    return
-                started = await self._start(
-                    message,
-                    tenant,
-                    found.admission,
-                    expected_scope_id=expected_scope_id,
-                    remember_pick=agent is not None,
-                )
-                if started is not None:
-                    pending.started_scope_id = started.scope_id
+                try:
+                    view.complete()
+                    await start_pick(interaction, selected)
+                finally:
+                    if self._pending.get(key) is pending:
+                        del self._pending[key]
+                    self._bursts.wake(key)
 
         several = len({choice.tenant.id for choice in candidates}) > 1
         picking_agent = any(choice.agent is not None for choice in candidates)
@@ -607,7 +605,7 @@ class DirectMessageCog(commands.Cog):
             servers.append((choice.value, label))
 
         def expire() -> None:
-            if self._pending.get(key) is pending:
+            if self._pending.get(key) is pending and not pending.consumed:
                 del self._pending[key]
                 self._bursts.wake(key)
 
@@ -1258,6 +1256,8 @@ class DirectMessageCog(commands.Cog):
             or not isinstance(message.channel, discord.DMChannel)
         ):
             return
+        key = (message.author.id, message.channel.id)
+        pending = self._open_pick(key)
         # A reply to a workflow's ask answers it, before any conversation starts.
         tenants = tuple(
             derive_tenant_uuid(platform="discord", workspace_id=str(g.id))
@@ -1265,8 +1265,10 @@ class DirectMessageCog(commands.Cog):
         )
         if await claim_message(self.bot.runtime, message, tenants):
             return
-        key = (message.author.id, message.channel.id)
-        if (burst := self._bursts.join(key, message)) is not None:
+        # A workflow lookup can outlast the pick. Keep that message with its original
+        # selector even if another burst has since opened on this route.
+        same_pick = pending is None or self._open_pick(key) is pending
+        if same_pick and (burst := self._bursts.join(key, message)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once, files and all (`daimon.core.turn.steering`).
             await burst.offer(
@@ -1279,32 +1281,34 @@ class DirectMessageCog(commands.Cog):
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its
         # reply -- is in progress for the shutdown drain, not only the turn.
         with self.bot.runtime.turn_deps.running_turns.track():
-            burst = self._bursts.open(key, message)
+            burst = (
+                self._bursts.open(key, message)
+                if same_pick
+                else DmBurst(message, lambda m: m.content, lambda m: str(m.id))
+            )
             found: DirectMessageRow | None = None
+            fresh = False
             try:
-                async with self._lock(key):
-                    found = await self._conversation(message)
-                    fresh = found is None
-                    if fresh and self._open_pick(key) is None:
-                        found = await self._open(message)
-                    pending = self._open_pick(key)
-                    if pending is not None:
-                        pending.waiting = True
+                if pending is None:
+                    async with self._lock(key):
+                        found = await self._conversation(message)
+                        fresh = found is None
+                        pending = self._open_pick(key)
+                        if fresh and pending is None:
+                            found = await self._open(message)
+                            pending = self._open_pick(key)
                 if pending is not None:
-                    # Outside the lock, which the pick takes. A switch may release these
-                    # messages only into the conversation that this pick opened.
-                    settled = await burst.hold(
-                        partial(self._settled, key, pending), self._react, SELECTION_SECONDS
-                    )
-                    pending.waiting = False
+                    pending.waiting = True
+                    try:
+                        selected_scope = await burst.hold(
+                            partial(self._settled, key, pending), self._react, SELECTION_SECONDS
+                        )
+                    finally:
+                        pending.waiting = False
                     if burst.stopped:
                         return  # The drain reports what was held.
-                    if settled:
-                        found = await self._conversation(message)
-                    if not settled or (
-                        pending.started_scope_id is not None
-                        and (found is None or found.scope_id != pending.started_scope_id)
-                    ):
+                    found = await self._conversation(message) if selected_scope else None
+                    if found is None or found.scope_id != selected_scope:
                         await self._bursts.end(key, burst)
                         if pending.consumed or pending.expected_scope_id is not None:
                             await self._tell_dropped(
@@ -1372,19 +1376,17 @@ class DirectMessageCog(commands.Cog):
 
     def _open_pick(self, key: tuple[int, int]) -> _PendingSelection | None:
         pending = self._pending.get(key)
-        return pending if pending is not None and monotonic() < pending.expires_at else None
+        if pending is not None and (pending.consumed or monotonic() < pending.expires_at):
+            return pending
+        return None
 
-    async def _settled(self, key: tuple[int, int], pending: _PendingSelection) -> bool | None:
-        """Whether the pick can release the burst, or None while it is open or running.
-
-        An unpicked first-chat selector keeps its existing expiry behavior. The process
-        holding the gateway lease owns both the selector and its burst.
-        """
-        if self._open_pick(key) is pending or self._lock(key).locked():
+    async def _settled(
+        self, key: tuple[int, int], pending: _PendingSelection
+    ) -> str | Literal[False] | None:
+        """Return this pick's scope, False on failure, or None while it can still finish."""
+        if self._open_pick(key) is pending:
             return None
-        return pending.started_scope_id is not None or (
-            not pending.consumed and pending.expected_scope_id is None
-        )
+        return pending.started_scope_id or False
 
     async def _conversation(self, message: discord.Message | _DmRequest) -> DirectMessageRow | None:
         async with self.bot.runtime.sessionmaker() as session:

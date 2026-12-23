@@ -239,7 +239,11 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         raise DirectMessageAccessRevoked("delivery_outsider", message="Private access revoked.")
     if _source_is_sealed(policy, conversation):
         await _quarantine(deps, conversation)
-    agent_subject = dm_agent_subject(subject, cold_dm=conversation.is_cold or reply.grant.cold_dm)
+    agent_subject = dm_agent_subject(
+        subject,
+        cold_dm=conversation.is_cold or reply.grant.cold_dm,
+        unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
+    )
     for action in (Action.DIRECT_MESSAGE, Action.RUN_AGENT):
         decision = authorize(
             policy,

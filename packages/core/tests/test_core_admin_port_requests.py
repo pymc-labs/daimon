@@ -434,7 +434,7 @@ async def test_dm_quarantine_keeps_archive_wire_and_sealed_error(
         claimed_at=None,
     )
     monkeypatch.setattr(
-        direct_messages, "quarantine_conversation", AsyncMock(return_value=["sess_dm"])
+        direct_messages, "quarantine_conversation", AsyncMock(return_value=(True, ["sess_dm"]))
     )
     old, new, unused = ScriptedTransport(), ScriptedTransport(), ScriptedTransport()
     for transport in (old, new):
