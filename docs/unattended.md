@@ -150,7 +150,9 @@ cannot continue, cancel or archive a platform conversation, even for the same
 account and agent.
 
 In a [coding-tool conversation that can read company data](plugin.md#what-a-login-gets-you),
-the agent's shared memory is read-only.
+the agent's shared memory is read-only. Once the agent reads company data, it can only
+use Daimon's read tools for the rest of that conversation. Start a new conversation for
+other work, or ask in a Daimon chat.
 
 To wait for a turn, call `await_turn`. It returns when the agent says something,
 when the turn ends, or after a time limit, so the caller polls nothing.
