@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from copy import deepcopy
+from pathlib import Path
 from typing import cast
 
 import httpx
@@ -1060,7 +1061,8 @@ def _shared(names: tuple[str, ...] = ("drive", "notion")) -> tuple[MCPConnection
 
 async def test_shared_credential_servers_bind_one_vault_credential_per_destination() -> None:
     wire = Wire()
-    wire.echo_defaults = True
+    fixture = Path(__file__).with_name("fixtures") / "saved-agent-mcp-tool.json"
+    observed = object_json(json.loads(fixture.read_text())["tool"])
     resolved: list[str] = []
     puts: list[Object] = []
 
@@ -1079,9 +1081,16 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
             }
             puts.append(raw)
             return httpx.Response(200, json=raw)
-        return wire.handle(request)
+        response = wire.handle(request)
+        if request.method == "POST" and request.url.path == "/v1/agents":
+            tools = objects(wire.agent["tools"])
+            receiver = next(tool for tool in tools if tool.get("server_label") == "receiver")
+            receiver.update(observed)
+            wire.agent["tools"] = list(tools)
+            return httpx.Response(200, json=wire.agent)
+        return response
 
-    connections = _shared()
+    connections = _shared(("drive", "receiver"))
     async with build_async_openai(
         transport=httpx.MockTransport(handle),
         api_key="offline-placeholder",
@@ -1107,7 +1116,7 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
     intent = json.loads(str(object_json(wire.agent["metadata"])[KEY]))
     assert intent["servers"][1:] == [
         ["drive", "/connectors/drive"],
-        ["notion", "/connectors/notion"],
+        ["receiver", "/connectors/receiver"],
     ]
     assert resolved == [c.url for c in connections], "each destination is authorized"
     assert [object_json(p["auth"])["mcp_server_url"] for p in puts] == resolved, "one per URL"
