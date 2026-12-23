@@ -347,6 +347,7 @@ def test_decision_identity_preserves_unicode() -> None:
     [
         ("write", {"reserved": False, "verified": False}, Decision.ORDINARY),
         ("read", {"verified": False}, Decision.REFUSE),
+        ("file_edit", {}, Decision.REFUSE),
         (None, {}, Decision.UNDECLARED),
         (cast("ToolKind", "unknown"), {"automatic": False}, Decision.REFUSE),
         ("needs_a_person", {"denied": True, "explicit_ask": True}, Decision.REFUSE),

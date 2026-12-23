@@ -107,7 +107,8 @@ def _lines(*pairs: tuple[str, str]) -> tuple[Line, ...]:
 
 
 def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
-    raw = {"remove": _WORDS | {"private": True}, "change": _WORDS}
+    note = "The team is told."
+    raw = {"remove": _WORDS | {"private": True, "app_note": note}, "change": _WORDS}
     server = _server(cards=raw)
     assert server.model_dump(mode="json")["door"]["cards"] == raw
     assert DoorServer.model_validate(server.model_dump()) == server
@@ -119,6 +120,7 @@ def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
         {"button": "Save"},
         {"done": "Saved."},
         {"private": True},
+        {"app_note": note},
         {"fields": _FIELDS[::-1]},
         {"fields": [["name", "Title"], *_FIELDS[1:]]},
         {"fields": [["title", "Name"], *_FIELDS[1:]]},
@@ -165,6 +167,8 @@ _SAME = "must differ in its letters"
         ),
         ({"done": "x" * 255}, "at most 254"),
         ({"done": "a\nb"}, _WORDING),
+        ({"app_note": "x" * 121}, "at most 120"),
+        ({"app_note": "<@123>"}, _WORDING),
         ({"fields": [["name"]]}, "Field required"),
         ({"fields": [["name", "a\u202eb"]]}, _WORDING),
         ({"fields": [["name", "REQUESTER"]]}, _SAME),

@@ -30,6 +30,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_models import ma_agent
 from daimon_door import (
+    CardWrite,
     Document,
     History,
     Person,
@@ -37,6 +38,7 @@ from daimon_door import (
     Placed,
     Read,
     Space,
+    digest,
     document_text,
     read_document,
 )
@@ -224,6 +226,7 @@ async def test_personal_document_has_no_room_or_comparison_authority(
         ConfirmedPersonalScope,
         PersonalEvidenceRequest,
         personal_read_document,
+        personal_write_document,
     )
 
     room, identity = certified_room, pinned_identity
@@ -268,6 +271,15 @@ async def test_personal_document_has_no_room_or_comparison_authority(
         personal_read_document(candidate)
     document.place.spaces[0].settings["added"] = True
     assert document_text(personal_read_document(result)) == encoded
+
+    approved = CardWrite("change-1", digest("one change"))
+    write = personal_write_document(result, approved)
+    assert isinstance(write, Document) and isinstance(write.place, Placed)
+    assert write.operation == approved, "the same person and place, for one approved write"
+    assert replace(write.place, private_coverage="checked") == read_document(encoded).place
+    assert write.place.private_coverage is None, "only a read says what was searched"
+    with pytest.raises(TypeError, match="^confirmed personal evidence required$"):
+        personal_write_document(candidate, approved)
 
 
 def _request(identity: PersonalIdentity, *, room: CertifiedRoom | None = None, **changes: object):

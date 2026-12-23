@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -35,7 +35,7 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_d
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
-from daimon_door import ToolKind, validate_tools
+from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -2636,6 +2636,18 @@ def _card_readings(words: str) -> set[str]:
     return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
 
 
+type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
+"""How one tool works from a person's own app: `everyday` and `sensitive` changes are confirmed
+there, a `file` tool works on one of the person's own files, `facts` names one file for Daimon
+alone, and `chat_only` never runs from an app."""
+_APP_USES: Final[Mapping[str, tuple[AppUse, ...]]] = {
+    "read": ("file", "facts"),
+    "file_edit": ("file",),
+    "write": ("everyday", "sensitive", "chat_only"),
+    "needs_a_person": ("everyday", "sensitive", "chat_only"),
+}
+
+
 class DoorCard(BaseModel):
     """A receiver's words for one write. The card shows them beside the recorded values.
 
@@ -2650,13 +2662,16 @@ class DoorCard(BaseModel):
     done: str = Field(max_length=254)
     private: StrictBool
     fields: tuple[tuple[str, str], ...]
+    # Left out of the registration digest while unset, so an old entry keeps its exact bytes.
+    app_note: str = Field(default="", max_length=120, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _unmistakable(self) -> DoorCard:
         if not self.question.endswith("?"):
             raise ValueError("the question must end with ?")
         labels = (label.replace("{n}", "1") for _, label in self.fields)
-        for words in (self.question[:-1], self.button, self.done, *labels):
+        note = (self.app_note,) if self.app_note else ()
+        for words in (self.question[:-1], self.button, self.done, *note, *labels):
             if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
                 raise ValueError(
                     f"{json.dumps(words)} must start with a letter or digit "
@@ -2718,6 +2733,10 @@ class DoorSettings(BaseModel):
     cards: dict[str, DoorCard] = Field(
         default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
     )
+    # Left out of the registration digest while unset, like the cards.
+    from_apps: dict[str, AppUse] = Field(
+        default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
+    )
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2751,7 +2770,7 @@ class DoorSettings(BaseModel):
         warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         if len(set(warnings)) != len(warnings) or any(
-            declared.get(name) not in ("write", "needs_a_person") for name in warnings
+            not needs_exact_card(declared.get(name)) for name in warnings
         ):
             raise ValueError("invalid door cannot_undo")
         return frozenset(warnings)
@@ -2763,9 +2782,27 @@ class DoorSettings(BaseModel):
     ) -> dict[str, DoorCard]:
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         for name in cards:
-            if declared.get(name) not in ("write", "needs_a_person"):
+            if not needs_exact_card(declared.get(name)):
                 raise ValueError(f"{json.dumps(name)} is not a declared write")
         return cards
+
+    @model_validator(mode="after")
+    def _whole_map(self) -> DoorSettings:
+        """Every change says how it works from a person's own app, or no tool says anything."""
+        declared = dict(self.tools)
+        changes = {name for name, kind in self.tools if is_write(kind)}
+        if (
+            "from_apps" in self.model_fields_set
+            or any(may_run_under_sitting(kind) for _, kind in self.tools)
+        ) and (
+            not changes <= self.from_apps.keys()
+            or any(
+                use not in _APP_USES.get(declared.get(name, ""), ())
+                for name, use in self.from_apps.items()
+            )
+        ):
+            raise ValueError("invalid door from_apps")
+        return self
 
     def public_card(self, tool: str) -> DoorCard | None:
         """The words for a card that anyone in the thread may read."""
@@ -2856,6 +2893,8 @@ def _identity_server_item(raw: object) -> object:
             category = "personal_claims"
         elif location[:2] == ("door", "private_answers"):
             category = "private_answers"
+        elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
+            category = "from_apps"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):

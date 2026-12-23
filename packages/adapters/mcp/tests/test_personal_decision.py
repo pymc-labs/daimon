@@ -410,18 +410,25 @@ async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
         assert first.admitted == request
 
 
-@pytest.mark.parametrize("fault", ["write", "person", "absent", "deny", "ask", "effect"])
+@pytest.mark.parametrize(
+    "fault", ["write", "person", "file", "facts", "absent", "deny", "ask", "effect"]
+)
 async def test_personal_tool_refusal(build, fault):
     case = await build()
     name = "summary"
     expected = -32000
-    if fault in ("write", "person"):
+    if fault in ("write", "person", "file", "facts"):
+        reads_a_file = fault in ("file", "facts")
         kind = "write" if fault == "write" else "needs_a_person"
+        door = {"tools": [["summary", "read"], ["edit", kind]]}
+        if reads_a_file:
+            # The list leaves such a read out. Naming it must not run it either.
+            door = {"tools": [["summary", "read"]], "from_apps": {"summary": fault}}
         receiver = _personal_receiver(
             "tools",
             "https://receiver.example/mcp",
             workspace=f"discord:{GUILD}",
-            door={"personal_claims": True, "tools": [["summary", "read"], ["edit", kind]]},
+            door={"personal_claims": True} | door,
         )
         settings = _personal_registration_settings([receiver])
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
@@ -433,8 +440,8 @@ async def test_personal_tool_refusal(build, fault):
             workspace_id=GUILD,
             server="tools",
         )
-        name = "edit"
-        expected = -32003
+        if not reads_a_file:
+            name, expected = "edit", -32003
     elif fault == "absent":
         name = "missing"
         expected = -32003

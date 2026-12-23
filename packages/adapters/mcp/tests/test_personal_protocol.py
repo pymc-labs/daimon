@@ -135,9 +135,9 @@ async def _listing(declaration, result):
             id="complete-with-write",
         ),
         pytest.param(
-            DECLARATION, {"tools": [READ, APPROVAL_WRITE]}, 200, False, id="missing-reviewed-write"
+            DECLARATION, {"tools": [READ, APPROVAL_WRITE]}, 200, True, id="missing-reviewed-write"
         ),
-        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, False, id="unreviewed-write"),
+        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, True, id="unreviewed-write"),
         pytest.param(
             DECLARATION,
             {"tools": [READ, WRITE, APPROVAL_WRITE, WRITE]},
@@ -155,7 +155,7 @@ async def _listing(declaration, result):
         pytest.param(DECLARATION, {}, 502, False, id="missing-list"),
     ],
 )
-async def test_personal_catalogue_requires_the_reviewed_name_set(
+async def test_personal_catalogue_requires_one_whole_unambiguous_list(
     declaration, result, status, agrees
 ):
     reply = await _listing(declaration, result)
@@ -273,6 +273,18 @@ async def test_personal_catalogue_never_guesses_a_read(
                 permitted_reads=("summary",),
             )
     assert personal_protocol.catalogue_agrees(declaration, reply.catalogue) is (agrees is True)
+
+
+async def test_personal_listing_shows_only_the_tools_both_sides_know():
+    declaration = DoorSettings(tools=(("summary", "read"), ("later", "read")))
+    unknown = {"name": "unreviewed", "inputSchema": {"type": "object"}}
+    reply = await _listing(declaration, {"tools": [READ, unknown]})
+    assert personal_protocol.public_personal_answer(
+        DoorRequest(LIST, "2025-06-18"),
+        reply,
+        declaration=declaration,
+        permitted_reads=("summary", "later"),
+    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ]}}
 
 
 async def test_personal_listing_contains_only_effective_reviewed_reads():

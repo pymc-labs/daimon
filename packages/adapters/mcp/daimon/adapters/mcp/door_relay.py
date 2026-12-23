@@ -46,7 +46,7 @@ from daimon.core.mcp_auth import (
 )
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
-from daimon_door import JsonValue
+from daimon_door import JsonValue, needs_exact_card
 from starlette.responses import JSONResponse, Response
 
 __all__ = [
@@ -354,7 +354,7 @@ def build_door_handler(
                     if (
                         isinstance(tool, str)
                         and tool != PRIVATE_DRAFT
-                        and dict(declaration.door.tools).get(tool) in ("write", "needs_a_person")
+                        and needs_exact_card(dict(declaration.door.tools).get(tool))
                     ):
                         # The write transport owns the request deadline and classifies
                         # timeouts after the first send as an unknown outcome.

@@ -6,7 +6,7 @@ import uuid
 from enum import StrEnum
 
 from daimon.core.session_snapshot import canonical_json
-from daimon_door import ToolKind
+from daimon_door import ToolKind, needs_exact_card
 
 WRITE_CHECK_FIRST = "The change may already have been made. Check before asking again."
 WRITE_ALREADY_DONE = "This change was already made."
@@ -62,7 +62,7 @@ def decide(
         return Decision.REFUSE
     if declared == "read":
         return Decision.REFUSE if explicit_ask or operator_write else Decision.READ
-    if declared not in ("write", "needs_a_person") or not attended_write:
+    if not needs_exact_card(declared) or not attended_write:
         return Decision.REFUSE
     if declared == "needs_a_person" or explicit_ask:
         return Decision.ASK

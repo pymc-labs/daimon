@@ -1870,3 +1870,66 @@ async def test_selection_releases_both_locks_on_cancellation(db_committing_engin
     assert await _writer_key_available(db_engine, agent_key)
     assert await _writer_key_available(db_engine, vault_key)
     transport.assert_consumed()
+
+
+def test_a_file_tool_is_personal_and_its_facts_are_for_daimon_alone() -> None:
+    from daimon.core.config import DoorServer
+    from daimon.core.door_registration import DoorRegistration
+    from daimon.core.door_selection import declared_door_choice, personal_google, private_writes
+    from pydantic import AnyHttpUrl
+
+    server = DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": "records",
+            "workspaces": ["discord:19"],
+            "agents": ["item-a"],
+            "channel_scoped": False,
+            "door": {
+                "tools": [
+                    ["report", "read"],
+                    ["file_outline", "read"],
+                    ["file_facts", "read"],
+                    ["file_insert", "file_edit"],
+                    ["note_add", "write"],
+                ],
+                "from_apps": {
+                    "file_outline": "file",
+                    "file_facts": "facts",
+                    "file_insert": "file",
+                    "note_add": "everyday",
+                },
+            },
+        }
+    )
+    registration = DoorRegistration.from_declaration(server, AnyHttpUrl("https://daimon.example"))
+    assert registration is not None
+    room = declared_door_choice(registration, server)
+    assert room.reads == ("report",), "a room cannot list personal file tools"
+    # A room session tries again each turn for a write it was not offered yet.
+    assert room.writes == (), "an edit of one file is for a private chat alone"
+    choice = declared_door_choice(registration, server, private=True)
+    assert choice.reads == ("report", "file_outline"), "no agent is shown the facts"
+    assert choice.writes == (), "file edit tools need working permission first"
+    assert private_writes(choice, server) == ()
+    personal = {name for name, _ in server.door.tools if personal_google(server.door, name)}
+    assert personal == {"file_outline", "file_facts", "file_insert"}, "a plain change is not"
+
+
+@pytest.mark.parametrize(
+    ("policy", "draft", "edit"),
+    [
+        (ToolSafetyPolicy(enabled=True), True, True),
+        (ToolSafetyPolicy(enabled=True, effects={"records": "write"}), False, True),
+        (ToolSafetyPolicy(enabled=True, denied=frozenset({"records"})), False, False),
+    ],
+)
+def test_the_press_on_the_file_meets_an_ask_but_never_a_deny(
+    policy: ToolSafetyPolicy, draft: bool, edit: bool
+) -> None:
+    from daimon.core.door_selection import PRIVATE_DRAFT, private_write_permitted
+
+    assert private_write_permitted(policy, server="records", tool=PRIVATE_DRAFT) is draft
+    assert private_write_permitted(policy, server="records", tool="file_insert") is edit
