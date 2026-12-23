@@ -27,6 +27,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
+from anthropic import APIConnectionError, APIStatusError
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
 from daimon.core import door_approval
@@ -41,9 +42,11 @@ from daimon.core.confirmation import (
     no_confirmation_surface,
     prompt_for_tool_call,
 )
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import is_private_routine_stamp
 from daimon.core.door_approval import (
     REFUSE_WRITE_NEEDS_PERSON,
+    REFUSE_WRITE_RETRY,
     WRITE_ALREADY_DONE,
     WRITE_CHECK_FIRST,
 )
@@ -481,6 +484,12 @@ def declared_write(
     return None
 
 
+def _temporary(error: Exception) -> bool:
+    if isinstance(error, APIStatusError):
+        return error.status_code == 429 or error.status_code >= 500
+    return isinstance(error, APIConnectionError) or is_database_io_failure(error)
+
+
 async def decide_room_write(
     call: ToolCall,
     *,
@@ -514,21 +523,29 @@ async def decide_room_write(
         return DOOR_WRITE_DENIED
     try:
         loop = asyncio.get_running_loop()
-        async with asyncio.timeout_at(min(loop.time() + FACTS_WAIT_S, turn_ends_at)):
-            credential = await mounted_room_credential(
-                client,
-                vault_id=snapshot.receiver_vault_id,
-                tenant_id=pin.tenant_id,
-                account_id=pin.account_id,
-                agent_id=pin.agent_id,
-                grant=pin.grant,
-                receiver=installed.name,
-                url=installed.local_url,
-                asker_user_id=asker_user_id,
-                sessions=sessions,
-                scope=scope,
-                now=clock(),
-            )
+        try:
+            async with asyncio.timeout_at(min(loop.time() + FACTS_WAIT_S, turn_ends_at)):
+                credential = await mounted_room_credential(
+                    client,
+                    vault_id=snapshot.receiver_vault_id,
+                    tenant_id=pin.tenant_id,
+                    account_id=pin.account_id,
+                    agent_id=pin.agent_id,
+                    grant=pin.grant,
+                    receiver=installed.name,
+                    url=installed.local_url,
+                    asker_user_id=asker_user_id,
+                    sessions=sessions,
+                    scope=scope,
+                    now=clock(),
+                )
+        except Exception as error:
+            if stopped.is_set() or loop.time() >= turn_ends_at or not _temporary(error):
+                raise
+            log.info("door.approval_refused", reason="unavailable")
+            return ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_RETRY)
+        if credential is None and not stopped.is_set():
+            log.info("door.approval_refused", reason="credential_missing")
         if credential is None or stopped.is_set():
             return DOOR_WRITE_DENIED
         issued = await issue_approval(
