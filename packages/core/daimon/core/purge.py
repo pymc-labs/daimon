@@ -201,6 +201,7 @@ class PurgeReport(BaseModel):
     tag_opt_outs: int = 0
     door_offers: int = 0
     company_data_changes: int = 0
+    file_grants: int = 0
     dm_picks: int = 0
     dm_rules: int = 0
     dm_grant_users: int = 0

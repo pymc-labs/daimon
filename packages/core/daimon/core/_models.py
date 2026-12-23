@@ -8949,3 +8949,109 @@ class DoorOffer(Base):
     facts: Mapped[dict[str, Any]]
     asked_at: Mapped[datetime]
     seen_at: Mapped[datetime]
+
+
+class FileGrant(Base):
+    """One person's permission to edit one file for a while, from one conversation.
+
+    `chat`: a card in a private chat asks first. `app`: the person's own app asked. Only
+    `stores.file_grants` writes it.
+    """
+
+    __tablename__ = "file_grants"
+    __table_args__ = (
+        CheckConstraint("status IN ('asking','live','ended')", name="ck_file_grants_status"),
+        CheckConstraint(
+            "(status = 'ended') = (ended_at IS NOT NULL)"
+            " AND (status = 'ended') = (end_reason IS NOT NULL)"
+            " AND (status <> 'live' OR expires_at IS NOT NULL)"
+            " AND (status <> 'asking' OR expires_at IS NULL)",
+            name="ck_file_grants_times",
+        ),
+        CheckConstraint(
+            "end_reason IN ('cancelled','unanswered','not_shown','stopped','expired','limit',"
+            "'card_lost','switched_off','agent_changed','agent_gone','access_lost')",
+            name="ck_file_grants_end_reason",
+        ),
+        CheckConstraint(
+            "(origin = 'chat' AND tool IS NOT NULL AND channel_id IS NOT NULL"
+            " AND asked_by IS NOT NULL AND ask_until IS NOT NULL"
+            " AND setup IS NULL AND generation IS NULL)"
+            " OR (origin = 'app' AND status <> 'asking' AND tool IS NULL"
+            " AND num_nonnulls(workspace_id, channel_id, ask_message_id, message_id, asked_by,"
+            " ask_until, next_refresh_at) = 0"
+            " AND setup IS NOT NULL AND generation IS NOT NULL)",
+            name="ck_file_grants_origin",
+        ),
+        Index(
+            "uq_file_grants_open",
+            "tenant_id",
+            "account_id",
+            "platform_user_id",
+            "conversation",
+            "agent_id",
+            "server",
+            "origin",
+            "file_id",
+            text("coalesce(tool, '')"),
+            unique=True,
+            postgresql_where=text("status <> 'ended'"),
+        ),
+        Index("ix_file_grants_account_id", "account_id"),
+        Index("ix_file_grants_tenant_id", "tenant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    conversation: Mapped[str]
+    agent_id: Mapped[uuid.UUID]
+    server: Mapped[str]
+    platform_user_id: Mapped[str]
+    origin: Mapped[str]
+    tool: Mapped[str | None]
+    file_id: Mapped[str]
+    file_kind: Mapped[str]
+    title: Mapped[str]
+    title_asked_at: Mapped[datetime | None]
+    status: Mapped[str]
+    end_reason: Mapped[str | None]
+    created_at: Mapped[datetime]
+    ask_until: Mapped[datetime | None]
+    answered_at: Mapped[datetime | None]
+    expires_at: Mapped[datetime | None]
+    ended_at: Mapped[datetime | None]
+    opened_by: Mapped[str | None]
+    # From an app: the agent's setup and the number of the switch when the person said yes.
+    setup: Mapped[str | None]
+    generation: Mapped[int | None]
+    # From a chat: where the card is, which process waits for the press, and what it shows.
+    workspace_id: Mapped[str | None]
+    channel_id: Mapped[str | None]
+    ask_message_id: Mapped[str | None]
+    message_id: Mapped[str | None]
+    asked_by: Mapped[str | None]
+    version: Mapped[int]
+    shown_version: Mapped[int]
+    refresh_failures: Mapped[int]
+    next_refresh_at: Mapped[datetime | None]
+
+
+class FileGrantAttempt(Base):
+    """One edit made under a permission, recorded before it is sent."""
+
+    __tablename__ = "file_grant_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('open','confirmed','failed','uncertain')"
+            " AND (state = 'open') = (settled_at IS NULL)",
+            name="ck_file_grant_attempts_state",
+        ),
+        Index("ix_file_grant_attempts_grant_id", "grant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    grant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("file_grants.id", ondelete="CASCADE"))
+    state: Mapped[str]
+    started_at: Mapped[datetime]
+    settled_at: Mapped[datetime | None]
