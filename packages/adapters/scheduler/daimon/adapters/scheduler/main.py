@@ -117,7 +117,7 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
-from daimon.core.stores import erasure_work, write_proofs
+from daimon.core.stores import company_data_changes, erasure_work, write_proofs
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
@@ -749,6 +749,16 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         await sweep_stale_pending_carry_overs(sm, now=datetime.now(UTC))
     except SQLAlchemyError:
         log.exception("scheduler.pending_carry_over_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_company_data_changes(sm: async_sessionmaker[AsyncSession]) -> None:
+    """Drop the values of changes that ended; database errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await company_data_changes.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.company_data_change_sweep.failed")
 
 
 async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
@@ -2247,6 +2257,7 @@ async def run(
                     await _sweep_retired_turn_card_intents(sm)
                     approval_recovery_complete = await _sweep_write_proofs(sm)
                     await _sweep_pending_carry_overs(sm)
+                    await _sweep_company_data_changes(sm)
                     await _sweep_hub_oauth_kv(sm)
                     await _sweep_mcp_tokens(sm)
                     await _sweep_lead_intake(sm)
@@ -2318,6 +2329,7 @@ async def run(
             await _sweep_retired_turn_card_intents(sm)
             await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
+            await _sweep_company_data_changes(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
             await _sweep_lead_intake(sm)
