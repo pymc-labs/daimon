@@ -14,7 +14,6 @@ from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.connections.requests import forget_left
-from daimon.core.door_selection import door_space_allows
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
     Destination,
@@ -146,23 +145,19 @@ def test_who_reads_the_room(
 
 
 @pytest.mark.parametrize(
-    ("decision", "allowed"),
+    "decision",
     [
-        (_placed(), True),
-        (_placed(spaces=(OpenSpace("north", ("other",)),)), False),
-        (_placed(classification="outside"), False),
-        (_placed(standing="guest"), False),
-        (_placed(all_readers_internal=False), False),
-        (_placed(spaces=()), False),
-        (_placed(spaces=(NORTH, NORTH)), False),
-        (_placed(spaces=(OpenSpace(WORKSPACE, ("reports",)),)), False),
-        (OFF, False),
+        _placed(classification="outside"),
+        _placed(standing="guest"),
+        _placed(all_readers_internal=False),
+        _placed(spaces=()),
+        _placed(spaces=(NORTH, NORTH)),
+        _placed(spaces=(OpenSpace(WORKSPACE, ()),)),
     ],
 )
-def test_the_room_of_one_space_is_the_same_for_attached_servers(
-    decision: PlaceDecision, allowed: bool
-) -> None:
-    assert door_space_allows(decision, "reports") is allowed
+def test_a_room_is_a_space_only_where_its_members_alone_read(decision: PlaceDecision) -> None:
+    """Guests may read a room that fits a Space, and a share with it is for its members."""
+    assert rule.room_of(ROOM, OPEN, decision, {"north": HERE}) == Room("open")
 
 
 @pytest.mark.parametrize(

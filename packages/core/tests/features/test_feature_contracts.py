@@ -58,6 +58,8 @@ _MAY_WRITE = {
     "core/stores/feature_values.py",
     "core/channel_settings.py",
     "core/features/service.py",
+    # Erasing an owner clears On with their account, in one transaction and with no actor.
+    "core/connections/agent_use.py",
 }
 _LEGACY_MODE = {"progress_plans", "thread_participation"}
 _PLACE = FeaturePlace(uuid.UUID(int=1), "slack", "C1", "T1")
