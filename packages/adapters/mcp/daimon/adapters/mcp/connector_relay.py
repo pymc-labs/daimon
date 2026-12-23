@@ -48,6 +48,7 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
+from daimon.core.door_send import may_send_write
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
@@ -825,10 +826,7 @@ class ConnectorRelay:
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if served[1].workspaces == frozenset({workspace}):
                 if self._calls_declared_write(key, message, claims, room_only=True) and (
-                    self._signed_door is None
-                    or credential.session_kind != "room"
-                    or credential.hold is not None
-                    or credential.routine_execution is not None
+                    self._signed_door is None or not may_send_write(credential)
                 ):
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:

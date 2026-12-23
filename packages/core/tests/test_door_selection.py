@@ -997,6 +997,15 @@ async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
         ({"scoped": True}, False),
         ({"held": "200"}, False),
         ({"attended": False}, False),
+        ({"dm": True}, True),
+        ({"dm": True, "private": True}, True),
+        ({"dm": True, "private": True, "rule": "deny"}, False),
+        ({"dm": True, "private": True, "held": "200"}, False),
+        ({"dm": True, "private": True, "attended": False}, False),
+        ({"dm": True, "private": True, "routine_id": AGENT}, False),
+        ({"dm": True, "private": True, "entry": "routine"}, False),
+        ({"dm": True, "private": True, "platform": "slack"}, False),
+        ({"dm": True, "private": True, "thread_id": "another-chat"}, False),
     ],
 )
 @pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
@@ -1013,7 +1022,15 @@ def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
         }
     )
     (declaration,) = settings.mcp_identity.doors
-    caller = replace(CALLER, **{k: v for k, v in change.items() if k in ("held", "attended")})
+    place = {}
+    if change.get("dm"):
+        place = {"kind": "dm", "room_id": None, "thread_id": "dm:private", "public_thread": False}
+    place.update(
+        (key, change[key])
+        for key in ("held", "attended", "routine_id", "entry", "platform", "thread_id")
+        if key in change
+    )
+    caller = replace(CALLER, **place)
     options = {k: v for k, v in change.items() if k in ("effects", "denied", "unattended_writes")}
     tool = change.get("tool", "revise")
     rule = change.get("rule")
