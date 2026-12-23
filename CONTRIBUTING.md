@@ -119,7 +119,7 @@ docs workflow and never committed, so a change to a settings field's
 `Field(description=...)`, the feature registry or an MCP tool's docstring needs
 no page edit. Run `scripts/generate_config_reference.py`,
 `generate_feature_reference.py` and `generate_mcp_tool_catalogue.py` to preview
-them under `docs/`. `CLAUDE.md` says which hand-written page a change belongs
+them under `docs/`. `AGENTS.md` says which hand-written page a change belongs
 on and how to write it; `scripts/check_docs.py` keeps those pages within their
 length budgets.
 
@@ -129,7 +129,7 @@ Regenerate with `uv run pytest packages/adapters/mcp/tests/test_tool_schema_snap
 --snapshot-update` (not under `-n auto`) and review the diff.
 
 CI's `conventions` job (`scripts/check_conventions.py`) enforces the changelog,
-migration and generated-page rules in `CLAUDE.md`; each failure names the section.
+migration and generated-page rules in `AGENTS.md`; each failure names the section.
 
 CI splits the Postgres-backed pytest run into parallel jobs, and the largest
 suites (`core`, `mcp`, `discord`) into shards by test file with

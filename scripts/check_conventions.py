@@ -1,6 +1,6 @@
 """The `conventions` CI job: fail on any breach of the delivery-flow rules.
 
-Checks the pull request's merge result against its base (CLAUDE.md "Changelog",
+Checks the pull request's merge result against its base (AGENTS.md "Changelog",
 "Migrations", "Documentation"; CONTRIBUTING.md). Every failure says what broke,
 why the rule exists, how to fix it and which section to read on latest main.
 The fragment, chain and marker checks are the existing scripts, run as they are.
@@ -39,7 +39,7 @@ class Rule:
     what: str
     why: str
     fix: str
-    read: str  # "CLAUDE.md" or "CONTRIBUTING.md", then the section
+    read: str  # "AGENTS.md" or "CONTRIBUTING.md", then the section
 
     def text(self, detail: str = "") -> str:
         doc, _, section = self.read.partition(" ")
@@ -58,7 +58,7 @@ RULES = {
         "restore it (git checkout <base> -- CHANGELOG.md) and put the entry in "
         "changes/<topic>.md as one '- **Bold lead.**' paragraph; only "
         "`scripts/changelog.py fold` edits CHANGELOG.md, deleting the fragments it folds.",
-        'CLAUDE.md "Changelog"',
+        'AGENTS.md "Changelog"',
     ),
     "generated-page": Rule(
         "A generated docs page is committed.",
@@ -66,7 +66,14 @@ RULES = {
         "and conflicts between branches.",
         "git rm --cached {path}; it is gitignored. Change the setting description, "
         "tool docstring or feature registry instead.",
-        'CLAUDE.md "Documentation"',
+        'AGENTS.md "Documentation"',
+    ),
+    "agent-rules-copy": Rule(
+        "CLAUDE.md is not the symlink to AGENTS.md.",
+        "coding agents load different file names, so a second copy means some of them "
+        "follow old rules.",
+        "move your text into AGENTS.md, then: ln -sfn AGENTS.md CLAUDE.md && git add CLAUDE.md",
+        'AGENTS.md "Working in this repo"',
     ),
     "snapshot-ambr": Rule(
         "An .ambr snapshot is committed under the MCP tests.",
@@ -89,7 +96,7 @@ RULES = {
         "Product code calls agent_name_lock outside an approved function.",
         "direct callers can bypass the shared transaction and creation cleanup.",
         "use agent_lifecycle.agent_creation for create and copy or reuse a lifecycle operation.",
-        'CLAUDE.md "One rule, every path"',
+        'AGENTS.md "One rule, every path"',
     ),
     "migration-edit": Rule(
         "A migration that is on the base branch is edited, renamed or deleted.",
@@ -97,7 +104,7 @@ RULES = {
         "what production applied.",
         "restore it (git checkout <base> -- {path}); fix forward with a new migration "
         "and run scripts/rechain_migrations.py.",
-        'CLAUDE.md "Migrations"',
+        'AGENTS.md "Migrations"',
     ),
     "changelog-fragment": Rule(
         "A changelog fragment in changes/ is malformed.",
@@ -105,7 +112,7 @@ RULES = {
         "malformed one corrupts the release notes.",
         "make it one '- **Bold lead.**' paragraph, no blank lines, wrapped lines "
         "indented two spaces, ending in a newline; re-run: python3 scripts/changelog.py check",
-        'CLAUDE.md "Changelog"',
+        'AGENTS.md "Changelog"',
     ),
     "migration-chain": Rule(
         "The migration chain or head.txt is stale or broken.",
@@ -114,7 +121,7 @@ RULES = {
         "merge main, run scripts/rechain_migrations.py (add --base upstream/main from a "
         "fork) and commit the result; if head.txt conflicts take main's copy, finish the "
         "merge, then run it.",
-        'CLAUDE.md "Migrations"',
+        'AGENTS.md "Migrations"',
     ),
     "migration-markers": Rule(
         "A migration misdeclares its 'downgrade:' or 'schema:' marker.",
@@ -123,7 +130,7 @@ RULES = {
         "(contract).",
         "set both docstring lines to the true value (alembic writes TODO-declare "
         "placeholders); re-run: python3 scripts/lint_migrations.py",
-        'CLAUDE.md "Migrations"',
+        'AGENTS.md "Migrations"',
     ),
 }
 
@@ -284,6 +291,10 @@ def check_tree(root: Path) -> list[Violation]:
         for p in tracked
         if p.startswith("packages/adapters/mcp/") and p.endswith(".ambr")
     ]
+    if "AGENTS.md" in tracked:
+        entry = _git("ls-files", "-s", "--", "CLAUDE.md", root=root)
+        if not entry.startswith("120000 ") or _git("show", ":CLAUDE.md", root=root) != "AGENTS.md":
+            found.append(Violation("agent-rules-copy", "CLAUDE.md"))
     config = tomllib.loads((root / "pyproject.toml").read_text())
     contracts = config.get("tool", {}).get("importlinter", {}).get("contracts", [])
     found += [

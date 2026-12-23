@@ -107,6 +107,35 @@ def test_agent_name_lock_is_reserved_for_lifecycle(tmp_path: Path, lock: str) ->
     _assert_explains(found[0], "One rule, every path")
 
 
+@pytest.mark.parametrize(
+    ("claude", "rules"),
+    [("symlink", []), ("copy", ["agent-rules-copy"]), ("missing", ["agent-rules-copy"])],
+)
+def test_claude_md_is_only_ever_the_link_to_agents_md(
+    tmp_path: Path, claude: str, rules: list[str]
+) -> None:
+    root = _repo(tmp_path, {"AGENTS.md": "# Rules\n"})
+    if claude == "symlink":
+        (root / "CLAUDE.md").symlink_to("AGENTS.md")
+    elif claude == "copy":
+        (root / "CLAUDE.md").write_text("# Rules\n")
+    _git(root, "add", "-A")
+    found = conv.check_tree(root)
+    assert [v.rule for v in found] == rules, f"got {found}"
+    for violation in found:
+        _assert_explains(violation, "Working in this repo")
+
+
+@pytest.mark.parametrize("rule", sorted(conv.RULES))
+def test_every_message_names_a_section_that_exists(rule: str) -> None:
+    doc, _, section = conv.RULES[rule].read.partition(" ")
+    assert not (_ROOT / doc).is_symlink(), f"{rule} sends the reader to a link, not to {doc}"
+    headings = [
+        line.lstrip("# ") for line in (_ROOT / doc).read_text().splitlines() if line[:1] == "#"
+    ]
+    assert section.strip('"') in headings, f"{rule} names a section {doc} does not have"
+
+
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
