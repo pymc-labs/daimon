@@ -362,6 +362,18 @@ class AskResult(BaseModel):
     )
 
 
+class AskStillRunning(ToolError):
+    """`ask` stopped waiting; the turn goes on under `handle`."""
+
+    def __init__(self, handle: str, seconds: float) -> None:
+        super().__init__(
+            f"Daimon did not finish a reply within "
+            f"{seconds:g} seconds and is still working; wait for it with "
+            f"await_turn and handle {handle}"
+        )
+        self.handle = handle
+
+
 def _ask_tool_result(result: AskResult) -> ToolResult:
     """Give the model prose plus image blocks alongside the typed payload.
 
@@ -2032,6 +2044,8 @@ async def _ask_impl(
     recheck: Callable[[], Awaitable[None]] | None = None,
     personal_memory: bool = False,
     on_read: OnRead | None = None,
+    deadline: float | None = None,
+    on_started: Callable[[str], None] | None = None,
 ) -> AskResult:
     """Start a turn (or continue one given ``handle``), wait boundedly for idle, and
     return its final reply.
@@ -2056,13 +2070,18 @@ async def _ask_impl(
             runtime, auth, handle, message, now=now, recheck=recheck
         )
     handle = started["handle"]
+    if on_started is not None:
+        on_started(handle)
     if conversation_of(handle) is not None:
-        return await _ask_chat(runtime, auth, handle, timeout_seconds=timeout_seconds, clock=clock)
+        return await _ask_chat(
+            runtime, auth, handle, timeout_seconds=timeout_seconds, clock=clock, deadline=deadline
+        )
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
     turn_event_id = started["turn_event_id"]
     turn_started_at = dt.datetime.fromisoformat(started["turn_started_at"])
-    deadline = clock() + timeout_seconds
+    if deadline is None:
+        deadline = clock() + timeout_seconds
     feed = feed or TurnFeed(runtime, auth, handle)
     woke: Woke | None = None
     try:
@@ -2153,11 +2172,7 @@ async def _ask_impl(
             if remaining <= 0:
                 if (observation := current_outcome.get()) is not None:
                     observation.finish(reason=TerminationReason.CEILING)
-                raise ToolError(
-                    f"Daimon did not finish a reply within "
-                    f"{timeout_seconds:g} seconds and is still working; wait for it with "
-                    f"await_turn and handle {handle}"
-                )
+                raise AskStillRunning(handle, timeout_seconds)
             woke = await _wait_for_news(
                 feed, TURN_STOPPED, worker=local_worker(runtime, handle), seconds=remaining
             )
@@ -2394,9 +2409,11 @@ async def _ask_chat(
     *,
     timeout_seconds: float,
     clock: Callable[[], float],
+    deadline: float | None = None,
 ) -> AskResult:
     """`ask`'s wait for a conversation on another provider: its final reply, or an error."""
-    deadline = clock() + timeout_seconds
+    if deadline is None:
+        deadline = clock() + timeout_seconds
     while True:
         news = await _chat_news(runtime, auth, handle, after=None)
         if news.status != "running":
@@ -2405,11 +2422,7 @@ async def _ask_chat(
             await _require_live_result_access(runtime, auth)
             return _asked(news)
         if clock() >= deadline:
-            raise ToolError(
-                f"Daimon did not finish a reply within "
-                f"{timeout_seconds:g} seconds and is still working; wait for it with "
-                f"await_turn and handle {handle}"
-            )
+            raise AskStillRunning(handle, timeout_seconds)
         await asyncio.sleep(min(1.0, deadline - clock()))
 
 

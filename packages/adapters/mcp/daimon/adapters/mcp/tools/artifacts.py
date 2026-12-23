@@ -28,6 +28,7 @@ from daimon.adapters.mcp.middleware.capability_gate import absent_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import call_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
 from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools.setup_target import (
     get_web_turn_origin,
@@ -1171,14 +1172,22 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
         auth, agent_id = await resolve(ctx, daimon_id)
         return auth, await hub_call(runtime, auth, agent_id, tool)
 
-    @mcp.tool(name="artifact_upload_url", description=_hub_doc("artifact_upload_url"))
+    @mcp.tool(
+        name="artifact_upload_url",
+        annotations=HUB_LABELS["artifact_upload_url"],
+        description=_hub_doc("artifact_upload_url"),
+    )
     async def hub_upload_url(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, filename: str = "page.html"
     ) -> UploadSlot:
         auth, _ = await person_of(ctx, daimon_id, "artifact_upload_url")
         return await upload_url_impl(runtime, auth, filename)
 
-    @mcp.tool(name="artifact_publish", description=_hub_doc("artifact_publish"))
+    @mcp.tool(
+        name="artifact_publish",
+        annotations=HUB_LABELS["artifact_publish"],
+        description=_hub_doc("artifact_publish"),
+    )
     async def hub_publish(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1218,19 +1227,31 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             rules=rules,
         )
 
-    @mcp.tool(name="artifact_list", description=_hub_doc("artifact_list"))
+    @mcp.tool(
+        name="artifact_list",
+        annotations=HUB_LABELS["artifact_list"],
+        description=_hub_doc("artifact_list"),
+    )
     async def hub_list(ctx: Context, daimon_id: str) -> Pages:  # pyright: ignore[reportUnusedFunction]
         auth, _ = await person_of(ctx, daimon_id, "artifact_list")
         return await list_impl(runtime, auth)
 
-    @mcp.tool(name="artifact_source", description=_hub_doc("artifact_source"))
+    @mcp.tool(
+        name="artifact_source",
+        annotations=HUB_LABELS["artifact_source"],
+        description=_hub_doc("artifact_source"),
+    )
     async def hub_source(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, slug: str, version: int | None = None
     ) -> SourceLink:
         auth, by = await person_of(ctx, daimon_id, "artifact_source")
         return await source_impl(runtime, auth, by=by, slug=slug, version=version)
 
-    @mcp.tool(name="artifact_db_query", description=_hub_doc("artifact_db_query"))
+    @mcp.tool(
+        name="artifact_db_query",
+        annotations=HUB_LABELS["artifact_db_query"],
+        description=_hub_doc("artifact_db_query"),
+    )
     async def hub_db_query(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1253,7 +1274,11 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             doc_id=doc_id,
         )
 
-    @mcp.tool(name="artifact_db_write", description=_hub_doc("artifact_db_write"))
+    @mcp.tool(
+        name="artifact_db_write",
+        annotations=HUB_LABELS["artifact_db_write"],
+        description=_hub_doc("artifact_db_write"),
+    )
     async def hub_db_write(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1280,12 +1305,20 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             sources=sources or (),
         )
 
-    @mcp.tool(name="artifact_delete", description=_hub_doc("artifact_delete"))
+    @mcp.tool(
+        name="artifact_delete",
+        annotations=HUB_LABELS["artifact_delete"],
+        description=_hub_doc("artifact_delete"),
+    )
     async def hub_delete(ctx: Context, daimon_id: str, slug: str) -> str:  # pyright: ignore[reportUnusedFunction]
         auth, by = await person_of(ctx, daimon_id, "artifact_delete")
         return await delete_impl(runtime, auth, by=by, slug=slug)
 
-    @mcp.tool(name="artifact_transfer", description=_hub_doc("artifact_transfer"))
+    @mcp.tool(
+        name="artifact_transfer",
+        annotations=HUB_LABELS["artifact_transfer"],
+        description=_hub_doc("artifact_transfer"),
+    )
     async def hub_transfer(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, slug: str, person: str
     ) -> Handed:
