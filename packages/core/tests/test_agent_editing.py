@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core import agent_editing
+from daimon.core import agent_editing, agent_lifecycle
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_editing import (
     AgentActor,
+    AgentDiscardFailedError,
     AgentEditDeps,
     AgentEditError,
     AgentPatch,
     PlaceEdit,
 )
 from daimon.core.authz import Subject, Surface
+from daimon.core.defaults import reconcile_agents
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
@@ -34,6 +40,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     build_no_retry_anthropic,
     json_body,
+    list_response,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -43,6 +50,100 @@ _TOOLSET: Tool = {
     "default_config": {"enabled": True, "permission_policy": _ALLOW},
     "configs": [{"name": "bash", "enabled": False, "permission_policy": _ALLOW}],
 }
+
+
+@pytest.mark.parametrize(
+    ("surface", "failure", "cleanup_failure"),
+    [
+        ("edit", "features", None),
+        ("edit", "owner", None),
+        ("edit", "commit", None),
+        ("edit", "cancelled_commit", None),
+        ("edit", "start", "lock"),
+        ("edit", "start", "commit"),
+        ("edit", "start", "provider"),
+        ("edit", "cancelled_commit", "lock"),
+        ("setup", "features", None),
+        ("setup", "owner", None),
+        ("setup", "commit", None),
+        ("setup", "cancelled_commit", None),
+    ],
+)
+async def test_failed_creation_discards_the_provider_record(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+    failure: str,
+    cleanup_failure: str | None,
+) -> None:
+    actor = await _actor(db_session)
+    made = ma_agent(id="ag_new", name="new", tenant_id=actor.tenant_id)
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
+    router.add(
+        "POST", r"/v1/agents", lambda _r, _m: httpx.Response(200, json=made.model_dump(mode="json"))
+    )
+    original = asyncio.CancelledError() if failure == "cancelled_commit" else RuntimeError(failure)
+    cleanup_error = RuntimeError("cleanup failed")
+    real_lock = agent_editing.agent_name_lock
+    lock_count = 0
+
+    @asynccontextmanager
+    async def lock(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal lock_count
+        lock_count += 1
+        cleanup = lock_count == 2
+        if cleanup and cleanup_failure == "lock":
+            raise cleanup_error
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as session:
+            yield session
+            if cleanup and cleanup_failure == "commit":
+                raise cleanup_error
+            if not cleanup and failure in ("commit", "cancelled_commit"):
+                raise original
+
+    archive = AsyncMock(side_effect=cleanup_error if cleanup_failure == "provider" else None)
+    module = agent_editing if surface == "edit" else agent_lifecycle
+    monkeypatch.setattr(agent_editing, "agent_name_lock", lock)
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    if failure == "features":
+        monkeypatch.setattr(reconcile_agents, "_sync_features", AsyncMock(side_effect=original))
+    if failure == "owner":
+        monkeypatch.setattr(module, "record_agent_creator", AsyncMock(side_effect=original))
+    start = AsyncMock(side_effect=original) if failure == "start" else None
+    expected = (
+        AgentDiscardFailedError
+        if cleanup_failure and isinstance(original, Exception)
+        else type(original)
+    )
+    with pytest.raises(expected) as raised:
+        deps = _deps(router, db_session_factory)
+        spec = AgentSpec(name="new", model="claude-sonnet-4-6")
+        if surface == "edit":
+            await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=True, start=start)
+        else:
+            await agent_lifecycle.create_user_agent(
+                deps.client,
+                deps.session_factory,
+                tenant_id=actor.tenant_id,
+                spec=spec,
+                account_id=actor.account_id,
+                public_url=None,
+                door_names=frozenset(),
+                creator_account_id=actor.account_id,
+                taken_message="taken",
+            )
+    assert lock_count == 2
+    assert raised.value is original or raised.value.__cause__ is original
+    if cleanup_failure == "lock":
+        archive.assert_not_awaited()
+    else:
+        archive.assert_awaited_once()
+        assert archive.await_args.args[1] == made.id
 
 
 def test_with_builtin_turns_one_tool_on_and_keeps_the_rest() -> None:

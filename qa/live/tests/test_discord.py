@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import JsonValue
@@ -439,14 +441,26 @@ def test_progress_reaction_survives_cleanup_in_history(
     driver.trigger["reactions"] = [{"emoji": {"name": "👀"}}]
     driver.current = [{"id": "answer", "channel_id": "thread", "content": "DONE"}]
     original = driver.turn_messages
+    started = utcnow()
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(
+        "qa.live.discord.time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+    )
+    monkeypatch.setattr("qa.live.discord.utcnow", lambda: started + timedelta(seconds=elapsed))
 
     def messages(channel_id: str, *, after: str, daimon_id: str) -> list[Message]:
         # Simulate a fast answer clearing its marker during the slower reads.
         driver.trigger["reactions"] = []
+        advance(0.01)
         return original(channel_id, after=after, daimon_id=daimon_id)
 
     monkeypatch.setattr(driver, "turn_messages", messages)
-    turn = Turn(1, "trigger", "parent", utcnow())
+    turn = Turn(1, "trigger", "parent", started)
     backend.collect(turn, 1)
     assert turn.trigger_reactions == []
     assert turn.trigger_reaction_history[0]["reactions"] == [{"emoji": {"name": "👀"}}]

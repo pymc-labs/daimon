@@ -1128,23 +1128,41 @@ async def test_the_sweep_removes_what_no_conversation_owns(setup: Setup) -> None
     assert (conv / key(1)).stat().st_mtime > 0, "a running conversation is touched"
 
 
+@pytest.mark.timeout(10)
 async def test_the_sweep_never_removes_a_container_started_while_it_runs(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    setup.containers.broken = True
-    await setup.runtime.start(key(5), "n5", {}, Limits(1, 1.0, 1))
-    await setup.runtime.start(key(2), "n2", {}, Limits(1, 1.0, 1))  # a leftover of key 2
-    setup.containers.broken = False
-    remove = setup.runtime.remove
+    loop = asyncio.get_running_loop()
+    replacements: list[str] = []
 
-    async def slow(name: str) -> None:
-        if name == key(5):  # key 2 starts while the sweep removes another container
-            assert (await setup.client.get(events(2))).status_code == 200
-        await remove(name)
+    async def replace_leftover() -> None:
+        # The sweep has already listed both old containers.
+        assert setup.nonce(key(2)) == "n2"
+        assert (await setup.client.get(events(2))).status_code == 200
+        replacements.append(setup.nonce(key(2)))
 
-    monkeypatch.setattr(setup.runtime, "remove", slow)
-    await setup.pool.sweep()
+    async def launch(name: str, env: Mapping[str, str]) -> Callable[[], Awaitable[None]]:
+        if name == key(5):
+            return replace_leftover
+        stop = await setup.containers.launch(name, env)
+        if env:
+            # The replacement is listening. Do not charge OS scheduling
+            # time against the readiness probe in this ownership test.
+            now = loop.time()
+            clock.setattr(loop, "time", lambda: now)
+        return stop
+
+    with monkeypatch.context() as clock:
+        setup.runtime.launcher = launch
+        setup.containers.broken = True
+        await setup.runtime.start(key(5), "n5", {}, Limits(1, 1.0, 1))
+        await setup.runtime.start(key(2), "n2", {}, Limits(1, 1.0, 1))
+        setup.containers.broken = False
+        await setup.pool.sweep()
+
     assert set(setup.runtime.containers) == {key(2)}
+    assert replacements == [setup.nonce(key(2))]
+    assert replacements[0] != "n2"
     assert setup.nonce(key(2)) == setup.pool.conversations[key(2)].nonce
 
 

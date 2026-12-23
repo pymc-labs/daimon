@@ -24,7 +24,7 @@ import datetime as dt
 import functools
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
@@ -42,17 +42,17 @@ from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resourc
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.authz import Surface
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
-from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER
+from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
+from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.door_creation import (
     DoorFallback,
     SessionMount,
     door_cleanup_step,
     revoke_app_chat,
-    revoke_session_doors,
 )
-from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
 from daimon.core.ma_identity import derive_agent_uuid
@@ -82,13 +82,15 @@ from daimon.core.session_exit import (
 )
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
-    DoorMount,
     MaSkill,
     SessionSnapshot,
     TokenScope,
     fingerprint_identity,
     fingerprint_mutable,
+    hash_mcp_servers,
+    private_chat_shared_memory_read_only,
     session_skills,
+    skill_versions,
     snapshot_from_created_session,
 )
 from daimon.core.sessions import create_session
@@ -98,10 +100,12 @@ from daimon.core.shared_threads import (
     record_shared_binding,
     resolve_shared_thread,
 )
+from daimon.core.skill_loading import fetch_loadable_skills_within, session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
+from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
 from daimon.core.stores.github_router_sessions import close_for_ma_session
 from daimon.core.stores.thread_sessions import (
@@ -117,6 +121,7 @@ from daimon.core.turn.admission import (
     reauthorize,
     restrict_inherited_memory,
 )
+from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -131,7 +136,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
 from mux.drivers.anthropic import SessionReads
 from mux.errors import ScopeViolation
-from mux.profiles import get_profile
+from mux.profiles import MANAGED_AGENTS, get_profile
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -149,6 +154,7 @@ class _DoorCreateKwargs(TypedDict, total=False):
     door_request: DoorRequest
     before_door_create: Callable[[], Awaitable[None]]
     on_mount: Callable[[SessionMount], None]
+    on_session_credential_mode: Callable[[bool], None]
 
 
 def _delivered_app_snapshot_state(
@@ -191,6 +197,8 @@ class ContinuityOutcome:
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
     files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
+    # The prefix includes quoted conversation, which an adapter needn't seed again.
+    has_previous_session: bool = False
 
     def session_state(self) -> SessionState:
         """This bind as `<turn_controls>` facts.
@@ -266,6 +274,7 @@ class PreparedTurn:
     session_ref: ResourceRef | None = None
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
+    hosted_receiver_mounted: bool = field(default=False, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -314,6 +323,32 @@ class ProviderPreparationRequest:
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
 
 
+async def with_recorded(request: ProviderPreparationRequest) -> ProviderPreparationRequest:
+    """`request` with what the conversation its host continues recorded
+    (`Admission.recorded_identity`): its slot's binding, on the turn's own revision, provider
+    and profile, in a thread or a DM alike. A new one (no reuse, a hand-over, another
+    backend) records nothing and takes the place's values. An agent's turn and its pin read
+    it in `prepare_source`, once its refusals have passed."""
+    from daimon.core.skill_loading import recorded_identity
+    from mux.contracts.ids import ThreadRef
+    from mux.state.lease import Slot
+
+    admission, revision = request.admission, request.admission.backend_revision
+    recorded = None
+    if revision is not None and request.reuse_existing and request.transfer is None:
+        store = request.deps.state_store or mux_state.PostgresStateStore(request.deps.sessionmaker)
+        account = None if admission.shared_owner is not None else request.scope.account_id
+        thread = ThreadRef(channel=revision.channel, thread_id=request.thread_id)
+        binding = await store.get_binding(Slot(thread=thread, account_id=account))
+        if binding is not None and (
+            binding.config_revision,
+            binding.provider,
+            binding.profile,
+        ) == (revision.local, revision.backend, revision.profile):
+            recorded = recorded_identity(binding.native_refs)
+    return replace(request, admission=replace(admission, recorded_identity=recorded))
+
+
 def _admitted_profile(admission: Admission) -> str:
     return (
         admission.backend_revision.profile
@@ -337,6 +372,13 @@ class FreshSession:
     # The admission as decided again right before the session was created
     # (`reauthorize`), so the turn runs under what the session was built with.
     admission: Admission | None = None
+    # Told with this session's first send (`CreatedSession.skill_notice`).
+    skill_notice: str | None = None
+
+
+type ReceiverOffer = Callable[
+    [Admission, SessionSnapshot | None, str | None], Awaitable[tuple[tuple[str, str, str], ...]]
+]
 
 
 __all__ = [
@@ -384,6 +426,107 @@ class CreatedSession:
     # so the session's signed-identity relay credential can name it.
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
     app_chat_jti: uuid.UUID | None = None
+    # The block naming the skills it loads instead (`loadable_skills_notice`), for its first send.
+    skill_notice: str | None = None
+    # The notice naming the skills it could not attach (`left_out_notice`), told to its
+    # agent when its mapping row is written (`insert_mapping`).
+    left_out: str | None = None
+
+
+async def _skill_names(
+    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, skills: Sequence[MaSkill]
+) -> tuple[str, ...]:
+    """What to call `skills` in a notice: their names, or how many when they can't be read."""
+    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(admission.account_id))
+    found = await fetch_loadable_skills_within(deps.anthropic, scope, skill_versions(skills))
+    if found is None:
+        return (f"{len(skills)} skills",)
+    return tuple(skill.name for skill in found)
+
+
+async def left_out_notice(
+    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, left_out: Sequence[MaSkill]
+) -> str | None:
+    """The block naming the skills a new conversation goes without past the attached limit
+    (`fit_attached`); None when it has none."""
+    if not left_out:
+        return None
+    names = await _skill_names(deps, admission, tenant_id, left_out)
+    return missing_skills_notice(names, attached_limit=AGENT_SKILL_CAP)
+
+
+async def loadable_notice(
+    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, loadable: Sequence[MaSkill]
+) -> str | None:
+    """The block naming the skills a new session loads on demand; None when it has none."""
+    if not loadable:
+        return None
+    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(admission.account_id))
+    held = skill_versions(loadable)
+    found = await fetch_loadable_skills_within(deps.anthropic, scope, held)
+    if found is None:
+        return loadable_skills_notice(len(held))
+    return loadable_skills_notice([(skill.name, skill.description) for skill in found])
+
+
+def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
+    grant, relay = admission.grant, admission.dm_routine_relay
+    return (
+        grant is not None
+        and grant.act_for_creator
+        and not grant.human_invocation
+        and relay is not None
+        and bool(relay.channel)
+        and relay.routine_id is not None
+        and relay.execution is not None
+        and relay.owner == grant.subject.platform_user_id
+        # A cold routine records the private scope as its channel before it binds a session.
+        and thread_id == grant.channel_id == admission.origin_channel_id == admission.private_dm_id
+        and grant.thread_id in (None, thread_id)
+        and admission.origin_thread_id in (None, thread_id)
+        and admission.config.responder_ma_agent_id == admission.agent.id
+    )
+
+
+def private_receiver_listing(
+    admission: Admission, thread_id: str, *, provider: str = MANAGED_AGENTS.provider
+) -> bool:
+    from daimon.core.door_selection import receiver_record_allowed
+
+    grant = admission.grant
+    return (
+        grant is not None
+        and grant.platform == "discord"
+        and grant.surface == Surface.DM
+        and grant.is_dm
+        and (
+            private_routine_receiver(admission, thread_id)
+            or (
+                grant.human_invocation
+                and not grant.act_for_creator
+                and admission.dm_routine_relay is None
+                and thread_id == grant.thread_id == admission.origin_thread_id
+            )
+        )
+        and thread_id.startswith("dm:")
+        and thread_id == admission.private_dm_id
+        and grant.asked_by is None
+        and not grant.subject.via_agent_key
+        and not grant.subject.operator
+        and not grant.helper_here
+        and not grant.helper_owned
+        and grant.hold is None
+        and admission.hold is None
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not admission.source_shared
+        and not admission.relay_scoped
+        and not admission.routine_sandbox_tools
+        and admission.slack_turn_context_id is None
+        and admission.config.thread_binding_kind in (None, "handoff")
+        and admission.config.responder_ma_agent_id == admission.agent.id
+        and receiver_record_allowed(admission.agent, provider=provider)
+    )
 
 
 def _door_request(
@@ -415,6 +558,43 @@ def _door_request(
         return None
 
     grant = admission.grant
+    relay = admission.dm_routine_relay
+    private_thread = (
+        admission.private_dm_id if relay is not None else (grant.thread_id if grant else None)
+    )
+    if (
+        platform == "discord"
+        and grant is not None
+        and grant.tenant_id == tenant_id
+        and private_thread
+        and grant.subject.platform_user_id
+        and private_receiver_listing(admission, private_thread)
+    ):
+        if relay is not None:
+            from daimon.core.door_selection import routine_read_receivers
+
+            candidates = tuple(
+                item
+                for item, _ in routine_read_receivers(settings, candidates, admission.agent.name)
+            )
+            if not candidates:
+                return None
+        return DoorRequest(
+            settings,
+            candidates,
+            CallPlace(
+                tenant_id,
+                "turn",
+                "discord",
+                "dm",
+                admission.account_id,
+                grant.subject.platform_user_id,
+                None,
+                private_thread,
+                attended=relay is None,
+                routine_id=relay.routine_id if relay is not None else None,
+            ),
+        )
     if (
         platform != "discord"
         or grant is None
@@ -441,7 +621,7 @@ def _door_request(
         or admission.source_shared
         or admission.relay_scoped
         or admission.routine_sandbox_tools
-        or admission.config.thread_binding_kind is not None
+        or admission.config.thread_binding_kind not in (None, "handoff")
         or admission.config.responder_ma_agent_id != admission.agent.id
         or admission.agent.id.startswith(DAIMON_ID_PREFIXES)
         or not isinstance(cast(object, admission.account_id), uuid.UUID)
@@ -551,7 +731,7 @@ async def _discard_door_session(
     *,
     tenant_id: uuid.UUID,
     session_id: str,
-    mount: DoorMount,
+    scoped_vault_id: str | None,
     app_chat_jti: uuid.UUID | None,
 ) -> None:
     from daimon.core.mux_compat import archive_vault
@@ -562,23 +742,10 @@ async def _discard_door_session(
 
     sessions = deps.sessionmaker
     check_release(sessions)
-    agent_id = derive_agent_uuid(
-        tenant_id=tenant_id,
-        ma_agent_id=str(admission.agent.id),
-    )
 
     async def close_router() -> None:
         async with sessions.begin() as db:
             await close_for_ma_session(db, ma_session_id=session_id)
-
-    async def revoke() -> None:
-        await revoke_session_doors(
-            sessions,
-            jtis={uuid.UUID(slot.first_jti) for slot in mount.slots},
-            now=dt.datetime.now(dt.UTC),
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-        )
 
     async def archive_session() -> None:
         scope = admitted_session_scope(
@@ -594,15 +761,16 @@ async def _discard_door_session(
             )
 
     async def archive_relay() -> None:
+        vault_id = scoped_vault_id
+        assert vault_id is not None
         scope = admitted_session_scope(
             admission,
             tenant_id=tenant_id,
             session_id=session_id,
         )
-        await archive_vault(deps.anthropic, mount.relay_vault_id, scope=scope)
+        await archive_vault(deps.anthropic, vault_id, scope=scope)
 
     await door_cleanup_step(sessions, "router", close_router)
-    await door_cleanup_step(sessions, "revoke", revoke)
     if app_chat_jti is not None:
         await door_cleanup_step(
             sessions,
@@ -610,7 +778,8 @@ async def _discard_door_session(
             functools.partial(revoke_app_chat, sessions, app_chat_jti),
         )
     await door_cleanup_step(sessions, "session", archive_session)
-    await door_cleanup_step(sessions, "relay_vault", archive_relay)
+    if scoped_vault_id is not None:
+        await door_cleanup_step(sessions, "relay_vault", archive_relay)
 
 
 async def create_ma_session(
@@ -647,6 +816,8 @@ async def create_ma_session(
     """
     if _admitted_profile(admission) != "anthropic.managed_agents":
         raise AdmissionDenied(reason="backend_unsupported")
+    from daimon.core.mcp_identity import session_kind_for_thread
+
     original_request = (
         _door_request(
             deps,
@@ -786,14 +957,21 @@ async def create_ma_session(
         mapping_id = uuid.uuid4()
 
         evidence: SessionMount | None = None
+        uses_receiver_session_credentials = False
 
         def capture_mount(value: SessionMount) -> None:
             nonlocal evidence
             check_forward(guarded)
             evidence = value
 
+        def capture_credential_mode(enabled: bool) -> None:
+            nonlocal uses_receiver_session_credentials
+            uses_receiver_session_credentials = enabled
+
         # A new session takes this place's current identity features and keeps them.
-        identity = admission.identity
+        identity = session_identity(admission, deps.mcp)
+        fit = fit_attached(identity, admission)
+        admission = replace(admission, channel_skills=fit.kept)
 
         async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
             nonlocal excluded_repo_urls, delivered_app_access, evidence
@@ -807,6 +985,7 @@ async def create_ma_session(
                     "door_request": request,
                     "before_door_create": mounted_fence,
                     "on_mount": capture_mount,
+                    "on_session_credential_mode": capture_credential_mode,
                 }
             return await create_session(
                 deps.anthropic,
@@ -828,6 +1007,9 @@ async def create_ma_session(
                 github_mcp_router=deps.github_mcp_router,
                 extra_resources=extra_resources,
                 memory_read_only=admission.memory_read_only,
+                shared_memory_read_only=private_chat_shared_memory_read_only(
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+                ),
                 # A chat session is keyed on the caller's account, so it belongs to one
                 # person and may carry that person's own memory, unless it is off here.
                 personal_memory=True,
@@ -850,7 +1032,11 @@ async def create_ma_session(
                 private_dm_id=admission.private_dm_id,
                 budget_channel_id=admission.budget_channel_id,
                 origin_channel_id=admission.origin_channel_id,
-                origin_thread_id=admission.origin_thread_id,
+                origin_thread_id=(
+                    request.caller.thread_id
+                    if request is not None and request.caller.routine_id is not None
+                    else admission.origin_thread_id
+                ),
                 origin_seal_ids=frozenset(seal),
                 before_create=fence,
                 on_app_access=capture_app_access,
@@ -863,6 +1049,11 @@ async def create_ma_session(
                 relay_dm_routine=admission.dm_routine_relay,
                 identity=identity,
                 **door_kwargs,
+                session_kind=(
+                    session_kind_for_thread(request.caller.thread_id or "")
+                    if request is not None
+                    else None
+                ),
             )
 
         while True:
@@ -928,10 +1119,15 @@ async def create_ma_session(
         # From here until `CreatedSession` is returned no row names the session and
         # no caller holds its id, so a cancel (Stop, the ceiling) or a database error
         # in the personal-memory lookup below would leave it live upstream for good.
+        loadable = identity.loadable_skills(
+            admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
+        )
         try:
             if evidence is None and door_candidates:
                 restore_ordinary()
             check_forward(guarded)
+            skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
+            left_out = await left_out_notice(deps, admission, tenant_id, fit.over)
             async with deps.sessionmaker() as session:
                 personal_memory_store_id = await get_personal_memory_store_id(
                     session,
@@ -973,8 +1169,9 @@ async def create_ma_session(
                 sent_skills=session_skills(
                     admission.agent,
                     identity.extra_skills(admission.channel_skills, admission.platform_skill_ids),
-                    agent_skills=identity.agent_skills,
+                    identity=identity,
                 ),
+                loadable_skills=loadable,
                 sent_system=identity.system(admission.agent.system, platform),
                 github_mode=github_mode,
                 personal_memory_store_ids=(
@@ -993,6 +1190,7 @@ async def create_ma_session(
                         (url, dt.datetime.now(dt.UTC)) for url in excluded_repo_urls
                     ),
                     "unavailable_notice_pending": excluded_repo_urls,
+                    "uses_receiver_session_credentials": uses_receiver_session_credentials,
                 }
             )
             if evidence is not None:
@@ -1000,7 +1198,10 @@ async def create_ma_session(
                     snapshot = SessionSnapshot.model_validate(
                         {
                             **snapshot.model_dump(mode="python"),
-                            "door_mount": evidence.door_mount,
+                            "has_declared_receiver": True,
+                            "declared_receivers": evidence.declared_receivers,
+                            "receiver_vault_id": evidence.receiver_vault_id,
+                            "receiver_only": evidence.receiver_only,
                             "tools_sha256": evidence.tools_sha256,
                             "mcp_servers_sha256": evidence.mcp_servers_sha256,
                         }
@@ -1014,6 +1215,8 @@ async def create_ma_session(
                 seal_ids=frozenset(seal),
                 mapping_id=mapping_id,
                 app_chat_jti=evidence.app_chat_jti if evidence is not None else None,
+                skill_notice=skill_notice,
+                left_out=left_out,
             )
         except BaseException:
             if release_failed(guarded):
@@ -1025,7 +1228,7 @@ async def create_ma_session(
                     admission,
                     tenant_id=tenant_id,
                     session_id=ma_session.id,
-                    mount=evidence.door_mount,
+                    scoped_vault_id=evidence.receiver_vault_id if evidence.receiver_only else None,
                     app_chat_jti=evidence.app_chat_jti,
                 )
                 await finish_door_recovery(guarded, discard)
@@ -1103,11 +1306,21 @@ async def insert_mapping(
             admission.grant is not None and admission.grant.public_thread,
         ),
     )
+    if created.left_out is not None:
+        await record_agent_notices(
+            db,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+            agent_id=admission.agent.id,
+            texts=[created.left_out],
+        )
     return FreshSession(
         ma_session_id=created.ma_session_id,
         mapping_id=row.id,
         snapshot=snapshot,
         admission=created.admission,
+        skill_notice=created.skill_notice,
     )
 
 
@@ -1124,6 +1337,7 @@ async def create_fresh_session(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     door_candidates: tuple[DoorRegistration, ...] = (),
+    receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
     """Create a brand-new MA session and commit its `thread_sessions` row.
 
@@ -1136,13 +1350,17 @@ async def create_fresh_session(
     records about where that work came from. A first session for a thread
     passes none of them.
     """
+    offered = await receiver_offer(admission, None, None) if receiver_offer is not None else ()
     grant = admission.grant
     forwarded = (
         door_candidates
         if door_candidates
         and grant is not None
         and session_account_id == admission.account_id
-        and thread_id == admission.origin_thread_id == grant.thread_id
+        and (
+            thread_id == admission.origin_thread_id == grant.thread_id
+            or private_routine_receiver(admission, thread_id)
+        )
         else ()
     )
     original_deps = deps
@@ -1173,8 +1391,10 @@ async def create_fresh_session(
             predecessor_session_id=predecessor_session_id,
             platform=platform,
         )
-        mount = created.snapshot.door_mount
-        if mount is None:
+        if offered:
+            snapshot = created.snapshot.model_copy(update={"receiver_offered": offered})
+            created = replace(created, snapshot=snapshot)
+        if not created.snapshot.receiver_bindings:
             check_forward(guarded)
             if forwarded:
                 ordinary_factory(guarded)
@@ -1225,7 +1445,9 @@ async def create_fresh_session(
                 created.admission or admission,
                 tenant_id=tenant_id,
                 session_id=created.ma_session_id,
-                mount=mount,
+                scoped_vault_id=(
+                    created.snapshot.receiver_vault_id if created.snapshot.receiver_only else None
+                ),
                 app_chat_jti=created.app_chat_jti,
             )
             await finish_door_recovery(guarded, discard)
@@ -1715,13 +1937,14 @@ async def bind_session_impl(
         request, runtimes = scope_channel_runtimes(request)
 
         async def _prepare_provider() -> PreparedTurn:
-            selected = request
             from daimon.core.turn.runtime_manifest import serves_source
 
             if serves_source(admission):
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
                 selected = await read_preparation_counterpart(request)
+            else:
+                selected = await with_recorded(request)
             result = await prepare(selected)
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.
@@ -1734,7 +1957,16 @@ async def bind_session_impl(
                 from daimon.core.turn.unattended import without_builtins
 
                 native_spec = without_builtins(native_spec)
-            result = replace(result, _native_spec=native_spec)
+            from daimon.core.turn.runtime_manifest import has_hosted_receiver
+
+            result = replace(
+                result,
+                _native_spec=native_spec,
+                hosted_receiver_mounted=(
+                    result.native_chat_session_id is None
+                    and has_hosted_receiver(deps.settings, selected)
+                ),
+            )
             ref = result.session_ref
             backend = result.backend
             # A shared thread's session may belong to the thread's owner or carry
@@ -1850,6 +2082,142 @@ async def bind_session_impl(
 
             return seed
 
+        settings = deps.settings
+        candidates = (
+            eligible_door_registrations(settings)
+            if settings is not None and platform == "discord"
+            else ()
+        )
+
+        async def receiver_offer(
+            admission: Admission, recorded: SessionSnapshot | None, session_id: str | None
+        ) -> tuple[tuple[str, str, str], ...]:
+            from daimon.core.door_comparison import (
+                installed_write_present,
+                recorded_door_registration,
+            )
+            from daimon.core.door_selection import (
+                PRIVATE_DRAFT,
+                declared_door_choice,
+                door_declaration,
+                placed_doors,
+            )
+            from daimon.core.session_ports_compat import retrieve_session_record, session_scope
+            from daimon_door import digest
+
+            receiver_settings = settings
+            if (
+                receiver_settings is None
+                or admission.account_id != session_account_id
+                or admission.origin_thread_id != thread_id
+            ):
+                return ()
+            own_servers = {server.name for server in admission.agent.mcp_servers}
+            servers_hash = hash_mcp_servers(admission.agent.mcp_servers)
+            # A matching registration could already have been offered with reads alone.
+            draft_hash = digest(f"{servers_hash}\n{PRIVATE_DRAFT}")
+            write_hash = f"writes:{servers_hash}"
+            history = recorded.receiver_offered if recorded is not None else ()
+            installed = {
+                item.name: recorded_door_registration(receiver_settings, recorded, item)
+                for item in candidates
+                if recorded is not None
+            }
+            recorded_writes: set[tuple[str, str]] = (
+                {
+                    (slot.name, slot.digest)
+                    for slot in recorded.declared_receivers
+                    if any(tool != PRIVATE_DRAFT for tool in slot.writes)
+                }
+                if recorded is not None
+                else set()
+            )
+            private = private_receiver_listing(admission, thread_id)
+
+            def untried(item: DoorRegistration) -> bool:
+                key = (item.name, item.digest)
+                if installed.get(item.name) is None:
+                    return all(
+                        (*key, marker) not in history for marker in (servers_hash, draft_hash)
+                    )
+                if session_id is None:
+                    return False
+                declaration = door_declaration(receiver_settings, item)
+                if declaration is None:
+                    return False
+                if private:
+                    return (
+                        admission.dm_routine_relay is None
+                        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
+                        and (*key, draft_hash) not in history
+                    )
+                return (
+                    admission.hold is None
+                    and (*key, write_hash) not in history
+                    and key not in recorded_writes
+                    and any(
+                        tool != PRIVATE_DRAFT
+                        for tool in declared_door_choice(item, declaration).writes
+                    )
+                )
+
+            request = _door_request(
+                deps,
+                admission,
+                tenant_id=tenant_id,
+                platform=platform,
+                candidates=tuple(
+                    item for item in candidates if item.name not in own_servers and untried(item)
+                ),
+            )
+            if request is None:
+                return ()
+            choices = await placed_doors(
+                deps.sessionmaker,
+                request,
+                agent=admission.agent,
+                policy=receiver_settings.tool_safety,
+                clock=now,
+            )
+            offers: list[tuple[str, str, str]] = []
+            native = None
+            for choice in choices:
+                item = choice.registration
+                bound = installed.get(item.name)
+                draft = private and PRIVATE_DRAFT in choice.writes
+                writes = tuple(tool for tool in choice.writes if tool != PRIVATE_DRAFT)
+                if bound is not None:
+                    tools = (PRIVATE_DRAFT,) if draft else writes
+                    if not tools:
+                        continue
+                    assert session_id is not None
+                    declaration = door_declaration(receiver_settings, item)
+                    assert declaration is not None
+                    if native is None:
+                        try:
+                            native = await retrieve_session_record(
+                                deps.anthropic.with_options(max_retries=0),
+                                session_id,
+                                scope=session_scope(
+                                    tenant_id=tenant_id,
+                                    account_id=session_account_id,
+                                    call_site="receiver_offer",
+                                ),
+                            )
+                        except (anthropic_pkg.AnthropicError, TimeoutError):
+                            # Missing inspection evidence cannot justify replacing a working chat.
+                            return ()
+                    if any(
+                        installed_write_present(native, declaration, bound, tool) for tool in tools
+                    ):
+                        continue
+                key = (item.name, item.digest)
+                if bound is None or draft:
+                    offers.append((*key, draft_hash if draft else servers_hash))
+                if request.caller.kind == "channel" and writes:
+                    offers.append((*key, write_hash))
+            return tuple(offers)
+
         # `SessionOps` is built here rather than at import time so that
         # `create_session` and the store helpers resolve from this module's
         # globals when the bind runs, which is what keeps them patchable.
@@ -1858,7 +2226,15 @@ async def bind_session_impl(
             current,
             ops=SessionOps(
                 read_live_row=get_live_thread_session,
-                create_fresh=create_fresh_session,
+                create_fresh=(
+                    functools.partial(
+                        create_fresh_session,
+                        door_candidates=candidates,
+                        receiver_offer=receiver_offer,
+                    )
+                    if candidates
+                    else create_fresh_session
+                ),
                 bind_record=bind_recorder,
             ),
             tenant_id=tenant_id,
@@ -1872,6 +2248,7 @@ async def bind_session_impl(
             deadline=effective_deadline,
             now=now,
             find_carry_over=find_carry_over,
+            receiver_offer=receiver_offer if candidates else None,
         )
         if isinstance(outcome, PreparationDeferred):
             prepared_turn = await _decide_reuse_again(deps, outcome.prepared, now=now)

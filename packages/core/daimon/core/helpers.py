@@ -436,7 +436,9 @@ class _Desk:
             thread_key=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
             asked_by=asking.responder_ma_agent_id,
         )
-        admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
+        admission = await admit_helper(
+            deps, request, call, now=datetime.now(UTC), reuse_existing=lane is None
+        )
         revision = admission.backend_revision
         if lane is not None and (
             revision is None or _price_of(revision.profile, running_on(admission)["model"]) is None

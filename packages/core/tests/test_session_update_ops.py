@@ -42,8 +42,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import (
-    DoorMount,
-    DoorSlot,
+    DeclaredReceiver,
     SessionSnapshot,
     hash_env_bytes,
     hash_mcp_servers,
@@ -976,8 +975,8 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
 @pytest.mark.parametrize(
     ("mounted", "address"),
     [
-        pytest.param(True, "https://example.test/mcp-identity/receiver", id="withdrawn"),
-        pytest.param(True, "https://EXAMPLE.test:443/mcp-identity/receiver", id="alias"),
+        pytest.param(True, "https://example.test/mcp/connectors/receiver", id="withdrawn"),
+        pytest.param(True, "https://EXAMPLE.test:443/mcp/connectors/receiver", id="alias"),
         pytest.param(False, "https://example.test/mcp-identity/receiver", id="ordinary"),
     ],
 )
@@ -990,9 +989,11 @@ async def test_remirror_excludes_original_receiver_addresses(
     async with sessionmaker.begin() as db:
         tenant = await make_tenant(db, workspace_id="workspace-1", id=uuid.UUID(int=4))
         account = await make_account(db, tenant=tenant, id=uuid.UUID(int=5))
+    from daimon.core.mcp_auth import receiver_session_token_label
+
     agent_id = uuid.UUID(int=1)
     grant = str(uuid.UUID(int=2))
-    receiver = "https://example.test/mcp-identity/receiver"
+    receiver = "https://example.test/mcp/connectors/receiver"
     ordinary = "https://example.test/mcp-identity/ordinary"
     session = ma_session(
         id="sess_example",
@@ -1011,17 +1012,15 @@ async def test_remirror_excludes_original_receiver_addresses(
         recorded = SessionSnapshot.model_validate(
             {
                 **recorded.model_dump(),
-                "door_mount": DoorMount(
-                    relay_vault_id="vlt_relay",
-                    slots=(
-                        DoorSlot(
-                            name="receiver",
-                            digest="digest-example",
-                            local_url=receiver,
-                            channel_scoped=False,
-                            credential_id="vcrd_receiver",
-                            first_jti=str(uuid.UUID(int=3)),
-                        ),
+                "receiver_only": True,
+                "receiver_vault_id": "vlt_caller",
+                "has_declared_receiver": True,
+                "declared_receivers": (
+                    DeclaredReceiver(
+                        name="receiver",
+                        digest="digest-example",
+                        local_url=receiver,
+                        channel_scoped=False,
                     ),
                 ),
             }
@@ -1044,9 +1043,18 @@ async def test_remirror_excludes_original_receiver_addresses(
         "id": "vcrd_receiver",
         "type": "vault_credential",
         "display_name": None,
-        "vault_id": "vlt_relay",
+        "vault_id": "vlt_caller" if mounted else "vlt_relay",
         "auth": {"type": "static_bearer", "mcp_server_url": address},
-        "metadata": {},
+        "metadata": (
+            {
+                "daimon_chat_session": grant,
+                "daimon_chat_identity": str(agent_id),
+                "daimon_session_kind": "room",
+                "daimon_receiver_name": "receiver",
+            }
+            if mounted
+            else {}
+        ),
     }
     calls: list[tuple[str, str]] = []
     created_urls: list[str] = []
@@ -1059,11 +1067,20 @@ async def test_remirror_excludes_original_receiver_addresses(
             case "GET", "/v1/sessions/sess_example":
                 return httpx.Response(200, json=session.model_dump(mode="json"))
             case "GET", "/v1/vaults/vlt_caller/credentials":
-                return httpx.Response(200, json={"data": [], "next_page": None})
+                return httpx.Response(
+                    200, json={"data": [receiver_slot] if mounted else [], "next_page": None}
+                )
             case "GET", "/v1/vaults/vlt_relay/credentials":
                 return httpx.Response(
-                    200, json={"data": [ordinary_slot, receiver_slot], "next_page": None}
+                    200,
+                    json={
+                        "data": [ordinary_slot] if mounted else [ordinary_slot, receiver_slot],
+                        "next_page": None,
+                    },
                 )
+            case "POST", "/v1/vaults/vlt_caller/credentials/vcrd_receiver":
+                assert json.loads(request.content)["metadata"]["daimon_receiver_name"] == "receiver"
+                return httpx.Response(200, json=receiver_slot)
             case "POST", "/v1/vaults/vlt_relay/credentials/vcrd_ordinary":
                 return httpx.Response(200, json=ordinary_slot)
             case "POST", "/v1/vaults/vlt_relay/credentials":
@@ -1097,7 +1114,7 @@ async def test_remirror_excludes_original_receiver_addresses(
             now=_NOW,
         )
 
-    assert created_urls == ([] if mounted else [receiver]), (
+    assert created_urls == ([] if mounted else [address]), (
         "only ordinary refresh may add the address"
     )
     expected_calls = [
@@ -1108,13 +1125,24 @@ async def test_remirror_excludes_original_receiver_addresses(
         ("GET", "/v1/vaults/vlt_caller/credentials"),
         ("GET", "/v1/vaults/vlt_caller/credentials"),
     ]
-    if not mounted:
+    if mounted:
+        expected_calls = [
+            expected_calls[0],
+            ("GET", "/v1/vaults/vlt_caller/credentials"),
+            ("GET", "/v1/vaults/vlt_caller/credentials"),
+            ("POST", "/v1/vaults/vlt_caller/credentials/vcrd_receiver"),
+            *expected_calls[1:4],
+        ]
+    else:
         expected_calls.insert(4, ("POST", relay_path))
     assert calls == expected_calls, "renew the ordinary sibling and retrieve the session once"
     assert isinstance(result, AppliedOps), "refresh should succeed"
     assert result.snapshot == recorded, "refresh should preserve the recorded snapshot"
     async with sessionmaker() as db:
         rows = await list_mcp_tokens(db, now=_NOW, tenant_id=tenant.id, include_inactive=True)
-    assert len(rows) == 1 and rows[0].label == f"vault-chat:{rows[0].jti}", (
-        "only the ordinary sibling issues a credential"
-    )
+    ordinary_rows = [row for row in rows if row.label == f"vault-chat:{row.jti}"]
+    assert len(ordinary_rows) == 1
+    assert len(rows) == (2 if mounted else 1)
+    if mounted:
+        (scoped,) = [row for row in rows if row not in ordinary_rows]
+        assert scoped.label == receiver_session_token_label(scoped.jti)

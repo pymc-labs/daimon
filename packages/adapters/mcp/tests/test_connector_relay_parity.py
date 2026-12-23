@@ -19,9 +19,15 @@ from typing import Any, Literal, cast
 from urllib.parse import parse_qs
 
 import httpx
+import jwt
 import pytest
 from cryptography.fernet import MultiFernet
-from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
+from daimon.adapters.mcp.auth import verifier as auth_verifier
+from daimon.adapters.mcp.auth.verifier import (
+    CHAT_EXECUTION_CLAIM,
+    TOKEN_JTI_CLAIM,
+    DaimonJWTVerifier,
+)
 from daimon.adapters.mcp.connector_relay import (
     CONNECTOR_ROUTE,
     FAILED_TEXT,
@@ -33,10 +39,20 @@ from daimon.adapters.mcp.connector_relay import (
     relay_token,
     relay_turn,
     route_github,
+    session_credential,
 )
+from daimon.adapters.mcp.door_relay import SessionRequest
+from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
 from daimon.core import host_calls
 from daimon.core.authz import Subject
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpIdentitySettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.connector_relay import (
     Connector,
@@ -47,9 +63,11 @@ from daimon.core.connector_relay import (
     relay_url,
     relay_verdict,
 )
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM
+from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
@@ -83,8 +101,10 @@ from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from pydantic import HttpUrl, JsonValue, PostgresDsn, SecretStr
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .harness import auth_identity
@@ -98,6 +118,7 @@ _USER = "user-1"
 _MA_AGENT = "agent_x"
 _MESSAGE = "msg-1"
 _KEY = "notes"
+_ID = str(uuid.UUID(int=7))
 _UPSTREAM_WIRE = [
     json.loads(line)
     for line in Path(__file__).with_name("connector_relay_wire.jsonl").read_text().splitlines()
@@ -205,6 +226,9 @@ class Rig:
     # Off by default (the provider receives what connectors return); these tests turn it on.
     features: dict[str, str] = field(default_factory=lambda: {"mcp_connector_relay": "on"})
     policy: ToolSafetyPolicy | None = None
+    receivers: tuple[dict[str, Any], ...] = ()
+    #: What the signed handler was given.
+    signed: list[SessionRequest] = field(default_factory=list[SessionRequest])
 
     def claims(self, **changes: Any) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -237,6 +261,14 @@ class Rig:
         settings = _settings(**self.features)
         if self.policy is not None:
             settings = settings.model_copy(update={"tool_safety": self.policy})
+        if self.receivers:
+            identity = McpIdentitySettings.model_validate({"servers": list(self.receivers)})
+            settings = settings.model_copy(update={"mcp_identity": identity})
+
+        async def signed_door(request: SessionRequest) -> Response:
+            self.signed.append(request)
+            return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"signed": True}})
+
         return ConnectorRelay(
             auth=self.verifier,
             settings=settings,
@@ -246,6 +278,7 @@ class Rig:
             token_for=token_for,
             post_card=post_card,
             open_session=self.upstream.open,
+            signed_door=signed_door,
         )
 
     async def send(
@@ -256,6 +289,7 @@ class Rig:
         claims: dict[str, Any] | None = None,
         key: str = _KEY,
         relay: ConnectorRelay | None = None,
+        verb: str = "POST",
     ) -> httpx.Response:
         bearer = f"t-{uuid.uuid4()}"
         self.verifier.claims[bearer] = claims if claims is not None else self.claims()
@@ -265,12 +299,17 @@ class Rig:
             transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
         ) as client:
             body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-            return await client.post(
-                f"/connectors/{key}", json=body, headers={"authorization": f"Bearer {bearer}"}
+            return await client.request(
+                verb,
+                f"/connectors/{key}",
+                json=body,
+                headers={"authorization": f"Bearer {bearer}"},
             )
 
 
-async def _make_rig(sessions: async_sessionmaker[AsyncSession], *, attended: bool) -> Rig:
+async def _make_rig(
+    sessions: async_sessionmaker[AsyncSession], *, attended: bool, private: bool = False
+) -> Rig:
     now = dt.datetime.now(dt.UTC)
     grant = f"grant-{uuid.uuid4()}"
     async with sessions.begin() as session:
@@ -285,7 +324,7 @@ async def _make_rig(sessions: async_sessionmaker[AsyncSession], *, attended: boo
             account_id=account.id,
             platform="discord",
             parent_channel_id="channel-1",
-            thread_id="thread-1",
+            thread_id="dm:private" if private else "thread-1",
             responder_ma_agent_id=_MA_AGENT,
             responder_name="Researcher",
             configuration_target_ma_agent_id=None,
@@ -739,6 +778,44 @@ async def test_a_failing_connector_answers_a_plain_failure(rig: Rig) -> None:
     assert body["error"]["message"] == FAILED_TEXT, f"a plain failure: {body}"
 
 
+@pytest.mark.parametrize("method", ["tools/list", "tools/call"])
+@pytest.mark.parametrize("error", [McpOAuthFlowError, httpx.ConnectError])
+async def test_refresh_failure_has_the_same_reply_as_a_connector_failure(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, method: str, error: type[Exception]
+) -> None:
+    relay = rig.relay()
+
+    async def fail_refresh(_turn: RelayTurn, _connector: Connector) -> str:
+        raise error("refresh failed")
+
+    monkeypatch.setattr(relay, "_token_for", fail_refresh)
+    response = await rig.send(method, relay=relay)
+    body = response.json()
+    if method == "tools/list":
+        assert body["error"]["message"] == FAILED_TEXT
+    else:
+        assert body["result"]["content"][0]["text"] == FAILED_TEXT
+
+
+async def test_http_failure_after_token_retrieval_reports_transport(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay = rig.relay()
+    kinds: list[str] = []
+
+    async def fail_list(*_args: object) -> None:
+        raise httpx.CloseError("upstream close failed")
+
+    def record(_turn: RelayTurn, _code: str, _key: str, kind: str) -> None:
+        kinds.append(kind)
+
+    monkeypatch.setattr(relay, "_list", fail_list)
+    monkeypatch.setattr(relay, "_report", record)
+    assert (await rig.send("tools/list", relay=relay)).json()["error"]["message"] == FAILED_TEXT
+    assert kinds == ["transport"]
+
+
 async def test_server_keys_resolve_only_in_the_turns_tenant_and_agent(rig: Rig) -> None:
     """Another agent's or tenant's credential, an unknown key, or MA's own credential fail."""
     other_agent = rig.claims(chat_agent_id=str(uuid.uuid4()))
@@ -747,8 +824,9 @@ async def test_server_keys_resolve_only_in_the_turns_tenant_and_agent(rig: Rig) 
     assert (await rig.send("tools/list", claims=other_tenant)).status_code == 403, "tenant"
     assert (await rig.send("tools/list", key="other")).status_code == 404, "unknown key"
     # Managed Agents turns can show cards and call connectors natively: no relay.
-    native = rig.claims(no_confirmation_surface=False)
-    assert (await rig.send("tools/list", claims=native)).status_code == 403, "MA unchanged"
+    native = _on_claude_claims(rig)
+    assert _result(await rig.send("tools/list", claims=native)) == {"tools": []}, "MA gets none"
+    assert "error" in (await rig.send("tools/call", {"name": "read"}, claims=native)).json()
     malformed = rig.claims(requester_account_id="not-a-uuid")
     assert (await rig.send("tools/list", claims=malformed)).status_code == 403, "malformed"
     assert set(rig.loads) == {(rig.tenant_id, rig.agent_id)}, "only this agent's spec loads"
@@ -1064,3 +1142,434 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
 
 async def _no_card(_turn: RelayTurn, _origin: object, _row: HostCallCardRow) -> bool:
     return False
+
+
+# --- a declared signed receiver ----------------------------------------------------
+
+
+def _receiver(name: str = _KEY, **changes: Any) -> dict[str, Any]:
+    return {
+        "name": name,
+        "audience": name,
+        "issuer": "example",
+        "url": "https://receiver.example.com/mcp",
+        "agents": ["Researcher"],
+        "workspaces": ["discord:guild-1"],
+        "channel_scoped": False,
+        "door": {"tools": [["read", "read"]]},
+        **changes,
+    }
+
+
+@pytest.fixture
+def discovery_app() -> Starlette:
+    sessions = async_sessionmaker()
+
+    async def unreachable(*args: object) -> Any:
+        pytest.fail("Discovery without verified authority reached a connector or receiver")
+
+    identity = McpIdentitySettings.model_validate({"servers": [_receiver()]})
+    settings = _settings().model_copy(update={"mcp_identity": identity})
+    relay = ConnectorRelay(
+        auth=DaimonJWTVerifier(secret=_SECRET.encode(), sessionmaker=sessions),
+        settings=settings,
+        sessionmaker=sessions,
+        public_url=_PUBLIC,
+        load_connectors=unreachable,
+        token_for=unreachable,
+        post_card=unreachable,
+        signed_door=unreachable,
+    )
+    return Starlette(
+        routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST"])]
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "verb", "method", "status"),
+    [
+        (_KEY, "POST", "tools/list", 200),
+        (_KEY, "POST", "initialize", 200),
+        (_KEY, "POST", "notifications/initialized", 202),
+        (_KEY, "POST", "tools/call", 500),
+        (_KEY, "POST", "oversize", 500),
+        (_KEY, "GET", "tools/list", 500),
+        (f"{_KEY}?other=1", "POST", "tools/list", 500),
+        ("%6eotes", "POST", "tools/list", 500),
+        ("ordinary", "POST", "tools/list", 500),
+    ],
+)
+@pytest.mark.parametrize("failure", ["database", "timeout"])
+async def test_receiver_discovery_during_verifier_failure(
+    discovery_app: Starlette,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    verb: str,
+    method: str,
+    status: int,
+    failure: str,
+) -> None:
+    async def unavailable(*args: object, **kwargs: object) -> None:
+        if failure == "database":
+            raise OperationalError(None, None, ConnectionError())
+        raise TimeoutError
+
+    monkeypatch.setattr(auth_verifier, "get_account_with_tenant", unavailable)
+    bearer = jwt.encode({"sub": _ID}, _SECRET, algorithm="HS256")
+    headers = {"Authorization": f"Bearer {bearer}"}
+    if method == "oversize":
+        headers["Content-Length"] = str(MAX_BODY_BYTES + 1)
+        method = "tools/list"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app, raise_app_exceptions=False),
+        base_url="https://daimon.example.com",
+    ) as client:
+        response = await client.request(
+            verb,
+            f"/mcp/connectors/{path}",
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": method}
+            | ({} if method.startswith("notifications/") else {"id": 9}),
+        )
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["id"] == 9
+        if method == "tools/list":
+            assert _result(response) == {"tools": []}
+        else:
+            assert _result(response)["capabilities"] == {"tools": {}}
+
+
+@pytest.mark.parametrize("bearer", [None, "invalid", "unknown-account"])
+async def test_receiver_discovery_keeps_rejected_credential_responses(
+    discovery_app: Starlette, monkeypatch: pytest.MonkeyPatch, bearer: str | None
+) -> None:
+    async def unknown_account(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_verifier, "get_account_with_tenant", unknown_account)
+    if bearer == "unknown-account":
+        bearer = jwt.encode({"sub": _ID}, _SECRET, algorithm="HS256")
+    headers = {} if bearer is None else {"Authorization": f"Bearer {bearer}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app), base_url="https://daimon.example.com"
+    ) as client:
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, json=body)
+        assert response.json() == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
+        response = await client.post("/mcp/connectors/ordinary", headers=headers, json=body)
+        assert (response.status_code, response.content) == (401, b"")
+        body["method"] = "tools/call"
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, json=body)
+        assert (response.status_code, response.content) == (401, b"")
+
+
+@pytest.mark.parametrize("case", ["valid", "malformed", "declared-size", "streamed-size"])
+async def test_receiver_request_body_is_bounded(discovery_app: Starlette, case: str) -> None:
+    received = []
+    headers = {}
+    chunks = [b'{"jsonrpc":"2.0",', b'"id":9,"method":"tools/list"}']
+    if case == "malformed":
+        chunks = [b'{"method":"tools/list","method":"tools/call"}']
+    elif case == "declared-size":
+        headers["Content-Length"] = str(MAX_BODY_BYTES + 1)
+    elif case == "streamed-size":
+        chunks = [b" " * MAX_BODY_BYTES, b"x"]
+
+    async def stream():
+        for chunk in chunks:
+            received.append(len(chunk))
+            yield chunk
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app),
+        base_url="https://daimon.example.com",
+    ) as client:
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, content=stream())
+
+    if case == "valid":
+        assert response.json() == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
+    elif case == "malformed":
+        assert response.json()["error"]["code"] == -32700
+    else:
+        assert (response.status_code, response.content) == (413, b"")
+    assert received == ([] if case == "declared-size" else list(map(len, chunks)))
+
+
+def _signed_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
+    return rig.claims(
+        external_id="guild-1",
+        platform_user_id=_USER,
+        exp=int(dt.datetime.now(dt.UTC).timestamp()) + 600,
+        **{TOKEN_JTI_CLAIM: str(uuid.uuid4())},
+        **changes,
+    )
+
+
+def _on_claude_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
+    return _signed_claims(rig, no_confirmation_surface=False, **changes)
+
+
+@pytest.mark.parametrize("features", [{"mcp_connector_relay": "on"}, {}], ids=["on", "off"])
+@pytest.mark.parametrize("connected", [True, False], ids=["own-connector", "no-connector"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"no_confirmation_surface": False, "anthropic_disabled": True},
+        {"no_confirmation_surface": False, "anthropic_disabled": True, "confirmed_call": _ID},
+    ],
+    ids=["self-hosted", "self-hosted-card"],
+)
+async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
+    rig: Rig, changes: dict[str, Any], connected: bool, features: dict[str, str]
+) -> None:
+    claims = _signed_claims(rig) | changes
+    rig.features = features
+    if not connected:
+        rig.connectors = {}
+    seen: list[list[tuple[int, bytes]]] = []
+    for receivers in ((), (_receiver(),)):
+        rig.receivers = receivers
+        seen.append(
+            [
+                (answer.status_code, answer.content)
+                for answer in (
+                    await rig.send("initialize", claims=claims),
+                    await rig.send("tools/list", claims=claims),
+                    await rig.send("tools/call", {"name": "read"}, claims=claims),
+                )
+            ]
+        )
+    assert seen[0] == seen[1] and not rig.signed
+
+
+HOSTED_WRITE_REFUSAL = (
+    "I can read company data, but I can’t make changes or save Gmail drafts here."
+)
+
+
+async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_sessionmaker):
+    rig = await _make_rig(committing_sessionmaker, attended=True, private=True)
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
+    rig.connectors = {}
+    assert _result(await rig.send("tools/list")) == {"tools": []}
+    result = _result(
+        await rig.send(
+            "tools/call",
+            {"name": "google_mail_draft", "arguments": {}},
+            claims=_signed_claims(rig),
+        )
+    )
+    assert result["isError"] is True and _text(result) == HOSTED_WRITE_REFUSAL
+    assert not rig.signed and not rig.upstream.calls and not rig.posted
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"chat_session_id": "missing-origin"},
+        {"chat_session_id": None},
+    ],
+    ids=["bound", "missing-origin", "unbound"],
+)
+async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str, Any]) -> None:
+    # OpenAI and Gemini use the same verified provider-turn claims.
+    rig.receivers = (_receiver("data", door={"tools": [["read", "read"], ["write", "write"]]}),)
+    claims = _signed_claims(rig) | changes
+    relay = rig.relay()
+    for method in ("initialize", "ping"):
+        _result(await rig.send(method, claims=claims, key="data", relay=relay))
+    note = await rig.send("notifications/initialized", claims=claims, key="data", relay=relay)
+    assert (note.status_code, note.content) == (202, b"")
+    assert not rig.loads
+
+    listed = await rig.send("tools/list", claims=claims, key="data", relay=relay)
+    assert _result(listed) == {"tools": []}
+    called = await rig.send("tools/call", {"name": "read"}, claims=claims, key="data", relay=relay)
+    result = _result(called)
+    assert result["isError"] is True
+    assert _text(result) == REFUSE_NO_ELIGIBLE_SPACE
+    refused = _result(
+        await rig.send("tools/call", {"name": "write"}, claims=claims, key="data", relay=relay)
+    )
+    assert refused["isError"] and _text(refused) == HOSTED_WRITE_REFUSAL
+    assert not rig.signed and not rig.upstream.raw_requests
+
+    assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405
+    rig.features = {"mcp_connector_relay": "off"}
+    assert (await rig.send("tools/list", claims=claims, key="data")).status_code == 404
+
+
+@pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])
+async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig, key: str) -> None:
+    # Its recorded world answers every method; without one, all are refused.
+    rig.receivers = (_receiver(), _receiver("data"))
+    claims = _signed_claims(rig, tenant_id=str(EVAL_TENANT_ID), no_confirmation_surface=True)
+    for method, params in (
+        ("initialize", {}),
+        ("tools/list", {}),
+        ("tools/call", {"name": "read"}),
+    ):
+        answer = await rig.send(method, params, claims=claims, key=key)
+        assert answer.status_code == 403, method
+    assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+
+
+async def test_hosted_receiver_keeps_the_agents_own_connector(rig: Rig) -> None:
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["write", "write"]]}),)
+    rig.policy = ToolSafetyPolicy(enabled=False)
+    rig.connectors = {_KEY: Connector(_KEY, _UP, "auto")}
+    listed = _result(await rig.send("tools/list"))
+    assert [tool["name"] for tool in listed["tools"]] == ["read", "write"]
+    result = _result(await rig.send("tools/call", {"name": "write", "arguments": {}}))
+    assert _text(result) == "done"
+    assert rig.upstream.calls == ["write"] and not rig.signed
+
+
+async def test_refused_callers_cannot_distinguish_receiver_writes(rig: Rig) -> None:
+    rig.receivers = (
+        _receiver(
+            workspaces=["discord:other"], door={"tools": [["read", "read"], ["write", "write"]]}
+        ),
+    )
+    rig.connectors = {}
+    for claims in ({}, _on_claude_claims(rig), _signed_claims(rig)):
+        read, write = [
+            await rig.send("tools/call", {"name": tool}, claims=claims)
+            for tool in ("read", "write")
+        ]
+        assert (read.status_code, read.content) == (write.status_code, write.content)
+    assert not rig.signed and not rig.upstream.calls
+
+
+async def test_a_managed_session_without_room_authority_gets_the_write_refusal(rig: Rig) -> None:
+    from daimon.core.mcp_identity import SESSION_KIND_CLAIM
+
+    rig.receivers = (_receiver(door={"tools": [["read", "read"], ["write", "write"]]}),)
+    hold = {"platform": "discord", "channel_id": "channel-1", "client": False}
+    for changes in (
+        {SESSION_KIND_CLAIM: "private"},
+        {SESSION_KIND_CLAIM: "room", HOLD_CLAIM: hold},
+    ):
+        claims = _on_claude_claims(rig, **changes)
+        response = await rig.send("tools/call", {"name": "write"}, claims=claims)
+        result = _result(response)
+        assert result["isError"] and _text(result) == REFUSE_WRITE_NEEDS_PERSON
+    assert not rig.signed and not rig.loads
+
+
+async def test_claudes_list_and_call_go_to_the_declared_receiver(rig: Rig) -> None:
+    """Whatever the connectors' own switch says, and with the credential's own facts."""
+    rig.receivers, rig.features = (_receiver(),), {}
+    hold = {HOLD_CLAIM: {"platform": "discord", "channel_id": "channel-1", "client": False}}
+    for claims in (_on_claude_claims(rig), _on_claude_claims(rig, **hold)):
+        for method in ("tools/list", "tools/call"):
+            assert _result(await rig.send(method, claims=claims)) == {"signed": True}
+            sent = rig.signed.pop()
+            assert (sent.declaration.name, sent.body["method"]) == (_KEY, method) and not rig.signed
+            assert sent.raw_body == httpx.Response(200, json=sent.body).content
+            credential = sent.credential
+            assert (credential.tenant_id, credential.account_id, credential.agent_id) == (
+                rig.tenant_id,
+                rig.account_id,
+                rig.agent_id,
+            )
+            assert credential.grant == rig.grant and credential.asker_user_id == _USER
+            assert str(credential.jti) == claims[TOKEN_JTI_CLAIM]
+            assert int(credential.expires_at.timestamp()) == claims["exp"]
+            assert (credential.hold is not None) == (HOLD_CLAIM in claims)
+    assert not rig.loads and not rig.upstream.calls, "no connector of the agent is read"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["declared", "another-workspace", "scoped", "write-only", "another-name", "none", "eval"],
+)
+async def test_claude_connects_whatever_is_declared(rig: Rig, case: str) -> None:
+    """A refused handshake would cost the session its tools for that turn."""
+    receiver = {
+        "another-workspace": _receiver(workspaces=["discord:guild-2"]),
+        "scoped": _receiver(channel_scoped=True),
+        "write-only": _receiver(door={"tools": [["add", "write"]]}),
+        "another-name": _receiver("other"),
+    }.get(case, _receiver())
+    rig.receivers = () if case == "none" else (receiver,)
+    claims = _on_claude_claims(rig)
+    if case == "eval":
+        claims["tenant_id"] = str(EVAL_TENANT_ID)
+    connected = _result(await rig.send("initialize", claims=claims))
+    assert connected["capabilities"] == {"tools": {}}
+    assert _result(await rig.send("ping", claims=claims)) == {}
+    assert not rig.signed
+    if case != "declared":
+        assert _result(await rig.send("tools/list", claims=claims)) == {"tools": []}
+        refused = await rig.send("tools/call", {"name": "read"}, claims=claims)
+        if case == "another-workspace":
+            assert _result(refused) == {
+                "isError": True,
+                "content": [{"type": "text", "text": REFUSED_TEXT}],
+            }
+        else:
+            assert refused.json()["error"]["message"] == REFUSED_TEXT
+        assert not rig.signed
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"chat_session_id": None},
+        {CHAT_EXECUTION_CLAIM: False},
+        {"requester_account_id": _ID},
+        {"confirmed_call": _ID},
+        {"exp": None},
+        {TOKEN_JTI_CLAIM: None},
+        {HOLD_CLAIM: {"platform": "discord"}},
+        {"workflow_run_id": "not-an-id"},
+    ],
+    ids=["session", "chat", "requester", "card", "expiry", "token", "hold", "binding"],
+)
+async def test_a_credential_of_no_claude_session_is_refused(
+    rig: Rig, changes: dict[str, Any]
+) -> None:
+    rig.receivers = (_receiver(),)
+    claims = _on_claude_claims(rig) | changes
+    assert _result(await rig.send("initialize", claims=claims))["capabilities"] == {"tools": {}}
+    assert _result(await rig.send("tools/list", claims=claims)) == {"tools": []}
+    answer = await rig.send("notifications/initialized", claims=claims)
+    assert (answer.status_code, answer.content) == (202, b"")
+    answer = await rig.send("tools/call", claims=claims)
+    assert (answer.status_code, answer.content) == (401, b"")
+    answer = await rig.send("tools/list", claims=claims, key="undeclared")
+    assert (answer.status_code, answer.content) == (403, b"")
+    assert not rig.signed
+
+
+def test_session_credential_keeps_only_a_complete_routine_claim() -> None:
+    routine, execution = uuid.uuid4(), uuid.uuid4()
+    claims = {
+        "sub": str(uuid.uuid4()),
+        "tenant_id": str(uuid.uuid4()),
+        "chat_agent_id": str(uuid.uuid4()),
+        "chat_session_id": "session-grant",
+        "platform": "discord",
+        "exp": 2_000_000_000,
+        CHAT_EXECUTION_CLAIM: True,
+        TOKEN_JTI_CLAIM: str(uuid.uuid4()),
+    }
+    complete = {"routine_id": str(routine), "execution_id": str(execution)}
+    for ordinary_claims in (
+        claims,
+        claims | {"workflow_run_id": str(uuid.uuid4()), "execution_id": str(execution)},
+    ):
+        ordinary = session_credential(ordinary_claims)
+        assert ordinary is not None and ordinary.routine_execution is None
+    credential = session_credential(claims | complete)
+    assert credential is not None and credential.routine_execution == (routine, execution)
+    for partial in (
+        {"routine_id": str(routine)},
+        {"execution_id": str(execution)},
+        complete | {"workflow_run_id": str(uuid.uuid4())},
+        complete | {"routine_id": "invalid"},
+    ):
+        assert session_credential(claims | partial) is None

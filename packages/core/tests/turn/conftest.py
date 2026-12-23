@@ -309,10 +309,10 @@ class TurnCancelProbe:
             if caller.f_code is guard_code:
                 assert self.guard is None, "only one contract guard should enter"
                 self.guard = timer
-            if caller.f_code is not asyncio.wait_for.__code__:
-                return entered
-            assert caller.f_back is not None, "wait_for should have a caller"
-            code = caller.f_back.f_code
+            code = caller.f_code
+            if code is asyncio.wait_for.__code__:
+                assert caller.f_back is not None, "wait_for should have a caller"
+                code = caller.f_back.f_code
             if code is driver.run_turn.__code__:
                 assert self.driver_timeout is None, "only one driver deadline should enter"
                 self.driver_timeout = timer

@@ -7,9 +7,9 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from types import CodeType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
@@ -26,6 +26,7 @@ from daimon.core.config import get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
@@ -81,6 +82,7 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import Settings
     from daimon.core.neutral_resources import NeutralResourceHost
     from daimon.core.stores.domain import (
@@ -392,6 +394,7 @@ async def capture_preparation_source(
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
     from daimon.core.sessions import project_session_resources
+    from daimon.core.turn.session_skills import session_channel_skills
 
     mark = stage_timer(stage_ms)
     if fresh:
@@ -432,6 +435,7 @@ async def capture_preparation_source(
             actual_agent=request.admission.agent,
         )
         mark("load_backend_agent")
+    split = session_channel_skills(request)
     captured = await project_session_resources(
         source,
         agent=request.admission.agent,
@@ -444,7 +448,8 @@ async def capture_preparation_source(
         resource_scope=request.scope,
         memory_read_only=request.admission.memory_read_only,
         fernet=request.deps.fernet,
-        channel_skills=request.admission.channel_skills,
+        channel_skills=split.attached,
+        skill_identity=split.identity,
         tool_safety=request.deps.tool_safety,
         legacy_memory_servers=request.admission.toolset.legacy_memory_servers(
             get_repo_memory_settings(request.deps).legacy_servers
@@ -505,8 +510,13 @@ def relayed_connectors(
     provider: str,
     relay_on: bool,
     public_url: str,
+    receivers: tuple[str, ...] = (),
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
-    """The source's connectors this target mounts through Daimon's relay.
+    """The target's declared receivers and source connectors, in mount order.
+
+    The caller selects eligible receivers. They use the budget before the source's
+    connectors and yield their name to any connector the agent already has.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
@@ -519,7 +529,25 @@ def relayed_connectors(
     if not relay_on:
         return ()
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
-    if provider == INLINE_REUSE.provider:
+    gemini = provider == INLINE_REUSE.provider
+    if receivers:
+        receivers = tuple(dict.fromkeys(receivers))
+        # A server the agent declares keeps its name even while no toolset lists it.
+        declared = (server.name for server in source.mcp_servers or ())
+        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
+        if gemini:
+            natives = [native_server_name(name) for name in receivers]
+            taken = {native_server_name(name) for name in taken}
+            taken |= {native for native in natives if natives.count(native) > 1}
+        receiver_names: list[str] = []
+        for name in receivers:
+            if (native_server_name(name) if gemini else name) in taken:
+                if on_name_conflict is not None:
+                    on_name_conflict(name)
+            else:
+                receiver_names.append(name)
+        names = receiver_names + names
+    if gemini:
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
     relayed: list[MCPConnection] = []
@@ -533,6 +561,129 @@ def relayed_connectors(
             break
         relayed.append(connection)
     return tuple(relayed)
+
+
+def _hosted_receiver_place(request: ProviderPreparationRequest) -> bool:
+    from daimon.core.provider_routine import routine_of_scope
+
+    admission = request.admission
+    return (
+        request.platform == "discord"
+        and admission.hold is None
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not admission.source_shared
+        and not admission.source_sealed
+        and not admission.origin_seal_ids
+        and not admission.relay_scoped
+        and routine_of_scope(request.thread_id) is None
+    )
+
+
+async def _hosted_receiver_names(
+    request: ProviderPreparationRequest,
+    source: BackendAgent,
+    *,
+    provider: str,
+    on_name_conflict: Callable[[str], None] | None,
+) -> tuple[str, ...]:
+    from daimon.core.door_selection import (
+        door_conflicts,
+        door_connections,
+        eligible_agent_doors,
+        saved_agent_matches,
+    )
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from mux.drivers.gemini import native_server_name
+
+    settings, saved = request.deps.settings, request.admission.agent
+    if (
+        settings is None
+        or settings.mcp.public_url is None
+        or not settings.mcp_identity.doors
+        or not _hosted_receiver_place(request)
+        or source.source is None
+        or not saved_agent_matches(
+            saved,
+            tenant_id=request.tenant_id,
+            ma_agent_id=source.source.ref.id,
+            agent_name=source.source.spec.name,
+            provider=provider,
+        )
+    ):
+        return ()
+
+    def serves_workspace(workspaces: Collection[str] | None) -> bool:
+        if not workspaces or len(workspaces) != 1:
+            return False
+        platform, _, external_id = next(iter(workspaces)).partition(":")
+        return (
+            platform == "discord"
+            and derive_tenant_uuid(platform=platform, workspace_id=external_id) == request.tenant_id
+        )
+
+    candidates = [
+        pair
+        for pair in eligible_agent_doors(settings, saved, provider=provider)
+        if serves_workspace(pair[1].workspaces)
+    ]
+    if not candidates:
+        return ()
+    async with request.deps.sessionmaker() as db:
+        connections = await door_connections(
+            db,
+            tenant_id=request.tenant_id,
+            agent_id=source.agent_id,
+            account_id=request.admission.account_id,
+        )
+    return tuple(
+        sorted(
+            door.name
+            for registration, door in candidates
+            if not door_conflicts(
+                registration,
+                saved=saved,
+                servers=(),
+                tools=(),
+                connections=connections,
+                normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
+                other_receiver_urls=(
+                    registration.for_session(str(settings.mcp.public_url)).local_url,
+                ),
+                on_name_conflict=on_name_conflict,
+            )
+        )
+    )
+
+
+def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
+    """Check the verified target, after connector collisions and the provider's size limit."""
+    from daimon.core.connector_relay import relay_url
+    from daimon.core.door_selection import eligible_agent_doors
+    from mux.drivers.gemini import native_server_name
+
+    target = (
+        request.verified_counterpart.agent.spec
+        if request.verified_counterpart is not None
+        else request.target_spec
+    )
+    if (
+        settings is None
+        or settings.mcp.public_url is None
+        or not settings.mcp_identity.doors
+        or target is None
+        or target.model.provider not in DAIMON_RECORD_PROVIDERS
+    ):
+        return False
+    saved = request.admission.agent
+    normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
+    own = {normalize(server.name) for server in saved.mcp_servers}
+    declared = {
+        (door.name, relay_url(str(settings.mcp.public_url), door.name))
+        for _, door in eligible_agent_doors(settings, saved, provider=target.model.provider)
+        if normalize(door.name) not in own
+    }
+    return any((server.name, server.url) in declared for server in target.mcp_servers or ())
 
 
 async def _selfhosted_template_models(
@@ -1075,16 +1226,43 @@ async def _capture_source_capabilities(
                     },
                 }
             )
+            from daimon.core.door_selection import report_receiver_name_conflict
+
+            relay_on = (
+                serves
+                and settings is not None
+                and deployment_on_everywhere(
+                    settings, "mcp_connector_relay", request.answers_on or (request.platform,)
+                )
+            )
+            # A preview reads only: it must not record anything.
+            name_conflict = (
+                None
+                if capability_preview
+                else partial(
+                    report_receiver_name_conflict,
+                    request.deps.sessionmaker,
+                    source.tenant_id,
+                    request.admission.agent.id,
+                )
+            )
             relayed = relayed_connectors(
                 spec,
                 connection,
                 provider=profile.provider,
-                relay_on=serves
-                and settings is not None
-                and deployment_on_everywhere(
-                    settings, "mcp_connector_relay", request.answers_on or (request.platform,)
-                ),
+                relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
+                receivers=await _hosted_receiver_names(
+                    request, source, provider=profile.provider, on_name_conflict=name_conflict
+                )
+                if relay_on
+                and (
+                    profile.provider == INLINE_REUSE.provider
+                    or profile.provider == PERSISTENT_WORKSPACE.provider
+                    and template
+                )
+                else (),
+                on_name_conflict=name_conflict,
             )
             mounted = {f"mcp_server:{server.name}" for server in relayed}
             connector_losses = tuple(c for c in connector_losses if c not in mounted)
@@ -2010,6 +2188,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     """Prepare scoped source intent; native output verification remains mandatory."""
     from daimon.core.channel_backend import AgentBackendRefused
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.prepare import with_recorded
 
     revision = request.admission.backend_revision
     if (
@@ -2075,6 +2254,8 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
                     if setting != provisional:
                         # Changed since admission read it; the next message runs the new one.
                         raise AgentBackendRefused("revision_busy")
+        # What the conversation continued recorded; its skills shape the source captured below.
+        request = await with_recorded(request)
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
     # A Daimon record on the self-hosted loop with no setting of its own (born there, or
@@ -2193,7 +2374,8 @@ async def read_preparation_counterpart(
 
     try:
         selected = await prepare_source(request)
-        request = replace(request, deadline=selected.deadline)
+        # The source is captured again below with what the conversation recorded.
+        request = replace(request, admission=selected.admission, deadline=selected.deadline)
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
@@ -2342,32 +2524,22 @@ def validate_counterpart_pins(
 def _matching_rows(
     rows: list[dict[str, JsonValue]],
     revision: ConfigRevision,
-    request: ProviderPreparationRequest,
+    place: RuntimePlace,
     *,
     allow_wildcard: bool,
 ) -> list[dict[str, JsonValue]]:
     """`profile` and `tenant_id` are always exact. The other scope fields are
     exact-matched first; `allow_wildcard` additionally accepts `_WILDCARD` rows
     on those fields only — the caller tries exact-only before falling back."""
-    from daimon.core.ma_identity import derive_agent_uuid
-
-    if request.admission.backend_revision_origin != "agent":
-        kind: TurnKind = "channel"
-        source_agent_id, source_agent_version = None, None
-    else:
-        agent = request.admission.agent
-        kind = "root"
-        source_agent_id = str(derive_agent_uuid(tenant_id=request.tenant_id, ma_agent_id=agent.id))
-        source_agent_version = agent.version
     return _rows_for(
         rows,
         revision,
-        tenant_id=request.scope.tenant_id,
-        account_id=request.scope.account_id,
+        tenant_id=place.tenant_id,
+        account_id=place.account_id,
         allow_wildcard=allow_wildcard,
-        kind=kind,
-        source_agent_id=source_agent_id,
-        source_agent_version=source_agent_version,
+        kind="channel" if place.source is None else "root",
+        source_agent_id=None if place.source is None else str(place.source[0]),
+        source_agent_version=None if place.source is None else place.source[1],
     )
 
 
@@ -2391,7 +2563,7 @@ def _rows_for(
     revision: ConfigRevision,
     *,
     tenant_id: str,
-    account_id: str,
+    account_id: str | None,
     allow_wildcard: bool,
     kind: TurnKind,
     source_agent_id: str | None,
@@ -2475,9 +2647,66 @@ def _configured_rows() -> list[dict[str, JsonValue]]:
         raise AdmissionDenied(reason="backend_unsupported") from None
 
 
+@dataclass(frozen=True)
+class RuntimePlace:
+    """Who a runtime row is selected for, beside the channel its revision names."""
+
+    tenant_id: str
+    account_id: str | None
+    """The caller's; None for a person no row names by account."""
+    source: tuple[UUID, int] | None
+    """The agent's id (`derive_agent_uuid`) and version where its own choice selected the
+    backend (`Admission.backend_revision_origin` "agent"); None on a channel's pin."""
+
+    @classmethod
+    def of(cls, request: ProviderPreparationRequest) -> RuntimePlace:
+        admission = request.admission
+        own = admission.backend_revision_origin == "agent"
+        return cls(
+            request.scope.tenant_id,
+            request.scope.account_id,
+            _source(request.tenant_id, admission.agent) if own else None,
+        )
+
+    @classmethod
+    def agent_own(cls, tenant_id: UUID, agent: BetaManagedAgentsAgent) -> RuntimePlace:
+        """A person's conversation on the agent's own choice of backend."""
+        return cls(str(tenant_id), None, _source(tenant_id, agent))
+
+
+def _source(tenant_id: UUID, agent: BetaManagedAgentsAgent) -> tuple[UUID, int]:
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    return derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id), agent.version
+
+
 def select_runtime_manifest[Plan: CounterpartPlan](
     request: ProviderPreparationRequest, plan_type: type[Plan]
 ) -> Plan:
+    """The turn's plan: its `runtime_row`, as `plan_type`."""
+    from daimon.core.turn.runtime_defaults import default_rows
+
+    revision = request.admission.backend_revision
+    if revision is None:
+        raise AdmissionDenied(reason="backend_unsupported")
+    row = runtime_row(
+        revision,
+        RuntimePlace.of(request),
+        lambda: default_rows(request.scope.tenant_id, request),
+    )
+    try:
+        return plan_type.model_validate(row)
+    except ValidationError:
+        raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def runtime_row(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    defaults: Callable[[], list[dict[str, JsonValue]]],
+    *,
+    key_checked: bool = True,
+) -> dict[str, JsonValue]:
     """Select exactly one installed scope/configuration grant before credential discovery.
 
     A deployment-wide default is one row with `_WILDCARD` ("*") on `platform`,
@@ -2490,25 +2719,22 @@ def select_runtime_manifest[Plan: CounterpartPlan](
     or refuse" rule refuses them as ambiguous.
     The resolved plan always carries the request's real platform/channel_id/
     account_id — a wildcard row is a template, never a literal "*" identity.
+    `defaults` are the deployment's code-default rows (`runtime_defaults`). `key_checked`
+    False skips the deployment key check, for a caller outside the turn's process.
     """
-
     from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
-    from daimon.core.turn.runtime_defaults import default_rows
 
-    revision = request.admission.backend_revision
-    if revision is None:
-        raise AdmissionDenied(reason="backend_unsupported")
     try:
         rows = _configured_rows()
-        selected = _matching_rows(rows, revision, request, allow_wildcard=False)
+        selected = _matching_rows(rows, revision, place, allow_wildcard=False)
         if not selected:
-            selected = _most_specific(_matching_rows(rows, revision, request, allow_wildcard=True))
-        if not selected and not _operator_configured(rows, request.scope.tenant_id, revision):
+            selected = _most_specific(_matching_rows(rows, revision, place, allow_wildcard=True))
+        if not selected and not _operator_configured(rows, place.tenant_id, revision):
             # The operator configured nothing for this tenant's profile: the
             # deployment's code defaults serve it. Where the operator configured
             # the profile, its rows alone decide, so a narrower scope never widens.
             provider = get_profile(revision.profile).provider
-            if provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
+            if key_checked and provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
                 # The operator's step, named only in the log: set DEFAULT_KEY_ENV[provider].
                 log.warning(
                     "provider_runtime.not_configured",
@@ -2520,11 +2746,10 @@ def select_runtime_manifest[Plan: CounterpartPlan](
                     cause="provider_not_configured",
                     provider=provider,
                 )
-            defaults = default_rows(request.scope.tenant_id, request)
             selected = _most_specific(
-                _matching_rows(defaults, revision, request, allow_wildcard=True)
+                _matching_rows(defaults(), revision, place, allow_wildcard=True)
             )
-            if not selected and request.admission.backend_revision_origin != "agent":
+            if not selected and place.source is None:
                 # A channel pin the code defaults can't serve: name the fix.
                 raise AdmissionDenied(
                     reason="backend_unsupported", cause="channel_row_missing", provider=provider
@@ -2535,13 +2760,48 @@ def select_runtime_manifest[Plan: CounterpartPlan](
         for field, actual in (
             ("platform", revision.channel.platform),
             ("channel_id", revision.channel.channel_id),
-            ("account_id", request.scope.account_id),
+            ("account_id", place.account_id),
         ):
             if resolved.get(field) == _WILDCARD:
                 resolved[field] = actual
-        return plan_type.model_validate(resolved)
+        return resolved
     except (OSError, ValidationError):
         raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def template_reaches_loader(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    openai_project: str | None,
+    *,
+    key_checked: bool = True,
+) -> bool:
+    """Whether a conversation on `revision` for `place` can call the skill loader off Claude:
+    its backend serves one (`HostedBackend.reaches_loader`) and its row is the agent's own
+    template, which mounts Daimon's tools under the turn's credential. A row an operator
+    pinned to the agent attaches the exact skills its own native agent holds
+    (`SourceCapabilities.skills`), so none can be left off. A channel's pin or own
+    deployment runs the row's fixed agent, with no Daimon tools under a caller's
+    credential (`load_gemini_deployment`, `OpenAIDeployment`). A row its plan type refuses
+    refuses the turn itself (`select_runtime_manifest`). The code defaults are read as a
+    capture reads them (`capture_template_rows`), before the tenant's OpenAI environment is
+    known, so a capture, its turn and a skill add decide alike."""
+    from daimon.core.turn.runtime_defaults import capture_template_rows
+    from daimon.core.turn.runtimes import hosted_backend
+
+    backend = hosted_backend(revision.profile)
+    if place.source is None or backend is None or not backend.reaches_loader:
+        return False
+    try:
+        row = runtime_row(
+            revision,
+            place,
+            lambda: capture_template_rows(place.tenant_id, openai_project=openai_project),
+            key_checked=key_checked,
+        )
+    except AdmissionDenied:
+        return False
+    return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"
 
 
 def manifest_has_row(request: ProviderPreparationRequest) -> bool:
@@ -2690,6 +2950,7 @@ async def materialize_root_counterpart(
     body = json.dumps([request.scope.tenant_id, request.scope.account_id, plan.project, catalog_id])
     key = int.from_bytes(hashlib.sha256(body.encode()).digest()[:8], signed=True)
     async with request.deps.sessionmaker() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
         try:
             return await resources.entry(catalog_id)

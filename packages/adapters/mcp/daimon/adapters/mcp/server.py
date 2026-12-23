@@ -58,6 +58,7 @@ from daimon.adapters.mcp.oauth_microsoft import build_oauth_microsoft_routes
 from daimon.adapters.mcp.oauth_slack import build_oauth_slack_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.skill_files import build_skill_files_route
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
 from daimon.adapters.mcp.tools import (
@@ -131,6 +132,7 @@ from daimon.adapters.mcp.tools.self_knowledge import register_self_knowledge_too
 from daimon.adapters.mcp.tools.server_skills import register_server_skill_tools
 from daimon.adapters.mcp.tools.setup_target import register_setup_target_tools
 from daimon.adapters.mcp.tools.skill_library_edits import register_skill_library_edit_tools
+from daimon.adapters.mcp.tools.skill_loading import register_skill_loading_tools
 from daimon.adapters.mcp.tools.skill_uploads import register_skill_upload_tools
 from daimon.adapters.mcp.tools.support import register_support_tools
 from daimon.adapters.mcp.tools.task_continuity import register_task_continuity_tools
@@ -374,6 +376,8 @@ def create_mcp_app(
             pool_size=effective_settings.database.pool_size,
             max_overflow=effective_settings.database.max_overflow,
             pool_timeout=effective_settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=effective_settings.database.apply_role_timeouts,
         )
         effective_sessionmaker = build_session_factory(
             engine,
@@ -568,6 +572,9 @@ def create_mcp_app(
     bundle_rate_limiter = RateLimiter(
         max_requests=effective_settings.mcp.bundle_uploads_per_hour,
     )
+    skill_files_rate_limiter = RateLimiter(
+        max_requests=effective_settings.mcp.skill_downloads_per_hour,
+    )
     claim_rate_limiter = RateLimiter(
         max_requests=effective_settings.mcp.coding_claim_attempts,
         window=timedelta(minutes=effective_settings.mcp.coding_claim_window_minutes),
@@ -646,6 +653,7 @@ def create_mcp_app(
     register_agent_memory_tools(mcp, runtime)
     register_host_web_fetch_tool(mcp, runtime)
     register_self_knowledge_tools(mcp, runtime)  # this release's docs and source, read-only
+    register_skill_loading_tools(mcp, runtime)  # a conversation's Dynamic skills
     register_github_remove_repo_tools(mcp, runtime)
     register_wizard_tools(mcp, runtime)
     skills.register_skill_tools(mcp, runtime)
@@ -754,6 +762,16 @@ def create_mcp_app(
         build_helper_files_route(effective_sessionmaker),
         methods=["GET", "PUT"],
     )
+    if effective_settings.mcp.jwt_secret is not None:
+        app.add_route(
+            "/skill-files/{token}",
+            build_skill_files_route(
+                client=effective_anthropic,
+                secret=effective_settings.mcp.jwt_secret.get_secret_value(),
+                rate_limiter=skill_files_rate_limiter,
+            ),
+            methods=["GET"],
+        )
     # No token path segment (unlike /uploads/{token}): the bearer IS the
     # credential here, so there is nothing else to put in the path.
     app.add_route(
@@ -791,6 +809,7 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
+    signed_room = None
     if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
@@ -818,6 +837,28 @@ def create_mcp_app(
         relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
         app.router.routes.append(relay_route)
         if identity.doors:
+            if signer is not None:
+                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.personal_decision import decide_personal
+                from daimon.core.discord_admission import DiscordAdmission
+
+                # The session relay and personal tools share one Discord reader.
+                discord = DiscordAdmission(effective_settings, effective_sessionmaker)
+                signed_room = build_door_handler(
+                    settings=effective_settings,
+                    discord=discord,
+                    signer=signer,
+                    client=effective_anthropic,
+                    sessions=effective_sessionmaker,
+                )
+                app.state.decide_personal = partial(
+                    decide_personal,
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    discord=discord,
+                    client=effective_anthropic,
+                    deployment=deployment_default,
+                )
             app.add_middleware(
                 DoorRefusalMiddleware,
                 routes=(
@@ -854,7 +895,7 @@ def create_mcp_app(
 
         # Registered always; the deployment feature is read per request, so off is a 404.
         public_url = str(effective_settings.mcp.public_url)
-        relay = build_connector_relay(runtime, effective_auth, public_url)
+        relay = build_connector_relay(runtime, effective_auth, public_url, signed_door=signed_room)
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])

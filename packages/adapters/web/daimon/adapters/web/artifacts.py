@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from urllib.parse import quote
 
+import structlog
 from daimon.adapters.web.admin_common import listed_agents
 from daimon.adapters.web.caller import WebCaller, artifacts_here, requires
 from daimon.adapters.web.faces import avatars_of
@@ -50,6 +51,8 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 Caller = Annotated[WebCaller, Depends(requires("artifacts.view"))]
 _STATUS: dict[ErrorCode, int] = {
@@ -163,10 +166,12 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         }
 
     async def load(
-        db: AsyncSession, caller: WebCaller, artifact_id: uuid.UUID
+        db: AsyncSession, caller: WebCaller, artifact_id: uuid.UUID, *, for_update: bool = False
     ) -> tuple[ArtifactRow, Role]:
-        artifact = await artifact_store.get(db, artifact_id)
-        if artifact is None or artifact.tenant_id != caller.person.tenant_id:
+        artifact = await artifact_store.get(
+            db, artifact_id, tenant_id=caller.person.tenant_id, for_update=for_update
+        )
+        if artifact is None:
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
         role = _seen_as(artifact, await viewer_of(db, caller), runtime.now())
         if role == "none" or not await page_on(runtime, db, artifact):
@@ -203,7 +208,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 runtime.web.pages_url, artifact.public_id, artifact.slug, artifact.link_secret
             )
         return {
-            **summary(artifact, role, caller, await agents_of(tenant_id), people),
+            **summary(artifact, role, caller, {}, people),
             "people": [_person(i, people) for i in artifact.people],
             "editors": [_person(i, people) for i in artifact.editors],
             "editors_can_share": artifact.editors_can_share,
@@ -243,6 +248,26 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 "transfer": can_delete(role),
             },
         }
+
+    async def with_agent(artifact: ArtifactRow, details: dict[str, Any]) -> dict[str, Any]:
+        # Agent metadata can call the provider. Fetch it after the page transaction ends.
+        agents = await agents_of(artifact.tenant_id)
+        details["agent"] = agents.get(artifact.agent_id, details["agent"])
+        return details
+
+    async def with_agent_after_write(
+        artifact: ArtifactRow, details: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            return await with_agent(artifact, details)
+        except Exception as exc:
+            # The write already committed. Return its response, including any one-time link.
+            log.warning(
+                "web.artifacts.agent_details_unavailable",
+                artifact_id=str(artifact.id),
+                error_type=type(exc).__name__,
+            )
+            return details
 
     @router.get("")
     async def list_artifacts(caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
@@ -288,7 +313,8 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
     async def get_artifact(artifact_id: uuid.UUID, caller: Caller) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         async with runtime.sessionmaker() as db:
             artifact, role = await load(db, caller, artifact_id)
-            return await detail(db, artifact, role, caller)
+            details = await detail(db, artifact, role, caller)
+        return await with_agent(artifact, details)
 
     @router.patch("/{artifact_id}")
     async def change(  # pyright: ignore[reportUnusedFunction]
@@ -299,7 +325,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail="Check the page's settings.") from exc
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_edit(role))
             added = {*(wanted.people or ()), *(wanted.editors or ())} - {
                 *artifact.people,
@@ -320,7 +346,8 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 )
             except ArtifactError as exc:
                 raise _refused(exc) from exc
-            return await detail(db, artifact, role, caller)
+            details = await detail(db, artifact, role, caller)
+        return await with_agent_after_write(artifact, details)
 
     @router.post("/{artifact_id}/people")
     async def share_by_email(  # pyright: ignore[reportUnusedFunction]
@@ -334,7 +361,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         a new visitor gets none either: they sign in with the Google account of that email."""
         now = runtime.now()
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_share(artifact, role))
             if artifact.access != "people":
                 raise HTTPException(status_code=422, detail="Share with specific people first.")
@@ -378,12 +405,13 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                     )
                 except ArtifactError as exc:
                     raise _refused(exc) from exc
-            return {**await detail(db, artifact, role, caller), "invite_link": link}
+            details = await detail(db, artifact, role, caller)
+        return {**await with_agent_after_write(artifact, details), "invite_link": link}
 
     @router.delete("/{artifact_id}", status_code=204)
     async def delete(artifact_id: uuid.UUID, caller: Caller) -> Response:  # pyright: ignore[reportUnusedFunction]
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_delete(role))
             await artifact_store.delete_artifact(db, artifact, role=role, now=runtime.now())
         return Response(status_code=204)
@@ -391,7 +419,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/{artifact_id}/link")
     async def new_link(artifact_id: uuid.UUID, caller: Caller) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_share(artifact, role))
             try:
                 artifact = await artifact_store.rotate_link(
@@ -399,14 +427,15 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 )
             except ArtifactError as exc:
                 raise _refused(exc) from exc
-            return await detail(db, artifact, role, caller)
+            details = await detail(db, artifact, role, caller)
+        return await with_agent_after_write(artifact, details)
 
     @router.post("/{artifact_id}/transfer")
     async def transfer(  # pyright: ignore[reportUnusedFunction]
         artifact_id: uuid.UUID, caller: Caller, person: Annotated[uuid.UUID, Body(embed=True)]
     ) -> dict[str, Any]:
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_delete(role))
             try:
                 artifact = await artifact_store.transfer(
@@ -414,7 +443,9 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 )
             except ArtifactError as exc:
                 raise _refused(exc) from exc
-            return await detail(db, artifact, role, caller)
+            role = role_for(artifact, await viewer_of(db, caller))
+            details = await detail(db, artifact, role, caller)
+        return await with_agent_after_write(artifact, details)
 
     @router.get("/{artifact_id}/versions")
     async def versions(artifact_id: uuid.UUID, caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
@@ -452,7 +483,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/{artifact_id}/versions/{version}/restore")
     async def restore(artifact_id: uuid.UUID, version: int, caller: Caller) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_edit(role))
             try:
                 artifact = await artifact_store.restore(
@@ -466,7 +497,8 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 )
             except ArtifactError as exc:
                 raise _refused(exc) from exc
-            return await detail(db, artifact, role, caller)
+            details = await detail(db, artifact, role, caller)
+        return await with_agent_after_write(artifact, details)
 
     @router.get("/{artifact_id}/data")
     async def collections(artifact_id: uuid.UUID, caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
@@ -510,7 +542,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         data: Annotated[dict[str, JsonValue], Body(embed=True)],
     ) -> dict[str, Any]:
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_edit(role))
             try:
                 saved, _ = await artifact_store.write_doc(
@@ -534,7 +566,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         artifact_id: uuid.UUID, collection: str, doc_id: str, caller: Caller
     ) -> Response:
         async with runtime.sessionmaker.begin() as db:
-            artifact, role = await load(db, caller, artifact_id)
+            artifact, role = await load(db, caller, artifact_id, for_update=True)
             require(can_edit(role))
             try:
                 await artifact_store.delete_doc(

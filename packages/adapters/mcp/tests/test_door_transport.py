@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import sys
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -12,11 +13,13 @@ from datetime import UTC, datetime
 import httpx
 import jwt
 import pytest
+from daimon.adapters.mcp import door_transport
 from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     DoorRequest,
     buffer_door_reply,
-    parse_door_request,
+    canonical_post,
+    parse_door_body,
     public_door_answer,
 )
 from daimon.core.config import DoorServer
@@ -54,9 +57,15 @@ REGISTRATION = DoorServer.model_validate(
         "door": {"tools": [["summary", "read"], ["rewrite", "write"]]},
     }
 )
-PATH = "/mcp-identity/records"
+PATH = "/personal/records"
 CALL = b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"summary","arguments":{"count":7}}}'
 LIST = b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}'
+INIT_PARAMS = {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {},
+    "clientInfo": {"name": "editor", "version": "1"},
+}
+INIT = {"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": INIT_PARAMS}
 RESULT = b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"28"}]}}'
 PRIVATE_RESULT = (
     b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"28","_meta":{"private":true}}],'
@@ -121,7 +130,11 @@ async def _mounted_sender(
     buffered = []
 
     async def receive(request: Request) -> Response:
-        admitted = await parse_door_request(request, REGISTRATION)
+        admitted = (
+            await parse_door_body(request)
+            if canonical_post(request, PATH)
+            else BufferedDoorReply(503)
+        )
         if isinstance(admitted, BufferedDoorReply):
             buffered.append(admitted)
             return Response(status_code=admitted.status)
@@ -145,7 +158,7 @@ async def _mounted_sender(
             return Response(status_code=reply.status)
         return JSONResponse(answer, status_code=reply.status)
 
-    inner = Starlette(routes=[Route("/mcp-identity/{name:path}", receive, methods=["GET", "POST"])])
+    inner = Starlette(routes=[Route("/personal/{name:path}", receive, methods=["GET", "POST"])])
     mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
 
     async def app(scope, receive, send):
@@ -263,6 +276,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
     else:
         assert response.json() == {"jsonrpc": "2.0", "id": 9, **expected}
         assert buffered[0].audience == AUDIENCE
+        assert AUDIENCE not in repr(buffered[0])
         if media == JSON:
             assert buffered[0].answer == json.loads(body)
 
@@ -272,8 +286,8 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
     [
         ("POST", PATH + "/", CALL, 503),
         ("POST", PATH + "?trace=1", CALL, 503),
-        ("POST", "/mcp-identity/%72ecords", CALL, 503),
-        ("POST", "/mcp-identity/other", CALL, 503),
+        ("POST", "/personal/%72ecords", CALL, 503),
+        ("POST", "/personal/other", CALL, 503),
         ("GET", PATH, CALL, 503),
         ("POST", PATH, b"\xff", 400),
         ("POST", PATH, b'{"jsonrpc":"2.0","method":"ping"}', 400),
@@ -292,8 +306,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         ("POST", PATH, CALL.replace(b'"count":7', b'"count":1e400'), 400),
         ("POST", PATH, CALL.replace(b'"count":7', b'"count":7,"count":8'), 400),
         ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"arguments":[]'), 400),
-        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":{}'), 400),
-        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":null'), 400),
+        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"extra":{}'), 400),
         ("POST", PATH, CALL.replace(b'"summary"', b'"rewrite"'), 403),
         ("POST", PATH, CALL.replace(b'"summary"', b'"undeclared"'), 403),
         ("POST", PATH, b" " * (MAX_RESPONSE_BYTES + 1), 413),
@@ -326,8 +339,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         "nonfinite-number",
         "duplicate-argument",
         "array-arguments",
-        "caller-metadata",
-        "null-caller-metadata",
+        "extra-call-parameter",
         "declared-write",
         "undeclared-tool",
         "body-too-large",
@@ -443,6 +455,65 @@ async def test_receiver_transport_requires_a_document_exactly_for_tool_calls(
     ) as (client, _):
         response = await client.post(PATH, content=body)
     assert (response.status_code, response.content) == (status, b"")
+
+
+@pytest.mark.parametrize(
+    ("tool", "write", "signed", "email_how", "by", "status"),
+    [
+        ("google_mail_draft", True, None, "imported", "rule", 403),
+        ("google_mail_draft", False, None, "imported", "rule", 403),
+        ("rewrite", True, "{}", "imported", "rule", 403),
+        ("google_mail_draft", True, '{"subject":"changed"}', "imported", "rule", 503),
+        ("google_mail_draft", True, "{}", None, "rule", 503),
+        ("google_mail_draft", True, "{}", "imported", "operator", 403),
+    ],
+)
+async def test_receiver_transport_refuses_unauthorized_writes(
+    tool, write, signed, email_how, by, status
+):
+    server = REGISTRATION.model_copy(
+        update={
+            "door": REGISTRATION.door.model_copy(
+                update={"tools": (*REGISTRATION.door.tools, ("google_mail_draft", "write"))}
+            )
+        }
+    )
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({server.name}), doors=(server,)
+    )
+    document = replace(
+        DOCUMENT,
+        place=Placed(
+            "private",
+            None,
+            None,
+            17,
+            (Space("records", "member"),),
+            History(()),
+            private_coverage=None if write else "checked",
+        ),
+        caller=LiveCaller(
+            Person(
+                "360fdee0-9f31-4db4-bacc-4e2466ba728d",
+                "reader@example.test" if email_how else None,
+                email_how,
+            )
+        ),
+        operation=GateOff(by, _sha256(f"records\n{tool}\n{{}}")) if write else Read(),
+    )
+    body = json.loads(CALL)
+    body["params"]["name"] = tool
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        server,
+        signer,
+        "discord:19",
+        NOW,
+        document,
+        transport=httpx.MockTransport(lambda _: pytest.fail("the receiver was contacted")),
+        signed_arguments=signed,
+    )
+    assert reply == BufferedDoorReply(status)
 
 
 @pytest.mark.parametrize(
@@ -779,7 +850,8 @@ async def test_public_error_retains_only_code_and_message(method):
         ),
         document=None,
     ) as (client, private):
-        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": method})
+        body = INIT if method == "initialize" else {"jsonrpc": "2.0", "id": 9, "method": method}
+        response = await client.post(PATH, json=body)
     assert (response.status_code, response.content) == (200, ERROR)
     assert private[0].answer == json.loads(PRIVATE_ERROR)
 
@@ -833,11 +905,18 @@ def test_direct_notification_requires_a_successful_empty_buffer(status):
 
 STRUCTURED = {
     "count": 28,
+    "HeAdErS": ["Subject"],
     "_meta": {"daimon/withheld": True, "daimon/link": "https://internal"},
     "daimon/audience": "private",
     "rows": [
         {
             "name": "summary",
+            "audience": "staff",
+            "withheld": 12,
+            "privateComparison": {"result": "prior quarter"},
+            "authorization": "approved",
+            "headers": {"Authorization": "column title"},
+            "detail": [[{"AUTHORIZATION": "pending", "_meta": 1}]],
             "_meta": None,
             "daimon/link": "private",
             "link": "https://public",
@@ -851,8 +930,19 @@ STRUCTURED = {
 }
 PUBLIC_STRUCTURED = {
     "count": 28,
+    "HeAdErS": ["Subject"],
     "rows": [
-        {"name": "summary", "link": "https://public", "token": "ordinary"},
+        {
+            "name": "summary",
+            "audience": "staff",
+            "withheld": 12,
+            "privateComparison": {"result": "prior quarter"},
+            "authorization": "approved",
+            "headers": {"Authorization": "column title"},
+            "detail": [[{"AUTHORIZATION": "pending"}]],
+            "link": "https://public",
+            "token": "ordinary",
+        },
         [{"count": 7}, {}],
     ],
     "metadata": {"example/extra": 7},
@@ -930,6 +1020,444 @@ INIT_RESULT = {
 }
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {k: v for k, v in INIT.items() if k != "params"},
+        *[
+            INIT | {"params": params}
+            for params in (
+                None,
+                {},
+                *[{k: v for k, v in INIT_PARAMS.items() if k != field} for field in INIT_PARAMS],
+                INIT_PARAMS | {"protocolVersion": 1},
+                INIT_PARAMS | {"capabilities": []},
+                INIT_PARAMS | {"clientInfo": []},
+                INIT_PARAMS | {"clientInfo": {"name": "editor"}},
+                INIT_PARAMS | {"clientInfo": {"version": "1"}},
+                INIT_PARAMS | {"clientInfo": {"name": 1, "version": "1"}},
+                INIT_PARAMS | {"clientInfo": {"name": "editor", "version": 1}},
+            )
+        ],
+        json.loads(LIST) | {"params": {"extra": "ignored"}},
+        json.loads(LIST) | {"params": {"cursor": "more", "_meta": {}}},
+        INIT | {"extra": "ignored"},
+    ],
+)
+async def test_bad_discovery_stops_before_signing(body, monkeypatch):
+    signer = _test_signer()
+    monkeypatch.setattr(signer, "door_token", lambda *_: pytest.fail("signed"))
+    wire = httpx.MockTransport(lambda _: pytest.fail("sent"))
+    async with _mounted_sender(wire, signer=signer, document=None) as (client, _):
+        response = await client.post(PATH, json=body)
+    assert (response.status_code, response.content) == (400, b"")
+    request = DoorRequest(body, "2025-06-18")
+    assert await buffer_door_reply(
+        request, REGISTRATION, signer, "discord:19", NOW, None, transport=wire
+    ) == BufferedDoorReply(400)
+
+
+def _capture(sent: list[httpx.Request], version: str = "2025-06-18") -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        envelope = json.loads(request.content)
+        if "id" not in envelope:
+            return httpx.Response(202)
+        result = {
+            "initialize": INIT_RESULT | {"protocolVersion": version},
+            "tools/list": {"tools": []},
+        }.get(envelope["method"], {})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": envelope["id"], "result": result})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    ("body", "forwarded"),
+    [
+        (INIT | {"params": INIT_PARAMS | {"_meta": {}}}, INIT),
+        (
+            {"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"_meta": None}},
+            {"jsonrpc": "2.0", "id": 9, "method": "ping"},
+        ),
+        (
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {"_meta": []}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        ),
+        (
+            json.loads(LIST) | {"params": {"_meta": {"progressToken": 1}}},
+            json.loads(LIST) | {"params": {}},
+        ),
+    ],
+    ids=["initialize", "ping", "notification", "list"],
+)
+async def test_caller_metadata_is_accepted_and_never_forwarded(body, forwarded):
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent), document=None) as (client, _):
+        response = await client.post(PATH, json=body)
+    assert response.status_code == (200 if "id" in body else 202)
+    direct = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        REGISTRATION,
+        _test_signer(),
+        "discord:19",
+        NOW,
+        None,
+        transport=_capture(sent),
+    )
+    assert direct.status == response.status_code
+    assert [json.loads(request.content) for request in sent] == [forwarded, forwarded]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"daimon/audience": "caller-value", "progressToken": 1}, "caller-value", None],
+    ids=["audience", "string", "null"],
+)
+async def test_caller_metadata_on_a_call_is_replaced_by_the_signed_audience(metadata):
+    body = json.loads(CALL)
+    body["params"]["_meta"] = metadata
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent)) as (client, _):
+        await client.post(PATH, json=body)
+    (request,) = sent
+    assert json.loads(request.content)["params"] == {
+        "name": "summary",
+        "arguments": {"count": 7},
+        "_meta": {"daimon/audience": AUDIENCE},
+    }
+
+
+@pytest.mark.parametrize("header", ["2025-06-18", "2099-01-01"])
+async def test_unknown_initialize_version_is_settled_on_one_both_sides_support(header):
+    """Daimon asks for its newest version, and the client goes on with the receiver's."""
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent, "2025-03-26"), document=None) as (client, _):
+        response = await client.post(
+            PATH,
+            json=INIT | {"params": INIT_PARAMS | {"protocolVersion": "2099-01-01"}},
+            headers={"MCP-Protocol-Version": header},
+        )
+        assert response.status_code == 200
+        agreed = response.json()["result"]["protocolVersion"]
+        assert agreed == "2025-03-26"
+        listed = await client.post(PATH, content=LIST, headers={"MCP-Protocol-Version": agreed})
+    assert (listed.status_code, listed.json()["result"]) == (200, {"tools": []})
+    first, second = sent
+    assert json.loads(first.content) == INIT
+    assert first.headers["mcp-protocol-version"] == INIT_PARAMS["protocolVersion"] == "2025-11-25"
+    assert second.headers["mcp-protocol-version"] == "2025-03-26"
+
+
+async def test_an_initialize_answer_in_an_unsupported_version_is_refused():
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent, "2099-01-01"), document=None) as (client, _):
+        response = await client.post(PATH, json=INIT)
+    assert (response.status_code, response.content) == (502, b"")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    [CALL, LIST, b'{"jsonrpc":"2.0","id":9,"method":"ping"}'],
+    ids=["call", "list", "ping"],
+)
+async def test_unknown_protocol_header_is_refused_after_initialization(content):
+    async with _mounted_sender(httpx.MockTransport(lambda _: pytest.fail("sent"))) as (client, _):
+        response = await client.post(
+            PATH, content=content, headers={"MCP-Protocol-Version": "2099-01-01"}
+        )
+    assert (response.status_code, response.content) == (400, b"")
+
+
+async def test_direct_bad_protocol_stops_before_signing(monkeypatch):
+    signer = _test_signer()
+    monkeypatch.setattr(signer, "door_token", lambda *_: pytest.fail("signed"))
+    wire = httpx.MockTransport(lambda _: pytest.fail("sent"))
+    request = DoorRequest(INIT, "unsupported")
+    assert await buffer_door_reply(
+        request, REGISTRATION, signer, "discord:19", NOW, None, transport=wire
+    ) == BufferedDoorReply(400)
+
+
+class _IntSubclass(int):
+    pass
+
+
+class _FloatSubclass(float):
+    pass
+
+
+class _StringSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
+
+
+class _ListSubclass(list):
+    pass
+
+
+_INT_DIGIT_LIMIT = sys.get_int_max_str_digits()
+
+
+@pytest.mark.parametrize(
+    ("case", "value"),
+    [
+        ("nan", float("nan")),
+        ("positive-infinity", float("inf")),
+        ("negative-infinity", float("-inf")),
+        ("string-value", "\ud800"),
+        ("string-key", {"\ud800": None}),
+        ("numeric-key", {1: None}),
+        ("tuple", (7,)),
+        ("cycle", None),
+        ("deep", None),
+        ("bytes", b"example"),
+        ("int-subclass", _IntSubclass(1)),
+        ("float-subclass", _FloatSubclass(1)),
+        ("str-subclass", _StringSubclass("example")),
+        ("dict-subclass", _DictSubclass()),
+        ("list-subclass", _ListSubclass()),
+        ("key-subclass", {_StringSubclass("count"): 7}),
+        ("root-subclass", None),
+        ("discarded-field", _IntSubclass(1)),
+        ("invalid-id", "\ud800"),
+        ("boolean-id", True),
+        ("invalid-client-name", "\ud800"),
+        *(
+            [
+                ("positive-over-limit", 10**_INT_DIGIT_LIMIT),
+                ("negative-over-limit", -(10**_INT_DIGIT_LIMIT)),
+            ]
+            if _INT_DIGIT_LIMIT
+            else []
+        ),
+    ],
+    ids=[
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "string-value",
+        "string-key",
+        "numeric-key",
+        "tuple",
+        "cycle",
+        "deep",
+        "bytes",
+        "int-subclass",
+        "float-subclass",
+        "str-subclass",
+        "dict-subclass",
+        "list-subclass",
+        "key-subclass",
+        "root-subclass",
+        "discarded-field",
+        "invalid-id",
+        "boolean-id",
+        "invalid-client-name",
+        *(["positive-over-limit", "negative-over-limit"] if _INT_DIGIT_LIMIT else []),
+    ],
+)
+async def test_direct_invalid_json_stops_before_signing(case, value, monkeypatch):
+    document = DOCUMENT
+    body = json.loads(CALL)
+    if case == "cycle":
+        value = []
+        value.append(value)
+    if case == "deep":
+        for _ in range(sys.getrecursionlimit() + 1):
+            value = [value]
+    nested = [value]
+    if case == "invalid-client-name":
+        body = INIT | {"params": INIT_PARAMS | {"clientInfo": {"name": value, "version": "1"}}}
+        document = None
+    elif case == "discarded-field":
+        body = {"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"ignored": nested}}
+        document = None
+    else:
+        body["params"]["arguments"]["nested"] = nested
+        if case in ("invalid-id", "boolean-id"):
+            body["id"] = value
+        if case == "root-subclass":
+            body = _DictSubclass(body)
+
+    signer = _test_signer()
+    monkeypatch.setattr(
+        signer, "door_token", lambda *_: pytest.fail("invalid JSON reached signing")
+    )
+    wire = httpx.MockTransport(lambda _: pytest.fail("invalid JSON reached the receiver"))
+    request = DoorRequest(body, "2025-06-18")
+    with capture_logs() as logs:
+        reply = await buffer_door_reply(
+            request, REGISTRATION, signer, "discord:19", NOW, document, transport=wire
+        )
+    assert reply == BufferedDoorReply(400)
+    assert request.body is body
+    if case in ("cycle", "deep"):
+        assert body["params"]["arguments"]["nested"] is nested
+        assert nested[0] is value
+        if case == "cycle":
+            assert value[0] is value
+    assert not [event for event in logs if event["event"] == "door.read_signed"]
+
+
+async def test_direct_json_preserves_valid_argument_bytes():
+    exponent = _INT_DIGIT_LIMIT - 1 if _INT_DIGIT_LIMIT else 5000
+    magnitude = 10**exponent
+    numerals = b"1" + b"0" * exponent
+    inner = ["é", None, {"_meta": "business"}]
+    args = {
+        "values": [True, False, 0, 1, 1.0, -0.0, sys.float_info.max, magnitude, -magnitude],
+        "left": inner,
+        "right": inner,
+    }
+    encoded_args = (
+        b'{"values":[true,false,0,1,1.0,-0.0,1.7976931348623157e+308,'
+        + numerals
+        + b",-"
+        + numerals
+        + b'],"left":["\xc3\xa9",null,{"_meta":"business"}],'
+        b'"right":["\xc3\xa9",null,{"_meta":"business"}]}'
+    )
+    body = json.loads(CALL)
+    body["params"]["arguments"] = args
+    original = deepcopy(body)
+    seen = []
+
+    def respond(request):
+        seen.append(request.content)
+        return httpx.Response(200, content=RESULT, headers={"content-type": JSON})
+
+    wire = httpx.MockTransport(respond)
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        REGISTRATION,
+        _test_signer(),
+        "discord:19",
+        NOW,
+        DOCUMENT,
+        transport=wire,
+    )
+    assert reply.status == 200
+    assert len(seen) == 1
+    assert b'"arguments":' + encoded_args + b',"_meta":' in seen[0]
+    assert body == original
+    assert args["left"] is args["right"] is inner
+
+    deep = b"[" * 128 + b"null" + b"]" * 128
+    wire_body = CALL.replace(b'{"count":7}', b'{"depth":' + deep + b"}")
+    async with _mounted_sender(wire) as (client, _):
+        response = await client.post(PATH, content=wire_body)
+    assert (response.status_code, response.content) == (200, RESULT)
+    assert len(seen) == 2
+    assert b'"arguments":{"depth":' + deep + b'},"_meta":' in seen[1]
+
+
+@pytest.mark.parametrize(
+    ("sign_by", "after_validation", "status"),
+    [
+        pytest.param(10.0, 10.0, 503, id="equal"),
+        pytest.param(float("nan"), 9.0, 503, id="nan"),
+        pytest.param(10.0, 9.999, 200, id="before"),
+    ],
+)
+async def test_sender_checks_deadline_after_validation(
+    sign_by, after_validation, status, monkeypatch
+):
+    clock = 9.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock)
+    real_request_body = door_transport._request_body
+
+    def validate(body):
+        nonlocal clock
+        normalized = real_request_body(body)
+        clock = after_validation
+        return normalized
+
+    monkeypatch.setattr(door_transport, "_request_body", validate)
+    signer = _test_signer()
+    real_sign = signer.door_token
+    signatures = []
+    posts = []
+
+    def sign(*args):
+        assert status == 200, "expired signing authority reached the signer"
+        signatures.append(clock)
+        return real_sign(*args)
+
+    def respond(request):
+        posts.append(request)
+        return httpx.Response(200, content=RESULT, headers={"content-type": JSON})
+
+    monkeypatch.setattr(signer, "door_token", sign)
+    with capture_logs() as logs:
+        reply = await buffer_door_reply(
+            DoorRequest(json.loads(CALL), "2025-06-18"),
+            REGISTRATION,
+            signer,
+            "discord:19",
+            NOW,
+            DOCUMENT,
+            transport=httpx.MockTransport(respond),
+            sign_by=sign_by,
+        )
+    assert reply.status == status
+    count = int(status == 200)
+    assert len(signatures) == len(posts) == count
+    assert len([event for event in logs if event["event"] == "door.read_signed"]) == count
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        INIT,
+        {"jsonrpc": "2.0", "method": "ping", "id": 0},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ],
+)
+async def test_only_protocol_fields_reach_the_receiver(expected):
+    params = {
+        "identity": "ignored",
+        "clientInfo": {"name": "editor", "version": "1", "title": "ignored"},
+        "capabilities": {"roots": {"listChanged": True}},
+        "protocolVersion": "2025-11-25",
+    }
+    source = expected | {"params": params}
+    before = deepcopy(source)
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content))
+        version = "2025-11-25" if expected == INIT else "2025-06-18"
+        assert request.headers["mcp-protocol-version"] == version
+        if "id" not in expected:
+            return httpx.Response(204)
+        result = INIT_RESULT if expected == INIT else {}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": expected["id"], "result": result})
+
+    wire = httpx.MockTransport(respond)
+    status = 200 if "id" in expected else 204
+    async with _mounted_sender(wire, document=None) as (client, _):
+        response = await client.post(PATH, json=source)
+    assert response.status_code == status
+    assert seen == [expected]
+    direct = await buffer_door_reply(
+        DoorRequest(source, "2025-06-18"),
+        REGISTRATION,
+        _test_signer(),
+        "discord:19",
+        NOW,
+        None,
+        transport=wire,
+    )
+    assert direct.status == status
+    assert seen == [expected, expected]
+    assert source == before
+
+
 @pytest.mark.parametrize("with_tools", [True, False])
 async def test_public_initialization_keeps_only_stateless_tool_capability(with_tools):
     result = deepcopy(INIT_RESULT)
@@ -938,7 +1466,7 @@ async def test_public_initialization_keeps_only_stateless_tool_capability(with_t
     async with _mounted_sender(
         httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
     ) as (client, _):
-        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+        response = await client.post(PATH, json=INIT)
     assert (response.status_code, response.json()) == (
         200,
         _result(
@@ -978,7 +1506,7 @@ async def test_public_initialization_rejects_invalid_retained_fields(result):
     async with _mounted_sender(
         httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
     ) as (client, _):
-        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+        response = await client.post(PATH, json=INIT)
     assert (response.status_code, response.content) == (502, b"")
 
 
@@ -1000,6 +1528,18 @@ PUBLIC_TOOL = {
     "inputSchema": {
         "type": "object",
         "properties": {"_meta": {"type": "string"}, "link": {"type": "string"}},
+        "patternProperties": {"_meta": True},
+        "$defs": {"daimon/link": {"type": "string"}},
+        "definitions": {"_meta": False},
+        "dependentSchemas": {"_meta": {"properties": {"daimon/link": True}}},
+        "dependencies": {"_meta": ["daimon/link"], "daimon/link": True},
+        "dependentRequired": {"daimon/link": ["_meta"]},
+        "required": ["_meta"],
+        "default": {"audience": "staff", "withheld": 12},
+        "examples": [{"headers": {"Authorization": "label"}}],
+        "x-groups": [{"properties": {"privateComparison": {}, "HeAdErS": {}}}],
+        "authorization": {"title": "Approval"},
+        "Daimon/link": "kept",
     },
     "outputSchema": {"type": "object", "properties": {"daimon/link": {"type": "string"}}},
 }
@@ -1013,7 +1553,7 @@ async def test_complete_catalogue_survives_the_public_read_filter_privately():
     result = {
         "tools": [
             LISTED_TOOL,
-            {"name": "rewrite", "inputSchema": {"type": "object"}},
+            {"name": "rewrite", "inputSchema": {"type": "object", "_meta": {}}},
             {"name": "other", "inputSchema": {"type": "object"}},
         ],
         "_meta": {"private": True},
@@ -1047,6 +1587,20 @@ def test_direct_catalogue_preserves_order_and_copies_schemas():
 @pytest.mark.parametrize(
     "result",
     [
+        *[
+            {"tools": [LISTED_TOOL | {field: {"type": "object"} | fragment}]}
+            for field in ("inputSchema", "outputSchema")
+            for fragment in (
+                {"_meta": {}},
+                {"daimon/withheld": False},
+                {"properties": {"_meta": {"daimon/link": "private"}}},
+                {"$defs": {"row": {"allOf": [{"items": {"_meta": None}}]}}},
+                {"default": {"properties": {"_meta": {}}}},
+                {"x-extra": [{"properties": {"daimon/link": {}}}]},
+                {"dependencies": {"row": [{"_meta": 1}]}},
+                {"dependentRequired": {"daimon/link": {}}},
+            )
+        ],
         pytest.param({"tools": [LISTED_TOOL], "nextCursor": None}, id="null-cursor"),
         pytest.param({"tools": [LISTED_TOOL, LISTED_TOOL]}, id="duplicate-names"),
         {},
@@ -1163,3 +1717,18 @@ async def test_invalid_embedded_resource_refuses_complete_answer(payload):
 def test_invalid_content_block_refuses_complete_answer(block):
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         _direct_answer("tools/call", _result({"content": [PUBLIC_BLOCKS[0], block]}))
+
+
+def test_receiver_signs_only_card_writes_on_the_approved_write_path() -> None:
+    from daimon_door import CardWrite, document_text
+
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
+    )
+    document = replace(DOCUMENT, operation=CardWrite("proof", _sha256("rewrite")))
+    with pytest.raises(ReservedAudience):
+        signer.door_token(REGISTRATION, "discord:19", NOW, document)
+    token, audience, _ = signer.approved_write_token(REGISTRATION, "discord:19", NOW, document)
+    assert token and audience == document_text(document)
+    with pytest.raises(ReservedAudience):
+        signer.approved_write_token(REGISTRATION, "discord:19", NOW, DOCUMENT)

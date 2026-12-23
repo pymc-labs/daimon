@@ -100,24 +100,37 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
-A `door` entry reserves a receiver's exact connection name without enabling its
-tools. Its `tools` list declares names and intended kinds.
+A `door` entry reserves the receiver's exact name. `tools` lists tool names
+and kinds. Permissions accept `true` or `false` (the default).
+Enabling `erasure` records applicable deletion requests.
+Neither `personal_claims` nor `private_answers` alone authorizes a read.
 
-Inside `door`, `erasure` declares whether the receiver accepts account deletion
-requests. `personal_claims` declares whether people may use their own coding
-tools to read from it. `private_answers` declares whether the receiver may
-compare a shared answer with what the asker can read privately.
+| Permission | What it covers | Effect on receiver credentials when changed |
+| --- | --- | --- |
+| `erasure` | Account deletion requests | Leaves the registration used to check credentials unchanged |
+| `personal_claims` | Reads from a person's own coding tool | Changes the registration used to check credentials |
+| `private_answers` | Comparison of a shared answer with what the asker can read privately | Changes the registration used to check credentials |
 
-Each field accepts only `true` or `false`. All three default to `false`.
-Declaring them alone enables no requests. Changing either read permission
-changes the registration used to check receiver credentials. Changing only
-`erasure` leaves those credentials unchanged.
+Account deletion saves opted-in requests in its own transaction. The scheduler
+authorizes delivery separately.
 
-Registered doors are excluded from ordinary server listings and their relay
-route returns an empty 503 response. The public settings dump omits doors, so
-do not use that dump as a backup of a mixed deployment configuration.
+Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
+a registered agent and a tool declared as `read`. List one workspace as
+`discord:<workspace_id>`. Use its external Discord ID in decimal digits without
+a leading zero and the receiver's exact name for `server`.
 
-Ordinary JSON decoding keeps the last duplicate member and validation sees only the effective input.
+| Connection | Address | HTTPS root |
+| --- | --- | --- |
+| Personal key | `{application_root}/personal/discord/mcp-identity/{workspace_id}/{server}` | `DAIMON_MCP__PUBLIC_URL` without its trailing `/mcp` |
+| Workspace sign-in | `{hub_root}/discord/mcp-identity/{workspace_id}/{server}` | Requires Discord hub configuration. Use `DAIMON_HUB__PUBLIC_URL` if set, otherwise use the application root. An invalid explicit hub root leaves out this address. |
+
+Both roots keep their deployment prefixes. Conflicts exclude the receiver.
+Personal access is pending endpoint activation and requires current workspace
+membership and access through a Space that attaches the receiver.
+
+Doors are hidden from listings and the public settings dump. Keep the original
+configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always
+returns an empty 503. Sessions reach the door on `<root>/mcp/connectors/<name>`.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
@@ -188,35 +201,92 @@ at the default `true` still limits the agent. Existing conversations keep their
 limits until someone starts a new one with `/new`. Remove the key before rolling
 back to a release without it, which refuses to start on the unknown key.
 
-Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
-GPT and Gemini agents cannot.
+Only agents on Anthropic Managed Agents can use the relay.
+
+### Prepare and check a signed receiver
+
+| Step | What to provide or expect |
+| --- | --- |
+| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. |
+| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
+| Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
+| Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
+| Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
+| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order, irreversible warnings and cards. Both commands check enabled registration destinations. |
+| Interpret the result | Exit 0 means the entry passed or the tools matched. `--help` also exits 0 without checking. Exit 1 means a complete difference report or a registration refusal. Exit 2 means invalid input, incorrect usage, incomplete evidence or an output failure. Settings warnings appear on standard error. |
+| Handle incomplete output | Check the command's own exit code before using redirected output. If either stream fails, including a detected closed pipe, the command exits 2. Discard its output and run it again with working destinations. A failed standard error stream can leave no diagnostic. |
+| Before installation | A successful file check does not contact the receiver, verify saved connections or enable signed reads. Verify keys, live discovery, permissions, outbound protection and registration collisions separately. |
+| Read JSON safely | Both command inputs reject duplicate members. The deployment loader validates the last value of a repeated member. |
+
+```json
+{
+  "tools": [
+    ["find_record", "read"],
+    ["change_record", "write"],
+    ["remove_record", "needs_a_person"]
+  ],
+  "cannot_undo": ["remove_record"],
+  "cards": {
+    "change_record": {
+      "question": "Change this record?",
+      "button": "Change record",
+      "done": "Record changed.",
+      "private": false,
+      "fields": [
+        ["name", "Record"],
+        ["changes[]", "Change {n}"],
+        ["changes[].field", "Field {n}"],
+        ["changes[].value", "New value {n}"],
+        ["changes[].value[]", "New value {n}, one of several"]
+      ]
+    }
+  }
+}
+```
+
+| Card member | Rule |
+| --- | --- |
+| `private` | An agent is offered a write only if the write has a card and this is `false`. A card does not enable the write. |
+| `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use letters of the Latin script, accented ones included (`Zapisz zmianę?`), digits and plain punctuation. |
+| `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
+| Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
+| Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. So does a request too long for the card in any later state. The refusal names the write and the reason, never a value. |
+| Reserved words | Daimon adds a Requester line and a Cancel button. No label can read `Requester` and no button can read `Cancel`. |
+
+```json
+{
+  "name": "records",
+  "url": "https://records.example/mcp",
+  "issuer": "example-issuer",
+  "workspaces": ["discord:19"],
+  "agents": ["<approved name>"]
+}
+```
+
+```bash
+daimon mcp identity-entry reviewed.json < deployment-input.json
+daimon mcp identity-check-tools records reviewed.json
+```
 
 ### Review outstanding account erasure
 
-The scheduler retries recorded erasure requests with its existing identity signing key.
-If routine dispatch is unavailable, receiver cleanup can still run when a receiver
-is enrolled or a request is outstanding. This limited startup skips regular retention.
+Unlinking an identity, retiring a workspace or deleting it preserves applicable account deletion requests. The scheduler retries delivery after account deletion with its existing signing key. Limited startup can process enrolled or outstanding receiver work but skips regular retention.
 
-List outstanding requests using valid deployment configuration and PostgreSQL read
-access to `accounts` and `erasure_work`.
+Tenant commands warn about outstanding requests for that workspace. List pending requests with valid deployment configuration and PostgreSQL read access to `accounts` and `erasure_work`.
 
 ```bash
 daimon mcp identity-erasure-pending
 ```
 
-Look up a failed request in scheduler logs by its request ID. Restore the exact
-registration or the approved signing key, then restart the scheduler.
+Find failures by request ID in scheduler logs. Restore the original workspace, name, issuer, HTTPS origin and `erasure` setting, or the approved signing key. Restart the scheduler.
 
-If you accept that deletion remains unconfirmed, close one reviewed request.
-You need an interactive terminal and update access to `erasure_work`.
+To close one reviewed request despite unconfirmed deletion, use an interactive terminal with update access to `erasure_work`.
 
 ```bash
 daimon mcp identity-erasure-acknowledge <request-id>
 ```
 
-The acknowledgement records the database login, local operator label and database
-time under the existing security audit retention. A shared login cannot identify
-who gave the confirmation. An empty list cannot establish deletion at the receiver.
+Security audit retention covers the database login, local operator label and database time recorded at acknowledgement. Shared logins cannot identify operators. An empty list cannot prove deletion.
 
 ### Servers that attribute writes to the requester
 

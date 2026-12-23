@@ -20,6 +20,11 @@ def test_a_model_that_left_the_list_card_says_to_pick_another() -> None:
     assert "Pick another model" in card.help, "the card tells the person what to do"
 
 
+def test_unavailable_membership_card_asks_the_person_to_retry() -> None:
+    card = refusal_for(AdmissionDenied(reason="membership_unavailable"))
+    assert card.help == "Try again in a minute."
+
+
 @pytest.mark.parametrize(
     ("reason", "provider"),
     [("provider_daily_ceiling_reached", "openai"), ("provider_daily_cap_reached", "gpt-6-astra")],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,7 @@ from daimon.core.continuity.continuation import (
     record_continuation,
 )
 from daimon.core.continuity.dispatch import PROVIDER_REFUSED, dispatch_pending_continuations
-from daimon.core.continuity.wakes import WAKE_RETRY_DELAY, enqueue_wake
+from daimon.core.continuity.wakes import WAKE_MAX_ATTEMPTS, WAKE_RETRY_DELAY, enqueue_wake
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
@@ -99,6 +100,7 @@ async def _dispatch(
     run: Exception | None = None,
     latest: datetime | None = None,
     target_tenant: uuid.UUID | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> tuple[list[str], list[str]]:
     """`target_tenant` owns the target agent: another tenant's means it is gone."""
     seeds: list[str] = []
@@ -125,6 +127,7 @@ async def _dispatch(
         post_notice=post_notice,
         latest_user_message_at=latest_user_message_at,
         dispatch_errors=(RuntimeError,),
+        now=now,
     )
     return seeds, notices
 
@@ -235,6 +238,41 @@ async def test_a_wake_refused_by_a_cooling_provider_is_offered_again(
     await _dispatch(db_session_factory, caller, run=cooling)
     row = await _row(db_session_factory, key)
     assert (row.status, row.attempts) == ("pending", 0), "a cooling provider must not drop the wake"
+
+
+async def test_a_handoff_notifies_once_when_membership_attempts_are_exhausted(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    key = await _queue(db_session_factory, caller, "w")
+    denial = AdmissionDenied(reason="membership_unavailable")
+    for attempt in range(1, WAKE_MAX_ATTEMPTS + 1):
+        seeds, notices = await _dispatch(db_session_factory, caller, run=denial)
+        assert seeds == ["w"]
+        row = await _row(db_session_factory, key)
+        assert row.attempts == attempt
+        if attempt < WAKE_MAX_ATTEMPTS:
+            assert notices == []
+            assert (row.status, row.available_at) == ("pending", None)
+        else:
+            assert notices == [
+                "Server membership is temporarily unavailable.\n\nTry again in a minute."
+            ]
+    assert (row.status, row.skip_reason) == ("skipped", "admission_denied:membership_unavailable")
+    assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
+
+
+async def test_a_handoff_refused_after_sending_is_settled_without_another_turn_or_notice(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    key = await _queue(db_session_factory, caller, "w")
+    denial = AdmissionDenied(reason="membership_unavailable")
+    denial.send_attempted = True
+    assert await _dispatch(db_session_factory, caller, run=denial) == (["w"], [])
+    assert await _status(db_session_factory, key) == (
+        "skipped",
+        "admission_denied:membership_unavailable",
+    )
+    assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
 
 
 async def test_a_busy_handoff_is_released_for_the_next_turn_tail(

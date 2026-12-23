@@ -805,3 +805,262 @@ async def test_a_follow_up_posts_in_the_earlier_thread_finds_its_own_post_and_ne
                 EffectRequest(step="follow_up:0", key="j" * 30, payload={**post, "thread": "gone"}),
             )
     assert posted == ["/api/v10/channels/900/messages"]
+
+
+# Gmail's answers below keep the fields of Gmail API v1's reference (users.getProfile,
+# users.messages.list, users.messages.get in `raw` and `minimal` format, users.messages.modify),
+# values made up: the shape is from the vendor's reference, not observed.
+_MESSAGE = "18c2f0a1b2c3d4e5"
+_MAILBOX_ANSWERS: dict[tuple[str, str], dict[str, Any]] = {
+    ("GET", "profile"): {
+        "emailAddress": "owner@example.test",
+        "messagesTotal": 2,
+        "threadsTotal": 2,
+        "historyId": "1",
+    },
+    ("GET", "messages"): {
+        "messages": [{"id": _MESSAGE, "threadId": _MESSAGE}],
+        "resultSizeEstimate": 1,
+    },
+    ("GET", f"messages/{_MESSAGE}"): {
+        "id": _MESSAGE,
+        "threadId": _MESSAGE,
+        "labelIds": ["INBOX", "UNREAD"],
+        "historyId": "2",
+        "internalDate": str(int(datetime.now(UTC).timestamp() * 1000)),
+        "sizeEstimate": len(MAIL),
+        "raw": base64.urlsafe_b64encode(MAIL.encode()).decode(),
+    },
+    ("POST", f"messages/{_MESSAGE}/modify"): {
+        "id": _MESSAGE,
+        "threadId": _MESSAGE,
+        "labelIds": [],
+    },
+}
+_GMAIL_BASE = "/gmail/v1/users/me/"
+
+
+class MailboxReplay:
+    """Gmail's recorded answers by request, and every request lead intake sent, in order."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, dict[str, str], Any]] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            fields = dict(httpx.QueryParams(request.content.decode()))
+            self.sent.append((request.method, str(request.url), fields, None))
+            return httpx.Response(200, json={"access_token": "refreshed", "expires_in": 3599})
+        assert request.headers["authorization"] in ("Bearer synthetic", "Bearer refreshed")
+        path = request.url.path.removeprefix(_GMAIL_BASE)
+        body = json.loads(request.content) if request.content else None
+        self.sent.append((request.method, path, dict(request.url.params), body))
+        return httpx.Response(200, json=_MAILBOX_ANSWERS[(request.method, path)])
+
+
+async def test_lead_intake_sends_gmail_only_its_own_requests() -> None:
+    """Scan, read, check and archive: profile, a bounded listing, the one message, its labels
+    and the removal of exactly `INBOX` and `UNREAD`, each request as written here."""
+    replay = MailboxReplay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client,
+            gmail_token="",
+            hubspot_token="synthetic",
+            discord_token="synthetic",
+            gmail_refresh_credentials={
+                "refresh_token": "synthetic-refresh",
+                "client_id": "synthetic-client",
+                "client_secret": "synthetic-secret",
+            },
+        )
+        start, end = datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC)
+        assert await ports.scan(config(), start, end, "page-2") == ([_MESSAGE], None)
+        source = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox="owner@example.test", message_id=_MESSAGE
+        )
+        assert (
+            await ports.source(config(), source, None)
+        ).sender_address == "ada@synthetic.example"
+        archive = EffectRequest(step="archive", key="k", payload={"message": _MESSAGE})
+        assert await ports.recover(config(), archive) is None
+        assert await ports.write(config(), archive) == _MESSAGE
+    assert replay.sent == [
+        (
+            "POST",
+            "https://oauth2.googleapis.com/token",
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": "synthetic-refresh",
+                "client_id": "synthetic-client",
+                "client_secret": "synthetic-secret",
+            },
+            None,
+        ),
+        ("GET", "profile", {}, None),
+        (
+            "GET",
+            "messages",
+            {
+                "q": "in:anywhere after:1796083199 before:1796169600",
+                "includeSpamTrash": "true",
+                "maxResults": "100",
+                "pageToken": "page-2",
+            },
+            None,
+        ),
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{_MESSAGE}", {"format": "raw"}, None),
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{_MESSAGE}", {"format": "minimal"}, None),
+        ("GET", "profile", {}, None),
+        ("POST", f"messages/{_MESSAGE}/modify", {}, {"removeLabelIds": ["INBOX", "UNREAD"]}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "message_id",
+    ["../settings/filters", "a/b", "", "x" * 257, "m?format=full", "%2e%2e", "m 1"],
+)
+async def test_a_message_id_gmail_never_gave_reaches_no_request(message_id: str) -> None:
+    replay = MailboxReplay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": message_id})
+        if message_id:  # an empty id is refused as the source is made
+            source = LeadSource(
+                kind=LeadSourceKind.GMAIL, mailbox="owner@example.test", message_id=message_id
+            )
+            with pytest.raises(ValueError, match="message_id_invalid"):
+                await ports.source(config(), source, None)
+        with pytest.raises(ValueError, match="message_id_invalid"):
+            await ports.recover(config(), archive)
+        with pytest.raises(ValueError, match="message_id_invalid"):
+            await ports.write(config(), archive)
+    assert replay.sent == []
+
+
+async def test_the_ports_send_gmail_nothing_but_lead_intakes_own_requests() -> None:
+    replay = MailboxReplay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        with pytest.raises(ValueError, match="provider_not_allowed"):
+            await ports.request("gmail", "GET", "settings/filters")  # pyright: ignore[reportArgumentType]
+    assert replay.sent == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "params", "payload"),
+    [
+        ("GET", "settings/filters", {}, None),
+        ("GET", "messages/m1/attachments/a1", {}, None),
+        ("DELETE", f"messages/{_MESSAGE}", {}, None),
+        ("POST", f"messages/{_MESSAGE}/trash", {}, None),
+        ("POST", "messages/send", {}, {"raw": "x"}),
+        ("POST", f"messages/{_MESSAGE}/modify", {}, {"addLabelIds": ["TRASH"]}),
+        ("POST", f"messages/{_MESSAGE}/modify", {}, {"removeLabelIds": ["INBOX"]}),
+        ("GET", f"messages/{_MESSAGE}", {"format": "full"}, None),
+        ("GET", f"messages/{_MESSAGE}", {"format": "raw", "fields": "raw"}, None),
+        ("GET", "messages", {"q": "from:anyone@example.test"}, None),
+        (
+            "GET",
+            "messages",
+            {"q": "in:anywhere after:1 before:2", "includeSpamTrash": "true", "maxResults": "500"},
+            None,
+        ),
+        ("GET", "profile", {"fields": "emailAddress"}, None),
+        ("GET", "../gmail/v1/users/someone@example.test/profile", {}, None),
+    ],
+)
+async def test_the_mailbox_builds_no_gmail_request_but_lead_intakes_own(
+    method: str, path: str, params: dict[str, str], payload: dict[str, Any] | None
+) -> None:
+    """The one way a request reaches Gmail with the credential (`_GmailRequest`) is refused for
+    anything but the profile, a bounded listing, one message raw or minimal, and the removal
+    of exactly `INBOX` and `UNREAD`: refused as it is built, so nothing is sent."""
+    from daimon.core import lead_intake_ports
+
+    make: Any = lead_intake_ports._GmailRequest  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match="gmail_request_not_allowed"):
+        make(method, path, params, payload)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"id": "another0message", "threadId": _MESSAGE, "labelIds": ["INBOX"]},
+        {"id": _MESSAGE, "threadId": _MESSAGE, "labelIds": "INBOX"},
+        {"id": _MESSAGE, "threadId": _MESSAGE, "labelIds": [7]},
+    ],
+    ids=["another-message", "labels-not-a-list", "label-not-a-name"],
+)
+async def test_a_labels_answer_that_is_not_the_message_s_records_nothing(
+    answer: dict[str, Any],
+) -> None:
+    """Recovery never takes an answer for another message, or labels it cannot read, as the
+    mail already archived: it goes to review, and nothing is marked read or archived."""
+    replay = MailboxReplay()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("format") == "minimal":
+            replay.sent.append((request.method, "minimal", {}, None))
+            return httpx.Response(200, json=answer)
+        return replay.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": _MESSAGE})
+        with pytest.raises(ReviewRequired, match="message_mismatch"):
+            await ports.recover(config(), archive)
+    assert [method for method, *_ in replay.sent] == ["GET", "GET"], "no change was asked"
+
+
+async def test_a_scan_from_the_start_of_unix_time_lists_its_whole_window() -> None:
+    """An intake set to read all history (from 1970-01-01) lists from `after:-1`: Gmail is
+    asked for the window lead intake's own scan builds, never refused for its sign."""
+    replay = MailboxReplay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        start, end = datetime(1970, 1, 1, tzinfo=UTC), datetime(1970, 1, 8, tzinfo=UTC)
+        assert await ports.scan(config(), start, end, None) == ([_MESSAGE], None)
+    assert replay.sent == [
+        ("GET", "profile", {}, None),
+        (
+            "GET",
+            "messages",
+            {
+                "q": "in:anywhere after:-1 before:604800",
+                "includeSpamTrash": "true",
+                "maxResults": "100",
+            },
+            None,
+        ),
+    ]
+
+
+async def test_a_message_gmail_lists_no_labels_for_counts_as_archived() -> None:
+    """Gmail omits `labelIds` for a message with no labels (API v1 reference): recovery
+    takes it as read and archived already, and asks Gmail for no change."""
+    replay = MailboxReplay()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("format") == "minimal":
+            replay.sent.append((request.method, "minimal", {}, None))
+            return httpx.Response(200, json={"id": _MESSAGE, "threadId": _MESSAGE})
+        return replay.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": _MESSAGE})
+        assert await ports.recover(config(), archive) == _MESSAGE
+    assert [path for _, path, *_ in replay.sent] == ["profile", "minimal"]

@@ -20,9 +20,12 @@ import json
 import uuid
 from typing import Any
 
+from daimon.adapters.slack.errors import build_error_view, generate_request_id
+from daimon.core.errors import UserFacingError
 from daimon.core.privacy import (
     DELETE_PAUSED,
     PRIVACY_TITLE,
+    RECEIVER_DELETE_RECEIPT,
     PurgePreview,
     cascade_lines,
     delete_scope_lines,
@@ -209,6 +212,7 @@ def build_delete_modal(
     view_id: str,
     display_name: str = "daimon",
     providers: tuple[str, ...] = (),
+    scope: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Single delete confirmation modal.
 
@@ -229,9 +233,11 @@ def build_delete_modal(
         separators=(",", ":"),  # minimal whitespace to stay well under 3000 chars
     )
 
-    scope = "\n\n".join(escape_mrkdwn(line) for line in delete_scope_lines(display_name, providers))
+    if scope is None:
+        scope = delete_scope_lines(display_name, providers)
+    rendered_scope = "\n\n".join(escape_mrkdwn(line) for line in scope)
     blocks: list[dict[str, Any]] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": scope}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": rendered_scope}},
         {"type": "divider"},
         *_cascade_blocks(preview),
     ]
@@ -283,14 +289,13 @@ def build_deleting_view() -> dict[str, Any]:
     }
 
 
-def build_delete_failed_view(message: str) -> dict[str, Any]:
-    """The modal that replaces "Deleting…" when the purge rolled back: nothing was deleted."""
-    return {
-        "type": "modal",
-        "title": {"type": "plain_text", "text": "Privacy"},
-        "close": {"type": "plain_text", "text": "Close"},
-        "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": message}}],
-    }
+def build_delete_failed_view(error: UserFacingError) -> dict[str, Any]:
+    """A private deletion failure with authored guidance and a reference."""
+    return build_error_view(
+        error,
+        title="Privacy",
+        request_id=generate_request_id(),
+    )
 
 
 def build_post_delete_view(
@@ -333,6 +338,11 @@ def build_post_delete_view(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"• We could not delete {count} {noun} from Anthropic.")
         rows.append(f"• You do not need to retry while {escape_mrkdwn(display_name)} keeps trying.")
+    memory_warning = result.personal_memory_warning(escape_mrkdwn(display_name))
+    if memory_warning is not None:
+        rows.append(f"• {memory_warning}")
+    if result.receiver_cleanup_queued:
+        rows.append(f"• {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown.
     rows += [
         "",
@@ -342,15 +352,20 @@ def build_post_delete_view(
         " — revoke it at github.com/settings/applications.",
     ]
     incomplete = result.sessions.failed > 0 or result.sessions.upstream_error
+    title = (
+        "⚠ Deletion incomplete"
+        if incomplete or memory_warning is not None
+        else "✅ Account deleted"
+    )
     if incomplete:
         introduction = (
-            "*⚠ Deletion incomplete*\n"
+            f"*{title}*\n"
             f"Your {escape_mrkdwn(display_name)} account was deleted, "
             "but chat transcript deletion is incomplete."
         )
     else:
         introduction = (
-            "*✅ Account deleted*\n"
+            f"*{title}*\n"
             f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"
             f"You can start again by using {escape_mrkdwn(display_name)}."
         )
@@ -359,7 +374,7 @@ def build_post_delete_view(
         "type": "modal",
         "title": {
             "type": "plain_text",
-            "text": "⚠ Deletion incomplete" if incomplete else "✅ Account deleted",
+            "text": title,
         },
         "blocks": [
             {

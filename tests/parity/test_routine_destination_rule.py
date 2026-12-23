@@ -293,7 +293,7 @@ def _discord_place(facts: dict[str, bool]) -> tuple[MagicMock, MagicMock, MagicM
             if facts["is_private_thread"]
             else discord.ChannelType.public_thread
         )
-        not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), "no member")
+        not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         channel.fetch_member = AsyncMock(
             return_value=member if facts["is_thread_member"] else None,
             side_effect=None if facts["is_thread_member"] else not_found,

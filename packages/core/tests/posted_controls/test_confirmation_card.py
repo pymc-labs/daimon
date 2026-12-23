@@ -21,6 +21,7 @@ from daimon.core.posted_controls.confirmation import (
     parse_confirmation_custom_id,
 )
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.stopped_clock import stopped_clock
 
 _NOW = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)
 
@@ -375,16 +376,18 @@ async def test_a_slow_card_edit_returns_within_budget_and_still_lands() -> None:
         await release.wait()
         landed.append("expired")
 
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    await edit_card_within(
-        slow_edit(),
-        card_key="card-1",
-        budget_s=0.05,
-        failure_errors=(ValueError,),
-        failed_event="test.edit_failed",
-    )
-    assert loop.time() - started < 1.0, "the turn waits no longer than the budget"
+    with stopped_clock() as clock:
+        waiting = asyncio.create_task(
+            edit_card_within(
+                slow_edit(),
+                card_key="card-1",
+                budget_s=0.05,
+                failure_errors=(ValueError,),
+                failed_event="test.edit_failed",
+            )
+        )
+        await clock.advance(0.051)
+        assert waiting.done(), "the turn waits no longer than the budget"
     assert landed == [] and pending_card_edits() == 1
     release.set()
     for _ in range(20):
@@ -417,9 +420,10 @@ async def test_drain_card_edits_is_immediate_when_empty_and_leaves_hung_edit_run
         hung_edit(), card_key="hung-edit", failure_errors=(ValueError,), failed_event="test.failed"
     )
     await started.wait()
-    start = asyncio.get_running_loop().time()
-    assert await drain_card_edits(0.02) == 1
-    assert asyncio.get_running_loop().time() - start < 0.5
+    with stopped_clock() as clock:
+        draining = asyncio.create_task(drain_card_edits(0.02))
+        await clock.advance(0.021)
+        assert draining.done() and draining.result() == 1, "the drain stops at its timeout"
     assert pending_card_edits() == 1 and not task.cancelled()
     release.set()
     assert await drain_card_edits(1.0) == 0

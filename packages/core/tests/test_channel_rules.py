@@ -58,7 +58,7 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_ma_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 ADMIN = Subject(
     is_admin=True, operator=True
@@ -495,7 +495,7 @@ class _LostCommit:
 
 async def test_a_copy_the_channel_already_names_is_kept_when_its_commit_errors(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A commit the database applied before the error surfaced leaves the channel
@@ -503,7 +503,7 @@ async def test_a_copy_the_channel_already_names_is_kept_when_its_commit_errors(
     tenant_id, state = await _shared_in_two_channels(db_session)
     archived: list[str] = []
     client = _archive_recorder(state, archived)
-    sessionmaker = _LostCommit(db_session_factory)
+    sessionmaker = _LostCommit(async_sessionmaker(db_committing_engine, expire_on_commit=False))
 
     async def fork_then_arm(*args: Any, **kwargs: Any) -> AgentCopy:
         copy = await fork_agent(*args, **kwargs)

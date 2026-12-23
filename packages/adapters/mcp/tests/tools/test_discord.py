@@ -696,7 +696,9 @@ async def test_send_message_private_thread_denied_for_nonmember_with_thread_send
                 return payload
             return _text_channel_payload()
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             raise AssertionError("agent posted on behalf of a caller without thread rights")
         raise AssertionError(f"unexpected route {route.method} {route.path}")
@@ -750,7 +752,9 @@ async def test_send_message_thread_allows_public_or_member_or_moderator_without_
                     "join_timestamp": "2026-05-09T00:00:00+00:00",
                     "flags": 0,
                 }
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             return _message_payload(message_id="9004", channel_id="999", content="in-thread")
         raise AssertionError(f"unexpected route {route.method} {route.path}")
@@ -1111,7 +1115,9 @@ async def test_credential_button_checks_private_membership_but_allows_public_thr
                 return {**_thread_payload(), "type": thread_type}
             return _text_channel_payload()
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             posts.append(str(route.channel_id))
             return _message_payload(message_id="9105", channel_id="999")

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import ssl
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -70,6 +71,14 @@ class DatabaseSettings(BaseModel):
             "Postgres connection string for the test suite. Points at a "
             "dedicated database (e.g. daimon_test) so test runs never touch "
             "development data. Unset in production."
+        ),
+    )
+    apply_role_timeouts: bool = Field(
+        default=False,
+        description=(
+            "Enable PostgreSQL keepalives to drop dead connections, a 15-minute idle "
+            "transaction limit to release abandoned locks, and a 60-second app statement "
+            "limit to stop stalled SQL and lock waits."
         ),
     )
     pool_size: int = Field(
@@ -293,6 +302,15 @@ class McpSettings(BaseModel):
             "Per-token cap on bundle upload route calls per rolling hour. "
             "Prevents a compromised or buggy caller from exhausting the "
             "Files API upload path. Set to 0 to disable (not recommended in "
+            "production)."
+        ),
+    )
+    skill_downloads_per_hour: int = Field(
+        default=60,
+        description=(
+            "Most skill file downloads (GET /skill-files) one skill of one tenant may "
+            "have per rolling hour. Each download reads the skill from the provider and "
+            "builds its archive in memory. Set to 0 to disable (not recommended in "
             "production)."
         ),
     )
@@ -2590,6 +2608,105 @@ class SignedIdentityServer(BaseModel):
         return value
 
 
+#: Latin letters only, so declared words cannot reorder, hide or imitate text.
+_CARD_WORDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ,.'’()/&:–—-]*")
+_CARD_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
+#: One numbered list at most, whose items can each hold one more plain list.
+_CARD_PATH = re.compile(rf"{_CARD_KEY}(?:\.{_CARD_KEY})*(?:\[\](?:(?:\.{_CARD_KEY})+(?:\[\])?)?)?")
+_LOOK_ALIKES = str.maketrans("i10", "llo")
+#: The plain letter that each of these looks like. Other letters have it in their Unicode name.
+_NAMED_LETTERS = {
+    **{"ALPHA": "a", "BETA": "b", "SIX": "b", "ETH": "d", "SCHWA": "e", "KRA": "k", "IOTA": "l"},
+    **{"ESH": "l", "CLICK": "l", "ENG": "n", "THORN": "p", "WYNN": "p", "TWO": "s", "FIVE": "s"},
+    **{"UPSILON": "u", "VEND": "v", "OMEGA": "w", "CHI": "x", "GAMMA": "y", "EZH": "z"},
+}
+
+
+def _plain_letter(char: str) -> str | None:
+    """A Latin letter as the plain letters it reads as: `ł` as `l` and `æ` as `ae`."""
+    script, *words = unicodedata.name(char, "?").split()
+    if not char.isalpha() or script != "LATIN":
+        return None
+    plain = (_NAMED_LETTERS.get(word, word if len(word) < 3 else "") for word in words)
+    return next(filter(None, plain), char).casefold()
+
+
+def _card_readings(words: str) -> set[str]:
+    """The letters a person may read: with `{n}` as `1`, and without any number."""
+    plain = "".join(_plain_letter(char) or char for char in words.casefold())
+    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
+    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
+
+
+class DoorCard(BaseModel):
+    """A receiver's words for one write. The card shows them beside the recorded values.
+
+    `fields` pairs each argument path with its label, in display order. `[]` marks a list,
+    and `{n}` in its label becomes the item's number. An empty list has no number.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    question: str = Field(max_length=254)
+    button: str = Field(max_length=78)
+    done: str = Field(max_length=254)
+    private: StrictBool
+    fields: tuple[tuple[str, str], ...]
+
+    @model_validator(mode="after")
+    def _unmistakable(self) -> DoorCard:
+        if not self.question.endswith("?"):
+            raise ValueError("the question must end with ?")
+        labels = (label.replace("{n}", "1") for _, label in self.fields)
+        for words in (self.question[:-1], self.button, self.done, *labels):
+            if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
+                raise ValueError(
+                    f"{json.dumps(words)} must start with a letter or digit "
+                    "and use only Latin letters, digits and plain punctuation"
+                )
+        if "cancel" in _card_readings(self.button):
+            raise ValueError(f'the button "{self.button}" reads like Daimon\'s own Cancel')
+        if len(dict(self.fields)) != len(self.fields):
+            raise ValueError("each argument path takes one label")
+        used = {"", "requester"}
+        for path, label in self.fields:
+            if not _CARD_PATH.fullmatch(path):
+                raise ValueError(
+                    f"{json.dumps(path)} must name one argument, inside one numbered list at most"
+                )
+            if label.count("{n}") != int("[]" in path):
+                raise ValueError(
+                    f'the label "{label}" needs {{n}} once for a list and never for one value'
+                )
+            if used & (readings := _card_readings(label)):
+                raise ValueError(
+                    f'the label "{label}" must differ in its letters '
+                    "from every other label and from Requester"
+                )
+            used |= readings
+        return self
+
+
+class CardRefused(ValueError):
+    """Names a write and the rule its card breaks. Cards are reviewed words, not secrets."""
+
+
+def card_refusal(error: ValidationError) -> str | None:
+    """Name the write whose card is refused, and the rule, from a card or the whole settings."""
+    issues = error.errors(include_input=False)
+    for issue in issues:
+        if isinstance(refused := issue.get("ctx", {}).get("error"), CardRefused):
+            return str(refused)
+    issue = issues[0]
+    location = [str(part) for part in issue["loc"]]
+    if "cards" not in location[:2]:
+        return None
+    write, *member = location[location.index("cards") + 1 :] or [""]
+    subject = f"The card for {json.dumps(write)} is" if write else "The cards are"
+    place = f" at {json.dumps('.'.join(member))}" if member else ""
+    return f"{subject} refused{place}: {issue['msg'].removeprefix('Value error, ')}."
+
+
 class DoorSettings(BaseModel):
     """A receiver's reviewed declarations. They grant no execution authority."""
 
@@ -2600,6 +2717,9 @@ class DoorSettings(BaseModel):
     erasure: StrictBool = False
     personal_claims: StrictBool = False
     private_answers: StrictBool = False
+    cards: dict[str, DoorCard] = Field(
+        default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
+    )
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2638,6 +2758,29 @@ class DoorSettings(BaseModel):
             raise ValueError("invalid door cannot_undo")
         return frozenset(warnings)
 
+    @field_validator("cards")
+    @classmethod
+    def _cards_for_writes(
+        cls, cards: dict[str, DoorCard], info: ValidationInfo
+    ) -> dict[str, DoorCard]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name in cards:
+            if declared.get(name) not in ("write", "needs_a_person"):
+                raise ValueError(f"{json.dumps(name)} is not a declared write")
+        return cards
+
+    def public_card(self, tool: str) -> DoorCard | None:
+        """The words for a card that anyone in the thread may read."""
+        card = self.cards.get(tool)
+        return None if card is None or card.private else card
+
+
+def valid_door_workspace(value: object) -> bool:
+    return (
+        type(value) is str
+        and re.fullmatch(r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", value) is not None
+    )
+
 
 class DoorServer(SignedIdentityServer):
     """A signed receiver reserved by name and excluded from ordinary selection."""
@@ -2672,11 +2815,9 @@ class DoorServer(SignedIdentityServer):
         if len(values) != 1:
             raise ValueError("invalid door workspace")
         (workspace,) = values
-        if type(workspace) is not str or not re.fullmatch(
-            r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", workspace
-        ):
+        if not valid_door_workspace(workspace):
             raise ValueError("invalid door workspace")
-        return frozenset((workspace,))
+        return frozenset((cast("str", workspace),))
 
     @model_validator(mode="after")
     def _reserved(self) -> DoorServer:
@@ -2700,6 +2841,8 @@ def _identity_server_item(raw: object) -> object:
     try:
         return DoorServer.model_validate(raw)
     except ValidationError as exc:
+        if refusal := card_refusal(exc):
+            raise CardRefused(refusal) from None
         issue = exc.errors(include_input=False)[0]
         location = issue["loc"]
         message = issue["msg"]
@@ -2728,7 +2871,10 @@ class McpIdentitySettings(BaseModel):
     requests, `personal_claims` covers reads from a person's own coding
     tools, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
-    These declarations alone enable no requests.
+    With `erasure` enabled, account deletion records a request for the receiver.
+    Removing a linked identity, retiring a workspace or deleting it preserves
+    applicable requests until the person's account is deleted.
+    The scheduler authorizes delivery separately against the original declaration.
     """
 
     # The key is a secret: a validation error must not echo it.
@@ -4231,6 +4377,14 @@ class Settings(BaseSettings):
     )
 
 
+def serves_discord_guild(settings: Settings, guild_id: int) -> bool:
+    """Whether this deployment serves the guild. Non-production serves only configured ones."""
+    name = settings.environment.name
+    if not isinstance(name, str) or not name:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return True
+    return settings.discord is not None and guild_id in settings.discord.command_guild_ids
+
+
 def load_settings(*, _env_file: str | None = ".env") -> Settings:
     """Construct a `Settings` from the live process env + optional `.env` file.
 
@@ -4297,6 +4451,27 @@ class ArtifactPagesEnvSettings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+
+
+class _DatabaseRoleSettings(BaseModel):
+    apply_role_timeouts: bool = False
+
+
+class _DatabaseRoleSettingsSource(BaseSettings):
+    """Database timeout toggle for entry points without full app settings."""
+
+    database: _DatabaseRoleSettings = Field(default_factory=_DatabaseRoleSettings)
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+def load_database_role_timeouts() -> bool:
+    return _DatabaseRoleSettingsSource().database.apply_role_timeouts
 
 
 class _CryptoSettingsSource(BaseSettings):

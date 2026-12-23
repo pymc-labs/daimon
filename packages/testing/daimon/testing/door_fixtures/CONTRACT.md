@@ -284,6 +284,9 @@ one of two ways, both bound to exactly this call by `op` (section 5):
 - `gate_off`: Daimon let it run without asking anyone, and `by` says why: the operator's bypass
   (`operator`), a saved allow (`rule`) or the administrators' approvals switch (`admin`) for a
   `live` caller, or a routine's automatic approval (`routine`) for an `unattended` one.
+  A saved allow includes Daimon's own built-in allow for `google_mail_draft` in the asker's
+  private chat: the result is an unsent draft in the asker's own mailbox, and sending it is
+  the person's approval.
 
 A write declared with kind `needs_a_person` runs only on a card (section 4).
 

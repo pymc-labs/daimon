@@ -31,6 +31,7 @@ OpsCode = Literal[
     "bridge.relay_refused",
     "bridge.tool_errors",
     "connector.call_failed",
+    "connector.receiver_name_conflict",
     "connector.reconnect_needed",
     "github.follow_limit",
 ]
@@ -87,6 +88,9 @@ CATALOG: Final[Mapping[OpsCode, CodeSpec]] = {
     "bridge.relay_refused": CodeSpec("bridge", "warning", "Bridged tool call refused", "server"),
     "bridge.tool_errors": CodeSpec("bridge", "warning", "Bridged tool returned errors", "server"),
     "connector.call_failed": CodeSpec("bridge", "warning", "Connector call failed", "connector"),
+    "connector.receiver_name_conflict": CodeSpec(
+        "bridge", "warning", "A connector and data server share a name", "connector"
+    ),
     "connector.reconnect_needed": CodeSpec(
         "bridge", "warning", "Connector needs reconnecting", "connector", by_person=True
     ),

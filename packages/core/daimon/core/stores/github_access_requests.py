@@ -17,6 +17,7 @@ from daimon.core._models import (
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
 )
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select, text
@@ -418,6 +419,7 @@ async def lock_delivery_slot(
 ) -> None:
     """Serialize a post/edit across MCP turns so a person gets one card."""
     key = f"github-request-card:{request_id}:{recipient_account_id}"
+    await allow_provider_lock_wait(session)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )
@@ -426,6 +428,7 @@ async def lock_delivery_slot(
 async def lock_shared_card_slot(session: AsyncSession, *, request: AccessRequest) -> None:
     """Serialize posts and the per-thread mention budget across requests."""
     key = f"github-request-admin-card:{request.tenant_id}:{request.platform}:{request.thread_id}"
+    await allow_provider_lock_wait(session)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )

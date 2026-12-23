@@ -250,6 +250,7 @@ class HandoffFraming:
 
     system: SystemBlocks | None
     user_prefix: str
+    has_previous_session: bool = False
 
 
 def _framing_text(
@@ -345,13 +346,14 @@ def render_handoff_framing(
     `render_previous_session`, or None. It is never placed in `system`.
     """
 
+    has_previous_session = previous_session is not None
     framing = _framing_text(
         transfer_kind=transfer_kind,
         bundle_mount_path=bundle_mount_path,
         from_agent_name=from_agent_name,
         to_agent_name=to_agent_name,
         requested_work=requested_work,
-        has_previous_session=previous_session is not None,
+        has_previous_session=has_previous_session,
         not_carried=not_carried,
         carried_files=carried_files,
         files_in_place=files_in_place,
@@ -361,9 +363,12 @@ def render_handoff_framing(
         return HandoffFraming(
             system=SystemBlocks(blocks=(block,)),
             user_prefix=previous_session or "",
+            has_previous_session=has_previous_session,
         )
     prefix = framing if previous_session is None else f"{framing}\n\n{previous_session}"
-    return HandoffFraming(system=None, user_prefix=prefix)
+    return HandoffFraming(
+        system=None, user_prefix=prefix, has_previous_session=has_previous_session
+    )
 
 
 # What a successor is told when its predecessor was lost rather than retired.
@@ -404,16 +409,17 @@ def render_lost_workspace_framing(*, model_id: str, previous_session: str | None
     it, gone once it is deleted), or None when nothing could be read.
     """
 
-    middle = (
-        _LOST_WORKSPACE_TRANSCRIPT
-        if previous_session is not None
-        else _LOST_WORKSPACE_NO_TRANSCRIPT
-    )
+    has_previous_session = previous_session is not None
+    middle = _LOST_WORKSPACE_TRANSCRIPT if has_previous_session else _LOST_WORKSPACE_NO_TRANSCRIPT
     framing = "\n\n".join([_LOST_WORKSPACE_OPENING, middle, _LOST_WORKSPACE_CLOSING])
     if supports_system_message(model_id):
         block: BetaManagedAgentsSystemContentBlockParam = {"type": "text", "text": framing}
         return HandoffFraming(
-            system=SystemBlocks(blocks=(block,)), user_prefix=previous_session or ""
+            system=SystemBlocks(blocks=(block,)),
+            user_prefix=previous_session or "",
+            has_previous_session=has_previous_session,
         )
     prefix = framing if previous_session is None else f"{framing}\n\n{previous_session}"
-    return HandoffFraming(system=None, user_prefix=prefix)
+    return HandoffFraming(
+        system=None, user_prefix=prefix, has_previous_session=has_previous_session
+    )

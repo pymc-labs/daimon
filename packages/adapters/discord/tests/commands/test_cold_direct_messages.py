@@ -343,12 +343,25 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
-async def test_unknown_prevents_assuming_only_verified_candidate(db_session_factory, monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
+async def test_unknown_prevents_assuming_only_verified_candidate(
+    db_session_factory, monkeypatch, checkpoint
+):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
-    fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    if checkpoint == "discovery":
+        fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    else:
+        admit = module.admit_cold_dm
+
+        async def unverified(deps, **kwargs):
+            if kwargs["tenant_id"] == tenants[1].id:
+                raise AdmissionDenied(reason="membership_unavailable")
+            return await admit(deps, **kwargs)
+
+        monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert "retry" in msg.channel.send.await_args.args[0]
+    assert "Try again in a minute." in msg.channel.send.await_args.args[0]
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
 
@@ -402,7 +415,7 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     task = await offered(cog, expired)
     pending = cog._pending[(999, 555)]
     pending.expires_at = 0
-    cog._bursts.wake((999, 555))
+    cog._bursts.wake(pending)
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()  # an expired pick answers nothing
     last = message(104)
@@ -416,22 +429,64 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
         shown.stop()
 
 
-async def test_revoked_active_conversation_never_discovers_other_tenant(
-    db_session_factory, monkeypatch
+@pytest.mark.parametrize("membership", [False, None], ids=["revoked", "unavailable"])
+async def test_unavailable_or_revoked_active_conversation_never_discovers_other_tenant(
+    db_session_factory, monkeypatch, membership
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     # Start directly in the first tenant, then remove its membership.
     original = module.list_tenants_by_platform
     monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=[tenants[0]]))
     await cog.on_message(message())
     first = await conversation(db_session_factory)
     monkeypatch.setattr(module, "list_tenants_by_platform", original)
-    fetch.return_value = Membership(is_member=False)
+    fetch.return_value = Membership(is_member=membership)
     msg = message(102)
     await cog.on_message(msg)
-    msg.channel.send.assert_not_awaited()
+    if membership is None:
+        msg.channel.send.assert_awaited_once()
+        assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+    else:
+        msg.channel.send.assert_not_awaited()
     assert reply.await_count == 1
     assert (await conversation(db_session_factory)).scope_id == first.scope_id
+
+
+async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
+    db_session_factory, monkeypatch
+):
+    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
+    await cog.on_message(message())
+    row = await conversation(db_session_factory)
+    admission = SimpleNamespace(
+        grant=private_reply(row).grant,
+        backend_revision=None,
+        agent=SimpleNamespace(name="private-0", model=SimpleNamespace(id="claude-test")),
+        shown=lambda *_args, **_kwargs: False,
+        display_name=lambda fallback: fallback,
+        answer_message_cap=5,
+        is_admin=False,
+        budget_channel_id=None,
+    )
+    cards = []
+
+    async def refuse(*_args, card_for, **_kwargs):
+        card = card_for(row)(admission, asyncio.Event())
+        cards.append(card)
+        await card.post_initial()
+        raise AdmissionDenied(reason="membership_unavailable")
+
+    reply.side_effect = refuse
+    asked = message(102)
+    await cog.on_message(asked)
+
+    asked.channel.send.assert_awaited_once()
+    assert cards[0].ended
+    edited = asked.channel.send.return_value.edit
+    edited.assert_awaited_once()
+    assert "Try again in a minute." in sent_text(edited.await_args)
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
@@ -804,7 +859,9 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         await view.choose(interaction(), str(tenants[0].id))
         await asyncio.wait_for(task, 5)
         msg.channel.send.assert_awaited_once()
-        assert msg.channel.send.await_args.args == (module._DISCOVERY_FAILURE_NOTICE,)
+        assert sent_text(msg.channel.send.await_args) == (
+            f"{module._DISCOVERY_FAILURE_NOTICE}\n\n{module._DROPPED_NOTICE}"
+        )
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None
         reply.assert_not_awaited()

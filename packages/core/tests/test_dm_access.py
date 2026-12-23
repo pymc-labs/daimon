@@ -791,7 +791,9 @@ async def test_purge_account_when_person_has_dm_rows_then_they_are_erased_and_co
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert preview.dm_picks.count == 1, "the summary counts the pick"
     assert preview.dm_rules.count == 1, "the summary counts the personal rule"
@@ -831,7 +833,7 @@ async def test_purge_principal_when_platform_user_has_dm_rows_then_rules_and_ent
     await db_session.commit()
 
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert (report.db.dm_rules, report.db.dm_grant_users) == (1, 1), "the purge reports each"
@@ -864,7 +866,7 @@ async def test_purge_account_when_admin_set_dm_rows_then_set_by_is_cleared(
     )  # fmt: skip
     await db_session.commit()
 
-    await purge_account(sm=db_session_factory, account_id=admin.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=admin.id)
 
     async with db_session_factory() as fresh:
         rules = await store.list_rules(fresh, tenant_id=tenant.id)

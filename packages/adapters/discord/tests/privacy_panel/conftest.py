@@ -16,6 +16,7 @@ import discord
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.privacy_panel.state import PurgePreview, PurgePreviewRow
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.ma_identity import derive_tenant_uuid
 from pydantic import HttpUrl
 
 
@@ -41,6 +42,11 @@ def _make_preview(**overrides: Any) -> PurgePreview:
     return PurgePreview(**base)
 
 
+GUILD_ID = 101
+USER_ID = 202
+TENANT_ID = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+
+
 def _make_runtime(
     *,
     privacy_policy_url: str = "https://github.com/pymc-labs/daimon/blob/main/PRIVACY.md",
@@ -61,6 +67,7 @@ def _make_runtime(
     runtime.anthropic = MagicMock(spec=AsyncAnthropic, name="anthropic")
     runtime.turn_deps = MagicMock(name="turn_deps", legacy_anthropic=None, openai_project=None)
     runtime.settings = MagicMock(name="settings")
+    runtime.settings.mcp_identity.doors = ()
     runtime.settings.privacy_policy_url = HttpUrl(privacy_policy_url)
     runtime.settings.terms_url = None if terms_url is None else HttpUrl(terms_url)
     return runtime

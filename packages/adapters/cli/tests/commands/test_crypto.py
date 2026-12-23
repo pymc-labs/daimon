@@ -36,7 +36,7 @@ async def test_verify_fails_on_plaintext_then_passes_after_encrypt(
         )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=keyed)
 
     monkeypatch.setattr(crypto, "build_runtime", runtime)
@@ -67,7 +67,7 @@ async def test_verify_fails_on_plaintext_then_passes_after_encrypt(
 
 def test_verify_fails_without_keys(monkeypatch):
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         class _Session:
             async def __aenter__(self):
                 return self
@@ -109,7 +109,7 @@ async def test_verify_fails_when_a_retired_key_still_encrypts_rows(
         )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=with_new)
 
     monkeypatch.setattr(crypto, "build_runtime", runtime)

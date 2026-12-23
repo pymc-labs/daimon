@@ -8,6 +8,7 @@ another person.
 
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC
@@ -30,16 +31,26 @@ from daimon.core.personal_keys import (
     issue_personal_key,
     protect_personal_key_management,
 )
+from daimon.core.platform_words import words_for
 from daimon.core.privacy import (
     PurgePreview,
     account_other_providers,
     collect_purge_preview,
-    delete_scope_lines,
+    deletion_scope,
     held_lines,
 )
-from daimon.core.purge import purge_account
+from daimon.core.purge import (
+    AccountPurgeFailed,
+    AccountPurgeUncertain,
+    ErasureRecordingFailed,
+    StalePurgeConfirmation,
+    WebConfirmation,
+    purge_account,
+)
 from daimon.core.stores import identity as identity_store
-from daimon.core.stores import mcp_tokens, platform_names
+from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
+from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
+from daimon.core.web_roles_rules import chat_standings, has_left
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
@@ -128,10 +139,43 @@ class DeletePreviewOut(BaseModel):
     scope: list[str]
     held: list[str]
     kept: list[str]
+    account_id: uuid.UUID
+    workspace_name: str
+    place_label: str
+    display_name: str
 
 
 class DeleteBody(BaseModel):
     confirm: str
+    account_id: uuid.UUID
+
+
+class DeleteReceiptOut(BaseModel):
+    ok: Literal[True]
+    receiver_cleanup_queued: bool
+
+
+def _place_name_key(name: str) -> str:
+    """Compare place names without changing the displayed spelling."""
+    visible = "".join(
+        c
+        for c in name
+        if c.isspace()
+        or (
+            unicodedata.category(c) not in {"Cc", "Cf"}
+            and c not in "\u034f\u180b\u180c\u180d\u180f"
+            and not "\ufe00" <= c <= "\ufe0f"
+            and not "\U000e0100" <= c <= "\U000e01ef"
+        )
+    )
+    return " ".join(unicodedata.normalize("NFKC", visible).split()).casefold()
+
+
+def _place_label(platform: Platform) -> str:
+    if platform in CHAT_PLATFORMS:
+        words = words_for(platform)
+        return f"{words.label} {words.space}"
+    return "web app"
 
 
 def _kept(preview: PurgePreview) -> list[str]:
@@ -503,34 +547,104 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
 
     @router.get("/delete")
     async def delete_preview(caller: Caller) -> DeletePreviewOut:  # pyright: ignore[reportUnusedFunction]
-        account_id = caller.person.account_id
+        person = caller.person
+        account_id = person.account_id
+        async with runtime.sessionmaker() as db:
+            ids = await web_sessions.list_session_people(db, session_id=caller.session.id)
+            people = await web_people.get_people(db, person_ids=ids)
+            standings = await chat_standings(db, people)
+            people = [p for p in people if not has_left(standings, p)]
+            platforms = await tenants.list_platforms(
+                db, {person.tenant_id, *(p.tenant_id for p in people)}
+            )
+
+        platform = platforms.get(person.tenant_id)
+        if platform is None:
+            raise HTTPException(status_code=404, detail=GONE)
+        place_label = _place_label(platform)
+        workspace_name = person.workspace_name.strip()
+        key = _place_name_key(person.workspace_name)
+        repeated = any(
+            p.tenant_id != person.tenant_id
+            and (other := platforms.get(p.tenant_id)) is not None
+            and _place_label(other) == place_label
+            and _place_name_key(p.workspace_name) == key
+            for p in people
+        )
+        reference = f"#{person.tenant_id.hex[:8]}"
+        if not key:
+            workspace_name = reference
+        elif repeated:
+            workspace_name = f"{workspace_name} {reference}"
+
         preview = await collect_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
         providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)
+        try:
+            scope = await deletion_scope(
+                runtime.sessionmaker,
+                account_id=account_id,
+                doors=runtime.settings.mcp_identity.doors,
+                display_name="Daimon",
+                providers=providers,
+            )
+        except StoreError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         return DeletePreviewOut(
             enabled=runtime.settings.privacy.delete_enabled,
-            scope=list(delete_scope_lines("Daimon", providers)),
+            scope=list(scope),
             held=held_lines(preview),
             kept=_kept(preview),
+            account_id=account_id,
+            workspace_name=workspace_name,
+            place_label=place_label,
+            display_name=person.display_name,
         )
 
     @router.post("/delete")
-    async def delete(body: DeleteBody, caller: Caller, response: Response) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
+    async def delete(body: DeleteBody, caller: Caller, response: Response) -> DeleteReceiptOut:  # pyright: ignore[reportUnusedFunction]
         if not runtime.settings.privacy.delete_enabled:
             raise HTTPException(status_code=403, detail=DELETE_OFF)
+        if body.account_id != caller.person.account_id:
+            raise HTTPException(
+                status_code=403,
+                detail=GONE,
+                headers={"X-Daimon-Error": "stale_delete_preview"},
+            )
         if body.confirm.strip().casefold() != caller.person.display_name.strip().casefold():
             raise HTTPException(status_code=422, detail=NAME_MISMATCH)
         async with runtime.sessionmaker() as db:
             subject = await acting(db, caller)
         if subject.via_agent_key:
             raise HTTPException(status_code=403, detail=GONE)
-        await purge_account(
-            sm=runtime.sessionmaker,
-            account_id=caller.person.account_id,
-            anthropic=runtime.anthropic,
-            legacy_anthropic=runtime.legacy_anthropic,
-            openai_project=runtime.settings.channel_openai_project,
-        )
+        try:
+            result = await purge_account(
+                sm=runtime.sessionmaker,
+                account_id=body.account_id,
+                doors=runtime.settings.mcp_identity.doors,
+                confirmation=WebConfirmation(
+                    web_session=caller.session,
+                    person=caller.person,
+                    session_ttl=ttl_of(runtime),
+                ),
+                anthropic=runtime.anthropic,
+                legacy_anthropic=runtime.legacy_anthropic,
+                openai_project=runtime.settings.channel_openai_project,
+            )
+        except StalePurgeConfirmation as error:
+            raise HTTPException(
+                status_code=403,
+                detail=GONE,
+                headers={"X-Daimon-Error": "stale_delete_confirmation"},
+            ) from error
+        except AccountPurgeUncertain as error:
+            raise HTTPException(
+                status_code=503,
+                detail=str(error),
+                headers={"X-Daimon-Error": "delete_commit_uncertain"},
+            ) from error
+        except (ErasureRecordingFailed, AccountPurgeFailed) as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         clear_cookie(response, runtime.web, name=session_cookie_name(runtime.web))
-        return {"ok": True}
+        return DeleteReceiptOut(ok=True, receiver_cleanup_queued=result.receiver_cleanup_queued)
 
     return router

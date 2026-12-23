@@ -22,12 +22,13 @@ predicate and exists only to give message feedback an attribution hint.
 
 from __future__ import annotations
 
+import asyncio
 import uuid as _uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from daimon.core._models import JournalSession, Tenant, ThreadSession, UsageEvent
+from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
 from daimon.core.errors import SessionRetired
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -42,10 +43,11 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
+from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.github_app_session import AppSessionAccess
@@ -280,6 +282,49 @@ async def get_thread_session_at(
         )
     ).scalar_one_or_none()
     return None if orm is None else ThreadSessionRow.model_validate(orm)
+
+
+async def thread_id_for_chat_grant(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, account_id: _uuid.UUID, grant: str
+) -> str | None:
+    """Find the newest conversation row recorded for this account's session grant."""
+    return (
+        await session.execute(
+            select(ThreadSession.thread_id)
+            .where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.account_id == account_id,
+                ThreadSession.effective_config["chat_session_id"].astext == grant,
+            )
+            .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def thread_had_receiver(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, thread_id: str
+) -> bool:
+    """Whether any stored session of the thread was given a signed receiver.
+
+    Whoever's session and whatever its status: what one session read can reach a later
+    one in ways no row records. Reads the stored JSON, so a configuration this version
+    can't parse still counts.
+    """
+    found = await session.scalar(
+        select(ThreadSession.id)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.platform == platform,
+            ThreadSession.thread_id == thread_id,
+            or_(
+                ThreadSession.effective_config.contains({"has_declared_receiver": True}),
+                ThreadSession.effective_config["door_mount"].astext.is_not(None),
+            ),
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def list_live_session_channel_ids(
@@ -725,13 +770,90 @@ async def mark_dead(
     *,
     id: _uuid.UUID,
 ) -> None:
-    """Mark a mapping row as dead (session expired or recreated).
+    """Mark a live mapping row as dead (session expired or recreated).
 
-    The row is retained in the table as an audit trail; it will be excluded
-    from future get_live_thread_session lookups.
+    A replacement or fresh start may have already ended it. Keep that status
+    in the audit trail, even if the change committed while this update waited.
     """
-    await session.execute(update(ThreadSession).where(ThreadSession.id == id).values(status="dead"))
+    await session.execute(
+        update(ThreadSession)
+        .where(ThreadSession.id == id, ThreadSession.status == "live")
+        .values(status="dead")
+    )
     await session.flush()
+
+
+async def retire_ceiling_mapping(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    id: _uuid.UUID,
+    ma_session_id: str,
+    lease: Lease | None,
+) -> None:
+    """Retire the original mapping under its own lease or when existing slots are idle."""
+    from daimon.core.stores import mux_erasure, mux_state
+
+    matches = (
+        ThreadSession.id == id,
+        ThreadSession.status == "live",
+        ThreadSession.ma_session_id == ma_session_id,
+    )
+    statement = update(ThreadSession).where(*matches).values(status="dead")
+    async with asyncio.timeout(5), sessions.begin() as session:
+        await session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+        # Authorization locks the lease before the mapping. Hold that order even
+        # when this turn timed out before it could acquire a lease of its own.
+        if lease is not None:
+            current = await mux_state.current_lease(session, lease.slot, lock=True, expected=lease)
+            if isinstance(current, str):
+                return
+        else:
+            mapping = (
+                await session.execute(
+                    select(
+                        ThreadSession.tenant_id,
+                        ThreadSession.platform,
+                        ThreadSession.thread_id,
+                        ThreadSession.account_id,
+                    ).where(*matches)
+                )
+            ).one_or_none()
+            if mapping is None:
+                return
+            tenant_id, platform, thread_id, account_id = mapping
+            account = str(account_id) if account_id is not None else None
+            # Account erasure fences writers before deleting leases and mappings.
+            await mux_erasure.fence_writers(session, account)
+            await lock_execution_tenant(session, tenant_id=tenant_id)
+
+            # A first acquisition can still race retirement when no lease row exists yet.
+            active_leases = (
+                await session.scalars(
+                    select(ThreadLease.active)
+                    .where(
+                        ThreadLease.tenant_id == tenant_id,
+                        ThreadLease.platform == platform,
+                        ThreadLease.thread_id == thread_id,
+                        or_(ThreadLease.account_id.is_(None), ThreadLease.account_id == account),
+                    )
+                    .order_by(ThreadLease.id)
+                    .with_for_update()
+                )
+            ).all()
+            if active_leases:
+                now = await mux_state.database_clock(session)
+                if any(
+                    active is not None and Lease.model_validate(active).expires_at > now
+                    for active in active_leases
+                ):
+                    return
+            statement = statement.where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.platform == platform,
+                ThreadSession.thread_id == thread_id,
+                ThreadSession.account_id.is_not_distinct_from(account_id),
+            )
+        await session.execute(statement)
 
 
 async def get_thread_session_by_id(

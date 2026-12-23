@@ -7,9 +7,10 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
+import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     LeadIntakeConfig,
@@ -70,9 +71,16 @@ class IntakeStore:
     """One tenant per instance; all queries retain the tenant predicate."""
 
     def __init__(
-        self, sessions: async_sessionmaker[AsyncSession], fernet: MultiFernet, tenant_id: UUID
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        fernet: MultiFernet,
+        tenant_id: UUID,
+        *,
+        before_decision: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
         self.sessions, self.fernet, self.tenant_id = sessions, fernet, tenant_id
+        # A workflow checks its claim in the transaction that settles the mail.
+        self._before_decision = before_decision
 
     def seal(self, value: str) -> bytes:
         return encrypt_token(self.fernet, value)
@@ -292,6 +300,8 @@ class IntakeStore:
             research_state="skipped" if submission.follow_up_of is not None else None,
         )
         async with self.sessions() as session, session.begin():
+            if self._before_decision is not None:
+                await self._before_decision(session)
             await session.execute(
                 insert(LeadIntakeRecord)
                 .values(
@@ -388,6 +398,8 @@ class IntakeStore:
             ).first()
             if row is None:
                 return None
+            if self._before_decision is not None:
+                await self._before_decision(session)
             await self._settle(session, digest, row.id, row.status)
         return await self.get(row.id)
 
@@ -1110,35 +1122,44 @@ def _effect_state(row: LeadIntakeEffect) -> LeadEffectState:
 
 
 @asynccontextmanager
-async def _grant(
+async def bind_routine_execution(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: UUID,
+    routine_id: UUID,
+    execution_id: UUID,
+    *,
     lifetime_s: float,
-    routine_revision: str | None = None,
-    **holder: UUID,
-) -> AsyncIterator[UUID]:
-    """A grant row for `holder` (a routine or a workflow run) while the block runs."""
-    identity = uuid4()
+    revision: str | None = None,
+) -> AsyncIterator[None]:
+    """Issue a known grant and bind it to the turn. Its caller owns retirement."""
     async with sessions() as session, session.begin():
         session.add(
             LeadIntakeExecution(
                 tenant_id=tenant_id,
-                id=identity,
+                id=execution_id,
+                routine_id=routine_id,
                 expires_at=datetime.now(UTC) + timedelta(seconds=lifetime_s),
-                routine_revision=routine_revision,
-                **holder,
+                routine_revision=revision,
             )
         )
+    token = current_intake_execution.set((routine_id, execution_id))
     try:
-        yield identity
+        yield
     finally:
-        async with sessions() as session, session.begin():
-            await session.execute(
-                delete(LeadIntakeExecution).where(
-                    LeadIntakeExecution.tenant_id == tenant_id,
-                    LeadIntakeExecution.id == identity,
-                )
-            )
+        current_intake_execution.reset(token)
+
+
+async def retire_routine_execution(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> None:
+    """Retire only this fire's grant in the caller's transaction."""
+    await session.execute(
+        delete(LeadIntakeExecution).where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.routine_id == routine_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+    )
 
 
 @asynccontextmanager
@@ -1150,21 +1171,33 @@ async def routine_execution(
     lifetime_s: float,
     revision: str | None = None,
 ) -> AsyncIterator[None]:
-    """A live grant ends with the scheduler fire, including cancellation.
-
-    Every fire holds one: lead intake tools and `report_routine_problem` check it
-    (`execution_is_active`). `lifetime_s` is the fire's own outer bound, so a grant
-    a dead process left behind expires no later than its fire would have been stopped.
-    `revision` is the routine's revision as the fire claimed it (`fire_revision`).
-    """
-    async with _grant(
-        sessions, tenant_id, lifetime_s, routine_revision=revision, routine_id=routine_id
-    ) as identity:
-        token = current_intake_execution.set((routine_id, identity))
-        try:
+    """A standalone routine grant. Dispatched fires retire it with their outcome."""
+    identity = uuid4()
+    completed = False
+    try:
+        async with bind_routine_execution(
+            sessions,
+            tenant_id,
+            routine_id,
+            identity,
+            lifetime_s=lifetime_s,
+            revision=revision,
+        ):
             yield
-        finally:
-            current_intake_execution.reset(token)
+        completed = True
+    finally:
+        try:
+            async with sessions() as session, session.begin():
+                await retire_routine_execution(session, tenant_id, routine_id, identity)
+        except Exception as error:
+            if completed:
+                raise
+            structlog.get_logger(__name__).warning(
+                "scheduler.standalone_grant_cleanup_failed",
+                tenant_id=str(tenant_id),
+                routine_id=str(routine_id),
+                error_class=type(error).__name__,
+            )
 
 
 @asynccontextmanager
@@ -1198,6 +1231,27 @@ async def workflow_execution(
         yield identity
     finally:
         current_intake_execution.reset(token)
+
+
+class RoutineExecutionRead(NamedTuple):
+    expires_at: datetime
+    revision: str | None
+
+
+async def read_routine_execution(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> RoutineExecutionRead | None:
+    """Read the exact fire's expiry and revision in one statement."""
+    row = (
+        await session.execute(
+            select(LeadIntakeExecution.expires_at, LeadIntakeExecution.routine_revision).where(
+                LeadIntakeExecution.tenant_id == tenant_id,
+                LeadIntakeExecution.routine_id == routine_id,
+                LeadIntakeExecution.id == execution_id,
+            )
+        )
+    ).one_or_none()
+    return RoutineExecutionRead(*row) if row is not None else None
 
 
 async def execution_is_active(

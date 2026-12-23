@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web import directory
-from daimon.adapters.web.caller import FILES_OFF, WebCaller, requires
+from daimon.adapters.web.caller import FILES_OFF, WebCaller, build_caller, requires
 from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.chat_json import agent_json, message_json, session_json
 from daimon.adapters.web.chat_model import listed_models, thread_model
@@ -27,10 +27,11 @@ from daimon.adapters.web.paging import PageRequest, cut, page_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.stream import OTHER_TURN, Event, sse_response
 from daimon.adapters.web.turns import WebTurns
+from daimon.core.authz import Subject
 from daimon.core.cursor import MAX_PAGE
 from daimon.core.host_calls import WAKE_SEED, wake_prefix
 from daimon.core.stores import artifact_pages as artifact_store
-from daimon.core.stores import file_uploads
+from daimon.core.stores import file_uploads, web_people
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.domain import (
@@ -630,8 +631,34 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         if stream is None:
             raise HTTPException(status_code=409, detail=live.cards.missing_message(card_id))
         after = stream.last_id  # the answer's reply follows the card
+
+        async def reload_subject(user_id: str, db: AsyncSession | None) -> Subject:
+            if db is None or user_id != principal.external_id:
+                return Subject()
+            person = await web_people.get_person(
+                db, tenant_id=thread.tenant_id, person_id=caller.person.id
+            )
+            if (
+                person is None
+                or person.status == "suspended"
+                or person.account_id != caller.person.account_id
+            ):
+                return Subject()
+            current = await build_caller(runtime, db, caller.session, person)
+            if current.left or "chat.use" not in current.capabilities:
+                return Subject()
+            identity = await current.principal(db)
+            if identity.platform != principal.platform or identity.external_id != user_id:
+                return Subject()
+            return identity.subject
+
         refusal = await live.cards.answer(
-            thread_id=thread.id, card_id=card_id, clicker=clicker, choice=body.answer
+            thread_id=thread.id,
+            card_id=card_id,
+            clicker=clicker,
+            choice=body.answer,
+            subject=principal.subject,
+            reload_subject=reload_subject,
         )
         if refusal is not None:
             raise HTTPException(status_code=409, detail=refusal)

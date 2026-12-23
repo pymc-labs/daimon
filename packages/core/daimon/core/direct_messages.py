@@ -83,7 +83,14 @@ from daimon.core.stores.thread_sessions import (
     retire_dm_scope,
     update_watermark,
 )
-from daimon.core.turn.admission import Admission, AdmissionGrant, DmSource, admit, reauthorize
+from daimon.core.turn.admission import (
+    Admission,
+    AdmissionGrant,
+    DmSource,
+    admit,
+    dm_agent_subject,
+    reauthorize,
+)
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, TURN_CEILING_S, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
@@ -173,8 +180,8 @@ def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bo
 async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
-    Agent pins and isolation apply without an admin exemption. A move's source
-    provenance still seals its context independently of the answering identity.
+    Cold chats check agent access with member privileges. Moved chats use live
+    admin standing, and the original source can still seal their context.
     A failed membership lookup is decided on the roles and admin standing the
     turn was admitted with: any refusal on those is proved revocation, and
     only when everything else passes does it raise `DirectMessageMembershipUnknown`.
@@ -232,7 +239,11 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         raise DirectMessageAccessRevoked("delivery_outsider", message="Private access revoked.")
     if _source_is_sealed(policy, conversation):
         await _quarantine(deps, conversation)
-    agent_subject = replace(subject, is_admin=False)
+    agent_subject = dm_agent_subject(
+        subject,
+        cold_dm=conversation.is_cold or reply.grant.cold_dm,
+        unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
+    )
     for action in (Action.DIRECT_MESSAGE, Action.RUN_AGENT):
         decision = authorize(
             policy,
@@ -307,6 +318,7 @@ async def _require_dm_grant(
             agent=DmAgent(names[0], binding.responder_ma_agent_id, reply.grant.agent),
             subject=subject,
             groups=frozenset(subject.role_ids),  # a Discord member's roles are their groups
+            admin_exempt=True,  # The caller already applied the chat's admin rule.
         )
     if not permitted:
         raise DirectMessageAccessRevoked(
@@ -515,7 +527,7 @@ async def dm_watch_source(
 async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
     """Delete the conversation and retire its sessions, then refuse with the sealed copy."""
     async with deps.sessionmaker.begin() as session:
-        retired = await quarantine_conversation(session, conversation=conversation)
+        closed, retired = await quarantine_conversation(session, conversation=conversation)
     for session_id in retired:
         with suppress(anthropic.APIError):
             scope = resource_scope(
@@ -535,6 +547,10 @@ async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
                 scope=scope,
                 session_ref=ref,
             ).archive()
+    if not closed:
+        raise DirectMessageAccessRevoked(
+            "delivery_access_revoked", message="Private access revoked."
+        )
     raise DirectMessageAccessRevoked("source_sealed", message=SEALED_SINCE_MESSAGE)
 
 
@@ -1142,6 +1158,8 @@ async def reply_to_dm_result(
                 # A Private answer has no source on its follow-ups either.
                 dm_no_source=conversation.private_answer,
                 now=now,
+                # Its pin reads what its preparation will (`bind_session` below).
+                reuse_existing=platform != "slack",
             )
             if admission.account_id != conversation.account_id:
                 raise DirectMessageAccessRevoked(

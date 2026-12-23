@@ -1058,8 +1058,11 @@ async def _drain_background_tasks() -> None:
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
+    from daimon.core.posted_controls.tool_rule_confirmation import drain_rule_saves
     from daimon.core.turn.outcomes import drain_outcomes
 
+    if remaining := await drain_rule_saves(0.1):
+        raise RuntimeError(f"{remaining} rule saves still own the test database")
     await cancel_and_wait_pending_agent_faces()
     await drain_outcomes()
     await drain_ops_events()
@@ -1164,27 +1167,25 @@ async def _ready_ddl_schema(worker: _WorkerEngine, url: str) -> _DdlSchema:
     transaction that ``db_session`` rolls back, and Postgres rolls DDL back with
     it. A test that commits anyway (``session.commit()``, ``engine.begin()``)
     leaves rows and maybe a changed shape; the next test rewipes the rows,
-    restarts the sequences a test advanced, and rebuilds the schema when the
+    restarts every sequence, and rebuilds the schema when the
     shape differs from the baseline.
     """
     ddl = worker.ddl
     if ddl is not None and await _schema_fingerprint(ddl.engine, ddl.name) == ddl.baseline:
         async with ddl.engine.begin() as conn:
             await truncate_all(conn, ddl.name, lock_timeout="5s")
-            # A rolled-back nextval() still advances its sequence; a private
-            # schema would have started every test at 1.
-            advanced = (
-                await conn.execute(
-                    text(
-                        "SELECT sequencename FROM pg_sequences "
-                        "WHERE schemaname = :schema AND last_value IS NOT NULL"
-                    ),
-                    {"schema": ddl.name},
+            # A rolled-back nextval() still advances its sequence, and setval(..., false)
+            # moves one that pg_sequences still shows as unused; a private schema would
+            # have started every test at the start value. Restart them all.
+            _check_identifier(ddl.name)
+            await conn.execute(
+                text(
+                    "DO $$ DECLARE s record; BEGIN FOR s IN SELECT sequencename FROM pg_sequences"
+                    f" WHERE schemaname = '{ddl.name}' LOOP EXECUTE format("
+                    f"'ALTER SEQUENCE %I.%I RESTART', '{ddl.name}', s.sequencename);"
+                    " END LOOP; END $$"
                 )
-            ).scalars()
-            for sequence in list(advanced):
-                quoted = sequence.replace('"', '""')
-                await conn.execute(text(f'ALTER SEQUENCE "{ddl.name}"."{quoted}" RESTART'))
+            )
         return ddl
     if ddl is not None:
         await _drop_schema(ddl.engine, ddl.name)
@@ -1299,3 +1300,55 @@ async def committing_sessionmaker(
     already pinned to the worker schema.
     """
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+
+def fail_agent_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: Literal["list", "owns", "retrieve"],
+    error: Exception,
+) -> list[str]:
+    """Fail only this agent read's checkout, without opening a connection."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+    original: Callable[..., Awaitable[object]] = getattr(SelfHostedAgents, operation)
+    checkouts: list[str] = []
+
+    def refuse() -> None:
+        checkouts.append(operation)
+        raise error
+
+    async def read(store: SelfHostedAgents, *args: object, **kwargs: object) -> object:
+        engine = create_async_engine("postgresql+asyncpg://")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(engine.sync_engine.pool, "connect", refuse)
+                patch.setattr(store, "sessionmaker", async_sessionmaker(engine))
+                return await original(store, *args, **kwargs)
+        finally:
+            await engine.dispose()
+
+    monkeypatch.setattr(SelfHostedAgents, operation, read)
+    return checkouts
+
+
+def limit_retirement_phase_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real batch types and their order for tests of retirement phases.
+
+    The full traversal and interruption tests use the complete production inventory.
+    """
+    from daimon.core.stores import tenant_retirement
+
+    tables = tenant_retirement.purge_tables()
+    first_generic = next(
+        table for table in tables if not tenant_retirement.is_identity_table(table)
+    )
+    names = {
+        first_generic.name,
+        "tenant_config",
+        "platform_principals",
+        "cli_principals",
+        "accounts",
+    }
+    selected = [table for table in tables if table.name in names]
+    assert {table.name for table in selected} == names
+    monkeypatch.setattr(tenant_retirement, "purge_tables", selected.copy)

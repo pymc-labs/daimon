@@ -96,10 +96,10 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
         body = source.model_dump(mode="json") | {"archived_at": "2026-11-10T00:00:00Z"}
         return httpx.Response(200, json=body)
 
-    async def forget(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+    async def archive_with_cleanup(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("convert must not run lifecycle archive")
 
-    monkeypatch.setattr(agent_lifecycle, "forget_archived_agent", forget)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent_and_cleanup", archive_with_cleanup)
     router = MARouter()
     router.add_agent_list(source)
     router.add("POST", r"/v1/agents/([^/]+)/archive", archive)
@@ -602,7 +602,7 @@ async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the
     _downloads(monkeypatch)
     router = _skill_router(tenant.id)
     converted = await _to_daimon(db_session_factory, router, tenant.id, first.id)
-    await purge_account(sm=db_session_factory, account_id=first.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=first.id)
     source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id, skills=_SKILLS)
 
     copied, kept, _ = await agent_convert._copy_skills_to_record(  # pyright: ignore[reportPrivateUsage]

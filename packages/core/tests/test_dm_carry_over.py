@@ -376,7 +376,9 @@ async def test_erasing_an_account_removes_its_held_conversation(db_session, db_s
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.dm_carry_overs.count == 1
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert report.db.dm_carry_overs == 1
     assert await count_rows(db_session_factory) == 1
@@ -394,7 +396,7 @@ async def test_erasing_a_principal_removes_only_its_held_conversation(
     await hold(db_session_factory, tenant, user="1000")
 
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert report.db.dm_carry_overs == 1

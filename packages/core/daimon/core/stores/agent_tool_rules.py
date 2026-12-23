@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Hashable, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
@@ -556,6 +556,7 @@ async def set_rule(
     set_by: str,
     actor: Subject,
     expected_revision: int | None = None,
+    refresh_actor: Callable[[AsyncSession], Awaitable[Subject]] | None = None,
 ) -> AgentToolRule:
     """Write a rule or tombstone and append history, serialized per tenant.
 
@@ -580,6 +581,21 @@ async def set_rule(
     revision = row.revision if row is not None else 0
     if expected_revision is not None and revision != expected_revision:
         raise StaleAgentToolRule(f"expected revision {expected_revision}, found {revision}")
+    if refresh_actor is not None:
+        current = await refresh_actor(session)
+        if current.platform_user_id != set_by:
+            raise PermissionError("the approving account changed")
+        await _check_rule_edit(
+            session,
+            tenant_id=tenant_id,
+            agent_name=agent_name,
+            tool_key=tool_key,
+            channel_id=channel_id,
+            server_url=server_url,
+            rule=rule,
+            scope=scope,
+            actor=current,
+        )
     before_rule = row.rule if row is not None else None
     before_scope = row.scope if row is not None else None
     before_agent_name = row.agent_name if row is not None else None

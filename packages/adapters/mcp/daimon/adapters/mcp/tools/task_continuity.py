@@ -639,6 +639,8 @@ def _refusal_text(refusal: HandoffRefused, *, channel: str, admin: str) -> str:
                 "Tell the caller exactly that. Nothing was changed. Do not retry.",
             ]
         )
+    if refusal.reason == "membership_unavailable":
+        return f"{render_handoff_refused(refusal, channel=channel)} Tell the caller."
     if refusal.reason in ("writers_none", "invoker_not_allowed", "own_agents_only", "not_a_reader"):
         return "\n".join(
             [

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
 from daimon.core.admin_actions import DelegatedAction
@@ -404,11 +404,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills Daimon adds for the chat app, such as its formatting. They need the read "
-            "tool, so they are off wherever it is. A conversation keeps what it started with "
-            "until /new. Not for OpenAI or Gemini."
+            "Daimon's skills for the chat app, such as formatting; Dynamic loads them when "
+            f"needed. Claude and self-hosted agents need the read tool. {_KEPT}"
         ),
-        backend_tiers={_GEMINI: (), _OPENAI: ()},
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -424,11 +422,10 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills listed on the agent. Off leaves them out of new conversations; "
-            "the agent keeps its list. Skills need the read tool. "
-            f"{_KEPT} Always on for Gemini and OpenAI agents."
+            "The agent's own skills. Off leaves them out, except on pinned Gemini or OpenAI "
+            "agents; Dynamic loads them when needed. Claude and self-hosted agents need the "
+            f"read tool. {_KEPT}"
         ),
-        backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -444,8 +441,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel. They need the read tool, so they are off wherever it "
-            "is. A conversation keeps what it started with until /new."
+            "A channel's own skills; Dynamic loads them when needed. Claude and self-hosted "
+            f"agents need the read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -1244,8 +1241,34 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
 )
 
 
+WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
+session gets it where the capability is On or Dynamic at its place (`feature_skill_refs`), and
+a workspace where the capability does not exist (`in_workspace`) is seeded without it."""
+GUIDE_SKILLS: Final[Mapping[str, str]] = {
+    "marimo_notebooks": "notebooks",
+    "microsoft-365": "microsoft_365",
+    "workflow-authoring": "workflows",
+}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides, delivered as
+`defaults/` lists it (the agent's own or a platform skill) whatever the capability's value.
+Dynamic leaves it to the loader where a session carries it; On and Off do not move it."""
+DYNAMIC: Final = "dynamic"
+"""On, but the session's skills are loaded on demand (`skill_loading`), not attached."""
+SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "channel_skills")
+
+
+def _dynamic(spec: FeatureSpec) -> FeatureSpec:
+    """A feature whose On attaches skill files also takes Dynamic, between On and Off
+    (`how-daimon-works.md#skills` explains it)."""
+    if spec.key not in (*SKILL_FEATURES, *WORKSPACE_SKILLS.values(), *GUIDE_SKILLS.values()):
+        return spec
+    values = {"on": spec.values["on"], DYNAMIC: "Dynamic", "off": spec.values["off"]}
+    return replace(spec, values=values)
+
+
 def _features(*specs: FeatureSpec) -> Mapping[str, FeatureSpec]:
-    return {spec.key: spec for spec in specs}
+    return {spec.key: _dynamic(spec) for spec in specs}
 
 
 def _capability(
@@ -1412,7 +1435,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "notebooks",
         "Notebooks",
-        "The agent can publish and manage notebooks. Off removes the notebook tools here.",
+        "The agent publishes notebooks. Off removes their tools; Dynamic loads their skill "
+        "when needed.",
         requires=("notebook_host",),
         page="features.md#notebooks",
     ),
@@ -1427,8 +1451,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "artifacts",
         "Artifacts",
-        "Web pages the agent publishes. Off until turned on, per agent or below; Off takes "
-        "them offline.",
+        "Web pages the agent publishes. Off by default and takes them offline; Dynamic loads "
+        "its skill when needed.",
         requires=("web_public_url", "artifact_workspace"),
         page="artifacts.md#before-you-start",
         default="off",
@@ -1443,8 +1467,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "microsoft_365",
         "Microsoft 365",
-        "People can connect a Microsoft account and the agent can search, read, write and "
-        "send with it. Off removes the Microsoft tools here.",
+        "The agent searches, reads, writes and sends with a person's Microsoft account. "
+        "Off removes its tools; Dynamic loads its skill when needed.",
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
@@ -1558,7 +1582,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "workflows",
         "Workflows",
-        "Run workflows.",
+        "Run workflows; Dynamic loads their skill when needed.",
         page="workflows.md#turn-workflows-on",
         tiers=_WORKFLOW_TIERS,
         authority=_ADMIN,
@@ -1998,10 +2022,24 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
     *_GUARDRAILS,
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
-WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
-"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
-session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
-where the capability does not exist (`in_workspace`) is seeded without it."""
+DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
+
+
+_LOADS_SKILLS: Final = frozenset({_ANTHROPIC, _GEMINI, _OPENAI})
+"""The backends whose conversations can load skills, for every skill feature."""
+
+
+def loads_skills_on(backend: str | None) -> bool:
+    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
+    return backend is None or backend in _LOADS_SKILLS
+
+
+def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:
+    """What `spec` needs on `backend` (unknown: Claude's). Gemini and OpenAI never open a
+    skill's files with the read tool, so there the skill features need no `tool.read`."""
+    if backend not in (_GEMINI, _OPENAI):
+        return spec.depends_on
+    return tuple(key for key in spec.depends_on if key != "tool.read")
 
 
 def feature(key: str) -> FeatureSpec | None:

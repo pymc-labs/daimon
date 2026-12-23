@@ -343,6 +343,7 @@ async def erase_account_for_privacy(session: AsyncSession, *, account_id: uuid.U
         select(SecurityAuditEvent.tenant_id)
         .where(SecurityAuditEvent.account_id == account_id)
         .distinct()
+        .order_by(SecurityAuditEvent.tenant_id)
     )
     for tenant_id in tenants:
         await erase_account(session, tenant_id=tenant_id, account_id=account_id)

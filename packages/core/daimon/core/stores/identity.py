@@ -230,6 +230,15 @@ async def get_principal_by_id(
     return await _platform_principal_by_id(session, principal_id=principal_id)
 
 
+async def lock_cli_principal_for_delete(
+    session: AsyncSession,
+    *,
+    principal_id: uuid.UUID,
+) -> CliPrincipalRow | None:
+    rows = await lock_cli_principals_for_delete(session, principal_ids=(principal_id,))
+    return rows[0] if rows else None
+
+
 async def _platform_principal_by_id(
     session: AsyncSession,
     *,
@@ -585,6 +594,21 @@ async def list_platform_principals_for_account(
 ) -> list[PlatformPrincipalRow]:
     stmt = select(PlatformPrincipal).where(PlatformPrincipal.account_id == account_id)
     return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
+
+
+async def lock_cli_principals_for_delete(
+    session: AsyncSession,
+    *,
+    principal_ids: Collection[uuid.UUID],
+) -> list[CliPrincipalRow]:
+    stmt = (
+        select(CliPrincipal)
+        .where(CliPrincipal.id.in_(principal_ids))
+        .order_by(CliPrincipal.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [CliPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
 
 
 async def lock_platform_principals_for_delete(

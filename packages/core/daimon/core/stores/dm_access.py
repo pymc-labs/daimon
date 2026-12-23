@@ -290,7 +290,7 @@ async def delete_user_rules(
     Locked rules and `excluded` lists stay: they restrict a person, and a purge must not lift that.
     """
     deleted = 0
-    for tenant_id in {t for t, _ in keys}:
+    for tenant_id in sorted({t for t, _ in keys}):
         ids = {u for t, u in keys if t == tenant_id}
         rules = await list_rules_for_update(session, tenant_id=tenant_id)
         kept = [
@@ -329,9 +329,9 @@ async def scrub_user_from_grants(
 ) -> int:
     """Remove these people's ids from `listed` grants; `excluded` stays (restricts)."""
     changed = 0
-    for tenant_id in {t for t, _ in keys}:
+    for tenant_id in sorted({t for t, _ in keys}):
         ids = {u for t, u in keys if t == tenant_id}
-        for name, grant in (await list_grants(session, tenant_id=tenant_id)).items():
+        for name, grant in sorted((await list_grants(session, tenant_id=tenant_id)).items()):
             if grant.who != "listed":
                 continue
             kept = [u for u in grant.user_ids if u not in ids]

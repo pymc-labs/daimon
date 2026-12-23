@@ -472,7 +472,7 @@ def switched_skills(
         )
 
     return (
-        tuple(map(copy, agent)) if identity.agent_skills else (),
+        tuple(map(copy, agent)) if identity.on("agent_skills") else (),
         tuple(map(copy, platform)) if identity.on("platform_skills") else (),
         list(channel) if identity.on("channel_skills") else [],
     )

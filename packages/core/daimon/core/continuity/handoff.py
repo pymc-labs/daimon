@@ -56,6 +56,7 @@ HandoffRefusalReason = Literal[
     "admin_required",
     "writers_none",
     "invoker_not_allowed",
+    "membership_unavailable",
     "own_agents_only",
     "not_a_reader",
     # An owner's private copy may take only a thread nobody else is in.

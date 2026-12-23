@@ -155,7 +155,9 @@ async def test_a_request_press_in_a_dm_reads_membership_and_admin_standing_now(
 
     async def fetch_member(user_id: int) -> object:
         if user_id not in members:
-            raise discord.NotFound(cast("Any", SimpleNamespace(status=404, reason="gone")), "gone")
+            raise discord.NotFound(
+                cast("Any", SimpleNamespace(status=404, reason="gone")), {"code": 10007}
+            )
         return members[user_id]
 
     guild = SimpleNamespace(

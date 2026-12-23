@@ -55,7 +55,12 @@ from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.notices import lost_files_copy, stale_approval_copy
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_text,
+    lost_files_copy,
+    stale_approval_copy,
+)
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
@@ -389,6 +394,8 @@ def _described(error: BaseException) -> str:
     """What the conversation shows of a failure: plain words for a lost file or a stale
     approval, a turn's own renderable message or authored guidance, else a fixed line (the
     detail is logged)."""
+    if isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable":
+        return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
     if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
         return " ".join(lost)
     if isinstance(error, TurnError) and error.message:
@@ -533,7 +540,11 @@ class AgentChats:
             except ConversationRefused:
                 error = AGENT_CHANGED
             except AdmissionDenied as denied:
-                error = denied.detail or denied.reason
+                error = (
+                    _described(denied)
+                    if denied.reason == "membership_unavailable"
+                    else denied.detail or denied.reason
+                )
             except Exception as failure:  # the conversation shows it; it never stays running
                 log.warning("agent_chat.admit_failed", conversation_id=str(row.id), exc_info=True)
                 error = _described(failure)
@@ -719,7 +730,10 @@ class AgentChats:
             )
             state = await self._drive(self._deps, request)
         except Exception as error:  # the conversation shows it; the next message goes on
-            log.warning("agent_chat.turn_failed", conversation_id=str(row.id), exc_info=True)
+            if not (
+                isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable"
+            ):
+                log.warning("agent_chat.turn_failed", conversation_id=str(row.id), exc_info=True)
             return _described(error), None
         return (None if state.error is None else _described(state.error)), state
 
@@ -949,6 +963,17 @@ class AgentChats:
         return row
 
     async def wait(self) -> None:
-        """Until every turn this process runs has ended (tests, shutdown)."""
-        while self._tasks:
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        """Until every turn this process runs has ended (tests, shutdown). Cancelling the
+        wait cancels those turns."""
+        # A turn cancelled before it first ran never leaves `_tasks`: skip finished ones.
+        while running := [task for task in self._tasks.values() if not task.done()]:
+            try:
+                await asyncio.wait(running)
+            except asyncio.CancelledError:
+                for task in running:
+                    task.cancel()
+                await asyncio.wait(running)
+                raise
+            for task in running:
+                if not task.cancelled():
+                    task.exception()  # retrieved: a failed turn is not the waiter's error

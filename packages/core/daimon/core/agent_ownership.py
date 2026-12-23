@@ -14,9 +14,18 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
+import anyio
 import structlog
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.db import allow_provider_lock_wait
+from daimon.core.defaults.metadata import (
+    LEGACY_BUILTIN_AGENT_NAME,
+    MA_METADATA_KEY_NAME,
+    is_renamed_seeded_record,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_owners, security_audit
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_owners import ForeignOwnerError as ForeignOwnerError
 from daimon.core.stores.agent_owners import InactiveOwnerError as InactiveOwnerError
 from daimon.core.stores.identity import find_platform_principal
@@ -26,39 +35,72 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 
 
-@asynccontextmanager
-async def agent_name_lock(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
-) -> AsyncIterator[None]:
-    """Serialize creating agents of one name in a tenant, until the block ends.
-
-    The name check and the create are separate provider calls; holding this
-    across both means a second creator of the same name sees the first agent
-    and is refused, rather than both creating or one rewriting the other.
-    """
-    async with sessionmaker() as session, session.begin():
+async def lock_agent_names(
+    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
+) -> None:
+    """Hold the tenant's name locks in sorted order until the transaction ends."""
+    await allow_provider_lock_wait(session)
+    for name in sorted({normalize_agent_name(name) for name in names}):
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"agent_name:{tenant_id}:{name}"},
         )
-        yield
 
 
 @asynccontextmanager
-async def member_copies_lock(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, account_id: uuid.UUID
-) -> AsyncIterator[None]:
-    """Serialize one person's own copies in a tenant, until the block ends.
+async def agent_name_lock(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    aliases: Sequence[str] = (),
+) -> AsyncIterator[AsyncSession]:
+    """Serialize changes to an agent name and its aliases, until the block ends."""
+    session = sessionmaker()
+    try:
+        transaction = await session.begin()
+        try:
+            await lock_agent_names(session, tenant_id=tenant_id, names=(name, *aliases))
+            yield session
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await transaction.rollback()
+            raise
+        else:
+            await transaction.commit()
+    finally:
+        with anyio.CancelScope(shield=True):
+            await session.close()
 
-    The cap check (how many they already own) and the create are separate calls;
-    held across both, two copies at once can never both fit under the cap.
-    """
-    async with sessionmaker() as session, session.begin():
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": f"member_copies:{tenant_id}:{account_id}"},
-        )
-        yield
+
+def own_agent_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]:
+    config_name = agent.metadata.get(MA_METADATA_KEY_NAME)
+    own = (name, agent.name, config_name)
+    if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
+        own = (*own, LEGACY_BUILTIN_AGENT_NAME)
+    return tuple(dict.fromkeys(n for n in own if n))
+
+
+async def agent_records_in_transaction(
+    session: AsyncSession,
+) -> async_sessionmaker[AsyncSession]:
+    """Give synchronous record operations savepoints on the caller's connection."""
+    return async_sessionmaker(
+        bind=await session.connection(),
+        join_transaction_mode="create_savepoint",
+        expire_on_commit=False,
+    )
+
+
+async def lock_member_copies(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> None:
+    """Serialize a person's copy count and creation until the transaction ends."""
+    await allow_provider_lock_wait(session)
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"member_copies:{tenant_id}:{account_id}"},
+    )
 
 
 async def record_agent_creator(

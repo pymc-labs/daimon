@@ -56,8 +56,8 @@ from daimon.adapters.discord.audience_fold import (
     rows_of,
     tighten,
 )
-from daimon.adapters.discord.audience_rest import GuildSnapshot
 from daimon.core.audience_facts import AudienceChannel
+from daimon.core.discord_rest import GuildSnapshot
 from daimon.core.stores.audience_facts import StoredRoom
 
 log = structlog.get_logger(__name__)
@@ -395,8 +395,9 @@ class ShadowFold:
 
     async def settle(self) -> None:
         """Wait for every measurement. For tests."""
-        while self._running:
-            await asyncio.gather(*self._running.values(), return_exceptions=True)
+        # A task cancelled before it first ran never leaves `_running`: skip finished ones.
+        while running := [task for task in self._running.values() if not task.done()]:
+            await asyncio.wait(running)
 
     async def _drain(self, tenant_id: uuid.UUID) -> None:
         """Measure the server's waiting reads in order. The task leaves `_running` before

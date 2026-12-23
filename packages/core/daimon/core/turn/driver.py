@@ -87,6 +87,7 @@ from daimon.core.turn.approvals import (
 )
 from daimon.core.turn.ceiling import ceiling_error, current_turn_deadline, remaining_s
 from daimon.core.turn.degraded import degraded_failure_message
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_tools import answer_host_tools, host_tools, only_host_calls
 from daimon.core.turn.io import (
     MuxTurnIO,
@@ -95,7 +96,13 @@ from daimon.core.turn.io import (
     TurnStream,
     turn_io,
 )
-from daimon.core.turn.lifecycle import ReconnectReason, TurnLifecycle, acknowledge, stop_rendering
+from daimon.core.turn.lifecycle import (
+    CLEANUP_BUDGET_S,
+    ReconnectReason,
+    TurnLifecycle,
+    acknowledge,
+    stop_rendering,
+)
 from daimon.core.turn.mutation_gate import (
     initial_send_check,
     initial_send_prefix,
@@ -156,11 +163,13 @@ class SendClaim:
     """A framing the first send consumes, claimed once by whichever turn sends it first.
 
     `take` returns False when another turn already claimed it; the send then goes
-    without it: its text drops `user_prefix` and its system blocks are left out.
+    without it: its text drops `user_prefix` and, with `system_blocks`, its system blocks
+    are left out.
     """
 
     take: Callable[[], Awaitable[bool]]
     user_prefix: str
+    system_blocks: bool = True
 
 
 # Set by the caller around a turn: awaited just before the user's message is handed
@@ -282,17 +291,12 @@ class _DecisionBatch:
 async def _retire_unsent(
     callbacks: Sequence[Callable[[], Awaitable[None]]], *, session_id: str
 ) -> None:
-    """Make approved cards truthful when their allow never reached MA."""
+    """Retire any outstanding approvals when their allow never reached MA."""
     results = await asyncio.gather(*(callback() for callback in callbacks), return_exceptions=True)
     for error in results:
         if isinstance(error, BaseException):
             log.warning("turn.confirmation_retire_failed", session_id=session_id, error=str(error))
 
-
-#: Most time one cleanup step (joining a cancelled card hook, sending the
-#: best-effort deny) may take before it is abandoned. Module-level so a test
-#: can shorten it.
-CLEANUP_BUDGET_S: float = 3.0
 
 # Explicit alternate providers must finish post-run reconciliation within a
 # bound, including when the parent turn has already failed or been cancelled.
@@ -406,7 +410,7 @@ async def _decide_or_refuse_on_cancel(
                     tuple(
                         result.retire_unsent
                         for result in answered.values()
-                        if result.allow and result.retire_unsent is not None
+                        if result.retire_unsent is not None
                     ),
                     session_id=session_id,
                 ),
@@ -441,7 +445,7 @@ async def _decide_or_refuse_on_cancel(
                 tuple(
                     result.retire_unsent
                     for result in answered.values()
-                    if result.allow and result.retire_unsent is not None
+                    if result.retire_unsent is not None
                 ),
                 frozenset(id_ for id_, r in answered.items() if r.allow and r.on_card),
             )
@@ -520,6 +524,10 @@ async def _send_decision_batch(
                 )
             except _InterruptedDuringRecovery:
                 raise _InterruptInConsume() from None
+            except AdmissionDenied as error:
+                # This gate answers a tool call, so the agent already received the prompt.
+                error.send_attempted = True
+                raise
             finally:
                 await cancel_and_drain(cancel_task)
             if cancel.is_set():
@@ -1003,7 +1011,8 @@ async def run_turn(
                 # Another turn sent the framing first.
                 text = text.replace(claim.user_prefix, "", 1)
                 content[-1] = BetaManagedAgentsTextBlockParam(type="text", text=text)
-                batch = _batch(())
+                if claim.system_blocks:
+                    batch = _batch(())
             mark = SEND_ATTEMPTED.get()
             if mark is not None:
                 mark.append(True)  # from here the message may have been delivered
@@ -1307,6 +1316,8 @@ async def _pump(
         # every finalizer proceeds to its `on_terminal_*` call regardless,
         # so a render failure can never change the turn's own outcome.
         try:
+            if isinstance(tool_confirmation, PolicyApproval) and tool_confirmation.on_render:
+                await tool_confirmation.on_render(state)
             await lifecycle.on_render(state)
         except Exception as err:
             renders_failed_cell[0] += 1

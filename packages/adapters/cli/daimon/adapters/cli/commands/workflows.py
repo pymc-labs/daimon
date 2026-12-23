@@ -25,6 +25,7 @@ from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.channel_post_check import slack_token
 from daimon.core.config import load_settings
+from daimon.core.db import DatabaseRole
 from daimon.core.discord_destination import DiscordRestDestinationResolver
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
@@ -409,12 +410,14 @@ async def set_paused(
     console.print(f"{shown.name} is {shown.status}.", markup=False, highlight=False)
 
 
-def in_runtime(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
+def in_runtime(
+    make: Callable[[CliRuntime, Console], Awaitable[object]], *, role: DatabaseRole = "app"
+) -> None:
     settings = load_settings()
     console = Console(highlight=False)
 
     async def run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role=role) as rt:
             await make(rt, console)
 
     run_cli(run(), console=console)
@@ -444,7 +447,8 @@ def export_command(
 ) -> None:
     """Write the draft (or a version) as a YAML or JSON file, or to the screen."""
     in_runtime(
-        lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out)
+        lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out),
+        role="migrate",
     )
 
 
@@ -536,7 +540,10 @@ def from_routine_command(
     ] = False,
 ) -> None:
     """Preview, then move, routines onto agent-step workflows, keeping their schedule cursor."""
-    in_runtime(lambda rt, c: from_routine(rt, c, tenant, list(routine or []), apply=apply))
+    in_runtime(
+        lambda rt, c: from_routine(rt, c, tenant, list(routine or []), apply=apply),
+        role="migrate",
+    )
 
 
 @workflows_app.command("to-routine")

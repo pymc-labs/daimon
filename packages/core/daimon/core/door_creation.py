@@ -6,7 +6,8 @@ import asyncio
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 import structlog
@@ -18,34 +19,26 @@ from anthropic.types.beta import (
     BetaManagedAgentsSession,
     BetaManagedAgentsSessionAgent,
 )
-from anthropic.types.beta.vaults.beta_managed_agents_credential import (
-    BetaManagedAgentsCredential,
-)
-from anthropic.types.beta.vaults.beta_managed_agents_static_bearer_auth_response import (
-    BetaManagedAgentsStaticBearerAuthResponse,
-)
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
-from daimon.core.mcp_auth import (
-    DoorAuthority,
-    IssuedDoorToken,
-    mint_door_mcp_token,
-    read_door_token_row,
-)
-from daimon.core.mcp_identity import RelayBinding
+from daimon.core.mcp_identity import SessionKind
+from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.mcp_vault import (
-    DoorVaultView,
-    create_relay_vault,
-    inspect_door_slot,
-    install_door_credentials,
-    read_door_vault,
+    ensure_agent_mcp_vault,
+    refresh_agent_mcp_vault,
+    refresh_restricted_receiver_credentials,
 )
-from daimon.core.session_exit import ReleaseFailed, check_forward, check_release
-from daimon.core.session_snapshot import DoorMount, DoorSlot, MaTool, hash_mcp_servers, hash_tools
+from daimon.core.session_exit import ReleaseFailed, check_forward, check_release, ordinary_factory
+from daimon.core.session_snapshot import (
+    DeclaredReceiver,
+    MaTool,
+    hash_mcp_servers,
+    hash_tools,
+)
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
-from mux.drivers.anthropic import SessionReceipt, single_attempt_mutation
+from mux.drivers.anthropic import SessionReceipt
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -61,31 +54,26 @@ log = structlog.get_logger(__name__)
 @dataclass(frozen=True, slots=True)
 class SessionMount:
     ordinary_vault_id: str
-    door_mount: DoorMount
     tools_sha256: str
     mcp_servers_sha256: str
     app_chat_jti: uuid.UUID | None = None
-
-    @property
-    def relay_vault_id(self) -> str:
-        return self.door_mount.relay_vault_id
+    declared_receivers: tuple[DeclaredReceiver, ...] = ()
+    receiver_vault_id: str | None = None
+    receiver_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class DoorInstallation:
     choices: tuple[DoorChoice, ...]
-    mount: DoorMount
     grant: str
-    expires_at: dt.datetime
+    receiver_vault_id: str | None = None
+    receiver_only: bool = False
 
 
 @dataclass(slots=True)
 class DoorAttempt:
-    issued_door_jtis: set[uuid.UUID] = field(default_factory=set[uuid.UUID])
-    created_ids: dict[uuid.UUID, str] = field(default_factory=dict[uuid.UUID, str])
     relay_vault_id: str | None = None
     owned_session_id: str | None = None
-    mint_commit_uncertain: bool = False
     cleanup_required: bool = False
 
 
@@ -106,56 +94,6 @@ def _string_metadata(value: object) -> TypeGuard[Mapping[str, str]]:
     )
 
 
-def _complete_slots(
-    view: DoorVaultView,
-    *,
-    issued: Sequence[IssuedDoorToken],
-    created_ids: Mapping[uuid.UUID, str],
-) -> bool:
-    if (
-        len(view.credentials) != len(issued)
-        or set(created_ids) != {issue.facts.jti for issue in issued}
-        or any(not _identifier(value) for value in created_ids.values())
-        or len(set(created_ids.values())) != len(issued)
-    ):
-        return False
-
-    read_ids: set[str] = set()
-    for credential in view.credentials:
-        if (
-            not isinstance(cast(object, credential), BetaManagedAgentsCredential)
-            or not {"id", "type", "vault_id", "auth", "metadata"} <= credential.model_fields_set
-            or type(credential.type) is not str
-            or credential.type != "vault_credential"
-            or credential.archived_at is not None
-            or type(credential.vault_id) is not str
-            or credential.vault_id != view.vault_id
-            or not _identifier(credential.id)
-            or credential.id in read_ids
-            or not _string_metadata(credential.metadata)
-        ):
-            return False
-        auth = credential.auth
-        if (
-            not isinstance(auth, BetaManagedAgentsStaticBearerAuthResponse)
-            or not {"type", "mcp_server_url"} <= auth.model_fields_set
-            or type(auth.type) is not str
-            or auth.type != "static_bearer"
-            or not _identifier(auth.mcp_server_url)
-            or "secret_name" in auth.model_fields_set
-            or "secret_name" in (auth.model_extra or {})
-        ):
-            return False
-        if "mcp_server_url" in credential.model_fields_set or "mcp_server_url" in (
-            credential.model_extra or {}
-        ):
-            legacy_url: object = getattr(credential, "mcp_server_url", None)
-            if type(legacy_url) is not str or legacy_url != auth.mcp_server_url:
-                return False
-        read_ids.add(credential.id)
-    return read_ids == set(created_ids.values())
-
-
 async def install_session_doors(
     client: AsyncAnthropic,
     *,
@@ -166,7 +104,6 @@ async def install_session_doors(
     account_id: uuid.UUID,
     tenant_id: uuid.UUID,
     scope: Scope,
-    mapping_id: uuid.UUID,
     management_grant: str | None,
     execution_vault_id: str | None,
     ordinary_vault_ids: tuple[str, ...],
@@ -175,16 +112,22 @@ async def install_session_doors(
     hidden: frozenset[str],
     policy: ToolSafetyPolicy,
     hold: TurnHold | None,
-    seal_ids: frozenset[str],
+    credential_seal_ids: Collection[str] = (),
     secret: bytes,
     attempt: DoorAttempt,
     clock: Callable[[], dt.datetime],
+    session_kind: SessionKind,
 ) -> DoorInstallation | None:
-    from daimon.core.door_selection import placed_doors, select_door_mount
+    from daimon.core.door_selection import (
+        placed_doors,
+        report_receiver_name_conflict,
+        select_door_mount,
+    )
 
     check_forward(sessions)
-    issued: list[IssuedDoorToken] = []
-    batch: tuple[RelayBinding, dt.datetime, str] | None = None
+    on_name_conflict = partial(
+        report_receiver_name_conflict, ordinary_factory(sessions), tenant_id, agent.id
+    )
     try:
         choices = await placed_doors(sessions, request, agent=agent, policy=policy, clock=clock)
         if not choices:
@@ -202,33 +145,78 @@ async def install_session_doors(
                 tools=tools,
                 hidden=hidden,
                 vault_ids=ordinary_vault_ids,
+                on_name_conflict=on_name_conflict,
             )
-            if selected:
-                grant = management_grant if management_grant is not None else str(uuid.uuid4())
-                relay = RelayBinding(agent_name=agent.name, session_key=mapping_id, grant=grant)
-                attempt.cleanup_required = True
-                issued_at = clock()
-                batch = relay, issued_at, grant
-                for choice in selected:
-                    authority = DoorAuthority(
-                        choice.registration, tenant_id, account_id, agent_id, relay, hold, seal_ids
-                    )
-                    issue = await mint_door_mcp_token(
-                        db,
-                        settings=request.settings,
-                        authority=authority,
-                        jti=uuid.uuid4(),
-                        secret=secret,
-                        now=issued_at,
-                    )
-                    issued.append(issue)
-                attempt.issued_door_jtis = {issue.facts.jti for issue in issued}
-                attempt.mint_commit_uncertain = True
         check_forward(sessions)
-        if batch is None:
+        if not selected:
             return None
-        relay, issued_at, grant = batch
-        attempt.mint_commit_uncertain = False
+        root = request.settings.mcp.public_url
+        assert root is not None
+        chosen = tuple(
+            replace(choice, registration=choice.registration.for_session(str(root)))
+            for choice in selected
+        )
+        attempt.cleanup_required = True
+        receiver_only = execution_vault_id is None
+        if execution_vault_id is None:
+            management_grant = str(uuid.uuid4())
+            execution_vault_id = await ensure_agent_mcp_vault(
+                client,
+                account_id=account_id,
+                agent_id=agent_id,
+                jwt_secret=secret,
+                public_url=session_mcp_url(str(root), management_grant),
+                now=clock(),
+                session_factory=sessions,
+                chat_session_id=management_grant,
+                hold=hold,
+                scope=scope,
+                initialize=False,
+            )
+            if not _identifier(execution_vault_id) or execution_vault_id in ordinary_vault_ids:
+                raise ValueError("invalid receiver session vault")
+            attempt.relay_vault_id = execution_vault_id
+            await refresh_restricted_receiver_credentials(
+                client,
+                vault_id=execution_vault_id,
+                account_id=account_id,
+                agent_id=agent_id,
+                jwt_secret=secret,
+                public_url=str(root),
+                grant=management_grant,
+                receivers={
+                    choice.registration.name: choice.registration.local_url for choice in chosen
+                },
+                now=clock(),
+                session_factory=sessions,
+                scope=scope,
+                session_kind=session_kind,
+                hold=hold,
+                seal_ids=credential_seal_ids,
+            )
+        else:
+            await refresh_agent_mcp_vault(
+                client,
+                vault_id=execution_vault_id,
+                account_id=account_id,
+                agent_id=agent_id,
+                jwt_secret=secret,
+                public_url=str(root),
+                now=clock(),
+                session_factory=sessions,
+                scope=scope,
+                hold=hold,
+                seal_ids=credential_seal_ids,
+                receiver_session_urls=tuple(choice.registration.local_url for choice in chosen),
+            )
+        assert management_grant is not None
+        check_forward(sessions)
+        return DoorInstallation(
+            choices=chosen,
+            grant=management_grant,
+            receiver_vault_id=execution_vault_id,
+            receiver_only=receiver_only,
+        )
     except ReleaseFailed:
         raise
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
@@ -236,138 +224,13 @@ async def install_session_doors(
     except Exception as error:
         check_forward(sessions)
         if attempt.cleanup_required:
-            raise DoorFallback("receiver installation failed", stage="mint") from None
+            raise DoorFallback("receiver installation failed", stage="session_credential") from None
         log.warning(
             "session.door_selection_failed",
             stage="selection",
             error_type=type(error).__name__,
         )
         return None
-
-    try:
-        with single_attempt_mutation():
-            provisional_id = await create_relay_vault(
-                client,
-                session_factory=sessions,
-                account_id=account_id,
-                agent_id=agent_id,
-                jwt_secret=secret,
-                relay_urls=(),
-                relay=relay,
-                now=issued_at,
-                scope=scope,
-                hold=hold,
-            )
-        if not _identifier(provisional_id) or provisional_id in ordinary_vault_ids:
-            raise ValueError
-    except Exception:
-        check_forward(sessions)
-        raise DoorFallback("receiver installation failed", stage="vault_create") from None
-
-    try:
-        view = await read_door_vault(
-            client, scope=scope, vault_id=provisional_id, account_id=account_id, agent_id=agent_id
-        )
-        if (
-            not isinstance(cast(object, view), DoorVaultView)
-            or view.vault_id != provisional_id
-            or type(view.credentials) is not tuple
-            or view.credentials
-        ):
-            raise ValueError
-        attempt.relay_vault_id = provisional_id
-    except Exception:
-        check_forward(sessions)
-        raise DoorFallback("receiver installation failed", stage="vault_empty") from None
-
-    try:
-        with single_attempt_mutation():
-            await install_door_credentials(
-                client,
-                scope=scope,
-                vault_id=provisional_id,
-                issued=issued,
-                created_ids=attempt.created_ids,
-            )
-    except Exception:
-        check_forward(sessions)
-        raise DoorFallback("receiver installation failed", stage="install") from None
-
-    try:
-        view = await read_door_vault(
-            client, scope=scope, vault_id=provisional_id, account_id=account_id, agent_id=agent_id
-        )
-        if (
-            not isinstance(cast(object, view), DoorVaultView)
-            or view.vault_id != provisional_id
-            or type(view.credentials) is not tuple
-            or not _complete_slots(view, issued=issued, created_ids=attempt.created_ids)
-            or not all(
-                inspect_door_slot(
-                    view, credential_id=attempt.created_ids[issue.facts.jti], expected=issue.facts
-                )
-                for issue in issued
-            )
-        ):
-            raise ValueError
-    except Exception:
-        check_forward(sessions)
-        raise DoorFallback("receiver installation failed", stage="readback") from None
-
-    stage = "ownership"
-    try:
-        async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=agent_id) as db:
-            checked = await select_door_mount(
-                db,
-                client,
-                request=request,
-                choices=selected,
-                agent=agent,
-                agent_id=agent_id,
-                scope=scope,
-                servers=servers,
-                tools=tools,
-                hidden=hidden,
-                vault_ids=ordinary_vault_ids,
-            )
-            if checked != selected:
-                raise ValueError
-            stage = "registry"
-            checked_at = clock()
-            for issue in issued:
-                facts = await read_door_token_row(
-                    db,
-                    settings=request.settings,
-                    authority=issue.facts.authority,
-                    jti=issue.facts.jti,
-                    now=checked_at,
-                )
-                if facts != issue.facts or checked_at >= facts.expires_at:
-                    raise ValueError
-        check_forward(sessions)
-    except Exception:
-        check_forward(sessions)
-        raise DoorFallback("receiver installation failed", stage=stage) from None
-
-    slots = tuple(
-        DoorSlot(
-            name=choice.registration.name,
-            digest=choice.registration.digest,
-            local_url=choice.registration.local_url,
-            channel_scoped=False,
-            credential_id=attempt.created_ids[issue.facts.jti],
-            first_jti=str(issue.facts.jti),
-        )
-        for choice, issue in zip(selected, issued, strict=True)
-    )
-    return DoorInstallation(
-        choices=selected,
-        mount=DoorMount(
-            relay_vault_id=provisional_id, execution_vault_id=execution_vault_id, slots=slots
-        ),
-        grant=grant,
-        expires_at=min(issue.facts.expires_at for issue in issued),
-    )
 
 
 def owned_door_session_id(
@@ -489,41 +352,22 @@ def verify_session_mount(
     checked = session.model_copy(update={"agent": checked_agent})
     return checked, SessionMount(
         ordinary_vault_id=ordinary_vault_id,
-        door_mount=installation.mount,
         tools_sha256=hash_tools(ordinary_tools),
         mcp_servers_sha256=hash_mcp_servers(ordinary_servers),
         app_chat_jti=app_chat_jti,
+        declared_receivers=tuple(
+            DeclaredReceiver(
+                name=choice.registration.name,
+                digest=choice.registration.digest,
+                local_url=choice.registration.local_url,
+                channel_scoped=False,
+                writes=choice.writes,
+            )
+            for choice in installation.choices
+        ),
+        receiver_vault_id=installation.receiver_vault_id,
+        receiver_only=installation.receiver_only,
     )
-
-
-async def revoke_session_doors(
-    sessions: Sessions,
-    *,
-    jtis: Collection[uuid.UUID],
-    now: dt.datetime,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    uncertain_mint: bool = False,
-) -> None:
-    check_release(sessions)
-    if not jtis:
-        return
-
-    async def revoke(db: AsyncSession) -> None:
-        for jti in sorted(set(jtis), key=str):
-            await revoke_mcp_token(db, jti=jti, now=now)
-
-    if uncertain_mint:
-        async with agent_mcp_write_lock(
-            sessions,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-        ) as db:
-            await revoke(db)
-    else:
-        async with sessions.begin() as db:
-            await revoke(db)
-    check_release(sessions)
 
 
 async def revoke_app_chat(sessions: Sessions, jti: uuid.UUID) -> None:

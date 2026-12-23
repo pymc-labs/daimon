@@ -386,7 +386,7 @@ def test_receiver_grant_cannot_satisfy_new_management_vault(
 
 
 @pytest.mark.parametrize("case", ["no-management", "execution-vault", "legacy-management"])
-def test_door_mount_alone_does_not_change_compatibility(
+def test_only_a_historical_receiver_mount_requires_replacement(
     receiver_snapshot: dict[str, Any], case: str
 ) -> None:
     if case == "execution-vault":
@@ -397,9 +397,8 @@ def test_door_mount_alone_does_not_change_compatibility(
     grant = None if case == "no-management" else recorded.chat_session_id
     desired = make_snapshot(vault_id="vault-1", chat_session_id=grant)
     assert (recorded.door_mount is None) == (case == "legacy-management"), "read the recorded form"
-    assert _decide_session_compatibility(recorded=recorded, desired=desired) == ReuseAsIs(), (
-        "keep the session if it meets the management requirement"
-    )
+    expected = ReuseAsIs() if recorded.door_mount is None else ReplaceSession(reasons=("vault",))
+    assert _decide_session_compatibility(recorded=recorded, desired=desired) == expected
 
 
 def test_app_token_swap_keeps_session_but_repo_set_change_replaces_it() -> None:
@@ -476,6 +475,19 @@ def test_decision_replaces_session_when_one_identity_field_differs(
     assert decision == ReplaceSession(reasons=(reason,)), (
         f"a change to {field} is only reachable by replacing the session, reported as {reason!r}"
     )
+
+
+def test_a_changed_loadable_skill_replaces_the_session_and_the_same_set_does_not() -> None:
+    """Dynamic: adding, removing or re-pinning a skill left to load replaces the session, as
+    a change to attached skills does; the same set keeps it."""
+    held = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    for changed in ((("skill_a", "2"),), (("skill_a", "1"), ("skill_b", "1")), ()):
+        decision = _decide_session_compatibility(
+            recorded=held, desired=make_snapshot(loadable_skills=changed)
+        )
+        assert decision == ReplaceSession(reasons=("skills",)), f"{changed} replaces it"
+    same = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    assert _decide_session_compatibility(recorded=held, desired=same) == ReuseAsIs(), "kept"
 
 
 def test_identity_reasons_are_in_fixed_order_when_several_fields_differ() -> None:

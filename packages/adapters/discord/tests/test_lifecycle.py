@@ -252,6 +252,27 @@ async def test_terminal_waits_for_missing_card_replacement_across_handover(
     assert card.get("view") is None
 
 
+async def test_recovery_keeps_an_unconfirmed_first_card_post_attempt() -> None:
+    send = AsyncMock(side_effect=TimeoutError)
+    edit = AsyncMock()
+    initial = DiscordTurnLifecycle(send=send, edit=edit, agent_name="test", model_id="m")
+    with pytest.raises(TimeoutError):
+        await initial.post_initial()
+    assert initial.first_post_attempted and initial.card_message_id is None
+
+    replacement = DiscordTurnLifecycle(
+        send=send,
+        edit=edit,
+        agent_name="test",
+        model_id="m",
+        adopt_message_ref=initial.release_message_ref(),
+        adopt_pending_progress=initial,
+    )
+    assert replacement.first_post_attempted and replacement.card_message_id is None
+    assert await replacement.discard_for_retry() is None
+    send.assert_awaited_once()
+
+
 @pytest.mark.parametrize("extra_render", [False, True])
 @pytest.mark.parametrize(
     "ending", ["answer", "long_answer", "stopped", "failure", "external", "recovered"]
@@ -579,7 +600,9 @@ async def test_ceiling_render_supersedes_retained_terminal_replacement(
         deadline=datetime.now(UTC) + timedelta(seconds=30),
     )
     assert result.state.error is not None and result.state.error.kind == "ceiling"
-    assert reconciled == ["fake-session"], "the billing catch-up still runs after a ceiling"
+    # Before the turn holds the session's lease, its usage is another turn's to settle.
+    expected = [] if held_stage == "confirmation_lookup" else ["fake-session"]
+    assert reconciled == expected
     assert len(cards) == 1
     release.set()
     await asyncio.wait_for(asyncio.gather(*lc._card_writes.terminal_tasks), 1)

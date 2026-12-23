@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse
+from uuid import UUID
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
@@ -22,7 +23,9 @@ from daimon.adapters.mcp.hub.claims import (
     workspace_name,
 )
 from daimon.adapters.mcp.hub.identity import HubIdentity
+from daimon.core.config import SignedServerName
 from daimon.core.db import read_only_snapshot
+from daimon.core.door_registration import personal_root
 from daimon.core.hub_identity import HubTenant
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.identity import find_platform_principal
@@ -31,7 +34,7 @@ from daimon.core.stores.workspace_members import list_member_tenant_ids, list_sy
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import OAuthProxy
 from key_value.aio.protocols import AsyncKeyValue
-from pydantic import AnyHttpUrl, TypeAdapter
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import UploadFile
@@ -56,7 +59,7 @@ HubPlatform = Literal["discord", "slack"]
 Sessions = async_sessionmaker[AsyncSession]
 
 _METADATA_PATH = "/.well-known/oauth-protected-resource"
-_SERVER = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_SIGNED_SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
 _TARGET_DESCRIPTION = "Resource does not match this server"
 _TRANSACTION_ERROR = (
@@ -170,36 +173,21 @@ class PersonalLogin:
     resource: PersonalResource
     platform_user_id: str
     tenant: HubTenant
+    principal_id: UUID
 
 
 def configured_root(app_root_url: object, platform: HubPlatform) -> str:
-    if (
-        platform not in ("discord", "slack")
-        or not isinstance(app_root_url, str)
-        or has_controls(app_root_url)
-        or any(character.isspace() or character in "\\%?#" for character in app_root_url)
-    ):
+    if platform not in ("discord", "slack"):
         raise ValueError("invalid personal resource")
-    try:
-        root = app_root_url.rstrip("/")
-        parsed = urlsplit(root)
-        _HTTP_URL.validate_python(root)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.netloc.endswith(":")
-            or parsed.port == 0
-            or any(segment in ("", ".", "..") for segment in parsed.path.split("/")[1:])
-        ):
-            raise ValueError
-    except ValueError:
-        raise ValueError("invalid personal resource") from None
-    return root
+    return personal_root(app_root_url)
 
 
 def _valid_server(server: object) -> bool:
-    return isinstance(server, str) and _SERVER.fullmatch(server) is not None
+    try:
+        _SIGNED_SERVER_NAME.validate_python(server, strict=True)
+    except ValidationError:
+        return False
+    return True
 
 
 def personal_resource(
@@ -281,7 +269,7 @@ async def current_personal_login(
     )
     if tenant.id in synced and tenant.id not in members:
         return None
-    return PersonalLogin(resource, identity.platform_user_id, selected)
+    return PersonalLogin(resource, identity.platform_user_id, selected, principal.id)
 
 
 async def personal_login_for_grant(
@@ -532,6 +520,18 @@ def revocation_provider(
     return owners[0] if owners else ordinary
 
 
+def _expiry_from_verified_claims(
+    resource: PersonalResource, claims: Mapping[str, object]
+) -> datetime | None:
+    exp = claims.get("exp")
+    if claims.get("aud") != resource.url or type(exp) is not int:
+        return None
+    try:
+        return datetime.fromtimestamp(exp, UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 _ROUTE_METHODS = {
     "/authorize": {"GET", "HEAD", "POST"},
     "/token": {"POST", "OPTIONS"},
@@ -643,6 +643,17 @@ class PersonalOAuth:
         if login is None:
             return PlainTextResponse(_WORKSPACE_ERROR, status_code=403)
         return login
+
+    def access_expiry(self, resource: PersonalResource, token: str) -> datetime | None:
+        """Read the signed expiry after authenticate succeeds for this resource and token."""
+        provider = self._bound_provider(resource)
+        if provider is None or not token:
+            return None
+        try:
+            claims = provider.proxy.jwt_issuer.verify_token(token, expected_token_use="access")
+        except (JoseError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            return None
+        return _expiry_from_verified_claims(resource, claims)
 
     async def _select_route_provider(
         self, path: str, request: Request, fields: Sequence[str | UploadFile]

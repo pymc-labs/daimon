@@ -49,6 +49,13 @@ from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
+REVISE: dict[str, object] = {
+    "question": "Revise this record?",
+    "button": "Revise",
+    "done": "Record updated.",
+    "private": False,
+    "fields": [["name", "Name"]],
+}
 TENANT, ACCOUNT, AGENT = (uuid.UUID(int=index) for index in (1, 2, 3))
 CALLER = CallPlace(
     TENANT,
@@ -187,6 +194,42 @@ def test_selection_requires_explicit_current_registrations() -> None:
 
 
 @pytest.mark.parametrize(
+    ("agent_id", "saved_provider", "caller_provider", "allowed"),
+    [
+        ("dm_agent_reader", "openai", "openai", True),
+        ("dm_agent_reader", "gemini", "gemini", True),
+        ("dm_agent_reader", "openai", "anthropic", False),
+        ("dm_agent_reader", "anthropic", "gemini", False),
+        ("sh_agent_reader", "openai", "gemini", False),
+    ],
+)
+def test_receiver_record_kind_requires_the_callers_provider(
+    agent_id, saved_provider, caller_provider, allowed
+) -> None:
+    from daimon.core.door_selection import eligible_agent_doors, saved_agent_matches
+
+    saved = ma_agent(id=agent_id, tenant_id=TENANT, name="reader")
+    saved = saved.model_copy(
+        update={"model": saved.model.model_copy(update={"provider": saved_provider})}
+    )
+    for agent, expected in (
+        (saved, allowed),
+        (saved.model_copy(update={"archived_at": NOW}), False),
+    ):
+        assert bool(eligible_agent_doors(_settings(), agent, provider=caller_provider)) is expected
+        assert (
+            saved_agent_matches(
+                agent,
+                tenant_id=TENANT,
+                ma_agent_id=agent_id,
+                agent_name="reader",
+                provider=caller_provider,
+            )
+            is expected
+        )
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"entry": "handle"},
@@ -283,6 +326,55 @@ async def test_selection_rejects_unchecked_agent_evidence(field, value) -> None:
         )
         == ()
     ), "malformed SDK evidence must be refused before place reads"
+
+
+@pytest.mark.parametrize("routine_id", [None, AGENT], ids=["live", "routine"])
+@pytest.mark.parametrize("guild", ["400", "401"])
+async def test_private_catalogue_only_lists_receivers_for_its_workspace(
+    committing_sessionmaker, guild, routine_id
+) -> None:
+    from daimon.core.door_selection import DoorRequest, placed_doors
+
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db, platform="discord", workspace_id=guild)
+        account = await make_account(db, tenant=tenant)
+    caller = replace(
+        CALLER,
+        tenant_id=tenant.id,
+        person=account.id,
+        kind="dm",
+        room_id=None,
+        thread_id="dm:private",
+        public_thread=False,
+        attended=routine_id is None,
+        routine_id=routine_id,
+    )
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["google_mail_draft", "write"],
+                    ["rewrite", "write"],
+                ]
+            }
+        }
+    )
+    choices = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, eligible_door_registrations(settings), caller),
+        agent=ma_agent(name="reader"),
+        policy=ToolSafetyPolicy(),
+        clock=_unexpected_io,
+    )
+    assert tuple(choice.registration.name for choice in choices) == (
+        ("reports",) if guild == "400" else ()
+    )
+
+    if choices:
+        (choice,) = choices
+        assert choice.reads == ("summary",)
+        assert choice.writes == (("google_mail_draft",) if routine_id is None else ())
 
 
 @pytest.mark.parametrize(
@@ -411,7 +503,9 @@ async def test_selection_checks_applicable_database_connections(
 
     def connection_url(name):
         registration = registrations[name]
-        return registration.local_url if endpoint == "local" else registration.upstream_url
+        if endpoint == "local":
+            return registration.for_session(str(settings.mcp.public_url)).local_url
+        return registration.upstream_url
 
     tenant = await make_tenant(db_session, workspace_id="400", id=TENANT)
     account = await make_account(db_session, tenant=tenant, id=ACCOUNT)
@@ -514,6 +608,9 @@ async def test_selection_checks_applicable_database_connections(
     expected_clear = {"pending", "other-person", "other-agent"}
     saved = ma_agent(name="reader", tenant_id=TENANT)
     for choice in inputs["choices"]:
+        choice = replace(
+            choice, registration=choice.registration.for_session(str(settings.mcp.public_url))
+        )
         server, toolset = door_pair(choice)
         effective = ma_session(agent=ma_session_agent(mcp_servers=[server], tools=[toolset]))
         assert ordinary_connections_clear(effective, saved, choice, "summary", connections) is (
@@ -744,6 +841,198 @@ def test_generated_pair_requires_exact_paused_read() -> None:
     assert checked_tools[0].model_dump(exclude_unset=True) == ordinary, "retain schema options"
     with pytest.raises(ValueError, match="^invalid receiver array evidence$"):
         checked_door_arrays(servers=[{**SERVER, "url": "invalid address"}], tools=[])
+
+
+def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
+    from daimon.core import door_selection
+    from daimon.core.door_selection import DoorChoice
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["submit", "write"],
+                    ["totals", "read"],
+                    ["detail", "read"],
+                ]
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+    first = deepcopy(TOOLSET["configs"][0])
+    last = {**first, "name": "detail"}
+    installed = {**TOOLSET, "configs": [first, last]}
+
+    def inspect_pair(
+        tool: str, *, servers: object = (SERVER,), tools: object = (installed,)
+    ) -> DoorChoice | None:
+        checked_servers, checked_tools = door_selection.checked_door_arrays(
+            servers=servers, tools=tools
+        )
+        return door_selection.installed_door_choice(
+            registration,
+            declaration,
+            servers=checked_servers,
+            tools=checked_tools,
+            tool_name=tool,
+        )
+
+    expected = DoorChoice(registration, ("summary", "detail"))
+    assert inspect_pair("summary") == expected
+    assert inspect_pair("detail") == expected
+    assert inspect_pair("totals") is None
+    totals = {**TOOLSET, "configs": [{**first, "name": "totals"}]}
+    assert inspect_pair("totals", tools=(totals,)) == DoorChoice(registration, ("totals",))
+    assert inspect_pair("summary", tools=(totals,)) is None
+    assert inspect_pair("submit") is None
+    assert inspect_pair("summary", servers=(SERVER, SERVER)) is None
+    assert inspect_pair("summary", tools=(installed, installed)) is None
+    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) is None
+    with_write = {**installed, "configs": [first, {**last, "name": "submit"}]}
+    disabled = {**installed, "configs": [{**first, "enabled": False}, last]}
+    assert inspect_pair("summary", tools=(with_write,)) is None
+    assert inspect_pair("summary", tools=(disabled,)) is None
+
+
+@pytest.mark.parametrize("kind", ["write", "needs_a_person"])
+async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
+    from daimon.core.door_selection import (
+        checked_door_arrays,
+        door_pair,
+        door_pair_present,
+        installed_door_choice,
+    )
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["revise", kind],
+                    ["submit", "write"],
+                    ["hide", "needs_a_person"],
+                ],
+                "cards": {"revise": REVISE, "hide": REVISE | {"private": True}},
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+    read = {"name": "summary", "enabled": True, "permission_policy": {"type": "always_ask"}}
+    write = {**read, "name": "revise"}
+    mixed = {**TOOLSET, "configs": [read, write]}
+
+    def installed(raw, name="revise"):
+        servers, tools = checked_door_arrays(servers=[SERVER], tools=[raw])
+        return installed_door_choice(
+            registration, declaration, servers=servers, tools=tools, tool_name=name
+        )
+
+    choice = installed(mixed)
+    assert choice is not None, "the current installation contains an explicitly paused write"
+    assert choice.reads == ("summary",)
+    assert choice.writes == ("revise",)
+    hidden = {**write, "name": "hide"}
+    assert installed({**mixed, "configs": [read, hidden]}, "hide") is None
+    assert installed(mixed, "summary") == choice
+    assert installed(TOOLSET) is None
+    assert installed(mixed, "submit") is None
+    assert installed({**mixed, "configs": [write, read]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "enabled": False}]}) is None
+    allowed = {**write, "permission_policy": {"type": "always_allow"}}
+    assert installed({**mixed, "configs": [read, allowed]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "name": "submit"}]}) is None
+    assert installed({**mixed, "configs": [read, {**write, "extra": True}]}) is None
+    enabled = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+    assert installed({**mixed, "default_config": enabled}) is None
+
+    only = installed({**mixed, "configs": [write]})
+    assert only is not None and only.reads == () and only.writes == ("revise",)
+    server, toolset = door_pair(only)
+    assert door_pair_present(only, servers=[server], tools=[toolset], tool_name="revise")
+    assert not door_pair_present(only, servers=[server], tools=[toolset], tool_name="summary")
+
+    await _selection_account(db_session)
+    inputs = _selection_inputs(settings=settings)
+    transport = ScriptedTransport()
+    transport.queue(_saved_reply(), _credential_page())
+    assert await _select(db_session, transport, {**inputs, "choices": (choice,)}) == (choice,)
+    for invalid in (
+        replace(choice, writes=("submit",)),
+        replace(choice, writes=("summary",)),
+        replace(choice, writes=("revise", "revise")),
+        replace(choice, reads=("revise",)),
+        replace(choice, reads=(), writes=()),
+        only,
+        replace(choice, registration=replace(registration, digest="stale")),
+    ):
+        assert await _select(db_session, transport, {**inputs, "choices": (invalid,)}) == ()
+    held = replace(inputs["request"], caller=replace(CALLER, held="200"))
+    assert (
+        await _select(db_session, transport, {**inputs, "request": held, "choices": (choice,)})
+        == ()
+    )
+    transport.assert_consumed()
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, True),
+        ({"kind": "needs_a_person"}, True),
+        ({"rule": "ask"}, True),
+        ({"rule": "allow"}, True),
+        ({"effects": {"reports": "read"}, "unattended_writes": ("*",)}, True),
+        ({"rule": "deny"}, False),
+        ({"denied": ("reports/revise",)}, False),
+        ({"private": True}, False),
+        ({"tool": "submit"}, False),
+        ({"tool": "summary"}, False),
+        ({"tool": "undeclared"}, False),
+        ({"scoped": True}, False),
+        ({"held": "200"}, False),
+        ({"attended": False}, False),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
+def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
+    from daimon.core.door_selection import write_may_be_asked
+    from daimon.core.place_decision import Restriction
+
+    tools = [["summary", "read"], ["revise", change.get("kind", "write")], ["submit", "write"]]
+    cards = {"revise": REVISE | {"private": change.get("private", False)}}
+    settings = _settings(
+        reports={
+            "door": {"tools": tools, "cards": cards},
+            "channel_scoped": change.get("scoped", False),
+        }
+    )
+    (declaration,) = settings.mcp_identity.doors
+    caller = replace(CALLER, **{k: v for k, v in change.items() if k in ("held", "attended")})
+    options = {k: v for k, v in change.items() if k in ("effects", "denied", "unattended_writes")}
+    tool = change.get("tool", "revise")
+    rule = change.get("rule")
+    assert (
+        write_may_be_asked(
+            declaration,
+            caller=caller,
+            tool=tool,
+            policy=ToolSafetyPolicy(enabled=enabled, **options),
+            restrictions=(Restriction(f"reports/{tool}", rule, "chat"),) if rule else (),
+        )
+        is expected
+    )
+
+
+def test_spaces_off_is_not_receiver_placement() -> None:
+    from daimon.core.door_selection import door_space_allows
+    from daimon.core.place_decision import Off, Operation
+
+    operation = Operation("ag_reader", "reports", REGISTRATION.local_url, "summary")
+    decision = Off(CALLER, operation)
+    assert door_space_allows(decision, "reports") is False
 
 
 def _selection_inputs(*, settings=None, native_id="ag_test"):

@@ -75,6 +75,7 @@ class Wire:
         self.events = []
         self.turns = {}
         self.posts = 0
+        self.served: list[int] = []  # the seq of every event a replay handed back
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
         self.capabilities: list[str] = []
@@ -90,9 +91,9 @@ class Wire:
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
             )
-            return httpx.Response(
-                200, json={"events": [e for e in self.events if e["seq"] > after], "complete": True}
-            )
+            events = [e for e in self.events if e["seq"] > after]
+            self.served.extend(e["seq"] for e in events)
+            return httpx.Response(200, json={"events": events, "complete": True})
         body = json.loads(request.content)
         if body["idempotency_key"] not in self.turns:
             self.turns[body["idempotency_key"]] = body
@@ -703,6 +704,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "long_history_notice"),
         (False, False, "receipt_restart"),
         (False, False, "retained_skills"),
+        (False, False, "retained_skills_off"),
     ],
 )
 async def test_production_shell_admits_before_http_records_and_revokes(
@@ -757,7 +759,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         )
         await mux_state.put_config_revision(db, REVISION)
     attachment_scope = SCOPE
-    if scenario == "retained_skills":
+    if scenario.startswith("retained_skills"):
         from daimon.core.skills.ingest import bundle_from_files
         from daimon.core.stores.channel_skills import add_channel_skill
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
@@ -803,19 +805,32 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 owner_agent_name="test",
                 actor_account_id=uploader.id,
             )
+            if scenario == "retained_skills_off":
+                from daimon.core.stores.domain import FeatureTarget
+                from daimon.core.stores.feature_values import set_feature_value
+
+                await set_feature_value(
+                    db,
+                    tenant_id=TENANT,
+                    target=FeatureTarget("workspace"),
+                    key="channel_skills",
+                    value="off",
+                    set_by=None,
+                    surface="cli",
+                )
     agent = await SelfHostedAgents(request.deps.sessionmaker).create(
         attachment_scope,
         AgentSpec(
             name="test",
             model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
             skills=(SkillRef(id="retained", version="v1"),)
-            if scenario == "retained_skills"
+            if scenario.startswith("retained_skills")
             else None,
             tools=(
                 # Skills need the read tool: without it the agent's own and the channel's are off.
                 *(
                     (ToolSpec(name="read", kind="builtin", permission="ask"),)
-                    if scenario == "retained_skills"
+                    if scenario.startswith("retained_skills")
                     else ()
                 ),
                 ToolSpec(
@@ -1160,9 +1175,11 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 assert "content" in neutral["result"]
             assert token.encode() not in call.content
             assert body["model"] == "gpt-6-luna"
-            if scenario == "retained_skills":
+            if scenario.startswith("retained_skills"):
                 skills = {skill["name"]: skill for skill in body["skills"]}
-                assert set(skills) == {"retained", "channel-upload"}
+                off = scenario == "retained_skills_off"
+                want = {"retained"} if off else {"retained", "channel-upload"}
+                assert set(skills) == want, "channel skills Off leaves the channel's out"
                 for skill in skills.values():
                     assert skill["files"]["asset.bin"] == "v1"
             assert {
@@ -1173,7 +1190,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
                 **({"delegate": "auto"} if scenario == "proxy_default" else {}),
                 "bash": "deny",
-                "read": "ask" if scenario == "retained_skills" else "deny",
+                "read": "ask" if scenario.startswith("retained_skills") else "deny",
                 "edit": "deny",
                 # Unattended, the host denies built-ins unless a routine's opt-in allows them.
                 "write": "deny"
@@ -1531,8 +1548,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert wire.posts == 1
 
     if scenario in ("long_history", "long_history_notice"):
-        import time
-
         from daimon.core.turn.selfhosted_state import message_event
         from mux.contracts.actions import UserMessage
         from mux.contracts.events import Event, NativeProvenance, TextPart
@@ -1541,13 +1556,25 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         # preceding invocations, including 1,000 separate model requests.
         template = wire.events[0]
         for index in range(1000):
-            for kind in (
-                "status_running",
-                "model_request_started",
-                "usage",
-                "agent_message_delta",
-                "agent_message",
-                "turn_ended",
+            usage = {
+                "request_id": f"old-{index}",
+                "model": "gpt-6-luna",
+                "input_tokens": 10,
+                "cached_input_tokens": 0,
+                "output_tokens": 5,
+                "reasoning_tokens": 0,
+            }
+            # Well-formed, so a turn that does read them back replays them in full.
+            for kind, data in (
+                ("status_running", {}),
+                ("model_request_started", {"request_id": f"old-{index}", "model": "gpt-6-luna"}),
+                ("usage", usage),
+                ("agent_message_delta", {"message_id": f"said-{index}", "text": "old"}),
+                (
+                    "agent_message",
+                    {"message_id": f"said-{index}", "parts": [{"type": "text", "text": "old"}]},
+                ),
+                ("turn_ended", {"outcome": "completed"}),
             ):
                 wire.events.append(
                     {
@@ -1555,7 +1582,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         "seq": len(wire.events) + 1,
                         "turn_id": f"prior-{index}",
                         "type": kind,
-                        "data": {"request_id": f"old-{index}", "model": "gpt-6-luna"},
+                        "data": data,
                     }
                 )
         floor = len(wire.events)
@@ -1586,7 +1613,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             )
         previous_runtime = prepared.runtime
         requests.clear()
-        started = time.perf_counter()
+        wire.served.clear()
         prepared = await bind_session_impl(
             request.deps,
             admitted,
@@ -1613,11 +1640,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             render_interval_s=0.01,
             operation_key="after-long-history",
         )
-        elapsed = time.perf_counter() - started
         await drain_outcomes()
         assert outcome.state.error is None
-        assert elapsed < 1, f"turn with 1,000 prior requests took {elapsed:.3f}s"
         assert wire.posts == 2
+        # The work done, not the time it took: of the 6,000 and more events on record
+        # the harness hands back only the new turn's, never one from before it.
+        assert wire.served and min(wire.served) > floor, "the turn replayed its history"
         gets = [
             call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
         ]
@@ -1654,6 +1682,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         await drain_outcomes()
         assert recovered.state.error is None and "answer 2" in str(recovered.state.content)
         assert wire.posts == 2
+        assert min(wire.served) > floor, "the recovery replayed the history"
 
 
 async def decide_after_restart(

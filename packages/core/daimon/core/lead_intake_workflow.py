@@ -22,6 +22,7 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place
 from daimon.core.config import Settings
+from daimon.core.delivery import CREATOR_ACCESS_UNAVAILABLE
 from daimon.core.discord_membership import DiscordRestMembershipResolver, discord_client
 from daimon.core.lead_intake import IntakeConfig, authorize_intake_actor
 from daimon.core.lead_intake_access import (
@@ -44,6 +45,7 @@ from daimon.core.lead_intake_service import (
     RESEARCH_PAGE,
     RESEARCH_PAGES,
     AuthorizeRead,
+    FailedForNow,
     IntakeAccess,
     IntakeService,
 )
@@ -73,16 +75,67 @@ WORKFLOW_REFUSED: Final = "workflow_not_authorized"
 
 
 @dataclass(frozen=True)
+class MailboxClaim:
+    """The frozen step and running attempt that admitted one mailbox caller."""
+
+    step: workflow_runs.StepRow
+    attempt_id: UUID
+
+    async def check(self, session: AsyncSession, *, lock: bool = False) -> None:
+        """Check the original claim. For a write, keep the engine's locks until commit."""
+        original = self.step
+        run = await workflow_runs.get_run(
+            session, original.run_id, tenant_id=original.tenant_id, lock=lock
+        )
+        if run is None or run.status != "running":
+            raise PermissionError(WORKFLOW_REFUSED)
+        step = (
+            await workflow_runs.lock_step(session, original.id)
+            if lock
+            else await workflow_runs.get_step(session, original.id)
+        )
+        if (
+            step is None
+            or step.run_id != original.run_id
+            or step.tenant_id != original.tenant_id
+            or step.status != "running"
+            or original.status != "running"
+            or original.lease_owner is None
+            or step.generation != original.generation
+            or step.lease_owner != original.lease_owner
+        ):
+            raise PermissionError(WORKFLOW_REFUSED)
+        running = await workflow_runs.running_attempt(session, original.id)
+        if running is None or running.id != self.attempt_id:
+            raise PermissionError(WORKFLOW_REFUSED)
+
+    async def require(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        transaction: AsyncSession | None = None,
+    ) -> None:
+        """Use a short read for a request or the caller's transaction for a write."""
+        if transaction is not None:
+            await self.check(transaction, lock=True)
+            return
+        async with sessions() as session:
+            await self.check(session)
+
+
+@dataclass(frozen=True)
 class WorkflowStep:
-    """An admitted workflow step: its run, its attempt, the workflow's home channel, and the
-    mail it decides (None for a step that is not a per-mail item)."""
+    """An admitted workflow step and the claim this call must keep."""
 
     run_id: UUID
-    attempt_id: UUID
+    claim: MailboxClaim
     home_channel_id: str | None
     mail: str | None
     #: The lead a research step's item names; None for any other step.
     lead: UUID | None = None
+
+    @property
+    def attempt_id(self) -> UUID:
+        return self.claim.attempt_id
 
 
 async def admit_workflow_step(
@@ -100,9 +153,9 @@ async def admit_workflow_step(
     workflow, when `attempt_id` (the step id its brief gives) is the attempt running in that
     lane now; `PermissionError(WORKFLOW_REFUSED)` otherwise.
 
-    A lane's grant outlives its attempts, so the grant alone never admits: an attempt that
-    ended, or a later one in the same lane, is told apart by its own id, as the workflow's
-    own step tools are (`daimon.core.workflows.step_tools.grant`).
+    A lane's grant outlives its attempts. A saved session can also keep its attempt
+    id across reclaim. Capture the claim that admitted this call so later checks
+    can distinguish the worker that took over.
     """
     if config.workflow_id is None:
         raise PermissionError(WORKFLOW_REFUSED)
@@ -147,7 +200,7 @@ async def admit_workflow_step(
     researches = not research_step_problems(work.spec, work.step.node_id)
     return WorkflowStep(
         run_id,
-        running_attempt,
+        MailboxClaim(work.step, running_attempt),
         home,
         _mail_of(work.step) if decides else None,
         _lead_of(work.step) if researches else None,
@@ -345,18 +398,40 @@ async def workflow_intake(
     run_id: UUID,
     tenant_id: UUID,
     agent_ref: AgentRefFor,
+    *,
+    attempt: workflow_runs.StepRow | None,
 ) -> AsyncIterator[tuple[IntakeService, Callable[[], AbstractAsyncContextManager[AuthorizeRead]]]]:
     """Lead intake's service for a workflow run's own step, acting as the run's owner, with
     every check the chat path makes, in core and read afresh for each: the run's
     admission, the settings and policy, a home that is not sealed (its parent too), the
     intake actor rule, the one write rule (`authorize_lead_write`) with the owner's
     Discord facts over REST and the workflow's own posting rule, and the one read rule.
-    Yields the service and its read-check factory."""
+    Yields the service and its read-check factory.
+
+    `attempt` is the step as its worker claimed it. The mailbox checks that claim
+    before a refresh, a Gmail request or a decision. Without a claimed step none
+    of those operations is admitted."""
     if settings.discord is None:
         raise PermissionError(WORKFLOW_REFUSED)
     token = settings.discord.bot_token.get_secret_value()
     resolver = DiscordRestMembershipResolver(token)
-    store = IntakeStore(sessions, fernet, tenant_id)
+    claim: MailboxClaim | None = None
+    if attempt is not None:
+        if attempt.run_id != run_id or attempt.tenant_id != tenant_id:
+            raise PermissionError(WORKFLOW_REFUSED)
+        async with sessions() as session:
+            running = await workflow_runs.running_attempt(session, attempt.id)
+            if running is None:
+                raise PermissionError(WORKFLOW_REFUSED)
+            claim = MailboxClaim(attempt, running.id)
+            await claim.check(session)
+
+    async def holds(transaction: AsyncSession | None = None) -> None:
+        if claim is None:
+            raise PermissionError(WORKFLOW_REFUSED)
+        await claim.require(sessions, transaction)
+
+    store = IntakeStore(sessions, fernet, tenant_id, before_decision=holds)
     _, credentials = await store.configuration()
 
     async with (
@@ -406,9 +481,12 @@ async def workflow_intake(
             )
 
         async def facts(now: _Live) -> Membership:
-            return await resolver.resolve(
+            member = await resolver.resolve(
                 tenant_id, now.config.guild_id, now.run.user_id, require_fresh=True
             )
+            if member.is_member is None:
+                raise FailedForNow("membership_unavailable")
+            return member
 
         def posting(now: _Live) -> MayPost:
             async def may_post(
@@ -424,6 +502,8 @@ async def workflow_intake(
                     speaker=now.run.user_id,
                     is_admin=False,
                 ):
+                    if refusal == CREATOR_ACCESS_UNAVAILABLE:
+                        raise FailedForNow("membership_unavailable")
                     raise PermissionError(refusal)
                 gate = await workflow_delivery_gate(
                     sessions,
@@ -509,6 +589,7 @@ async def workflow_intake(
             hubspot_token=credentials["hubspot_access_token"],
             discord_token=token,
             gmail_refresh_credentials=refresh,
+            gmail_holds=holds,
         )
         # The run's own refusals settle what they refuse (a closed route goes to review),
         # and its failures are recorded against it.
@@ -556,9 +637,17 @@ def lead_intake_handlers(
     ]:
         try:
             async with workflow_intake(
-                sessions, settings, fernet, work.run.id, work.run.tenant_id, agent_ref
+                sessions,
+                settings,
+                fernet,
+                work.run.id,
+                work.run.tenant_id,
+                agent_ref,
+                attempt=work.step,
             ) as found:
                 yield found
+        except FailedForNow as exc:
+            raise ToolFailed("Could not check membership. Try again.", transient=True) from exc
         except (PermissionError, LeadReadDenied) as exc:
             # Refused before anything happened: a write refused mid-step waits instead.
             words, step = _REFUSAL_WORDS.get(str(exc), _REFUSAL_WORDS[WORKFLOW_REFUSED])

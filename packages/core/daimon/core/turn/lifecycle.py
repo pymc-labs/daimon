@@ -86,6 +86,24 @@ from daimon.core.turn.state import TurnState
 ReconnectReason = Literal["connection_dropped", "clean_close", "read_timeout"]
 InterruptSource = Literal["sigint", "cancel_event"]
 
+#: Maximum wait for one independently retained cleanup step.
+CLEANUP_BUDGET_S: float = 3.0
+
+
+async def finish_cleanup(*steps: Callable[[], Awaitable[None]]) -> None:
+    """Run every shutdown step in order and preserve the first failure."""
+    first: BaseException | None = None
+    for step in steps:
+        try:
+            await step()
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                first.add_note(f"Further cleanup failed with {type(error).__name__}")
+    if first is not None:
+        raise first
+
 
 class TurnLifecycle(Protocol):
     async def on_render(self, state: TurnState) -> None: ...

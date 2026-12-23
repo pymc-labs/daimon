@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 import time
@@ -21,17 +22,14 @@ pytestmark = pytest.mark.skipif(
 
 
 def run(script: str, *, merge_stderr: bool = False) -> JsonValue:
-    started = time.monotonic()
     done = subprocess.run(
         ["sh", "-c", script],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
         text=True,
         errors="replace",
-        timeout=10,
+        timeout=30,
     )
-    # A detached command must never hold the inline call open.
-    assert time.monotonic() - started < 5
     return {"exit_code": done.returncode, "stdout": done.stdout, "timed_out": False}
 
 
@@ -47,11 +45,19 @@ def wait_for(task_id: uuid.UUID, task_dir: str, status: str) -> ct.Probe:
 def test_start_is_detached_idempotent_and_records_exit_and_output(tmp_path):
     task_dir = str(tmp_path / "tasks")
     task_id = uuid.uuid4()
-    command = "echo hi; echo 'quote \"x\" $HOME <<<'; sleep 1; exit 3"
-    ct.parse_start(run(ct.start_script(task_id, command, timeout_s=60, task_dir=task_dir)))
+    release = tmp_path / "release"
+    command = (
+        "echo hi; echo 'quote \"x\" $HOME <<<'; "
+        f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.02; done; exit 3"
+    )
     marker = tmp_path / "second-run"
-    second = ct.start_script(task_id, f"touch {marker}", timeout_s=60, task_dir=task_dir)
-    assert run(second) == {"exit_code": 0, "stdout": "exists\n", "timed_out": False}
+    try:
+        ct.parse_start(run(ct.start_script(task_id, command, timeout_s=60, task_dir=task_dir)))
+        assert wait_for(task_id, task_dir, "running").exit_code is None
+        second = ct.start_script(task_id, f"touch {marker}", timeout_s=60, task_dir=task_dir)
+        assert run(second) == {"exit_code": 0, "stdout": "exists\n", "timed_out": False}
+    finally:
+        release.touch()
     probe = wait_for(task_id, task_dir, "exit")
     assert probe.exit_code == 3
     assert probe.tail.startswith('hi\nquote "x" ')

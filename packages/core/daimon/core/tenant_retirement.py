@@ -12,16 +12,20 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from typing import Literal
+from functools import partial
+from typing import Literal, Protocol
 
 import anthropic as anthropic_errors
 import httpx
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core import erasure
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import Settings
+from daimon.core.config import DoorServer, Settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure, sqlstate
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_environments_by_tenant
-from daimon.core.errors import SettlePending
+from daimon.core.errors import SettlePending, StoreError
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma import core_admin_port, delete_skill_and_versions
 from daimon.core.mcp_vault import RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
@@ -35,10 +39,22 @@ from daimon.core.mux_compat import (
     legacy_call,
     list_vaults,
 )
+from daimon.core.stores import erasure_work
 from daimon.core.stores import tenant_retirement as store
+from daimon.core.stores.tenant_erasure import (
+    OperatorReview,
+    Retirement,
+    RetirementNeedsPass,
+    TenantMissingError,
+    TenantTarget,
+    matches_retirement,
+)
+from daimon.core.stores.tenants import delete_retired_tenant
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError
 from pydantic import HttpUrl, SecretStr
+from sqlalchemy import Table
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -55,48 +71,251 @@ Deleter = Callable[[str], Awaitable[None]]
 PURGE_BATCH = 500
 
 
+type CleanupPhase = Literal["begin", "batch", "identity_batch", "finish", "delete"]
+
+
+class TenantCommitUncertainError(StoreError):
+    """A destructive commit may have completed."""
+
+
+def _dependency_refusal(error: DBAPIError) -> bool:
+    state = sqlstate(error)
+    if state == "23503":
+        return True
+    if state != "23001":
+        return False
+
+    # The append-only workflow ledger also raises restrict_violation.
+    restrictions = {
+        "cli_principals_account_id_fkey",
+        "platform_principals_account_id_fkey",
+        "support_menu_places_menu_id_fkey",
+    }
+    return any(
+        getattr(source, "constraint_name", None) in restrictions
+        for source in (error.orig, getattr(error.orig, "__cause__", None))
+    )
+
+
+async def _run_step[T](
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    phase: CleanupPhase,
+    operation: Callable[[AsyncSession], Awaitable[T]],
+) -> T:
+    for attempt in range(1, erasure.PURGE_ATTEMPTS + 1):
+        try:
+            async with erasure.purge_attempt(
+                sm,
+                lock_timeout=erasure.PURGE_LOCK_TIMEOUT,
+                uncertain=TenantCommitUncertainError(
+                    "I couldn't confirm whether this cleanup step finished. "
+                    "Check the tenant and outstanding requests before retrying."
+                ),
+                commit_event="tenant_retirement.commit_uncertain",
+                rollback_event="tenant_retirement.rollback_failed",
+                close_event="tenant_retirement.close_failed",
+            ) as session:
+                return await operation(session)
+        except (erasure.ErasureMembershipChanged, DBAPIError) as error:
+            if isinstance(error, DBAPIError) and not erasure.retryable_purge_error(error):
+                log.warning(
+                    "tenant_retirement.step_failed", phase=phase, error_type=type(error).__name__
+                )
+                if _dependency_refusal(error):
+                    raise StoreError(
+                        "Other records still depend on this tenant's data. "
+                        "The current step was rolled back."
+                    ) from error
+                raise StoreError(
+                    "Could not finish cleanup. The current step was rolled back."
+                ) from error
+            if attempt == erasure.PURGE_ATTEMPTS:
+                log.warning(
+                    "tenant_retirement.step_failed", phase=phase, error_type=type(error).__name__
+                )
+                if isinstance(error, DBAPIError):
+                    raise StoreError(
+                        "The tenant is busy. The current step was rolled back. "
+                        "Run the command again."
+                    ) from error
+                raise StoreError(
+                    "Account links kept changing. The current step was rolled back. "
+                    "Run the command again."
+                ) from error
+            log.warning(
+                "tenant_retirement.step_retry", phase=phase, error_type=type(error).__name__
+            )
+            if isinstance(error, DBAPIError):
+                await erasure.pause_before_purge_retry(attempt)
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            log.warning(
+                "tenant_retirement.step_failed", phase=phase, error_type=type(error).__name__
+            )
+            raise StoreError(
+                "Could not finish cleanup. The current step was rolled back."
+            ) from error
+    raise AssertionError("unreachable")
+
+
+class TraversalStore(Protocol):
+    """The two operations performed during each retirement traversal."""
+
+    async def purge_batch(
+        self,
+        session: AsyncSession,
+        *,
+        start: store.RetirementStart,
+        table: Table,
+        limit: int,
+        doors: tuple[DoorServer, ...],
+    ) -> int | None: ...
+
+    async def finish_retirement(
+        self, session: AsyncSession, *, start: store.RetirementStart
+    ) -> bool: ...
+
+
 async def retire(
     sm: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
     archived_before: datetime | None = None,
     force: bool = False,
+    traversal: TraversalStore = store,
 ) -> bool:
-    """Retire the tenant now, in short transactions so a large tenant never holds locks
-    for long. False when it does not exist, is not due (`archived_before`, the sweep's
-    rule, which also waits out usage still settling), or a reinstall stopped it. Without
-    `archived_before`, usage still settling raises `SettlePending` unless `force`.
-    An interrupted retirement resumes on the next call.
-    """
+    return (
+        await retire_with_result(
+            sm,
+            tenant_id=tenant_id,
+            doors=doors,
+            archived_before=archived_before,
+            force=force,
+            traversal=traversal,
+        )
+        is not None
+    )
+
+
+async def retire_with_result(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
+    archived_before: datetime | None = None,
+    force: bool = False,
+    expected: TenantTarget | OperatorReview | None = None,
+    traversal: TraversalStore = store,
+) -> Retirement | None:
     try:
-        async with sm() as session, session.begin():
-            archived_at = await store.begin_retirement(
-                session, tenant_id=tenant_id, archived_before=archived_before, force=force
-            )
+        start = await _run_step(
+            sm,
+            phase="begin",
+            operation=partial(
+                store.begin_retirement,
+                tenant_id=tenant_id,
+                doors=doors,
+                archived_before=archived_before,
+                force=force,
+                expected=expected,
+            ),
+        )
     except SettlePending:
         if archived_before is None:
             raise
-        # Not due yet: the next sweep tries again once the usage settles.
         log.info("tenant_retirement.deferred", tenant_id=str(tenant_id), reason="settle_pending")
+        return None
+    if isinstance(start, Retirement) or start is None:
+        return start
+    try:
+        retirement = await _finish_traversal(sm, start=start, doors=doors, traversal=traversal)
+    except TenantMissingError:
+        if isinstance(expected, OperatorReview):
+            raise
+        return None
+    if retirement is None and isinstance(expected, OperatorReview):
+        raise StoreError("This tenant changed during cleanup. This command stopped.")
+    return retirement
+
+
+async def _finish_traversal(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    start: store.RetirementStart,
+    doors: tuple[DoorServer, ...],
+    traversal: TraversalStore = store,
+) -> Retirement | None:
+    async def batch(session: AsyncSession, *, table: Table) -> int | Retirement | None:
+        removed = await traversal.purge_batch(
+            session, start=start, table=table, limit=PURGE_BATCH, doors=doors
+        )
+        if removed is not None:
+            return removed
+        return await store.completed_retirement(session, start=start)
+
+    async def finish(session: AsyncSession) -> Retirement | None:
+        finished = await traversal.finish_retirement(session, start=start)
+        retirement = await store.completed_retirement(session, start=start)
+        if finished and retirement is None:
+            raise StoreError("Could not finish cleanup. The current step was rolled back.")
+        return retirement
+
+    for _ in range(erasure.PURGE_ATTEMPTS):
+        phase: CleanupPhase = "finish"
+        try:
+            for table in store.purge_tables():
+                phase = "identity_batch" if store.is_identity_table(table) else "batch"
+                while True:
+                    outcome = await _run_step(
+                        sm, phase=phase, operation=partial(batch, table=table)
+                    )
+                    if not isinstance(outcome, int):
+                        return outcome
+                    if outcome < PURGE_BATCH:
+                        break
+            phase = "finish"
+            return await _run_step(sm, phase=phase, operation=finish)
+        except RetirementNeedsPass as error:
+            log.warning(
+                "tenant_retirement.pass_restart", phase=phase, error_type=type(error).__name__
+            )
+    raise StoreError("Accounts kept arriving during cleanup. Check the tenant before trying again.")
+
+
+async def delete_after_retirement(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    retirement: Retirement,
+    doors: tuple[DoorServer, ...],
+    review: OperatorReview,
+) -> None:
+    await _run_step(
+        sm,
+        phase="delete",
+        operation=partial(
+            delete_retired_tenant,
+            retirement=retirement,
+            doors=doors,
+            review=review,
+        ),
+    )
+
+
+async def outstanding_erasure(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    workspace: str | None,
+) -> bool | None:
+    if workspace is None:
         return False
-    if archived_at is None:
-        return False
-    for table in store.purge_tables():
-        while True:
-            async with sm() as session, session.begin():
-                removed = await store.purge_batch(
-                    session,
-                    tenant_id=tenant_id,
-                    archived_at=archived_at,
-                    table=table,
-                    limit=PURGE_BATCH,
-                )
-            if removed is None:
-                return False
-            if removed < PURGE_BATCH:
-                break
-    async with sm() as session, session.begin():
-        return await store.finish_retirement(session, tenant_id=tenant_id, archived_at=archived_at)
+    try:
+        async with read_only_snapshot(sm) as session:
+            return await erasure_work.has_pending_for_workspace(session, workspace=workspace)
+    except Exception:
+        return None
 
 
 def _session_deleter(
@@ -254,12 +473,16 @@ async def _clean_item(
     kind: str,
     item: str,
     delete: Deleter,
+    *,
+    batch: store.ProviderBatch,
 ) -> Cleaned:
     """Delete one queued item under the tenant lock: done (or dropped as permanent or
     after `ITEM_TRIES`), retry later, stop the kind on a provider-wide failure, or
     stopped because the tenant came back or the item is gone."""
     async with sm() as session, session.begin():
-        if not await store.lock_item(session, tenant_id=tenant_id, kind=kind, item=item):
+        if not await store.lock_item(
+            session, tenant_id=tenant_id, kind=kind, item=item, batch=batch
+        ):
             return "stopped"
         try:
             await delete(item)
@@ -287,54 +510,76 @@ async def _clean_item(
 
 
 async def _remove(
-    sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, kind: str, done: set[str]
+    sm: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    kind: str,
+    done: set[str],
+    *,
+    batch: store.ProviderBatch,
 ) -> None:
     if done:
         async with sm() as session, session.begin():
-            await store.remove_done(session, tenant_id=tenant_id, kind=kind, done=done)
+            await store.remove_done(session, tenant_id=tenant_id, kind=kind, done=done, batch=batch)
         done.clear()
 
 
 async def clean_upstream(
-    sm: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, deleters: Mapping[str, Deleter]
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    deleters: Mapping[str, Deleter],
+    expected: Retirement | None = None,
+    batch: store.ProviderBatch | None = None,
 ) -> bool:
-    """Delete one tenant's queued upstream resources, one transaction per item, each
-    re-checking that the tenant is still retired. A failed item is passed over; a kind
-    stops at a provider-wide failure, and the queue backs off. True when nothing is left."""
-    async with sm() as session:
-        pending = await store.get_work(session, tenant_id=tenant_id)
-    if pending is None:
-        return True
+    """Clean the observed queue, checking its identity again for every item.
+
+    The scheduler selects its own batch. A manual command supplies the batch
+    it observed for its completed retirement, including an absent queue.
+    """
+    if expected is None:
+        async with sm() as session, session.begin():
+            batch = await store.read_provider_batch(session, tenant_id=tenant_id)
+    elif batch is not None and (
+        batch.tenant_id != tenant_id
+        or batch.target is None
+        or not matches_retirement(batch.target, expected)
+    ):
+        return False
+    if batch is None:
+        return await _finished(sm, tenant_id)
     failed = progressed = False
     for kind in store.PENDING_KINDS:
         done: set[str] = set()
         kind_failed = finished = False
-        try:
-            for item in pending.get(kind, []):
-                outcome = await _clean_item(sm, tenant_id, kind, item, deleters[kind])
-                if outcome == "stopped":
-                    await _remove(sm, tenant_id, kind, done)
-                    return await _finished(sm, tenant_id)
-                if outcome != "done":
-                    kind_failed = True
-                    if outcome == "stop_kind":
-                        break
-                    continue
-                done.add(item)
-                finished = True
-                if len(done) >= _REMOVE_BATCH:
-                    await _remove(sm, tenant_id, kind, done)
-        # Boundary: one kind failing in an unforeseen way must not starve the others.
-        except Exception:
-            kind_failed = True
-            log.exception("tenant_retirement.kind_failed", tenant_id=str(tenant_id), kind=kind)
-        await _remove(sm, tenant_id, kind, done)
+        for item in batch.pending.get(kind, ()):
+            try:
+                outcome = await _clean_item(sm, tenant_id, kind, item, deleters[kind], batch=batch)
+            except Exception:
+                # Isolate a broken item kind. A failed queue flush must escape this pass.
+                kind_failed = True
+                log.exception("tenant_retirement.kind_failed", tenant_id=str(tenant_id), kind=kind)
+                break
+            if outcome == "stopped":
+                await _remove(sm, tenant_id, kind, done, batch=batch)
+                return await _finished(sm, tenant_id)
+            if outcome != "done":
+                kind_failed = True
+                if outcome == "stop_kind":
+                    break
+                continue
+            done.add(item)
+            finished = True
+            if len(done) >= _REMOVE_BATCH:
+                await _remove(sm, tenant_id, kind, done, batch=batch)
+        await _remove(sm, tenant_id, kind, done, batch=batch)
         failed |= kind_failed
         progressed |= kind_failed and finished
     if failed:
         async with sm() as session, session.begin():
             now = datetime.now(UTC)
-            await store.defer(session, tenant_id=tenant_id, now=now, progressed=progressed)
+            await store.defer(
+                session, tenant_id=tenant_id, now=now, progressed=progressed, batch=batch
+            )
     return await _finished(sm, tenant_id)
 
 

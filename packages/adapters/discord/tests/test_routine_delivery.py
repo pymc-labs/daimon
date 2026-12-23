@@ -46,7 +46,7 @@ def _perms(*, view: bool = True, send: bool = True, manage_threads: bool = False
 
 def _guild(*, guild_id: int = _GUILD, member: object | None = _MEMBER) -> object:
     async def fetch_member(user_id: int) -> object:
-        raise discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Member")
+        raise discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
 
     return SimpleNamespace(
         id=guild_id,
@@ -132,6 +132,7 @@ def _poster(
     *,
     dms: _Dms | None = None,
     dm_mode: str = "members",
+    guild_membership: bool | None = True,
     identity: AgentIdentity | None = None,
 ) -> Any:
     from daimon.core.config import DirectMessagePolicy
@@ -145,7 +146,7 @@ def _poster(
         return found
 
     async def membership(tenant_id, guild_id, user_id):  # type: ignore[no-untyped-def]
-        return Membership(is_member=True)
+        return Membership(is_member=guild_membership)
 
     return make_discord_routine_poster(
         sm,
@@ -194,7 +195,7 @@ def _uncached_thread(
         thread.fetch_member = AsyncMock(return_value=object())
     else:
         thread.fetch_member = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "no")
+            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         )
     thread.send = AsyncMock()
     return thread
@@ -589,17 +590,60 @@ async def test_a_channel_the_creator_cannot_post_in_gets_their_dm_not_a_post(
     target.send.assert_not_awaited()
 
 
-async def test_a_private_thread_the_creator_is_not_in_gets_their_dm_not_a_post(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+@pytest.mark.parametrize(
+    ("payload", "note"),
+    [
+        ({"code": 10007}, "dm_fallback:creator_cannot_post"),
+        ({"code": 10004}, "The owner's access could not be checked."),
+        ({"code": 10013}, "The owner's access could not be checked."),
+        ("<html>not found</html>", "The owner's access could not be checked."),
+    ],
+)
+async def test_routine_falls_back_to_dm_only_for_confirmed_thread_nonmember(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    payload: dict[str, int] | str,
+    note: str,
 ) -> None:
     row = await _routine(db_session)
     thread = _uncached_thread(private=True, creator_in_thread=False)
+    thread.fetch_member.side_effect = discord.NotFound(MagicMock(status=404), payload)
     parent = _text_channel()
 
     outcome = await _poster(db_session_factory, {555: thread, 444: parent})(row)
 
-    assert outcome.note == "dm_fallback:creator_cannot_post"
+    assert outcome.note == note
     thread.send.assert_not_awaited()
+
+
+async def test_routine_withholds_a_post_when_guild_membership_is_unverified(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    row = await _routine(db_session)
+    channel = _text_channel()
+    dms = _Dms()
+
+    outcome = await _poster(db_session_factory, {555: channel}, dms=dms, guild_membership=None)(row)
+
+    assert (outcome.status, outcome.note) == ("skipped", "The owner's access could not be checked.")
+    channel.send.assert_not_awaited()
+    assert dms.sent == []
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+@pytest.mark.parametrize("lookup", ["guild", "thread"])
+async def test_discord_creator_post_check_returns_unknown_on_http_error(status, lookup) -> None:
+    from daimon.adapters.discord.routine_delivery import creator_may_post
+
+    channel = _uncached_thread(private=True)
+    error = discord.HTTPException(MagicMock(status=status, reason="failed"), "failed")
+    if lookup == "guild":
+        channel.guild = _guild(member=None)
+        channel.guild.fetch_member = AsyncMock(side_effect=error)
+    else:
+        channel.fetch_member.side_effect = error
+
+    assert await creator_may_post(channel, _text_channel(), 1) is None
 
 
 async def test_a_private_thread_the_creator_is_in_is_posted_to(

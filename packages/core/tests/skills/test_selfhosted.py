@@ -252,6 +252,7 @@ async def test_a_channel_adds_a_stored_skill_within_the_caps(
                 current=current,
                 platform="slack",
                 platform_skills={},
+                settings=None,
             )
 
     choice = await choose("helper/other")
@@ -305,6 +306,7 @@ async def test_channel_add_counts_decoded_bytes_not_zipped_ones(
                 current=current,
                 platform="slack",
                 platform_skills={},
+                settings=None,
             )
 
     monkeypatch.setattr(selfhosted, "SKILL_MAX_BYTES", 500_000)
@@ -345,6 +347,7 @@ async def test_another_persons_agent_pins_a_library_skill_and_loads_it(
             current=(),
             platform="slack",
             platform_skills={},
+            settings=None,
         )
 
     assert loaded == {("skill_lib", "1"): bundle("library")}, "the turn loads the library bundle"

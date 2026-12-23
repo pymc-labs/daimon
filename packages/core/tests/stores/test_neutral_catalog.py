@@ -348,7 +348,9 @@ async def test_two_editors_version_one_library_skill_that_outlives_its_writers(
     again = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first, version="1")
     with pytest.raises(CatalogConflict):
         await library.put_library_skill(scope, skill_id="skill_lib", bundle=second, version="1")
-    await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+    await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
 
     assert (v1.version, v2.version, again) == ("1", "2", v1), (
         "versions follow on, writes are idempotent"
@@ -422,7 +424,9 @@ async def test_account_purge_cascades_catalog_data_and_preserves_other_account(
             display_title="dev planning",
             bundle=bundle,
         )
-    result = await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+    result = await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
     assert result.db.accounts == 1
     async with sessions() as session:
         for table in (NeutralAgentRevision, NeutralSkillVersion):
@@ -538,7 +542,7 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
     setup: Setup,
 ) -> None:
     """The archive flow's reference sweep reaches the shared owner's catalog rows."""
-    from daimon.core.agent_lifecycle import forget_archived_agent
+    from daimon.core.agent_lifecycle import _forget_archived_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
 
@@ -552,12 +556,14 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
         scope, f"root:{gone}:1:openai", agent(scope, "openai"), expected_revision=0
     )
 
-    await forget_archived_agent(
-        sessions,
-        tenant_id=tenant,
-        name="doomed",
-        agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
-    )
+    async with sessions.begin() as session:
+        await _forget_archived_agent(
+            session,
+            tenant_id=tenant,
+            names=("doomed",),
+            keep_avatars=frozenset(),
+            agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
+        )
 
     assert await _rows(sessions, held) == (0, 0), "the archive flow removes the thread's copies"
     assert await _rows(sessions, other) == (1, 1), "another agent's shared copy stays"

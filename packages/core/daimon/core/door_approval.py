@@ -8,6 +8,11 @@ from enum import StrEnum
 from daimon.core.session_snapshot import canonical_json
 from daimon_door import ToolKind
 
+WRITE_CHECK_FIRST = "The change may already have been made. Check before asking again."
+WRITE_ALREADY_DONE = "This change was already made."
+REFUSE_WRITE_NEEDS_PERSON = "Nothing changed. A person needs to request and confirm this in chat."
+REFUSE_WRITE_RETRY = "Nothing changed. I couldn’t check access just now. Please try again shortly."
+
 _RUN = uuid.UUID("4124b746-bdf5-4cfd-a310-394a28b73487")
 _PROOF = uuid.UUID("ca9ad029-f598-4d55-95ca-7ca2b92dbbf0")
 

@@ -185,7 +185,7 @@ class Person:
     authorized to receive it. The field grants nothing by itself."""
 
     account: str
-    email: str | None = None
+    email: str | None = field(default=None, repr=False)
     email_how: Literal["imported"] | None = None
     github_id: str | None = None
 
@@ -349,7 +349,7 @@ class Space:
 
     name: str
     standing: Literal["member", "guest"]
-    settings: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
+    settings: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue], repr=False)
 
     def __post_init__(self) -> None:
         if _identifier(self.name, "a Space's name") == WORKSPACE_SPACE:

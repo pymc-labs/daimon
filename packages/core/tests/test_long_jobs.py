@@ -1120,7 +1120,9 @@ async def test_account_purge_cascades_owned_jobs_and_cancel_audit(db_engine, db_
         await store.request_cancel(
             db, job.id, tenant_id=job.tenant_id, owner_account_id=job.owner_account_id
         )
-    report = await purge_account(sm=sm, account_id=job.owner_account_id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=sm, account_id=job.owner_account_id
+    )
     assert report.db.accounts == 1
     assert await read(sm, job) is None
     assert await read(sm, other) is not None

@@ -9,11 +9,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from daimon.core._models import (
-    Account,
-    AccountGitHubLink,
     AgentFile,
     AgentGitHubGrant,
     ChannelConfig,
@@ -37,9 +35,18 @@ from daimon.core.stores.domain import FundingMode, Platform, TenantDependentCoun
 from daimon.core.stores.security_audit import erase_tenant
 from daimon.core.stores.session_settle_state import erase_agent_chat_provenance_for_tenant
 from daimon.core.stores.slack_user_tokens import delete_workspace_tokens
-from sqlalchemy import CompoundSelect, Select, delete, func, select, union, update
+from sqlalchemy import CompoundSelect, Select, delete, func, or_, select, text, union, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.config import DoorServer
+    from daimon.core.stores.tenant_erasure import (
+        OperatorReview,
+        Retirement,
+        TenantCapture,
+        TenantTarget,
+    )
 
 
 def background_tenant_ids() -> Select[tuple[uuid.UUID]]:
@@ -55,6 +62,15 @@ async def get_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> TenantRow |
     if row is None:
         return None
     return TenantRow.model_validate(row)
+
+
+async def tenant_by_workspace(
+    session: AsyncSession, *, platform: str, external_id: str
+) -> TenantRow | None:
+    """Look up the registered workspace, retaining its lifecycle state."""
+    query = select(Tenant).where(Tenant.platform == platform, Tenant.external_id == external_id)
+    row = (await session.execute(query)).scalar_one_or_none()
+    return TenantRow.model_validate(row) if row is not None else None
 
 
 async def list_platforms(
@@ -119,7 +135,7 @@ async def set_provision_status(
     clear_archive: bool = False,
     reason: str | None = None,
     clear_reason: bool = False,
-) -> None:
+) -> bool:
     """Update provision_status, archived_at, and/or last_reconcile_error for a tenant.
 
     Raises StoreError when archive and clear_archive are both set, or when
@@ -144,19 +160,33 @@ async def set_provision_status(
     if status is not None:
         values["provision_status"] = status
     if archive:
-        values["archived_at"] = func.now()
+        values["archived_at"] = func.greatest(
+            func.now(), Tenant.archived_at + text("interval '1 microsecond'")
+        )
+        values["retired_at"] = None
     elif clear_archive:
         values["archived_at"] = None
+        values["retired_at"] = None
     if reason is not None:
         values["last_reconcile_error"] = _truncate_reason(reason)
     elif clear_reason:
         values["last_reconcile_error"] = None
     if not values:
-        return
+        return False
+    update_status = update(Tenant).where(Tenant.id == tenant_id)
     async with session_factory() as session, session.begin():
-        await session.execute(update(Tenant).where(Tenant.id == tenant_id).values(**values))
-        if clear_archive:
+        if clear_archive and status is None and reason is None and not clear_reason:
+            # A conditional update alone can skip an archive that has yet to commit.
+            lock = select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()
+            if await session.scalar(lock) is None:
+                return False
+            update_status = update_status.where(
+                or_(Tenant.archived_at.is_not(None), Tenant.retired_at.is_not(None))
+            )
+        updated = await session.scalar(update_status.values(**values).returning(Tenant.id))
+        if clear_archive and updated is not None:
             await drop_retirement_queue(session, tenant_id=tenant_id)
+        return updated is not None
 
 
 async def drop_retirement_queue(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
@@ -206,34 +236,110 @@ async def delete_settle_state(session: AsyncSession, *, tenant_id: uuid.UUID) ->
     )
 
 
+async def read_tenant_target(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantTarget | None:
+    from daimon.core.stores.tenant_erasure import TenantTarget, select_tenant_targets
+
+    query = select_tenant_targets().where(Tenant.id == tenant_id)
+    row = (await session.execute(query)).tuples().one_or_none()
+    return TenantTarget(*row) if row is not None else None
+
+
 async def delete_tenant(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
 ) -> None:
-    """Delete a tenant and GitHub user tokens orphaned by its account cascade.
+    from daimon.core import erasure
+    from daimon.core.stores import tenant_erasure
 
-    Raises StoreError when the tenant does not exist.
-    """
-    github_user_ids = set(
-        await session.scalars(
-            select(AccountGitHubLink.github_user_id)
-            .join(Account, Account.id == AccountGitHubLink.account_id)
-            .where(Account.tenant_id == tenant_id)
+    await erasure.set_purge_lock_timeout(session, timeout=erasure.PURGE_LOCK_TIMEOUT)
+    async with tenant_erasure.tenant_recording_boundary():
+        capture = await tenant_erasure.discover_tenant_capture(session, tenant_id=tenant_id)
+        await tenant_erasure.lock_capture_parents(session, capture=capture)
+    target = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    if target is None:
+        raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
+    await _delete_locked_tenant(session, target=target, capture=capture, doors=doors)
+
+
+async def delete_retired_tenant(
+    session: AsyncSession,
+    *,
+    retirement: Retirement,
+    doors: tuple[DoorServer, ...],
+    review: OperatorReview,
+) -> None:
+    from daimon.core import erasure
+    from daimon.core.errors import SettlePending
+    from daimon.core.stores import tenant_erasure, tenant_retirement
+
+    tenant_id = retirement.target.tenant_id
+    await erasure.set_purge_lock_timeout(session, timeout=erasure.PURGE_LOCK_TIMEOUT)
+    async with tenant_erasure.tenant_recording_boundary():
+        capture = await tenant_erasure.discover_tenant_capture(session, tenant_id=tenant_id)
+        await tenant_erasure.lock_capture_parents(session, capture=capture)
+    target = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    if target is None:
+        raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
+    if (
+        not tenant_erasure.matches_retirement(target, retirement)
+        or not tenant_erasure.same_tenant_identity(target, review.target)
+        or review.counts is None
+    ):
+        raise StoreError(
+            "The reviewed retirement no longer matches. This command did not delete the tenant."
         )
+    if not review.force and await tenant_retirement.has_pending_settle(
+        session, tenant_id=tenant_id
+    ):
+        raise SettlePending(f"tenant {tenant_id} has usage waiting to settle")
+    if not review.cascade:
+        counts = await get_tenant_dependent_counts(session, tenant_id=tenant_id)
+        if counts.total:
+            raise tenant_erasure.TenantDependentsError(counts)
+    await _delete_locked_tenant(session, target=target, capture=capture, doors=doors)
+
+
+async def _delete_locked_tenant(
+    session: AsyncSession,
+    *,
+    target: TenantTarget,
+    capture: TenantCapture,
+    doors: tuple[DoorServer, ...],
+) -> None:
+    from daimon.core.erasure import ErasureMembershipChanged
+    from daimon.core.stores import tenant_erasure
+    from daimon.core.stores.erasure_capture import lock_tenant_erasure_web_rows
+
+    tenant_id = target.tenant_id
+    async with tenant_erasure.tenant_recording_boundary():
+        homes = await tenant_erasure.verify_tenant_capture(session, capture=capture)
+        await lock_tenant_erasure_web_rows(
+            session, tenant_id=target.tenant_id, account_ids=capture.home_accounts
+        )
+        if await tenant_erasure.discover_tenant_capture(session, tenant_id=tenant_id) != capture:
+            raise ErasureMembershipChanged
+        await tenant_erasure.preserve_tenant_receivers(
+            session,
+            capture=capture,
+            target=target,
+            homes=homes,
+            doors=doors,
+        )
+    github_user_ids = await github_links_store.lock_departing_github_links(
+        session,
+        account_ids=capture.home_accounts,
+        tenant_id=target.tenant_id,
     )
-    tenant = await session.get(Tenant, tenant_id)
-    if tenant is not None and tenant.platform == "slack":
-        # Tokens are keyed by Slack team, not tenant, so no cascade reaches them.
-        await delete_workspace_tokens(session, tenant_id=tenant_id, team_id=tenant.external_id)
+    if target.platform == "slack":
+        await delete_workspace_tokens(session, tenant_id=tenant_id, team_id=target.external_id)
     await delete_settle_state(session, tenant_id=tenant_id)
     await erase_tenant(session, tenant_id=tenant_id)
-    # Its accounts' ids in agent-chat session records have no FK to cascade with.
     await erase_agent_chat_provenance_for_tenant(session, tenant_id=tenant_id)
-    stmt = delete(Tenant).where(Tenant.id == tenant_id)
-    result = await session.execute(stmt)
-    if cast(CursorResult[Any], result).rowcount == 0:
-        raise StoreError(f"tenant {tenant_id} not found")
+    result = await session.execute(delete(Tenant).where(Tenant.id == tenant_id))
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
     await session.flush()
     for github_user_id in github_user_ids:
         await github_links_store.delete_unlinked_user(session, github_user_id=github_user_id)
@@ -241,15 +347,19 @@ async def delete_tenant(
 
 async def list_expired_archived_tenants(
     session: AsyncSession, *, archived_before: datetime, limit: int
-) -> list[uuid.UUID]:
-    """Tenants archived (uninstalled) before the cutoff and not yet retired, oldest first."""
-    rows = await session.scalars(
-        select(Tenant.id)
-        .where(Tenant.archived_at < archived_before, Tenant.retired_at.is_(None))
+) -> list[TenantTarget]:
+    from daimon.core.stores.tenant_erasure import TenantTarget, select_tenant_targets
+
+    rows = await session.execute(
+        select_tenant_targets()
+        .where(
+            Tenant.archived_at < archived_before,
+            or_(Tenant.retired_at.is_(None), Tenant.retired_at < Tenant.archived_at),
+        )
         .order_by(Tenant.archived_at)
         .limit(limit)
     )
-    return list(rows)
+    return [TenantTarget(*row) for row in rows.tuples()]
 
 
 async def get_tenant_dependent_counts(

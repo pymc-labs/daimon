@@ -11,12 +11,14 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from time import monotonic
 from typing import Any, cast
 from urllib.parse import parse_qsl
 
 import aiohttp
 import httpx
 from aiohttp import web
+from daimon.testing.sim._rate_limit import RollingWindow
 from daimon.testing.sim.network import Handler, ProviderNetwork, StrictFake
 from multidict import CIMultiDict
 from yarl import URL
@@ -54,9 +56,16 @@ def _words(blocks: Any) -> list[str]:  # noqa: ANN401  # Block Kit JSON
 
 
 class SlackAPI(StrictFake):
-    """One workspace `team`: the bot is `bot`, every person a plain member."""
+    """One workspace with an optional budget of 50 calls per method per rolling minute."""
 
-    def __init__(self, *, team: str, bot: str = "U_BOT") -> None:
+    def __init__(
+        self,
+        *,
+        team: str,
+        bot: str = "U_BOT",
+        rate_limit: bool = False,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
         super().__init__(host=HOST)
         self.team, self.bot = team, bot
         #: Each post, edit and ephemeral as (method, arguments with the message's `ts`).
@@ -78,8 +87,13 @@ class SlackAPI(StrictFake):
             "reactions.remove": lambda a: {},
         }
         for name, answer in methods.items():
+            handler = self._answer(answer)
+            if rate_limit:
+                handler = RollingWindow(50, clock).wrap(
+                    handler, body={"ok": False, "error": "ratelimited"}
+                )
             for verb in ("GET", "POST"):
-                self.route(verb, f"/api/{re.escape(name)}", self._answer(answer))
+                self.route(verb, f"/api/{re.escape(name)}", handler)
 
     def refuse(self, status: int, message: str, param: str | None = None) -> httpx.Response:
         return httpx.Response(status, json={"ok": False, "error": message})
@@ -144,9 +158,11 @@ async def aiohttp_routed(network: ProviderNetwork) -> AsyncIterator[None]:
             request.method, str(url), headers=headers, content=await request.read()
         )
         answer = await network.fakes[url.host or ""].handle(forwarded)
-        kind = answer.headers.get("content-type", "application/json")
+        response_headers = {"content-type": answer.headers.get("content-type", "application/json")}
+        if "Retry-After" in answer.headers:
+            response_headers["Retry-After"] = answer.headers["Retry-After"]
         return web.Response(
-            status=answer.status_code, body=answer.content, headers={"content-type": kind}
+            status=answer.status_code, body=answer.content, headers=response_headers
         )
 
     app = web.Application()

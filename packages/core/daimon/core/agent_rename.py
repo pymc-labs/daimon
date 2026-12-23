@@ -11,22 +11,22 @@ reuses the defaults rename's helpers.
 `replace_seeded` frees the name when the defaults pipeline holds it: the seeded,
 Daimon-managed agent (and its readers) take a retired name on the provider and
 are archived there. Nothing in the database names that retired agent, so the
-scope rows that named the seeded agent now name the renamed one. This never
-calls `forget_archived_agent`, which would clear those rows.
+scope rows that named the seeded agent now name the renamed one.
 
-Order, all under the tenant's defaults reconcile lock, so no `defaults apply`
-runs between the steps (it would create a second `default`). The lock is the
+The rename holds the source and destination name locks and the tenant's defaults
+reconcile lock. Create and archive wait for those names, and `defaults apply`
+waits for the rename. The lock is the
 same transaction-level advisory lock `defaults apply` takes, held by the
 rename's own transaction. The undo runs inside that transaction, before it
 rolls back, so the lock covers it (a separate session lock would need a second
 connection, which single-connection pools lack). Under it: plan again from a
 fresh listing and refuse on collisions, write the database references, retire
-the seeded agent, rename the agent, commit. A failure before the commit rolls
-the database back and renames the provider agents back (each rename is noted
-before its call, and an undo of one that never happened does nothing). The
-archive of the retired seeded agent comes after the commit, because it cannot
-be undone; if it fails, the next `defaults apply` sweeps it, as it is managed
-and no longer in the tree.
+the seeded agent, rename the agent, move the policy keys, and commit. A failure
+before the commit rolls the database back and restores the provider names.
+Each rename is noted before its call, so undo covers a call that landed before
+reporting an error. The retired seeded agent is archived after commit. If that
+fails, the next `defaults apply` sweeps it because it is managed and no longer
+in the tree.
 
 The seeded agent's report readers are renamed to the retired name but not
 archived: published reports hold tokens bound to the reader's agent id. They
@@ -43,6 +43,11 @@ from dataclasses import dataclass, field, replace
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_ownership import (
+    agent_records_in_transaction,
+    lock_agent_names,
+    own_agent_names,
+)
 from daimon.core.defaults._reconcile import reconcile_lock_key
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
@@ -222,6 +227,19 @@ async def plan_agent_rename(
     return replace(plan, references=references, policy_keys=tuple(keys))
 
 
+def _rename_lock_names(plan: AgentRenamePlan) -> set[str]:
+    names = {plan.old, plan.new}
+    for agent in (plan.agent, *plan.readers, *plan.seeded, *plan.seeded_readers):
+        names.update(own_agent_names("", agent))
+    if plan.readers:
+        names.add(f"{plan.new}-reader")
+    if plan.retired_name is not None:
+        names.add(plan.retired_name)
+        if plan.seeded_readers:
+            names.add(f"{plan.retired_name}-reader")
+    return {normalize_agent_name(name) for name in names}
+
+
 async def rename_user_agent(
     client: AsyncAnthropic,
     session_factory: async_sessionmaker[AsyncSession],
@@ -250,39 +268,47 @@ async def rename_user_agent(
     if dry_run:
         return AgentRenameResult(plan)
 
+    locked_names = _rename_lock_names(plan)
     done: list[tuple[BetaManagedAgentsAgent, str, str]] = []
 
     async def _move(agent: BetaManagedAgentsAgent, *, src: str, dst: str) -> None:
         done.append((agent, src, dst))  # before the call: one that lands but times out is undone
         await rename_on_provider(
-            client, agent, tenant_id=tenant_id, old=src, new=dst, records=session_factory
+            client, agent, tenant_id=tenant_id, old=src, new=dst, records=records
         )
 
     async with session_factory() as session, session.begin():
+        await lock_agent_names(session, tenant_id=tenant_id, names=tuple(locked_names))
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": reconcile_lock_key(tenant_id)},
         )
+        records = await agent_records_in_transaction(session)
         try:
             plan = plan_from_listing(
-                await _list(client, session_factory, tenant_id),
+                await _list(client, records, tenant_id),
                 tenant_id=tenant_id,
                 old=old,
                 new=new,
                 replace_seeded=replace_seeded,
                 today=day,
             )
+            if not _rename_lock_names(plan).issubset(locked_names):
+                raise AgentRenameRefused("The agents changed. Review the rename and try again.")
             await _refuse_collisions(session, plan)
             await rename_agent_references(session, tenant_id=tenant_id, old=old, new=new)
-            await rename_policy_keys(session, tenant_id=tenant_id, old=old, new=new)
             if plan.retired_name is not None:
                 for agent in (*plan.seeded, *plan.seeded_readers):
                     await _move(agent, src=new, dst=plan.retired_name)
             for agent in (plan.agent, *plan.readers):
                 await _move(agent, src=old, dst=new)
+            # Match archive's records-before-policy lock order. A policy SQL
+            # error must leave the outer transaction usable for provider undo.
+            async with session.begin_nested():
+                await rename_policy_keys(session, tenant_id=tenant_id, old=old, new=new)
         except BaseException:
             # Still inside the transaction, so the lock is held until the undo is done.
-            await _move_back(client, session_factory, done, tenant_id=tenant_id)
+            await _move_back(client, records, done, tenant_id=tenant_id)
             raise
     _log.info("agents.renamed", tenant_id=str(tenant_id), old=old, new=new, agent_id=plan.agent.id)
     unarchived = await _archive_retired(client, session_factory, plan)

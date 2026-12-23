@@ -220,7 +220,9 @@ async def test_account_purge_erases_grants_and_audit_targets(
             db_session, tenant_id=tenant.id, subject_id=target, actor_user_id="user"
         )
     await db_session.commit()
-    report = await purge_account(sm=db_session_factory, account_id=user.account_id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=user.account_id
+    )
     assert report.db.daimon_admins == 2
     grants = await list_admins(db_session, tenant_id=tenant.id)
     assert len(grants) == 1 and grants[0].granted_by is None

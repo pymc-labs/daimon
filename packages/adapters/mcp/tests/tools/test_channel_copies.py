@@ -25,6 +25,7 @@ from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
 from daimon.core.channel_settings import retire_channel_copy
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy
@@ -149,6 +150,29 @@ async def test_a_closing_channels_copy_is_archived_with_its_rule_and_default(
     assert {row.channel_id: row.agent_name for row in channels} == {OTHER: "shared"}, (
         "its default is cleared, every other one kept"
     )
+
+
+async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    replacement = ma_agent(
+        id="agent_replacement",
+        name=COPY,
+        tenant_id=world.tenant_id,
+        metadata={MA_METADATA_KEY_NAME: "replacement"},
+    )
+    world.state.agents[replacement.id] = replacement.model_dump(mode="json")
+
+    await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+
+    assert world.archived(COPY)
+    assert world.state.agents[replacement.id]["archived_at"] is None
+    async with committing_sessionmaker() as session:
+        policy = await load_access_policy(session, tenant_id=world.tenant_id)
+        _, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
+    assert COPY in policy.agent_rules
+    assert {row.channel_id: row.agent_name for row in channels}[ROOM] == COPY
 
 
 async def test_a_channel_retires_only_its_own_copy(

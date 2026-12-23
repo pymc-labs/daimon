@@ -30,7 +30,7 @@ in one conversation.
 | Routines | Yes | With sandbox tools turned on | Yes | Yes |
 | Agent keys and the hub | Yes | Refused: its sandbox can't run unwatched | Yes | Yes |
 | Workspace export and import | Yes | Not supported | Not supported | When a session is replaced, up to 20 MiB |
-| Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, up to 28 MiB each and 56 MiB per reply |
+| Skills | Full | Platform, agent and channel skills, up to 28 MiB each | Platform, agent and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, up to 28 MiB each and 56 MiB per reply |
 
 A provider that cannot meet a channel's requirements refuses the reply.
 

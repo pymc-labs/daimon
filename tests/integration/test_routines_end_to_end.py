@@ -4,7 +4,7 @@ This is the canonical proof that the routines integration coverage closes:
 
 1. ``last_result_tail`` is populated on success.
 2. ``last_error`` is populated on failure (``session.error`` event).
-3. The advisory lock blocks a second concurrent scheduler.
+3. The advisory lock blocks a second scheduler until the first loses its session.
 
 The tests take a real ``AsyncEngine`` bound to the test Postgres from the
 ``schema_engine`` fixture, an own pooled engine on the worker's test schema. The
@@ -15,15 +15,19 @@ end-to-end without touching real network or the live Anthropic API.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
+from functools import partial
+from typing import Any
 
 import httpx
 import pytest
-import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.sessions import BetaManagedAgentsSessionEvent
@@ -48,16 +52,20 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
 from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
     BetaManagedAgentsUnknownError,
 )
-from daimon.adapters.scheduler.main import (
-    _acquire_advisory_lock,  # pyright: ignore[reportPrivateUsage]  # named test seam for advisory-lock contention
-)
+from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import run as scheduler_run
+from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.config import Settings
-from daimon.core.db import build_engine
+from daimon.core.features import deployment
+from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore
 from daimon.core.stores import tenant_ledger
-from daimon.core.stores.routines import create_routine, get_routine
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.routines import INTERRUPTED_ERROR, create_routine, get_routine
 from daimon.core.turn import driver as turn_driver
 from daimon.core.turn.io import MuxTurnIO, TurnIO
+from daimon.core.turn.outcomes import current_outcome
+from daimon.core.turn.termination import TerminationReason
+from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
@@ -71,17 +79,33 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_model_config, ma_session
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+
+
+@contextmanager
+def _scheduler_settings_without_dotenv() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            scheduler_main, "load_settings", partial(scheduler_main.load_settings, _env_file=None)
+        )
+        patch.setattr(
+            deployment, "FeatureEnvSettings", partial(deployment.FeatureEnvSettings, _env_file=None)
+        )
+        deployment.env_features.cache_clear()
+        try:
+            yield
+        finally:
+            deployment.env_features.cache_clear()
 
 
 @pytest.fixture(autouse=True)
-def reset_structlog() -> Iterator[None]:
-    """`scheduler_run` configures structlog for the whole process; restore the
-    defaults so a later debug-level `capture_logs` in the same worker still sees
-    its events."""
-    yield
-    structlog.reset_defaults()
-    structlog.contextvars.clear_contextvars()
+def isolate_scheduler_process_setup(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep the live scheduler path while leaving the pytest worker's hooks alone."""
+    monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
+    monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
+    with _scheduler_settings_without_dotenv():
+        yield
 
 
 @pytest.fixture
@@ -124,6 +148,9 @@ def _set_required_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_DATABASE__URL", _test_dsn())
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "test-key")
     monkeypatch.setenv("DAIMON_MCP__JWT_SECRET", "x" * 32)
+    monkeypatch.delenv("DAIMON_DISCORD__BOT_TOKEN", raising=False)
+    monkeypatch.delenv("DAIMON_FEATURES__ROUTINES", raising=False)
+    monkeypatch.delenv("DAIMON_SCHEDULER__MAX_AGE_S", raising=False)
     # public_url makes _validate_mcp_settings pass and drives create_session
     # down the vault-attach branch. Set it explicitly so the test does not
     # depend on a local .env (absent in CI).
@@ -345,55 +372,299 @@ async def test_failure_records_last_error(
     )
 
 
+async def _run_replacement(schema: str, tenant_id: str) -> int:
+    engine = build_test_engine(_test_dsn(), schema, pool_pre_ping=True)
+    events: list[BetaManagedAgentsSessionEvent] = [
+        BetaManagedAgentsAgentMessageEvent(
+            id="evt_msg_1",
+            type="agent.message",
+            processed_at=_NOW,
+            content=[BetaManagedAgentsTextBlock(type="text", text="took over")],
+        ),
+        BetaManagedAgentsSessionStatusIdleEvent(
+            id="evt_idle_1",
+            type="session.status_idle",
+            processed_at=_NOW,
+            stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+        ),
+    ]
+    try:
+        with _scheduler_settings_without_dotenv():
+            return await scheduler_run(
+                ["--once"],
+                _anthropic_factory=_build_fake_anthropic_factory(
+                    events, tenant_id=uuid.UUID(tenant_id)
+                ),
+                _engine_override=engine,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _seed_lock_test_routines(
+    sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, due: dt.datetime
+) -> list[RoutineRow]:
+    async with sm.begin() as s:
+        return [
+            await create_routine(
+                s,
+                created_by_user_id="u1",
+                agent_id="agent_x",
+                agent_name="daimon",
+                cron_expr="0 0 1 1 *",
+                timezone_="UTC",
+                trigger_message="takes over once",
+                next_fire_at=due,
+                tenant_id=tenant_id,
+            )
+            for _ in range(2)
+        ]
+
+
 async def test_advisory_lock_blocks_second_run(
     schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
+    db_schema: str,
     monkeypatch: pytest.MonkeyPatch,
     turn_io_spy: list[TurnIO],
 ) -> None:
     engine, sm, tenant_id = schema_engine
     _set_required_env(monkeypatch)
-    lock_key = int(os.environ["DAIMON_SCHEDULER__ADVISORY_LOCK_KEY"])
+    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "3600")
 
-    # Seed a due routine — its last_fired_at must remain unchanged because
-    # the second `run` should bail before it can claim anything.
-    async with sm() as s, s.begin():
-        row = await create_routine(
-            s,
-            created_by_user_id="u1",
-            agent_id="agent_x",
-            agent_name="daimon",
-            cron_expr="* * * * *",
-            timezone_="UTC",
-            trigger_message="should-not-fire",
-            next_fire_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5),
-            tenant_id=tenant_id,
-        )
+    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
+    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+    rows = await _seed_lock_test_routines(sm, tenant_id, due)
 
-    # Hold the advisory lock from a separate, raw engine — independent of
-    # the per-test-schema engine, since advisory locks are global to the DB.
-    holder_engine = build_engine(_test_dsn())
-    holder_conn = await _acquire_advisory_lock(holder_engine, lock_key)
-    assert holder_conn is not None, "holder must acquire the lock first"
+    started, draining, finish_drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fired: list[uuid.UUID] = []
 
-    try:
-        rc = await scheduler_run(
-            ["--once"],
+    async def fire(row: RoutineRow) -> None:
+        fired.append(row.id)
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_running"
+        started.set()
+        await asyncio.Future()
+
+    async def build_fire(**_kwargs: object) -> Callable[[RoutineRow], Awaitable[None]]:
+        return fire
+
+    async def drain_chats(_chats: AgentChats) -> None:
+        draining.set()
+        await finish_drain.wait()
+
+    ticked = asyncio.Event()
+    entered = {name: asyncio.Event() for name in ("housekeeping", "erasure")}
+    ended: set[str] = set()
+    acquired: list[AsyncConnection | None] = []
+    backend: int | None = None
+    acquire = scheduler_main._acquire_advisory_lock  # pyright: ignore[reportPrivateUsage]
+    tick = scheduler_main._run_one_tick_step  # pyright: ignore[reportPrivateUsage]
+
+    async def record_acquisition(db: AsyncEngine, key: int) -> AsyncConnection | None:
+        nonlocal backend
+        connection = await acquire(db, key)
+        if not acquired and connection is not None:
+            backend = await connection.scalar(text("SELECT pg_backend_pid()"))
+            await connection.rollback()
+        acquired.append(connection)
+        return connection
+
+    async def observe_tick(**kwargs: Any) -> None:
+        await tick(**kwargs)
+        if not kwargs.get("wait_for_completion"):
+            assert not ticked.is_set(), "the old scheduler reached another tick"
+            ticked.set()
+
+    def parked(name: str) -> Callable[..., Awaitable[None]]:
+        async def hold(*_args: object, **_kwargs: object) -> None:
+            entered[name].set()
+            try:
+                await asyncio.Future()
+            finally:
+                ended.add(name)
+
+        return hold
+
+    async def run(*args: str) -> int:
+        return await scheduler_run(
+            list(args),
             _anthropic_factory=_build_fake_anthropic_factory([], tenant_id=tenant_id),
             _engine_override=engine,
         )
-        assert rc == 1, "second scheduler must exit non-zero when lock is held"
-        _assert_ran_on_configured_path(turn_io_spy, fires=0)
 
-        async with sm() as s:
-            refreshed = await get_routine(s, row.id, tenant_id=tenant_id)
-        assert refreshed is not None
-        assert refreshed.last_fired_at is None, (
-            "no claim should happen when scheduler bails on lock contention"
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", record_acquisition)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", observe_tick)
+    hang_timeout_s = 30
+    async with asyncio.timeout(hang_timeout_s), asyncio.TaskGroup() as runs:
+        with monkeypatch.context() as first:
+            first.setattr(scheduler_main, "_send_held_owner_notices", parked("housekeeping"))
+            first.setattr(scheduler_main, "sweep_erasure", parked("erasure"))
+            first.setattr(scheduler_main, "_build_fire", build_fire)
+            first.setattr(AgentChats, "wait", drain_chats)
+            owner = runs.create_task(run())
+            try:
+                await ticked.wait()
+                for barrier in entered.values():
+                    await barrier.wait()
+
+                await started.wait()
+                assert len(fired) == 1
+                running = next(row for row in rows if row.id == fired[0])
+                queued = next(row for row in rows if row.id != fired[0])
+
+                assert await run("--once") == 1
+                async with sm() as s:
+                    observed = await get_routine(s, queued.id, tenant_id=tenant_id)
+                    assert observed is not None and observed.last_fired_at is not None
+                assert len(fired) == 1, "the owner has one running and one queued fire"
+
+                assert backend is not None
+                async with engine.connect() as control:
+                    assert await control.scalar(
+                        text("SELECT pg_terminate_backend(:pid)"), {"pid": backend}
+                    )
+                await draining.wait()
+                assert not owner.done()
+                assert ended == set(entered)
+                async with sm() as s:
+                    interrupted = await get_routine(s, running.id, tenant_id=tenant_id)
+                    returned = await get_routine(s, queued.id, tenant_id=tenant_id)
+                assert interrupted is not None and interrupted.last_error == INTERRUPTED_ERROR
+                assert returned is not None and returned.next_fire_at == due
+
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    "import asyncio, runpy, sys; "
+                    "run = runpy.run_path(sys.argv[1])['_run_replacement']; "
+                    "sys.exit(asyncio.run(run(*sys.argv[2:])))",
+                    __file__,
+                    db_schema,
+                    str(tenant_id),
+                )
+                try:
+                    assert await asyncio.wait_for(child.wait(), timeout=hang_timeout_s) == 0
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                        await child.wait()
+
+                async with sm() as s:
+                    after = await get_routine(s, queued.id, tenant_id=tenant_id)
+                assert after is not None and after.last_fired_at is not None
+                assert after.last_error is None and after.last_result_tail == "took over"
+                assert not owner.done() and fired == [running.id]
+            finally:
+                finish_drain.set()
+            assert await owner == 1
+            assert len(acquired) == 2 and acquired[1] is None
+            assert acquired[0] is not None and acquired[0].closed
+    _assert_ran_on_configured_path(turn_io_spy, fires=0)
+
+
+async def test_once_returns_queued_routine_when_lock_is_lost(
+    schema_engine: tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, sm, tenant_id = schema_engine
+    _set_required_env(monkeypatch)
+    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
+    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+    rows = await _seed_lock_test_routines(sm, tenant_id, due)
+    started, queued = asyncio.Event(), asyncio.Event()
+    fired: list[uuid.UUID] = []
+    interruptions: list[str] = []
+    acquired_after_loss: list[bool] = []
+    dispatcher: RoutineDispatcher | None = None
+    backend: int | None = None
+
+    watch = scheduler_main._SchedulerLock.watch  # pyright: ignore[reportPrivateUsage]
+    disconnect = scheduler_main._SchedulerLock.on_disconnect  # pyright: ignore[reportPrivateUsage]
+    start_claim = RoutineDispatcher.start_claim
+    fail = RoutineFireStore.fail
+
+    async def record_backend(owner) -> None:
+        nonlocal backend
+        await watch(owner)
+        backend = int(owner.raw.get_server_pid())
+
+    def free_slot_on_disconnect(owner, raw: object) -> None:
+        disconnect(owner, raw)
+        assert owner.lost.is_set() and dispatcher is not None
+        dispatcher.semaphore.release()
+
+    def track_dispatcher(holder: RoutineDispatcher, row: RoutineRow, work: Any) -> None:
+        nonlocal dispatcher
+        if dispatcher is None:
+            dispatcher = holder
+            acquire_slot = holder.semaphore.acquire
+            attempts = 0
+
+            async def acquire() -> bool:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 2:
+                    queued.set()
+                result = await acquire_slot()
+                if attempts == 2:
+                    acquired_after_loss.append(True)
+                return result
+
+            monkeypatch.setattr(holder.semaphore, "acquire", acquire)
+        start_claim(holder, row, work)
+
+    async def fire(row: RoutineRow) -> None:
+        fired.append(row.id)
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_running"
+        started.set()
+        await asyncio.Future()
+
+    async def build_fire(**_kwargs: object) -> Callable[[RoutineRow], Awaitable[None]]:
+        return fire
+
+    async def record_failure(
+        store: RoutineFireStore,
+        session: AsyncSession,
+        *,
+        error: str,
+        reason: TerminationReason | None,
+    ) -> bool | None:
+        if reason is TerminationReason.INTERRUPTED:
+            interruptions.append(error)
+        return await fail(store, session, error=error, reason=reason)
+
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", record_backend)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "on_disconnect", free_slot_on_disconnect)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler_main, "_build_fire", build_fire)
+    monkeypatch.setattr(RoutineDispatcher, "start_claim", track_dispatcher)
+    monkeypatch.setattr(RoutineFireStore, "fail", record_failure)
+    async with asyncio.timeout(30), asyncio.TaskGroup() as runs:
+        owner = runs.create_task(
+            scheduler_run(
+                ["--once"],
+                _anthropic_factory=_build_fake_anthropic_factory([], tenant_id=tenant_id),
+                _engine_override=engine,
+            )
         )
-    finally:
-        await holder_conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
-        await holder_conn.close()
-        await holder_engine.dispose()
+        await started.wait()
+        await queued.wait()
+        assert len(fired) == 1 and backend is not None
+        async with engine.connect() as control:
+            assert await control.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend})
+        assert await owner == 1
+
+    assert not acquired_after_loss and len(fired) == 1
+    assert interruptions == [INTERRUPTED_ERROR]
+    running = next(row for row in rows if row.id == fired[0])
+    waiting = next(row for row in rows if row.id != fired[0])
+    async with sm() as session:
+        interrupted = await get_routine(session, running.id, tenant_id=tenant_id)
+        returned = await get_routine(session, waiting.id, tenant_id=tenant_id)
+    assert interrupted is not None and interrupted.last_error == INTERRUPTED_ERROR
+    assert returned is not None and returned.next_fire_at == due and returned.last_error is None
 
 
 def _build_archived_agent_factory(

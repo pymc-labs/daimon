@@ -68,6 +68,19 @@ def _health_router(runtime: WebRuntime) -> APIRouter:
 
 async def _unparsable_id_is_not_found(request: Request, exc: RequestValidationError) -> Response:
     """An id in the path that is no UUID names nothing: 404 like any unknown one, not 422."""
+    if (
+        request.method == "POST"
+        and request.url.path == "/api/profile/delete"
+        and any(tuple(error["loc"]) == ("body", "account_id") for error in exc.errors())
+    ):
+        return JSONResponse(
+            {
+                "detail": (
+                    "This page is out of date. Nothing was deleted. Reload the page and try again."
+                )
+            },
+            status_code=422,
+        )
     if exc.errors() and all(
         e["loc"][:1] == ("path",) and e["type"].startswith("uuid_") for e in exc.errors()
     ):

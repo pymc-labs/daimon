@@ -46,7 +46,7 @@ def origin(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     """What the session's turn record lookup finds (nothing until a test sets it)."""
     found: list[Any] = []
 
-    async def lookup(_runtime: object, _auth: AuthIdentity) -> Any:
+    async def lookup(_runtime: object, _auth: AuthIdentity, **_kwargs: object) -> Any:
         return found[0] if found else None
 
     monkeypatch.setattr(_call_place, "get_session_turn_origin", lookup)

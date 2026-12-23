@@ -245,6 +245,47 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
         await task
 
 
+@pytest.mark.parametrize("private", ["dm", "web", None], ids=["dm", "web", "room"])
+async def test_recovery_adoption_checks_private_shared_memory(
+    db_session, db_committing_engine, private
+):
+    tenant, account, _, transport, deps, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    first = await bind(admitted())
+    moved = _agent(model_id="claude-opus-4-6")
+    _register(transport.state, moved)
+    second = await bind(admitted(moved))
+    assert second.snapshot is not None and second.snapshot.memory_store_id is not None
+    assert not second.snapshot.memory_read_only and not second.snapshot.shared_memory_read_only
+
+    current = replace(
+        first.admission,
+        grant=None,
+        private_dm_id="dm:thread-1" if private == "dm" else None,
+        origin_channel_id="web:person" if private == "web" else first.admission.origin_channel_id,
+    )
+
+    async def recover():
+        return await _replace_dead_session(
+            deps,
+            replace(first, admission=current),
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            dead_session_id=first.ma_session_id,
+            dead_mapping_id=first.mapping_id,
+        )
+
+    if private is not None:
+        with pytest.raises(SessionBusyError) as busy:
+            await recover()
+        assert busy.value.pending_reasons == ("seal",)
+    else:
+        replacement = await recover()
+        assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
 @pytest.mark.parametrize("change", ["pin", "seal"])
 async def test_recovery_create_rechecks_after_transcript_replay(
     db_session, db_committing_engine, monkeypatch, change

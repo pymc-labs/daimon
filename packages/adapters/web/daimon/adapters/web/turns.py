@@ -363,9 +363,12 @@ class WebTurns:
             await asyncio.shield(self._end(lifecycle, "stopped"))
             raise
         except Exception as exc:
-            log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)
-            capture_exception_with_scope(exc)
-            await self._end(lifecycle, "done", failed(exc))
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                await self._end(lifecycle, "done", refusal_for(exc))
+            else:
+                log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)
+                capture_exception_with_scope(exc)
+                await self._end(lifecycle, "done", failed(exc))
         finally:
             self._cancels.pop(thread.id, None)
             self.lifecycles.pop(thread.id, None)
@@ -588,6 +591,8 @@ class WebTurns:
                     for m in earlier
                     if m.seq < message.seq and m.content
                 ]
+                if not previous:
+                    return f"{controls}\n\n{prefix}{said(message)}"
                 history = render_previous_session(
                     bounded_turns(previous, admission.dm_history),
                     from_agent_name=admission.agent.name,
@@ -601,7 +606,11 @@ class WebTurns:
                 platform="web",
                 thread_id=key,
                 external_user_id=principal.external_id,
-                user_message=f"{controls}\n\n{prefix}{said(message)}",
+                user_message=(
+                    f"{controls}\n\n{prefix}{said(message)}"
+                    if prepared.reused or prepared.continuity.has_previous_session
+                    else await reseed()
+                ),
                 # Page text never briefs the agent's MCP servers or counts as the person's question.
                 request_text=None if message.blocks.from_page or watch else message.content,
                 # A watch's turn reads and reports, unattended (`watch_turn`).

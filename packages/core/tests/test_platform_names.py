@@ -380,7 +380,7 @@ async def test_deleting_a_tenant_deletes_its_names(db_session: AsyncSession) -> 
     )
     await upsert_channel_names(db_session, tenant_id=tenant.id, platform="teams", names={"c": "C"})
 
-    await delete_tenant(db_session, tenant_id=tenant.id)
+    await delete_tenant(db_session, tenant_id=tenant.id, doors=())
 
     for table in ("platform_user_names", "platform_channel_names"):
         count = await db_session.scalar(
@@ -411,7 +411,7 @@ async def test_a_privacy_purge_previews_and_deletes_the_persons_name(
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=principal.account_id)
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert preview.platform_user_names.count == 1, "the preview counts their stored name"
@@ -444,7 +444,9 @@ async def test_an_account_purge_deletes_its_names_in_every_tenant(
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=first.account_id)
-    report = await purge_account(sm=db_session_factory, account_id=first.account_id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.account_id
+    )
 
     assert preview.platform_user_names.count == 2 and report.db.platform_user_names == 2
     for tenant in (one, two):
@@ -494,7 +496,9 @@ async def test_a_purge_drops_a_queued_name_so_it_is_not_written_after(
     )
     assert platform_names.pending_count() == 1
 
-    await purge_principal(sm=db_session_factory, principal_id=principal.id, kind="platform")
+    await purge_principal(
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
+    )
     await settle()
 
     assert platform_names.pending_count() == 0, "the purge dropped the queued name"
@@ -513,7 +517,9 @@ async def test_a_write_racing_a_purge_cannot_put_the_name_back(
         db_session, tenant_id=tenant.id, platform="discord", external_id="111"
     )
     await db_session.commit()
-    await purge_principal(sm=db_session_factory, principal_id=principal.id, kind="platform")
+    await purge_principal(
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
+    )
 
     async with db_session_factory() as session, session.begin():
         stored = await upsert_user_names(

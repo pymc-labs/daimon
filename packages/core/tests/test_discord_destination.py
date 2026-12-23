@@ -30,7 +30,14 @@ def _deny_everyone(bits):
 
 
 def _resolver(
-    channels, *, everyone=SPEAK, thread_members=(), owner_id="999", defer=False, forbidden=()
+    channels,
+    *,
+    everyone=SPEAK,
+    thread_members=(),
+    thread_error=b'{"code":10007}',
+    owner_id="999",
+    defer=False,
+    forbidden=(),
 ):
     """A resolver over canned REST answers: guild, roles, member and the given channels."""
 
@@ -47,7 +54,7 @@ def _resolver(
         if path.startswith("channels/") and "/thread-members/" in path:
             cid = path.split("/")[1]
             ok = (cid, path.rsplit("/", 1)[1]) in thread_members
-            return httpx.Response(200 if ok else 404, json={})
+            return httpx.Response(200, json={}) if ok else httpx.Response(404, content=thread_error)
         if path.startswith("channels/") and path.removeprefix("channels/") in channels:
             return httpx.Response(200, json=channels[path.removeprefix("channels/")])
         return httpx.Response(404, json={})
@@ -155,6 +162,15 @@ async def test_private_thread_needs_membership(member, allowed):
     else:
         with pytest.raises(RoutineRefused, match="can't post in 20"):
             await resolver("thread", "20")
+
+
+@pytest.mark.parametrize("body", [b'{"code":10004}', b'{"code":10013}', b"<html>not found</html>"])
+async def test_private_thread_with_unavailable_membership_is_unchecked(body: bytes):
+    channels = {"20": _channel("20", kind=12, parent="10"), "10": _channel("10")}
+    resolver = _resolver(channels, thread_error=body)
+
+    with pytest.raises(PlacementUnchecked, match="couldn't check 20"):
+        await resolver("thread", "20")
 
 
 async def test_deferral_accepts_only_a_channel_discord_says_the_bot_cannot_access():

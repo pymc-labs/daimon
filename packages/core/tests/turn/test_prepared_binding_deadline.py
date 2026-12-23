@@ -27,12 +27,18 @@ _NOW = datetime(2026, 10, 12, tzinfo=UTC)
 
 
 class WaitingStore(MemoryStateStore):
+    """Its binding owner never answers once the preparation completed (`holding`); a read
+    before that, of what the conversation recorded, is answered."""
+
     def __init__(self):
         super().__init__()
         self.calls = 0
         self.cancelled = False
+        self.holding = False
 
     async def get_binding(self, slot):
+        if not self.holding:
+            return await super().get_binding(slot)
         self.calls += 1
         try:
             await asyncio.Event().wait()
@@ -91,7 +97,7 @@ async def test_delayed_binding_owner_is_cancelled_by_the_original_preparation_de
 
     async def completed(*args, **kwargs):
         nonlocal preparation_completed
-        preparation_completed = True
+        preparation_completed = store.holding = True
         return prepared
 
     if provider == "anthropic":

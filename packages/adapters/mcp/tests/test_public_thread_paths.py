@@ -32,6 +32,8 @@ _EXEMPT = {
     ("_search.py", "_names_a_withheld_thread"): "notice names only an id",
     # A watch reads its own thread, which is in its own origin.
     ("watch_polling.py", "authorize_source"): "the watch's own thread",
+    # A workflow step's claim check, not a Discord read check.
+    ("lead_intake.py", "holds"): "a workflow claim check, not a Discord read",
 }
 
 

@@ -28,7 +28,7 @@ QA, HUMAN = "111", "222"
 
 def _prompt(requester: str = QA, *, admin: bool = False, expires_in=timedelta(minutes=10)):
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id=requester, now=datetime.now(UTC))
     return prompt.model_copy(update={"expires_at": datetime.now(UTC) + expires_in, "admin": admin})
@@ -243,25 +243,51 @@ async def test_an_expired_card_is_not_approved(gate) -> None:
     assert audit.await_args.kwargs["outcome"] == "denied"
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["written", "refused"])
 async def test_the_audit_row_names_kind_requester_and_digest(
     db_session_factory: async_sessionmaker[AsyncSession],
+    db_engine,
+    refused: bool,
 ) -> None:
     from daimon.core.stores.security_audit import list_events
     from daimon.testing.factories import make_tenant
+    from sqlalchemy import event
+    from structlog.testing import capture_logs
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session)
     prompt: ConfirmationPrompt = _prompt()
-    await qa.audit(
-        db_session_factory,
-        tenant_id=tenant.id,
-        prompt=prompt,
-        outcome="allowed",
-        reason="auto-approved for QA",
-        channel_id=77,
-    )
+    attempts: list[str] = []
+
+    def refuse_insert(_conn, _cursor, statement, _parameters, _context, _many):
+        if "INSERT INTO security_audit_events" in statement:
+            attempts.append(statement)
+            raise OSError("audit database unavailable")
+
+    if refused:
+        event.listen(db_engine.sync_engine, "before_cursor_execute", refuse_insert)
+    try:
+        with capture_logs() as logs:
+            await qa.audit(
+                db_session_factory,
+                tenant_id=tenant.id,
+                prompt=prompt,
+                outcome="allowed",
+                reason="auto-approved for QA",
+                channel_id=77,
+            )
+    finally:
+        if refused:
+            event.remove(db_engine.sync_engine, "before_cursor_execute", refuse_insert)
+
     async with db_session_factory() as session:
-        (row,) = await list_events(session, tenant_id=tenant.id)
+        rows = await list_events(session, tenant_id=tenant.id)
+    if refused:
+        assert len(attempts) == 1
+        assert rows == []
+        assert any(entry["event"] == "security_audit.write_failed" for entry in logs)
+        return
+    (row,) = rows
     assert row.tool_name == qa.AUDIT_TOOL and row.operation == "confirmation"
     assert row.platform_user_id == QA and row.outcome == "allowed"
     assert f"digest={qa.prompt_digest(prompt)}" in row.reason
@@ -358,7 +384,7 @@ async def test_a_tool_rule_card_is_approved_once_without_saving_a_rule(
                 tenant_id=uuid.uuid4(),
                 agent_id="ma-1",
                 agent_name="Helper",
-                tool_key="linear/create_issue",
+                tool_key="issues/create_issue",
                 server_url="https://example.test/mcp",
             ),
         }
@@ -388,3 +414,38 @@ async def test_a_retired_auto_approved_card_keeps_its_qa_note(gate) -> None:
     await drain_card_edits(1)
     view = channel.send.return_value.edit.call_args.kwargs["view"]
     assert any(qa.NOTE in text for text in _texts(view))
+
+
+@pytest.mark.parametrize("finish", ["cancel", "fail"])
+async def test_an_interrupted_auto_approval_audit_retires_the_posted_card(gate, finish):
+    _, audit = gate
+    channel = _channel()
+    entered, release = asyncio.Event(), asyncio.Event()
+    failure = RuntimeError("audit failed")
+
+    async def blocked_audit(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        raise failure
+
+    audit.side_effect = blocked_audit
+    waiting = asyncio.create_task(discord_confirmation_hook(channel)(_prompt()))
+    try:
+        await entered.wait()
+        if finish == "cancel":
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        else:
+            release.set()
+            with pytest.raises(RuntimeError) as error:
+                await waiting
+            assert error.value is failure
+        edit = channel.send.return_value.edit
+        edit.assert_awaited_once()
+        texts = _texts(edit.await_args.kwargs["view"])
+        assert texts[0] == "**Stopped**"
+        assert any(qa.NOTE in text for text in texts)
+    finally:
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)

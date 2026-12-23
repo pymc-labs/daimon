@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-import time
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 import pytest
@@ -318,9 +318,11 @@ def test_startup_sweep_kills_each_orphan_uid_and_checks_exit(tmp_path, monkeypat
 
 
 async def test_cancel_does_not_wait_for_slow_initial_cleanup(tmp_path, monkeypatch):
+    from daimon.testing.stopped_clock import stopped_clock
     from daimon_harness.runtime import TurnContext
 
-    monkeypatch.setattr("daimon_harness.service.CANCEL_JOIN_TIMEOUT", 0.02)
+    join_budget_s = 0.02
+    monkeypatch.setattr("daimon_harness.service.CANCEL_JOIN_TIMEOUT", join_budget_s)
     entered, release = asyncio.Event(), asyncio.Event()
     original = TurnContext.stop_workers
 
@@ -342,15 +344,29 @@ async def test_cancel_does_not_wait_for_slow_initial_cleanup(tmp_path, monkeypat
     ):
         try:
             await client.post("/v0/turns", json=turn())
-            await asyncio.wait_for(entered.wait(), timeout=2)
-            before = time.monotonic()
-            response = await client.post(
-                "/v0/turns/turn-1/cancel", params={"session_id": "session-1"}
-            )
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            waiting = asyncio.Event()
+            wait = asyncio.wait
+
+            async def observe_join(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+                if tasks == {supervisor.tasks["turn-1"]}:
+                    assert timeout == join_budget_s
+                    waiting.set()
+                return await wait(tasks, timeout=timeout, return_when=return_when)
+
+            with stopped_clock() as clock, monkeypatch.context() as patch:
+                patch.setattr(asyncio, "wait", observe_join)
+                async with asyncio.TaskGroup() as tasks:
+                    request = tasks.create_task(
+                        client.post("/v0/turns/turn-1/cancel", params={"session_id": "session-1"})
+                    )
+                    await clock.finish(waiting.wait())
+                    await clock.advance(join_budget_s + 0.001)
+                    response = await clock.finish(request)
             assert response.status_code == 503
             assert response.json()["detail"]["kind"] == "workers_active"
             assert response.json()["detail"]["retryable"]
-            assert time.monotonic() - before < 0.75
+            assert not release.is_set(), "the response arrived while cleanup was still held"
             assert not supervisor.submissions.locked()
             assert not await supervisor.io(supervisor.journal.ended, "turn-1")
         finally:
@@ -686,49 +702,70 @@ async def test_owner_outside_worker_has_bounded_supervision(
             await replacement.close()
 
 
-async def test_recovered_cleanup_records_release_contexts(tmp_path, monkeypatch):
+@pytest.mark.asyncio(loop_scope="function")
+async def test_recovered_cleanup_records_release_contexts(tmp_path: Path) -> None:
     import gc
     import weakref
 
-    from daimon_harness import service
     from daimon_harness.runtime import TurnContext
+    from daimon_harness.service import Supervisor
     from mux.drivers.selfhosted.wire import TurnRequest
+    from pydantic import JsonValue
 
-    monkeypatch.setattr(service, "CLEANUP_RETRY_DELAY", 0.01)
-    refs = []
-    failed = set()
-    original = TurnContext.stop_workers
+    from .conftest import first_cleanup_timeout
+
+    refs: list[weakref.ReferenceType[TurnContext]] = []
 
     class Model(FakeModelAdapter):
-        async def run(self, context, history):
+        async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]:
             refs.append(weakref.ref(context))
             return await super().run(context, history)
 
-    async def stop(context):
-        if context.request.turn_id not in failed:
-            failed.add(context.request.turn_id)
-            raise TimeoutError("transient verification failure")
-        await original(context)
+    supervisor = Supervisor(tmp_path, Model())
 
-    monkeypatch.setattr(TurnContext, "stop_workers", stop)
-    supervisor = service.Supervisor(tmp_path, Model())
+    async def recover(index: int) -> None:
+        request = TurnRequest.model_validate(
+            turn(turn_id=f"failed-{index}", key=f"key-{index}") | {"instructions": "x" * 1000000}
+        )
+        async with first_cleanup_timeout(supervisor, request.turn_id):
+            await supervisor.submit(request)
+            owner = supervisor.tasks[request.turn_id]
+            await asyncio.wait({owner})
+            assert isinstance(owner.exception(), TimeoutError)
+            count = supervisor.contexts[request.turn_id].disk_count
+        if count is not None:
+            await asyncio.wait({count})
+        assert not supervisor.contexts
+        assert not supervisor.cleanup_results
+        assert not supervisor.cleanups
+        assert not supervisor.cleanup_sessions
+        assert not supervisor.cleanup_verified
+        assert not supervisor.cleanup_failures
+        assert not supervisor.tasks
+
     try:
         for index in range(3):
-            request = TurnRequest.model_validate(
-                turn(turn_id=f"failed-{index}", key=f"key-{index}")
-                | {"instructions": "x" * 1000000}
-            )
-            await supervisor.submit(request)
-            await asyncio.gather(supervisor.tasks[request.turn_id], return_exceptions=True)
-            await supervisor.cleanups[request.turn_id]
-            await asyncio.sleep(0)  # Run task-done retirement callbacks.
-            assert not supervisor.contexts
-            assert not supervisor.cleanup_results
-            assert not supervisor.cleanups
-            assert not supervisor.cleanup_sessions
-            assert not supervisor.cleanup_verified
-            assert not supervisor.tasks
+            await recover(index)
+        # Verification runs in the loop's executor. Join its threads before
+        # collecting traceback cycles, with the supervisor still open.
+        await asyncio.get_running_loop().shutdown_default_executor()
         gc.collect()
         assert len(refs) == 3 and all(ref() is None for ref in refs)
     finally:
         await supervisor.close()
+
+
+@pytest.mark.timeout(5)
+async def test_join_verifiers_yields_to_a_finished_verifiers_removal(tmp_path: Path) -> None:
+    from daimon_harness.runtime import TurnContext, discard_event
+    from mux.drivers.selfhosted.wire import TurnRequest
+
+    context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, discard_event)
+    task = asyncio.create_task(asyncio.sleep(0))
+    context.verifiers.add(task)
+    task.add_done_callback(context.verifiers.discard)
+    while not task.done():
+        await asyncio.sleep(0)
+    assert task in context.verifiers, "its removal is still queued"
+    await context.join_verifiers()
+    assert not context.verifiers

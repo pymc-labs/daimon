@@ -217,6 +217,7 @@ async def test_sizes_count_decoded_bytes_at_the_channel_add_and_the_turn(
             current=(),
             platform="slack",
             platform_skills={},
+            settings=None,
         )
     assert refused == "too_large", "40 MiB held plus 20 MiB added is over 56 MiB decoded"
 

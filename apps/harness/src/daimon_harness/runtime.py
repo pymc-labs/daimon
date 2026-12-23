@@ -260,7 +260,9 @@ class TurnContext:
 
     async def join_verifiers(self) -> None:
         while self.verifiers:
-            await asyncio.shield(asyncio.gather(*self.verifiers, return_exceptions=True))
+            # Not gather: on finished tasks it never yields, so their removal never runs.
+            # A cancelled wait leaves the verifiers running.
+            await asyncio.wait(self.verifiers)
 
     def __post_init__(self) -> None:
         tool_identity(self.home, self.tool_uid)

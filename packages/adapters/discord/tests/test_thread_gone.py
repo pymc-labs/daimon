@@ -14,11 +14,13 @@ import asyncio
 import types
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import aiohttp
 import discord
 import httpx
 import pytest
@@ -39,12 +41,14 @@ from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.thread_sessions import list_live_thread_sessions
 from daimon.core.stores.turn_outcomes import list_for_tenant as list_outcomes
+from daimon.core.turn import driver
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_router import build_turn_router, turn_events
+from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, json_body
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text
@@ -110,6 +114,9 @@ class _World:
     card: Any
     release_stream: asyncio.Event
     stream_opened: asyncio.Event
+    interrupt_sent: asyncio.Event
+    render_ticks: asyncio.Queue[asyncio.Event]
+    failed_write: asyncio.Event
     sent_to_ma: list[dict[str, Any]]
     #: Called when the question reaches MA, before the driver has read any event.
     on_user_message: list[Callable[[], None]]
@@ -167,7 +174,19 @@ async def _world(
     await db_session.commit()
 
     release = asyncio.Event()
-    opened = asyncio.Event()
+    opened, interrupted, failed_write = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    render_ticks = asyncio.Queue()
+
+    async def sleep(delay):
+        tick = asyncio.Event()
+        if asyncio.current_task().get_name() == "turn.render_loop":
+            assert delay == 2.0, "capture the actual render cadence"
+            render_ticks.put_nowait(tick)
+        await tick.wait()
+
+    monkeypatch.setattr(
+        driver, "asyncio", types.SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
     sent: list[dict[str, Any]] = []
     on_user_message: list[Callable[[], None]] = []
     streams = 0
@@ -179,6 +198,8 @@ async def _world(
     def send_events(request: httpx.Request, _match: Any) -> httpx.Response:
         body = json_body(request)
         sent.append(body)
+        if any(event.get("type") == "user.interrupt" for event in body.get("events", [])):
+            interrupted.set()
         if any(event.get("type") == "user.message" for event in body.get("events", [])):
             for hook in on_user_message:
                 hook()
@@ -263,6 +284,9 @@ async def _world(
         card=card,
         release_stream=release,
         stream_opened=opened,
+        interrupt_sent=interrupted,
+        render_ticks=render_ticks,
+        failed_write=failed_write,
         sent_to_ma=sent,
         on_user_message=on_user_message,
     )
@@ -272,6 +296,7 @@ async def _world(
         error = world.thread_error(False)
         if error is not None:
             world.failed_writes += 1
+            failed_write.set()
             raise error
         return card
 
@@ -279,6 +304,7 @@ async def _world(
         error = world.thread_error(True)
         if error is not None:
             world.failed_writes += 1
+            failed_write.set()
             raise error
         return card
 
@@ -311,10 +337,33 @@ def _patch_admission(func: Callable[..., Any]) -> Callable[..., Any]:
     return patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)(func)
 
 
-async def _run_mention(world: _World, *, release_after_s: float = 8.0) -> None:
-    """Run the channel mention to the end; an unfixed bot lets the turn finish on its own."""
-    asyncio.get_running_loop().call_later(release_after_s, world.release_stream.set)
-    await asyncio.wait_for(world.bot.on_message(world.channel_message), timeout=40)
+async def _run_mention(
+    world: _World,
+    *,
+    event_task: asyncio.Task | None = None,
+    render_failures: int = 0,
+    stopped: bool = True,
+) -> None:
+    mention = asyncio.create_task(world.bot.on_message(world.channel_message))
+    try:
+        async with asyncio.timeout(40):
+            if event_task is not None:
+                await event_task
+            for _ in range(render_failures):
+                world.failed_write.clear()
+                (await world.render_ticks.get()).set()
+                await world.failed_write.wait()
+            if stopped:
+                await world.interrupt_sent.wait()
+            world.release_stream.set()
+            await mention
+    finally:
+        world.release_stream.set()
+        owned = [mention] if event_task is None else [event_task, mention]
+        for task in owned:
+            if not task.done():
+                task.cancel()
+        await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 5)
 
 
 def _arm(
@@ -413,8 +462,7 @@ async def test_thread_deleted_mid_turn_interrupts_and_posts_nothing_in_the_chann
 
     breaker = asyncio.create_task(break_when_running())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world)
-    await breaker
+        await _run_mention(world, event_task=breaker, render_failures=1)
     await drain_outcomes()
 
     # Nothing anywhere else: not an error card, not a thread send, not the parent channel.
@@ -484,8 +532,7 @@ async def test_a_queued_follow_up_behind_a_gone_turn_never_starts(
 
     queuer = asyncio.create_task(queue_then_break())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world)
-    await queuer
+        await _run_mention(world, event_task=queuer, render_failures=1)
 
     assert world.user_messages() == 1, "no queued turn started"
     assert world.thread.send.await_count == 1, "no second card"
@@ -542,8 +589,7 @@ async def test_a_message_queued_after_the_stop_is_dropped_before_its_group_runs(
 
     monkeypatch.setattr(world.bot, "_handle_mention", handle)
     queuer = asyncio.create_task(queue_while_running())
-    await _run_mention(world)
-    await queuer
+    await _run_mention(world, event_task=queuer, stopped=False)
 
     assert started == [1001], "the second group is never started"
     assert await _admission_handled(world, "1002") == {"1002": True}
@@ -563,17 +609,62 @@ async def test_thread_delete_event_during_a_turn_interrupts_it_and_retires_sessi
     """The gateway can say so before any write fails; the thread still answers writes here."""
     _arm(mock_resolve, mock_create_session, mock_find_env, mock_find_agent)
     world = await _world(db_session, db_committing_engine, monkeypatch)
-    payload = types.SimpleNamespace(thread_id=_THREAD_ID, parent_id=_PARENT_ID, guild_id=_GUILD_ID)
+    bot = world.bot
+    await bot._async_setup_hook()
+    state = bot._connection
+    state._add_guild(
+        discord.Guild(
+            state=state,
+            data={
+                "id": str(_GUILD_ID),
+                "name": "example",
+                "roles": [],
+                "emojis": [],
+                "features": [],
+            },
+        )
+    )
+    transport = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    transport.receive.return_value = aiohttp.WSMessage(
+        aiohttp.WSMsgType.TEXT, '{"op":10,"d":{"heartbeat_interval":45000}}', ""
+    )
+    monkeypatch.setattr(bot.http, "ws_connect", AsyncMock(return_value=transport))
+    monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
+    socket = await DiscordWebSocket.from_client(bot, initial=True)
+    bot.ws = socket
+    retire = bot.on_raw_thread_delete
+    handled = asyncio.Event()
+    message = (
+        '{"op":0,"t":"THREAD_DELETE","s":2,"d":{"id":"'
+        + str(_THREAD_ID)
+        + '","parent_id":"'
+        + str(_PARENT_ID)
+        + '","guild_id":"'
+        + str(_GUILD_ID)
+        + '","type":11}}'
+    )
+
+    async def observe_retirement(payload):
+        await retire(payload)
+        handled.set()
+
+    monkeypatch.setattr(bot, "on_raw_thread_delete", observe_retirement)
+    refresh = MagicMock(wraps=bot._audience_sync.refresh)
+    reload = AsyncMock(wraps=bot._member_sync.reload)
+    monkeypatch.setattr(bot._audience_sync, "refresh", refresh)
+    monkeypatch.setattr(bot._member_sync, "reload", reload)
 
     async def delete_when_running() -> None:
         await world.stream_opened.wait()
-        await world.bot.on_raw_thread_delete(payload)  # pyright: ignore[reportArgumentType]
+        await socket.received_message(message)
+        await handled.wait()
 
     deleter = asyncio.create_task(delete_when_running())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world)
-    await deleter
+        await _run_mention(world, event_task=deleter)
     await drain_outcomes()
+    refresh.assert_not_called()
+    reload.assert_not_awaited()
 
     assert 1 <= world.interrupts() <= 2  # the driver's, plus at most one best-effort extra
     world.channel_message.channel.send.assert_not_called()
@@ -669,8 +760,7 @@ async def test_a_send_refused_as_archived_stops_the_turn_but_keeps_its_session(
 
     archiver = asyncio.create_task(archive_when_running())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world)
-    await archiver
+        await _run_mention(world, event_task=archiver, render_failures=1)
     await drain_outcomes()
 
     assert 1 <= world.interrupts() <= 2  # the driver's, plus at most one best-effort extra
@@ -707,8 +797,7 @@ async def test_archived_edits_do_not_stop_a_turn_whose_answer_is_then_delivered(
 
     archiver = asyncio.create_task(archive_when_running())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world, release_after_s=6)
-    await archiver
+        await _run_mention(world, event_task=archiver, render_failures=2, stopped=False)
     await drain_outcomes()
 
     assert world.failed_writes == 2, "the archived progress edits really failed"
@@ -746,8 +835,7 @@ async def test_an_unknown_webhook_does_not_stop_the_turn(
 
     breaker = asyncio.create_task(fail_one_edit())
     with structlog.testing.capture_logs() as logs:
-        await _run_mention(world, release_after_s=5)
-    await breaker
+        await _run_mention(world, event_task=breaker, render_failures=1, stopped=False)
 
     assert world.failed_writes == 1, "the 10015 edit really failed"
     assert world.interrupts() == 0, "and did not stop the turn"
@@ -772,16 +860,31 @@ async def test_a_message_queued_after_the_stop_gets_no_reaction_and_is_finished(
     late = _queued_follow_up(1003)
     stops = world.bot._thread_stops  # pyright: ignore[reportPrivateUsage]
 
+    stopped = asyncio.Event()
+    original_signal = stops.signal
+
+    def signal(thread_id, **kwargs):
+        outcome = original_signal(thread_id, **kwargs)
+        if thread_id == _THREAD_ID:
+            stopped.set()
+        return outcome
+
+    monkeypatch.setattr(stops, "signal", signal)
+
     async def queue_after_stop() -> None:
-        await world.stream_opened.wait()
-        world.break_thread(_gone)
-        while stops.get(_THREAD_ID) is None:
-            await asyncio.sleep(0.05)
+        await stopped.wait()
         await world.bot.on_message(late)
 
-    queuer = asyncio.create_task(queue_after_stop())
-    await _run_mention(world)
-    await queuer
+    async def fail_running_edit() -> None:
+        await world.stream_opened.wait()
+        world.break_thread(_gone)
+        (await world.render_ticks.get()).set()
+
+    async def run_late_message() -> None:
+        await fail_running_edit()
+        await queue_after_stop()
+
+    await _run_mention(world, event_task=asyncio.create_task(run_late_message()))
 
     late.add_reaction.assert_not_awaited()
     late.remove_reaction.assert_not_awaited()
@@ -911,7 +1014,7 @@ async def test_a_stop_during_send_initial_still_interrupts_the_session(
         "daimon.adapters.discord.bot.interrupt_orphaned_session", recording_interrupt
     )
 
-    await _run_mention(world, release_after_s=2)
+    await _run_mention(world)
 
     assert world.user_messages() == 1
     assert world.interrupts() >= 1, "MA was told to stop the turn it was just given"
@@ -986,6 +1089,41 @@ class TestThreadStopsLifetime:
         assert stops.get(thread_id) is not None and new_cancel.is_set()
 
 
+@asynccontextmanager
+async def _suspended_operation(task, entered, release):
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert not release.is_set(), "the dependency is still held at entry"
+            assert not task.done(), "the operation is suspended before the stop"
+            yield
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        assert task.done() and release.is_set()
+
+
+async def test_suspended_operation_cleans_up_after_controller_failure() -> None:
+    entered, release, exited = (asyncio.Event() for _ in range(3))
+
+    async def operation():
+        try:
+            entered.set()
+            await release.wait()
+        finally:
+            exited.set()
+
+    task = asyncio.create_task(operation())
+    failure = RuntimeError("controller failed")
+    with pytest.raises(RuntimeError) as caught:
+        async with _suspended_operation(task, entered, release):
+            raise failure
+    assert caught.value is failure
+    assert release.is_set() and exited.is_set() and task.done()
+
+
 async def test_a_stop_signalled_while_the_webhook_lookup_is_suspended_sends_nothing() -> None:
     stops, thread_id = _stale_world()
     stops.claim(thread_id)
@@ -1014,12 +1152,11 @@ async def test_a_stop_signalled_while_the_webhook_lookup_is_suspended_sends_noth
     monkeypatch_target = transport
     monkeypatch_target._webhook = slow_lookup  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
     sending = asyncio.create_task(transport.send("answer"))
-    await lookup_started.wait()
-    stops.signal(thread_id, reason="gone", code=10003, phase="running")
-    lookup_may_finish.set()
-
-    with pytest.raises(ThreadStopped):
-        await sending
+    async with _suspended_operation(sending, lookup_started, lookup_may_finish):
+        stops.signal(thread_id, reason="gone", code=10003, phase="running")
+        lookup_may_finish.set()
+        with pytest.raises(ThreadStopped):
+            await sending
     hook.send.assert_not_awaited()
     thread.send.assert_not_awaited()
 
@@ -1053,15 +1190,12 @@ async def test_a_reaction_suspended_across_the_release_is_not_followed_by_a_remo
     queuing = asyncio.create_task(
         bot._queue_behind_inflight_turn(_THREAD_ID, message)  # pyright: ignore[reportPrivateUsage]
     )
-    await entered.wait()
-
-    stops.signal(_THREAD_ID, reason="gone", code=10003, phase="running")
-    await bot._release_and_clear(  # pyright: ignore[reportPrivateUsage]
-        _THREAD_ID, world.tenant_id, clear_reactions=True
-    )
-    assert _THREAD_ID not in bot._processing  # pyright: ignore[reportPrivateUsage]
-    finish.set()
-    await queuing
+    async with _suspended_operation(queuing, entered, finish):
+        stops.signal(_THREAD_ID, reason="gone", code=10003, phase="running")
+        await bot._release_and_clear(_THREAD_ID, world.tenant_id, clear_reactions=True)
+        assert _THREAD_ID not in bot._processing
+        finish.set()
+        await queuing
 
     message.remove_reaction.assert_not_awaited()
     assert await _admission_handled(world, "1004") == {}, "no claim row was ever made here"

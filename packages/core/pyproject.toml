@@ -7,7 +7,7 @@ license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 dependencies = [
     "daimon-door>=0.6.0",
-    "daimon-mux[anthropic]",
+    "daimon-mux[anthropic,openai,gemini]",
     "anthropic>=0.117",
     "cachetools>=7,<8",
     "croniter>=6.0,<7",

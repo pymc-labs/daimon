@@ -21,7 +21,7 @@ no successor are facts of one deployment, so they come from a JSON file (`load_t
 What counts as a tool reference: the whole name, standing on its own, or after a server's
 name as `old-tools/acme_send`, `old-tools.acme_send`, `old-tools:acme_send`,
 `old-tools__acme_send` or `mcp__old-tools__acme_send`. A server-prefixed rename becomes the
-new name alone, since the server goes away. A name inside a web address, or qualified by
+new name alone, since the server goes away. A name inside a web or email address, or qualified by
 anything other than a server's name (`other.acme_send`, `my-acme_send`, `acme_send.v2`),
 is someone else's and stays as it is.
 
@@ -64,7 +64,10 @@ _BEFORE: Final = r"(?<![\w./:@#?=&%~+\-])"
 _AFTER: Final = r"(?![\w\-]|[./:@]\w)"
 """Not followed by more of a name (`acme_send.v2`, `acme_send-x`)."""
 _SEPARATOR: Final = r"(?:/|\.|:|__)"
-_URL: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>\"'`]*")
+_URL: Final = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://(?:[^\s<>"'`|]|(?<=\w)'(?=\w))*""")
+"""A pipe ends the URL at a table cell. An apostrophe belongs to it only inside a word."""
+_EMAIL_LOCAL: Final = r"[\w.%+\-]"
+_EMAIL: Final = re.compile(rf"(?<!{_EMAIL_LOCAL}){_EMAIL_LOCAL}+@[\w-]+(?:\.[\w-]+)+")
 
 
 def ordinary(name: str) -> bool:
@@ -107,6 +110,8 @@ class Table:
         renames: Mapping[str, str],
         gone: Mapping[str, str],
         after_server: frozenset[str] = frozenset(),
+        qualifiers: Iterable[str] = (),
+        qualified_tools: Iterable[str] | None = None,
     ) -> None:
         self.servers = dict(servers)
         self.renames = dict(renames)
@@ -117,11 +122,18 @@ class Table:
             **{old: Name(None, say) for old, say in self.gone.items()},
         }
         alone = {n for n in self._tools if n not in self.after_server and not ordinary(n)}
-        servers_alt, tools_alt = _alternatives(self.servers), _alternatives(self._tools)
+        servers_alt = _alternatives(self.servers)
+        self._qualified_tools = frozenset(qualified_tools or ())
+        tools_alt = _alternatives(self._tools)
+        if qualified_tools is not None:
+            declared = _alternatives((*self._tools, *self._qualified_tools))
+            # A sentence may end after a known name. Never rewrite a dotted prefix.
+            tools_alt = rf"(?:(?:{declared})(?!\.+[\w-])|[A-Za-z0-9_.-]+)"
+        qualified = _alternatives((*self.servers, *qualifiers))
         self._pattern = re.compile(
             _BEFORE
             + "(?:"
-            + rf"(?:mcp__)?(?P<server>{servers_alt}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
+            + rf"(?:mcp__)?(?P<server>{qualified}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
             + rf"|(?:mcp__)?(?P<mention>{servers_alt})(?![A-Za-z0-9\-]|_(?!_))"
             + rf"|(?P<alone>{_alternatives(alone)}){_AFTER}"
             + ")"
@@ -145,15 +157,23 @@ class Table:
         return Name(tool)
 
     def _references(self, text: str) -> list[tuple[re.Match[str], Hit]]:
-        urls = [m.span() for m in _URL.finditer(text)]
+        addresses = [m.span() for pattern in (_URL, _EMAIL) for m in pattern.finditer(text)]
         found: list[tuple[re.Match[str], Hit]] = []
         for m in self._pattern.finditer(text):
-            if any(start <= m.start() < end for start, end in urls):
+            if any(start <= m.start() < end for start, end in addresses):
                 continue
             if m.group("mention") is not None:
                 hit = Hit("", m.group(0), None, self.servers[m.group("mention")])
             else:
-                name = self._tools[m.group("tool") or m.group("alone")]
+                tool = m.group("tool") or m.group("alone")
+                name = self._tools.get(tool)
+                if name is None:
+                    if tool in self._qualified_tools:
+                        name = Name(tool)
+                    else:
+                        old = m.group(0) if tool_name(tool) else "[unrecognized reference]"
+                        found.append((m, Hit("", old, None, "Undeclared tool.")))
+                        continue
                 hit = Hit("", m.group(0), name.new, name.say)
             found.append((m, hit))
         return found

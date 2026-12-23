@@ -6,10 +6,12 @@ export class ApiError extends Error {
   status: number
   /** A 422's list of problems, each at a `loc` path. */
   problems: Problem[]
-  constructor(status: number, message: string, problems: Problem[] = []) {
+  code: string | null
+  constructor(status: number, message: string, problems: Problem[] = [], code: string | null = null) {
     super(message)
     this.status = status
     this.problems = problems
+    this.code = code
   }
 }
 
@@ -46,7 +48,12 @@ async function errorOf(res: Response): Promise<ApiError> {
       if (problems.length) detail = problems.map((p) => p.msg).join(". ")
     }
   } catch { /* not json */ }
-  return new ApiError(res.status, detail, problems)
+  return new ApiError(
+    res.status,
+    detail,
+    problems,
+    res.headers.get("X-Daimon-Error"),
+  )
 }
 
 async function send(method: string, path: string, body: unknown, retry: boolean): Promise<Response> {

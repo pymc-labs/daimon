@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import types
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -17,15 +18,18 @@ import httpx
 import pytest
 from daimon.adapters.discord import audience_sync
 from daimon.adapters.discord.audience_fold import RoomRow, more_open_facts, rows_of
-from daimon.adapters.discord.audience_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
+from daimon.core.discord_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -38,6 +42,7 @@ from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
 from . import test_audience_fold as model
+from .shared_fakes import controlled_waits
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
 TENANT = tenant_of(fake.GUILD)
@@ -114,17 +119,25 @@ class World:
             "reconcile_limit_s": 600,
             **kwargs,
         }
-        return AudienceSync(factory, reader=self.discord.reader(**(reader or {})), **options)
+        reader_options = {"retry_backoff_s": 0, **(reader or {})}
+        return AudienceSync(factory, reader=self.discord.reader(**reader_options), **options)
 
 
-def _gate(server: fake.RestServer, route: str = "members") -> asyncio.Event:
-    """Hold every read of `route` until the event is set."""
-    gate = asyncio.Event()
+class ReadGate(asyncio.Event):
+    def __init__(self, entered: asyncio.Event | None = None) -> None:
+        super().__init__()
+        self.entered = asyncio.Event() if entered is None else entered
 
-    async def wait(_request: httpx.Request) -> None:
-        await gate.wait()
+    async def hold(self, _request: httpx.Request) -> None:
+        self.entered.set()
+        await self.wait()
 
-    server.hooks[route] = wait
+
+def _gate(
+    server: fake.RestServer, route: str = "members", *, entered: asyncio.Event | None = None
+) -> ReadGate:
+    gate = ReadGate(entered)
+    server.hooks[route] = gate.hold
     return gate
 
 
@@ -138,16 +151,6 @@ async def pooled(
     async with factory() as session:
         await _setup(session)
     return factory
-
-
-async def _eventually(check: Callable[[], Awaitable[bool]]) -> None:
-    async with asyncio.timeout(1):
-        while not await check():
-            await asyncio.sleep(0.001)
-
-
-async def _members_read(world: World, count: int) -> bool:
-    return world.server.reads["members"] == count
 
 
 def _open_room_one(server: fake.RestServer) -> None:
@@ -197,6 +200,225 @@ async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraw
     await audience.resumed([world.guild])
     await audience.settle()
     assert await _fact(db_session_factory, clock, "2") == RoomFacts(True, False), "reconciled"
+
+
+def _database_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: async_sessionmaker[AsyncSession],
+    task_name: str,
+    fail: Callable[[], BaseException | None],
+    *,
+    acknowledged: bool = False,
+) -> None:
+    """Make the transactions of one kind of task fail: before their commit, or, with
+    `acknowledged`, after it, as when the answer to the commit is lost."""
+    begin = factory.begin
+
+    @asynccontextmanager
+    async def failing():
+        task = asyncio.current_task()
+        error = fail() if task is not None and task.get_name() == task_name else None
+        async with begin() as session:
+            yield session
+            if error is not None and not acknowledged:
+                raise error
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(factory, "begin", failing)
+
+
+@pytest.mark.parametrize(
+    "case,stored",
+    [
+        ("unavailable", None),
+        ("missing_tenant", None),
+        ("archived_tenant", None),
+        ("no_internal_roles", (2, False)),
+        ("commit_failed", (2, False)),
+        ("commit_answer_lost", (3, False)),
+        ("cancelled", (1, True)),
+    ],
+)
+async def test_a_read_that_cannot_publish_leaves_no_newer_facts_standing(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    stored: tuple[int, bool] | None,
+) -> None:
+    """The stored set is the older one, or it is withdrawn. A commit whose answer was lost
+    may have landed, so it is withdrawn too. A cancel comes from a disconnect, which does
+    its own withdrawal."""
+    guild_id = fake.GUILD + 1 if case == "missing_tenant" else fake.GUILD
+    clock, world = Clock(), World(guild_id)
+    audience = world.sync(pooled, clock)
+    if stored is not None:
+        assert await audience.reconcile(world.guild)
+    if case == "unavailable":
+        world.guild.unavailable = True
+    elif case == "archived_tenant":
+        await set_provision_status(pooled, tenant_id=TENANT, archive=True)
+    elif case == "no_internal_roles":
+        async with pooled.begin() as session:
+            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+    elif case != "missing_tenant":
+        error = asyncio.CancelledError() if case == "cancelled" else SQLAlchemyError(case)
+        _database_steps(
+            monkeypatch,
+            pooled,
+            "discord.audience_reconcile",
+            lambda: error,
+            acknowledged=case == "commit_answer_lost",
+        )
+    assert await asyncio.wait_for(audience.reconcile(world.guild), 5) is False
+    await asyncio.wait_for(_writes_done(audience), 5)
+    status = await _status(pooled, clock, guild_id)
+    assert (None if status is None else (status.generation, status.complete)) == stored
+
+
+async def test_a_failed_unknown_mark_is_written_at_the_next_tick(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    assert await audience.reconcile(world.guild)
+    failures = [SQLAlchemyError("down")]
+    _database_steps(
+        monkeypatch,
+        pooled,
+        "discord.audience_unknown",
+        lambda: failures.pop() if failures else None,
+    )
+    await asyncio.wait_for(audience.mark_unknown(world.guild), 5)
+    status = await _status(pooled, clock)
+    assert not failures and status is not None and status.complete, "the mark did not land"
+
+    clock.now += timedelta(seconds=60)
+    await asyncio.wait_for(audience.tick([]), 5)
+    await asyncio.wait_for(_writes_done(audience), 5)
+    status = await _status(pooled, clock)
+    assert status is not None and not status.complete
+
+
+@pytest.mark.parametrize("family", ["raw", "closure"])
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_a_writer_that_dies_does_not_block_the_next_change(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    failure: type[BaseException],
+) -> None:
+    clock, world = Clock(), World()
+    async with pooled.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=TENANT,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    gate = await _held_read(audience, world)
+    raw = family == "raw"
+    writers = audience._raw_writers if raw else audience._closers
+    failures = [failure("writer died")]
+    _database_steps(
+        monkeypatch,
+        pooled,
+        "discord.audience_raw_facts" if raw else "discord.audience_close",
+        lambda: failures.pop() if failures else None,
+    )
+
+    def change() -> None:
+        if raw:  # a nickname: the room rule does not see it, so nothing closes
+            data = {**_raw_member(20, fake.FRIEND), "nick": "example"}
+            state.parsers["GUILD_MEMBER_UPDATE"](data)
+        else:
+            _open_room_one(world.server)
+            state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+
+    try:
+        change()
+        (task,) = writers.values()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        assert not failures and not writers, "the dead writer left its place"
+        if raw:
+            change()
+            (task,) = writers.values()
+            assert await asyncio.wait_for(task, 5) is None, "the next change gets its own writer"
+        elif failure is RuntimeError:
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "the server is withdrawn"
+    finally:
+        gate.set()
+        await asyncio.wait_for(audience.settle(), 5)
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
+
+
+async def test_facts_another_process_replaced_are_no_longer_renewed_but_read_again(
+    pooled: async_sessionmaker[AsyncSession],
+) -> None:
+    clock, world = Clock(), World()
+    old, new = world.sync(pooled, clock), world.sync(pooled, clock)
+    for audience in (old, new):
+        await audience.tick([world.guild])
+        await audience.settle()
+    clock.now += timedelta(seconds=60)
+    await old.tick([world.guild])
+    await old.settle()
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete and status.generation == 3
+    assert world.server.reads["guild"] == 3, "the refused renewal asked for a read"
+
+
+async def test_a_refused_renewal_leaves_the_set_that_replaced_its_own(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renewal that loses to a newer publish drops only the set it was renewing."""
+    clock, world = Clock(), World()
+    audience, newer = world.sync(pooled, clock), world.sync(pooled, clock)
+    assert await audience.reconcile(world.guild)
+    original = audience._published[TENANT]
+    begin = pooled.begin
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def held():
+        async with begin() as session:
+            if asyncio.current_task() is not renewal:
+                yield session
+                return
+            execute = session.execute
+
+            async def execute_held(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(statement).startswith("UPDATE discord_audience_state "):
+                    entered.set()
+                    await release.wait()
+                return await execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(session, "execute", execute_held)
+            yield session
+
+    monkeypatch.setattr(pooled, "begin", held)
+    clock.now += timedelta(seconds=60)
+    renewal = asyncio.create_task(audience._renew_one(TENANT, original))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await newer.reconcile(world.guild)
+        replacement = newer._published[TENANT]
+        audience._published[TENANT] = replacement
+    finally:
+        release.set()
+        await asyncio.wait_for(renewal, 5)
+    assert audience._published.get(TENANT) is replacement, "only the refused set is dropped"
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete and status.generation == 2
+    await audience.tick([world.guild])
+    await audience.settle()
+    assert world.server.reads["guild"] == 2, "the newer set is current: nothing is read again"
 
 
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(
@@ -305,10 +527,8 @@ async def test_with_in_place_off_an_event_makes_the_whole_server_unknown_and_one
     _open_room_one(world.server)
     _burst(state, world.server)
 
-    async def withdrawn() -> bool:
-        return await _fact(pooled, clock, "2") == UNKNOWN_FACTS
-
-    await _eventually(withdrawn)
+    await _writes_done(audience)
+    assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS
     assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "every room"
     gate.set()
     await audience.settle()
@@ -366,7 +586,17 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
     await audience.settle()
     assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
     closes = _spy(monkeypatch, "close_rooms")
-    monkeypatch.setattr(store, "FACTS_WAIT_POLL_S", 0.005)
+    reader_paused, reader_released = asyncio.Event(), asyncio.Event()
+    reader_clock = types.SimpleNamespace(now=0.0)
+
+    async def pause(delay):
+        assert delay == store.FACTS_WAIT_POLL_S, "the real reader reached its poll"
+        reader_paused.set()
+        await reader_released.wait()
+        reader_clock.now += delay
+
+    monkeypatch.setattr(store, "_pause", pause)
+    monkeypatch.setattr(store, "_clock", lambda: reader_clock.now)
 
     gate, reading = asyncio.Event(), threading.Event()
 
@@ -404,11 +634,21 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
         assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "it waits for the read"
         assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "and so does every room"
         answer = asyncio.create_task(reader())
-        await asyncio.sleep(0.05)
-        assert not answer.done(), "the reader waits"
-        gate.set()
-        await audience.settle()
-        assert await answer == (True, False), "and gets the read's open answer"
+        try:
+            await asyncio.wait_for(reader_paused.wait(), 5)
+            assert not answer.done(), "the reader waits"
+            gate.set()
+            await asyncio.wait_for(audience.settle(), 5)
+            reader_released.set()
+            assert await asyncio.wait_for(answer, 5) == (True, False), (
+                "the reader sees the open answer"
+            )
+        finally:
+            gate.set()
+            reader_released.set()
+            if not answer.done():
+                answer.cancel()
+                await asyncio.gather(answer, return_exceptions=True)
     [withdrawn] = [e for e in logs if e["event"] == "discord.audience.withdrawn"]
     assert (withdrawn["guild_id"], withdrawn["cause"]) == (str(fake.GUILD), "opens_a_room")
     assert _outcomes(logs) == ["discord.audience.read_crossed", "discord.audience.published"]
@@ -813,15 +1053,14 @@ async def test_a_failed_close_withdraws_the_whole_server_and_a_fresh_read_follow
     """The read the event asked for may be running when the close fails. The withdrawal
     blocks it, so one more read follows without waiting for a tick, and it publishes."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock, db_wait_s=0.2)
+    audience = world.sync(pooled, clock)
     state = _watched(audience, world)
     gate = await _held_read(audience, world)
 
     async def broken(*_args: Any, **_kwargs: Any) -> bool:
         if failure == "database":
             raise SQLAlchemyError("down")
-        await asyncio.Event().wait()  # the step's own bound ends it
-        return True
+        raise TimeoutError("closure deadline expired")
 
     monkeypatch.setattr(store, "close_rooms", broken)
     _open_room_one(world.server)
@@ -902,7 +1141,7 @@ async def test_a_read_that_fetched_older_data_never_publishes_over_a_close(
 
     gate = _gate(world.server)
     audience.refresh(world.guild)  # a read, while the facts are fresh
-    await _eventually(lambda: _members_read(world, 2))  # it has the old channels
+    await asyncio.wait_for(gate.entered.wait(), 5)  # it has the old channels
     _open_room_one(world.server)
     state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
     await _writes_done(audience)
@@ -931,7 +1170,8 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
         *world.server.channels[0]["permission_overwrites"],
         fake.rest_overwrite(20, member=True, deny=fake.VIEW_BIT),
     ]
-    armed, gates = [False], list[asyncio.Event]()
+    armed, gates = [False], list[ReadGate]()
+    crossing = asyncio.Event()
     real = store.publish_facts
 
     async def publish_then_arm(*args: Any, **kwargs: Any) -> Any:
@@ -944,6 +1184,7 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
             armed[0] = False
             monkeypatch.setattr(store, "publish_facts", real)  # only the first publish
             gates.append(_gate(world.server))  # the read the event asks for waits
+            crossing.set()
             world.server.channels[0]["permission_overwrites"] = blocked  # Discord has it
             state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
 
@@ -952,11 +1193,9 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
     try:
         with capture_logs() as logs:
             audience.refresh(world.guild)  # a read, while the facts are fresh
-
-            async def withdrawn() -> bool:
-                return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
-            await _eventually(withdrawn)
+            await asyncio.wait_for(crossing.wait(), 5)
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
         assert gates, "the event came during the commit"
         assert "discord.audience.read_crossed" in [e["event"] for e in logs]
         clock.now += timedelta(seconds=60)
@@ -1206,7 +1445,7 @@ async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
     clock = Clock()
     clock.now = model.NOW
     audience = AudienceSync(
-        factory, reader=fake.RestDiscord(rest).reader(), clock=clock, debounce_s=0
+        factory, reader=fake.RestDiscord(rest).reader(retry_backoff_s=0), clock=clock, debounce_s=0
     )
 
     async def stored() -> tuple[store.AudienceStatus, dict[str, RoomRow]]:
@@ -1253,14 +1492,11 @@ async def test_events_during_a_read_cross_it_and_one_more_read_follows(
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])  # the periodic read starts and waits for members
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 2
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     _open_room_one(world.server)
     for _ in range(3):
         audience.schedule(world.guild)
-    await asyncio.sleep(0.01)
+    await _writes_done(audience)
     assert world.server.reads["members"] == 2, "one read at a time: none starts beside it"
     with capture_logs() as logs:
         gate.set()
@@ -1333,10 +1569,7 @@ async def test_an_unavailable_server_stays_unknown_and_a_late_read_never_lands(
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 2
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     world.guild.unavailable = True
     await audience.mark_unknown(world.guild)
     assert await _fact(db_session_factory, clock, "1") == UNKNOWN_FACTS
@@ -1358,7 +1591,7 @@ async def test_an_unavailable_server_stays_unknown_and_a_late_read_never_lands(
     # the read finishes, but the read spans the outage, so its result is void.
     gate = _gate(world.server)
     audience.request_reconcile(world.guild)
-    await _eventually(lambda: _members_read(world, 4))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     world.guild.unavailable = True
     await audience.mark_unknown(world.guild)
     world.guild.unavailable = False
@@ -1380,10 +1613,7 @@ async def test_a_read_crossing_a_disconnect_never_lands(
     gate = _gate(world.server)
     audience.request_reconcile(world.guild)
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 1
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     await audience.disconnected([world.guild])
     gate.set()
     await audience.settle()
@@ -1458,63 +1688,79 @@ async def test_one_stuck_server_does_not_stop_the_others_renewing(
         await _setup(session)
         await _setup(session, guild_id=4001)
     clock, world = Clock(), World(fake.GUILD, 4001)
-    # The wait is real time and bounds every database step, healthy ones too: 0.05 s
-    # let a slow runner time out server one's publish, which then read a third time.
-    # Only server two's step is meant to run into it, once per tick.
-    audience = world.sync(factory, clock, db_wait_s=0.25)
+    audience = world.sync(factory, clock)
     await audience.tick(world.guilds)
     await audience.settle()
     assert (await _fact(factory, clock, "2", guild_id=4001)).contained
 
-    _gate(world.servers[1], "guild")
+    stuck = _gate(world.servers[1], "guild")
+    healthy = _gate(world.servers[0], "guild")
+    healthy.set()
     real = store.renew_fresh_until
+    deadlines = {}
+
+    def timeout(delay):
+        bound = asyncio.timeout(delay)
+        if delay == audience._db_wait_s:
+            deadlines[asyncio.current_task()] = bound
+        return bound
 
     async def renew(session: AsyncSession, **kwargs: Any) -> bool:
         if kwargs["tenant_id"] == tenant_of(4001):
-            await asyncio.Event().wait()
+            deadlines[asyncio.current_task()].reschedule(asyncio.get_running_loop().time())
+            await stuck.wait()
         return await real(session, **kwargs)
 
+    monkeypatch.setattr(
+        audience_sync, "asyncio", types.SimpleNamespace(**(vars(asyncio) | {"timeout": timeout}))
+    )
     monkeypatch.setattr(store, "renew_fresh_until", renew)
-    loop = asyncio.get_running_loop()
-    for _ in range(6):
-        clock.now += timedelta(seconds=60)
-        started = loop.time()
-        await audience.tick(world.guilds)
-        assert loop.time() - started < 2, "a tick never waits for a read"
-        await asyncio.sleep(0.005)
-    assert (await _fact(factory, clock, "2")).contained, "server one renewed throughout"
-    assert world.servers[0].reads["guild"] == 2, "and got its 300 s reconcile"
-    assert await _fact(factory, clock, "2", guild_id=4001) == UNKNOWN_FACTS, "two lapsed"
-
-    started = loop.time()
-    await audience.disconnected(world.guilds)  # cancels our own stuck read
-    assert loop.time() - started < 2
+    try:
+        for _ in range(6):
+            clock.now += timedelta(seconds=60)
+            await asyncio.wait_for(audience.tick(world.guilds), 5)
+        await asyncio.wait_for(healthy.entered.wait(), 5)
+        await asyncio.wait_for(stuck.entered.wait(), 5)
+        assert (await _fact(factory, clock, "2")).contained, "server one renewed throughout"
+        assert world.servers[0].reads["guild"] == 2, "and got its 300 s reconcile"
+        assert await _fact(factory, clock, "2", guild_id=4001) == UNKNOWN_FACTS, "two lapsed"
+        assert not stuck.is_set(), "the healthy ticks completed before release of the stuck read"
+        await asyncio.wait_for(audience.disconnected(world.guilds), 5)
+    finally:
+        stuck.set()
     assert all(slot.task is None for slot in audience._slots.values())  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_renewal_starts_at_once_and_a_tick_never_waits_for_a_read(
     pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock, world = Clock(), World()
     audience = world.sync(pooled, clock, renew_every_s=3600)
     assert await audience.reconcile(world.guild)
-    _gate(world.server, "guild")
+    gate = _gate(world.server, "guild")
     audience.refresh(world.guild)  # a thread event: this read sticks
     clock.now += timedelta(seconds=120)
 
+    idle = controlled_waits(monkeypatch, audience_sync)
     running = asyncio.create_task(audience.run(lambda: [world.guild]))
-
-    async def renewed() -> bool:
+    try:
+        await idle(3600)
+        await asyncio.wait_for(gate.entered.wait(), 5)
         status = await _status(pooled, clock)
-        return status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
-
-    await _eventually(renewed)  # the first tick runs without waiting `renew_every_s`
-    assert world.server.reads["guild"] == 2, "its reconcile started and is stuck"
-    clock.now += timedelta(seconds=60)
-    await asyncio.wait_for(audience.tick([world.guild]), 0.5)
-    await _eventually(renewed)
-    running.cancel()
-    await audience.disconnected([world.guild])
+        assert status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
+        clock.now += timedelta(seconds=60)
+        await asyncio.wait_for(audience.tick([world.guild]), 0.5)
+        status = await _status(pooled, clock)
+        assert status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
+        assert world.server.reads["guild"] == 2 and not gate.is_set(), "the read remains held"
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        try:
+            await asyncio.wait_for(audience.disconnected([world.guild]), 5)
+        finally:
+            gate.set()
 
 
 async def test_a_failed_publish_on_reconnect_recovers_at_the_next_tick(
@@ -1829,7 +2075,7 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
     with capture_logs() as quiet:
         for event, data in unchanged:
             state.parsers[event](data)
-            await asyncio.sleep(0.005)
+            await asyncio.wait_for(_writes_done(audience), 5)
             assert (await _fact(pooled, clock, "1")).known, event
     assert world.server.reads["guild"] == reads, "nothing moved, nothing read"
     assert not [e for e in quiet if e["event"] == "discord.audience.withdrawn"]
@@ -1850,14 +2096,12 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
         ("GUILD_UPDATE", _raw_guild(20)),
     ]
 
-    async def withdrawn() -> bool:
-        return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
     with capture_logs() as logs:
         for event, data in changed:
             gate = _gate(world.server)
             state.parsers[event](data)
-            await _eventually(withdrawn)
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
             gate.set()
             await audience.settle()
             assert (await _fact(pooled, clock, "1")).known, f"{event}: read again"
@@ -1919,6 +2163,8 @@ def _bot(
     *, allowed: bool = True, ready: bool = True, members_intent: bool = True
 ) -> types.SimpleNamespace:
     """The few attributes the audience handlers of DaimonBot read."""
+    from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
+
     DaimonBot = _bot_class()
     guild = types.SimpleNamespace(id=1, members=[], channels=[], owner_id=7)
     bot = types.SimpleNamespace(
@@ -1926,6 +2172,9 @@ def _bot(
         guilds=[guild],
         user=None,
         _allows_guild=MagicMock(return_value=allowed),
+        _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
+        _invalidate_admission=AsyncMock(),
         _audience_sync=_Recorder(),
         _member_sync=_Recorder(),
         _audience_renewal=None,
@@ -1953,15 +2202,21 @@ async def test_a_disconnect_keeps_the_renewal_loop_and_marks_every_server_unknow
     DaimonBot = _bot_class()
 
     bot = _bot()
-    bot._audience_renewal = asyncio.create_task(asyncio.sleep(3600))
+    bot._audience_renewal = asyncio.create_task(asyncio.Event().wait())
     renewal = bot._audience_renewal
 
-    await DaimonBot.on_disconnect(bot)
-    await asyncio.sleep(0)
-
-    assert not renewal.done(), "the loop lives for the process"
-    assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
-    renewal.cancel()
+    event = "GUILD_MEMBER_UPDATE"
+    payload = {"user": {"id": "42"}, "roles": []}
+    assert bot._admission_events.is_material(event, 1, payload)
+    assert not bot._admission_events.is_material(event, 1, payload)
+    try:
+        await asyncio.wait_for(DaimonBot.on_disconnect(bot), 5)
+        assert bot._admission_events.is_material(event, 1, payload)
+        assert not renewal.done() and not renewal.cancelling(), "the loop lives for the process"
+        assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
+    finally:
+        renewal.cancel()
+        await asyncio.wait_for(asyncio.gather(renewal, return_exceptions=True), 5)
 
 
 async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_order() -> None:
@@ -1970,39 +2225,52 @@ async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_ord
     DaimonBot = _bot_class()
 
     bot = _bot()
-    release = asyncio.Event()
+    release, entered, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     starts: list[int] = []
 
     async def run(_guilds: object) -> None:
         starts.append(1)
+        entered.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            cancelled.set()
             await release.wait()  # cleanup of a database step that has not ended yet
             raise
 
     bot._audience_sync.run = run
+    existing = asyncio.all_tasks()
     bot._start_audience_renewal()
-    await asyncio.sleep(0)
-    for _ in range(2):
-        await DaimonBot.on_disconnect(bot)
-        await DaimonBot.on_resumed(bot)
-    await DaimonBot.on_disconnect(bot)
-    await asyncio.sleep(0)
-    release.set()
-    await asyncio.sleep(0.01)
-    await DaimonBot.on_resumed(bot)
-    await asyncio.sleep(0)
-
-    loops = [
-        t
-        for t in asyncio.all_tasks()
-        if t.get_name() == "discord.audience_renewal" and not t.done()
-    ]
-    assert len(loops) == 1 and loops[0] is bot._audience_renewal
-    assert starts == [1]
-    loops[0].cancel()
-    release.set()
+    original = bot._audience_renewal
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            for _ in range(2):
+                await DaimonBot.on_disconnect(bot)
+                await DaimonBot.on_resumed(bot)
+            await DaimonBot.on_disconnect(bot)
+            assert not original.cancelling() and not cancelled.is_set()
+            release.set()
+            await DaimonBot.on_resumed(bot)
+            loops = [
+                task
+                for task in asyncio.all_tasks() - existing
+                if task.get_name() == "discord.audience_renewal" and not task.done()
+            ]
+            assert loops == [original]
+            assert bot._audience_renewal is original and not original.cancelling()
+            assert starts == [1]
+    finally:
+        release.set()
+        owned = {
+            task
+            for task in asyncio.all_tasks() - existing
+            if task.get_name() == "discord.audience_renewal"
+        }
+        owned.add(original)
+        for task in owned:
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 5)
 
 
 async def test_a_resume_restarts_the_renewal_first_and_reconciles_with_the_members_intent() -> None:
@@ -2014,25 +2282,36 @@ async def test_a_resume_restarts_the_renewal_first_and_reconciles_with_the_membe
     async def run(_guilds: object) -> None:
         renewed.set()
 
+    entered, finish = asyncio.Event(), asyncio.Event()
+
     async def stuck(_guilds: object) -> None:
-        await asyncio.Event().wait()
+        entered.set()
+        await finish.wait()
 
     bot._audience_sync.run = run
     bot._audience_sync.resumed = stuck
     bot._audience_renewal = stopped = asyncio.create_task(asyncio.sleep(0))
-    await stopped
+    await asyncio.wait_for(stopped, 5)
     resuming = asyncio.create_task(DaimonBot.on_resumed(bot))
-    await asyncio.wait_for(renewed.wait(), timeout=1)
-    assert bot._audience_renewal is not stopped, "renewal runs even while the resume waits"
-    resuming.cancel()
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            await renewed.wait()
+            assert bot._audience_renewal is not stopped
+            assert not resuming.done(), "renewal runs even while the resume waits"
+    finally:
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(resuming, bot._audience_renewal), 5)
 
     bot = _bot()
     bot._audience_sync.run = run
-    await DaimonBot.on_resumed(bot)
+    await asyncio.wait_for(DaimonBot.on_resumed(bot), 5)
+    await asyncio.wait_for(bot._audience_renewal, 5)
     assert bot._audience_sync.calls == [("connected", ()), ("resumed", ([bot.guild],))]
     no_intent = _bot(members_intent=False)
     no_intent._audience_sync.run = run
-    await DaimonBot.on_resumed(no_intent)
+    await asyncio.wait_for(DaimonBot.on_resumed(no_intent), 5)
+    await asyncio.wait_for(no_intent._audience_renewal, 5)
     assert no_intent._audience_sync.calls == [("connected", ())], "no members intent, no read"
 
 
@@ -2056,8 +2335,9 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
         pass
 
     async def retire_orphaned_turns() -> None:
-        await asyncio.sleep(0)  # the renewal task gets its first turn
-        assert renewing.is_set(), "renewal runs before the first slower step of the ready"
+        assert bot._audience_renewal is not None, "renewal was scheduled before slower work"
+        await asyncio.wait_for(bot._audience_renewal, 5)
+        assert renewing.is_set(), "the scheduled renewal ran"
         raise Reached
 
     bot._audience_sync.run = run
@@ -2071,14 +2351,28 @@ async def test_a_returning_server_reloads_and_an_unavailable_one_becomes_unknown
     DaimonBot = _bot_class()
 
     bot = _bot()
-    await DaimonBot.on_guild_available(bot, bot.guild)
-    await asyncio.sleep(0)
-    assert bot._member_sync.calls == [("reload_all", ([bot.guild],))]
+    for each in (bot, _bot(ready=False), _bot(allowed=False), _bot(members_intent=False)):
+        tasks = []
 
-    for each in (_bot(ready=False), _bot(allowed=False), _bot(members_intent=False)):
-        await DaimonBot.on_guild_available(each, each.guild)
-        await asyncio.sleep(0)
-        assert each._member_sync.calls == [], "startup reload or no members intent covers it"
+        def spawn(coro, owned=tasks):
+            task = asyncio.create_task(coro)
+            owned.append(task)
+            return task
+
+        each._spawn = spawn
+        try:
+            async with asyncio.timeout(5):
+                await DaimonBot.on_guild_available(each, each.guild)
+                await asyncio.gather(*tasks)
+            if each is bot:
+                assert len(tasks) == 1
+                assert each._member_sync.calls == [("reload_all", ([each.guild],))]
+            else:
+                assert tasks == [] and each._member_sync.calls == []
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
 
     await DaimonBot.on_guild_unavailable(bot, bot.guild)
     assert bot._audience_sync.calls == [("mark_unknown", (bot.guild,))]
@@ -2141,6 +2435,7 @@ async def test_a_built_bot_watches_the_raw_gateway_events() -> None:
         settings=mock_settings(), anthropic=AsyncMock(), sessionmaker=MagicMock()
     )
     bot = _bot_class()(runtime=runtime, intents=discord.Intents.default())
+    bot._invalidate_admission = AsyncMock()
     bot._audience_sync = recorder = _Recorder()
     bot._allows_guild = MagicMock(return_value=True)
     data = {"guild_id": str(fake.GUILD), "role_id": "60"}
@@ -2226,7 +2521,7 @@ async def test_nickname_events_during_every_read_after_a_real_change_never_starv
     state.parsers["GUILD_ROLE_UPDATE"](_raw_role(fake.FRIEND, fake.VIEW_BIT))
     for n in range(4):
         reading = asyncio.create_task(audience.reconcile(world.guild)) if n else None
-        await _eventually(lambda n=n: _members_read(world, n + 2))
+        await asyncio.wait_for(gate.entered.wait(), 5)
         nick = {**_raw_member(fake.OUTSIDER), "nick": f"nickname {n}"}
         state.parsers["GUILD_MEMBER_UPDATE"](nick)
         gate.set()
@@ -2255,7 +2550,7 @@ async def test_a_real_change_during_a_read_prevents_its_publication(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["GUILD_MEMBER_UPDATE"](_raw_member(fake.OUTSIDER, fake.FRIEND))  # not read yet
     with capture_logs() as logs:
         gate.set()
@@ -2280,7 +2575,7 @@ async def test_an_event_that_states_what_the_read_saw_does_not_cross_it(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     # The read already has the new bits; the event for them arrives after it began.
     state.parsers["GUILD_ROLE_UPDATE"](_raw_role(fake.FRIEND, fake.VIEW_BIT))
     with capture_logs() as logs:
@@ -2301,7 +2596,8 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
     await audience.tick([world.guild])
     await audience.settle()
     armed = [False]
-    gates: list[asyncio.Event] = []
+    gates: list[ReadGate] = []
+    crossing = asyncio.Event()
     real = store.publish_facts
 
     async def publish_then_arm(*args: Any, **kwargs: Any) -> Any:
@@ -2314,6 +2610,7 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
             armed[0] = False
             monkeypatch.setattr(store, "publish_facts", real)  # only the first publish
             gates.append(_gate(world.server))  # the re-read the event asks for waits
+            crossing.set()
             audience.schedule(world.guild)
 
     monkeypatch.setattr(store, "publish_facts", publish_then_arm)
@@ -2321,12 +2618,11 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
     try:
         clock.now += timedelta(seconds=300)
         await audience.tick([world.guild])
-        await _eventually(lambda: _members_read(world, 3))  # the periodic read, then the re-read
-
-        async def withdrawn() -> bool:
-            return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
-        await _eventually(withdrawn)
+        await asyncio.wait_for(crossing.wait(), 5)
+        await asyncio.wait_for(gates[0].entered.wait(), 5)
+        assert world.server.reads["members"] == 3, "the periodic read and its replacement"
+        await asyncio.wait_for(_writes_done(audience), 5)
+        assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
         clock.now += timedelta(seconds=60)
         await audience.tick([world.guild])
         assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "no renewal extends them"
@@ -2354,7 +2650,6 @@ async def test_a_reconcile_asked_while_disconnected_reads_and_publishes_nothing(
     audience.schedule(world.guild)
     assert not await audience.reconcile(world.guild)
     await audience.tick([world.guild])
-    await asyncio.sleep(0.01)
     await audience.settle()
     assert world.server.reads == reads, "nothing was read"
     assert await _fact(db_session_factory, clock, "1") == UNKNOWN_FACTS
@@ -2458,7 +2753,7 @@ async def test_a_suppressed_event_still_constrains_the_read_that_is_running(
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=granted)
     )  # a real change; Discord's REST has not caught up
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=granted, topic="a new topic")
     )
@@ -2493,7 +2788,7 @@ async def test_an_event_that_states_the_basis_does_not_vouch_for_a_read_that_dif
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=old, topic="a new topic")
     )  # equals the basis
@@ -2514,7 +2809,7 @@ async def test_many_harmless_events_in_every_read_cannot_keep_a_server_without_a
     state = _watched(audience, world)
     gate = _gate(world.server)
     await audience.tick([world.guild])  # no basis: nothing has been published
-    await _eventually(lambda: _members_read(world, 1))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     for n in range(200):
         state.parsers["GUILD_MEMBER_UPDATE"]({**_raw_member(fake.OUTSIDER), "nick": f"nick {n}"})
     with capture_logs() as logs:
@@ -2542,7 +2837,7 @@ async def test_only_the_last_event_per_entity_decides_whether_a_read_stands(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     # The read saw the outsider with no role.
     for data in [gained, same] if last_matches else [same, gained]:
         state.parsers["GUILD_MEMBER_UPDATE"](data)
@@ -2564,7 +2859,7 @@ async def test_an_event_that_is_not_an_update_blocks_the_read_that_is_running(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["GUILD_MEMBER_UPDATE"](_raw_member(fake.OUTSIDER))  # equals the read
     state.parsers["GUILD_MEMBER_ADD"](_raw_member(fake.OUTSIDER + 1))
     with capture_logs() as logs:
@@ -2644,10 +2939,10 @@ async def _scripted(
             ("GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER, fake.FRIEND), "nick": "m"}),
             ("GUILD_MEMBER_ADD", _raw_member(51)),  # never at Discord: it blocks the read
         ]:
-            gate, reads = _gate(server), server.reads["members"]
+            gate = _gate(server)
             clock.now += timedelta(seconds=300)
             await audience.tick([world.guild])
-            await _eventually(lambda reads=reads: _members_read(world, reads + 1))
+            await asyncio.wait_for(gate.entered.wait(), 5)
             state.parsers[event](data)
             gate.set()
             await audience.settle()
@@ -2777,3 +3072,70 @@ async def test_each_read_logs_how_the_folded_events_compare(
         "step2_exact",
         "computes",
     }, "counts, kinds and reasons only: no member, name or payload"
+
+
+@pytest.mark.timeout(5)
+async def test_settle_yields_to_a_finished_reconciles_removal(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A reconcile can be done while the callback that frees its slot is still queued."""
+    world = World()
+    audience = AudienceSync(db_session_factory, reader=None, clock=Clock(), debounce_s=0)
+    audience.connected()
+    before = asyncio.all_tasks()
+    await audience.resumed([world.guild])
+    (task,) = asyncio.all_tasks() - before
+    while not task.done():
+        await asyncio.sleep(0)
+    await audience.settle()
+
+
+async def test_admission_invalidation_retries_a_failed_write(monkeypatch):
+    from daimon.adapters.discord import bot as bot_module
+
+    invalidate = AsyncMock(side_effect=[RuntimeError("busy"), RuntimeError("busy"), None])
+    pause = AsyncMock()
+    monkeypatch.setattr(bot_module, "mark_material_change", invalidate)
+    await bot_module.DaimonBot._invalidate_admission(_bot(), 1, pause=pause)
+    assert invalidate.await_count == 3
+    assert pause.await_count == 2
+
+
+async def test_disconnect_limits_and_coalesces_admission_invalidations() -> None:
+    DaimonBot = _bot_class()
+    bot = _bot()
+    bot.guilds = [types.SimpleNamespace(id=guild_id) for guild_id in range(12)]
+    entered = asyncio.Queue()
+    allow = asyncio.Event()
+    seen = []
+    second_disconnect = asyncio.Event()
+    disconnects = 0
+    active = 0
+    peak = 0
+
+    async def invalidate(guild_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        seen.append(guild_id)
+        entered.put_nowait(guild_id)
+        await allow.wait()
+        active -= 1
+
+    async def disconnected(guilds):
+        nonlocal disconnects
+        disconnects += 1
+        if disconnects == 2:
+            second_disconnect.set()
+
+    bot._audience_sync.disconnected = disconnected
+    bot._invalidate_admission = invalidate
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        tasks.create_task(DaimonBot.on_disconnect(bot))
+        for _ in range(4):
+            await entered.get()
+        tasks.create_task(DaimonBot.on_disconnect(bot))
+        await second_disconnect.wait()
+        assert peak == 4
+        allow.set()
+    assert sorted(seen) == [0, 0, 1, 1, 2, 2, 3, 3, *range(4, 12)]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -88,7 +89,7 @@ async def test_inline_pat_storage_is_refused(
 ) -> None:
     await make_tenant(db_session, platform="discord", workspace_id="test-guild-inline-pat-load")
     runtime = _runtime_with_settings(
-        build_stub_anthropic(), tenant_id=uuid.uuid4(), public_url=None
+        build_stub_anthropic(), sessionmaker=db_session_factory, public_url=None
     )
     agent_id = uuid.uuid4()
     with pytest.raises(ValueError, match="GitHub App grant"):
@@ -102,16 +103,18 @@ async def test_inline_pat_storage_is_refused(
 
 
 def _runtime_with_settings(
-    anthropic: Any, *, tenant_id: uuid.UUID, public_url: HttpUrl | None
+    anthropic: Any,
+    *,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    public_url: HttpUrl | None,
 ) -> DiscordRuntime:
     """Build a DiscordRuntime carrying just the bits write.py touches."""
-    _ = tenant_id  # runtime no longer carries tenant_id; threaded into helpers
     settings = MagicMock()
     settings.mcp.public_url = public_url
     return DiscordRuntime(
         settings=settings,
         anthropic=anthropic,
-        sessionmaker=MagicMock(),
+        sessionmaker=sessionmaker,
         notebook_rate_limiter=RateLimiter(max_requests=999),
         billing_config=None,
         deployment_default=DeploymentDefault(),
@@ -121,6 +124,7 @@ def _runtime_with_settings(
 
 
 async def test_create_blank_agent_is_not_marked_managed(
+    db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
@@ -153,6 +157,7 @@ async def test_create_blank_agent_is_not_marked_managed(
         references: object = None,
         sessions: object = None,
         create_only: bool = False,
+        on_provider_create: Callable[[str], None] | None = None,
     ) -> Any:
         captured["managed"] = managed
         captured["account_id"] = account_id
@@ -166,7 +171,9 @@ async def test_create_blank_agent_is_not_marked_managed(
 
     monkeypatch.setattr(agent_lifecycle, "find_agents_by_daimon_tag", _no_collision)
 
-    runtime = _runtime_with_settings(build_stub_anthropic(), tenant_id=tenant_id, public_url=None)
+    runtime = _runtime_with_settings(
+        build_stub_anthropic(), sessionmaker=db_session_factory, public_url=None
+    )
 
     await create_blank_agent(
         runtime,
@@ -191,6 +198,7 @@ async def test_create_blank_agent_is_not_marked_managed(
 
 
 async def test_create_blank_agent_rejects_duplicate_tenant_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
@@ -218,7 +226,9 @@ async def test_create_blank_agent_rejects_duplicate_tenant_name(
 
     monkeypatch.setattr(agent_lifecycle, "find_agents_by_daimon_tag", _collision_found)
 
-    runtime = _runtime_with_settings(build_stub_anthropic(), tenant_id=tenant_id, public_url=None)
+    runtime = _runtime_with_settings(
+        build_stub_anthropic(), sessionmaker=db_session_factory, public_url=None
+    )
 
     with pytest.raises(AgentNameCollision, match="existing-agent") as caught:
         await create_blank_agent(
@@ -236,6 +246,7 @@ async def test_create_blank_agent_rejects_duplicate_tenant_name(
 
 
 async def test_create_blank_agent_rejects_name_held_by_other_owner(
+    db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
@@ -268,7 +279,9 @@ async def test_create_blank_agent_rejects_name_held_by_other_owner(
     monkeypatch.setattr(agent_lifecycle, "find_agents_by_daimon_tag", _collision_found)
     monkeypatch.setattr(agent_lifecycle, "reconcile_agent", _spy_reconcile)
 
-    runtime = _runtime_with_settings(build_stub_anthropic(), tenant_id=tenant_id, public_url=None)
+    runtime = _runtime_with_settings(
+        build_stub_anthropic(), sessionmaker=db_session_factory, public_url=None
+    )
 
     with pytest.raises(AgentNameCollision, match="taken-name") as caught:
         await create_blank_agent(
@@ -290,7 +303,10 @@ async def test_create_blank_agent_rejects_name_held_by_other_owner(
 
 @pytest.mark.asyncio
 async def test_create_blank_agent_queues_the_new_agents_face(
-    monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, account_id: uuid.UUID
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
 ) -> None:
     async def reconcile(*_args: Any, **_kwargs: Any) -> Any:
         outcome = MagicMock()
@@ -308,7 +324,9 @@ async def test_create_blank_agent_queues_the_new_agents_face(
         "queue_agent_face",
         lambda _factory, *, tenant_id, agent_name, **_: queued.append((tenant_id, agent_name)),
     )
-    runtime = _runtime_with_settings(build_stub_anthropic(), tenant_id=tenant_id, public_url=None)
+    runtime = _runtime_with_settings(
+        build_stub_anthropic(), sessionmaker=db_session_factory, public_url=None
+    )
 
     await create_blank_agent(
         runtime,

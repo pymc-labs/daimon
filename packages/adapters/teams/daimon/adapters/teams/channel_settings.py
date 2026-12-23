@@ -472,6 +472,7 @@ class ChannelSettingsDialog:
                     actor_account_id=account_id,
                     platform_skills=self._runtime.turn_deps.platform_skills,
                     surface="panel",
+                    settings=self._runtime.settings,
                     records=self._runtime.sessionmaker,
                 )
         except (SkillsListTruncatedError, anthropic.APIError):

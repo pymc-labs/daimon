@@ -56,7 +56,7 @@ from daimon.core.stores import (
     read_persisted_columns,
     thread_models,
 )
-from daimon.core.stores.domain import AgentBackendRevision
+from daimon.core.stores.domain import AgentBackendRevision, TurnOriginRow
 from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope
@@ -467,9 +467,29 @@ async def _lease_state(
     return LeaseState(slot=slot, last_fence=row.last_fence, active=active)
 
 
+async def held_lease_channel(session: AsyncSession, *, origin: TurnOriginRow) -> str | None:
+    """The channel of the Discord slot whose lease this turn's stamp names."""
+    return (
+        await session.scalars(
+            select(ThreadLease.channel_id).where(
+                ThreadLease.tenant_id == origin.tenant_id,
+                ThreadLease.platform == "discord",
+                ThreadLease.thread_id == origin.thread_id,
+                ThreadLease.account_id == str(origin.account_id),
+                ThreadLease.active["holder"].as_string() == origin.lease_holder,
+                ThreadLease.last_fence == origin.lease_fence,
+            )
+        )
+    ).one_or_none()
+
+
 async def current_lease(
-    session: AsyncSession, slot: Slot, *, lock: bool
-) -> tuple[Lease, datetime] | Literal["missing", "expired", "invalid"]:
+    session: AsyncSession,
+    slot: Slot,
+    *,
+    lock: bool,
+    expected: leases.Acquisition | None = None,
+) -> tuple[Lease, datetime] | Literal["missing", "expired", "invalid", "changed"]:
     check_persisted_read(session, select(ThreadLease.id), reject_new=True)
     try:
         with session.no_autoflush:
@@ -479,19 +499,19 @@ async def current_lease(
     if state is None or state.active is None:
         return "missing"
     active = state.active
-    if not (
-        state.slot == active.slot == slot
-        and state.last_fence == active.fence
-        and active.fence > 0
-        and active.holder.strip()
-        and active.turn_id.strip()
-        and active.acquired_at.utcoffset() is not None
-        and active.expires_at.utcoffset() is not None
-    ):
+    if not (state.slot == active.slot == slot and state.last_fence == active.fence):
         return "invalid"
+    try:
+        active_key = leases.acquisition_key(active)
+        expires_at = leases.lease_instant(active.expires_at)
+        expected_key = leases.acquisition_key(expected) if expected is not None else None
+    except ValueError:
+        return "invalid"
+    if expected_key is not None and active_key != expected_key:
+        return "changed"
     with session.no_autoflush:
         now = await database_clock(session)
-    return "expired" if active.expires_at <= now else (active, now)
+    return "expired" if expires_at <= now else (active, now)
 
 
 async def _locked_lease_state(session: AsyncSession, slot: Slot) -> LeaseState | None:

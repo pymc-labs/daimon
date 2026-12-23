@@ -361,7 +361,9 @@ async def world(sm: Factory) -> World:
 
 
 async def erase_a(world: World) -> AccountPurgeResult:
-    return await purge_account(sm=world.sm, account_id=world.a.account_id)
+    return await purge_account(
+        doors=(), confirmation=None, sm=world.sm, account_id=world.a.account_id
+    )
 
 
 # Erasure and the preview
@@ -530,7 +532,13 @@ async def test_the_erased_accounts_private_provider_sessions_go_to_the_provider_
         sent.extend(sessions)
         return len(sent)
 
-    await purge_account(sm=world.sm, account_id=world.a.account_id, delete_provider=delete)
+    await purge_account(
+        doors=(),
+        confirmation=None,
+        sm=world.sm,
+        account_id=world.a.account_id,
+        delete_provider=delete,
+    )
 
     assert {(item.provider, item.session_id) for item in sent} == {
         ("anthropic", "session-private-a"),
@@ -545,7 +553,13 @@ async def test_a_provider_outage_never_fails_the_erasure(world: World) -> None:
     async def down(_: Iterable[mux_erasure.ProviderSession]) -> int:
         raise OSError("provider unreachable")
 
-    result = await purge_account(sm=world.sm, account_id=world.a.account_id, delete_provider=down)
+    result = await purge_account(
+        doors=(),
+        confirmation=None,
+        sm=world.sm,
+        account_id=world.a.account_id,
+        delete_provider=down,
+    )
 
     assert result.db.mux_binding_generations >= 1, "the committed erasure stands"
     assert await count(world.sm, "provider_binding_slot", "account_id = :a", a=world.a.key) == 0
@@ -577,7 +591,7 @@ async def test_orphaned_rows_are_erased_by_the_account_key_alone(sm: Factory) ->
             text("DELETE FROM platform_principals WHERE id = :p"), {"p": person.principal_id}
         )
     preview = await collect_purge_preview(sm=sm, account_id=person.account_id)
-    result = await purge_account(sm=sm, account_id=person.account_id)
+    result = await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert previewed(preview) == counts_of(result)
     assert (result.db.mux_leases, result.db.mux_release_requests) == (1, 1)
     assert result.db.mux_operations == 1
@@ -600,7 +614,7 @@ async def test_an_operation_owned_by_a_principal_of_the_account_is_erased(sm: Fa
     await store.begin_operation(
         elsewhere, key="principal-op", request_digest="d", operation_id="o", now=NOW
     )
-    result = await purge_account(sm=sm, account_id=person.account_id)
+    result = await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert result.db.mux_operations == 1
     assert await count(sm, "operation", "key = 'principal-op'") == 0
 
@@ -625,7 +639,7 @@ async def test_state_in_every_tenant_goes_including_an_archived_one(sm: Factory)
     before_other = {
         t: await rows(sm, t, "account_id = :o", o=other.key) for t in ("thread_lease", "operation")
     }
-    result = await purge_account(sm=sm, account_id=person.account_id)
+    result = await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert result.db.mux_slots == 2
     assert await count(sm, "provider_binding_slot", "account_id = :a", a=person.key) == 0
     assert {
@@ -635,7 +649,7 @@ async def test_state_in_every_tenant_goes_including_an_archived_one(sm: Factory)
     # Hard deletion of the archived tenant removes everything left in it, evidence included.
     assert await count(sm, "accounting_outbox", "tenant_id = :t", t=second) == 2
     async with sm() as session, session.begin():
-        await delete_tenant(session, tenant_id=second)
+        await delete_tenant(session, tenant_id=second, doors=())
     for table in (*MUX_TABLES, "accounting_binding_context"):
         if table != "erased_account":
             assert await count(sm, table, "tenant_id = :t", t=second) == 0, table
@@ -647,7 +661,7 @@ async def test_purging_an_account_with_no_mux_state_is_unchanged(sm: Factory) ->
     preview = await collect_purge_preview(sm=sm, account_id=person.account_id)
     assert set(previewed(preview).values()) == {0}
     assert preview.retained_shared_conversations.count == 0
-    result = await purge_account(sm=sm, account_id=person.account_id)
+    result = await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert result.db.accounts == 1 and set(counts_of(result).values()) == {0}
     assert result.mux_retained == mux_erasure.MuxRetained()
 
@@ -752,7 +766,7 @@ async def test_pending_and_applied_usage_settle_exactly_once_after_erasure(sm: F
     assert await count(sm, "accounting_outbox", "applied_at IS NULL") == 1
     assert await count(sm, "accounting_outbox", "applied_at IS NOT NULL") == 1
 
-    result = await purge_account(sm=sm, account_id=person.account_id)
+    result = await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert result.db.mux_slots == 1 and result.mux_retained.accounting_records == 2
     assert await count(sm, "provider_binding_slot") == 0
     assert await rows(sm, "accounting_outbox") == outbox_before
@@ -801,11 +815,11 @@ async def test_a_tenant_hard_delete_removes_the_settlement_evidence_and_its_cont
     store = PostgresStateStore(sm)
     where = thread(tenant_id, "evidence-thread")
     convo = await converse(store, person, "evidence", where)
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert await count(sm, "accounting_outbox", "binding_id = :b", b=convo.binding.id) == 1
     assert await count(sm, "accounting_binding_context") == 1
     async with sm() as session, session.begin():
-        await delete_tenant(session, tenant_id=tenant_id)
+        await delete_tenant(session, tenant_id=tenant_id, doors=())
     assert await count(sm, "accounting_outbox") == 0
     assert await count(sm, "usage_observation") == 0
     assert await count(sm, "accounting_binding_context") == 0

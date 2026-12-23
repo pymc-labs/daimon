@@ -45,6 +45,7 @@ from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_skills import fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BUDGET_CHANNEL
@@ -66,6 +67,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    tightens_shared_memory,
 )
 from daimon.core.session_exit import ReleaseFailed
 from daimon.core.session_fence_retry import retry_fences
@@ -90,13 +92,19 @@ from daimon.core.session_preparation_stages import (
     turn_is_active,
 )
 from daimon.core.session_seal import inherited_seal_ids, session_facts
-from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity, fingerprint_mutable
+from daimon.core.session_snapshot import (
+    SessionSnapshot,
+    fingerprint_identity,
+    fingerprint_mutable,
+    private_chat_shared_memory_read_only,
+)
 from daimon.core.session_update_ops import (
     AppliedOps,
     EnvMountLost,
     SessionBusy,
     apply_update_ops,
 )
+from daimon.core.skill_loading import session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
@@ -137,7 +145,7 @@ from daimon.core.turn.errors import (
     SessionBusyError,
 )
 from daimon.core.turn.posture import UsageRecorder
-from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn
+from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn, ReceiverOffer
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -471,6 +479,7 @@ async def _run_replacement(
     session_account_id: uuid.UUID,
     deadline: dt.datetime,
     now: dt.datetime,
+    receiver_replacement: bool = False,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
 
@@ -482,6 +491,10 @@ async def _run_replacement(
         # A failed replacement for B must not put a later C replacement on
         # B's retry schedule when the frozen agent configuration is unchanged.
         target_fingerprint = fingerprint_identity(desired)
+        if receiver_replacement:
+            target_fingerprint = hashlib.sha256(
+                f"{target_fingerprint}:receiver".encode()
+            ).hexdigest()
         if "budget_channel" in reasons:
             target = f"{target_fingerprint}:{admission.budget_channel_id!r}"
             target_fingerprint = hashlib.sha256(target.encode()).hexdigest()
@@ -600,6 +613,7 @@ async def _run_replacement(
         old_session_id=row.ma_session_id,
         new_session_id=fresh.ma_session_id,
         transfer_kind=None if replacement is None else replacement.transfer_kind,
+        **({"trigger": "untried_receiver_offer"} if receiver_replacement else {}),
     )
     return _Replaced(
         fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
@@ -627,6 +641,7 @@ def _replaced_outcome(
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
+        has_previous_session=replacement.has_previous_session,
     )
 
 
@@ -689,6 +704,7 @@ async def prepare_session_for_turn(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
+    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Queue before the advisory-lock transaction checks out a connection."""
 
@@ -709,6 +725,7 @@ async def prepare_session_for_turn(
                 deadline=deadline,
                 now=now,
                 find_carry_over=find_carry_over,
+                receiver_offer=receiver_offer,
             )
 
     return await retry_fences(attempt)
@@ -782,6 +799,7 @@ async def _prepare_session_for_turn_locked(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
+    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Find, refresh or replace this caller's session, then bind its recorder.
 
@@ -837,6 +855,12 @@ async def _prepare_session_for_turn_locked(
             dict.fromkeys((*prior_pending, *(url for url in refused if url not in prior_sent)))
         )
         continuity = _with_unavailable_notice(continuity, pending)
+        if fresh.skill_notice is not None:
+            # Kept for the session's first send, so a turn that never sent still tells it.
+            prefix = "\n\n".join(
+                text for text in (continuity.user_prefix, fresh.skill_notice) if text
+            )
+            continuity = replace(continuity, user_prefix=prefix)
         snapshot = fresh.snapshot.model_copy(
             update={
                 "unavailable_notice_pending": (),
@@ -852,6 +876,13 @@ async def _prepare_session_for_turn_locked(
         )
         if pending or prior_sent:
             await _persist_refresh(deps.sessionmaker, id=fresh.mapping_id, snapshot=snapshot)
+        installed = {(slot.name, slot.digest) for slot in snapshot.receiver_bindings}
+        if {(name, digest) for name, digest, _ in snapshot.receiver_offered} - installed:
+            log.info(
+                "session_preparation.receiver_install_refused",
+                session_id=fresh.ma_session_id,
+                reason="offered_receiver_not_mounted",
+            )
         return prepared(
             ma_session_id=fresh.ma_session_id,
             mapping_id=fresh.mapping_id,
@@ -962,6 +993,9 @@ async def _prepare_session_for_turn_locked(
             if (
                 recorded is None
                 and not fresh_start
+                and not private_chat_shared_memory_read_only(
+                    channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+                )
                 and not admission.memory_read_only
                 and admission.hold is None
                 and not admission.relay_scoped
@@ -1008,11 +1042,16 @@ async def _prepare_session_for_turn_locked(
             fresh_start = True
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
-        built_with = (
+        keeps = not fresh_start and not handed_over
+        values = (
             SessionIdentity.frozen(recorded.identity_features)
-            if recorded is not None and not fresh_start and not handed_over
-            else admission.identity
+            if recorded is not None and keeps
+            else None
         )
+        built_with = session_identity(admission, deps.mcp, values)
+        # Only the desired snapshot is trimmed: a session created from `admission` trims
+        # its own and tells its agent what was left out (`create_ma_session`).
+        attached = fit_attached(built_with, admission).kept
         desired = await desired_snapshot_for(
             deps.sessionmaker,
             agent=admission.agent,
@@ -1032,15 +1071,18 @@ async def _prepare_session_for_turn_locked(
                 admission.shared_owner is None
                 and deps.mcp.public_url is not None
                 and deps.mcp.jwt_secret is not None
-                and any(server.name == "daimon-mcp" for server in admission.agent.mcp_servers)
             ),
             memory_read_only=admission.memory_read_only,
+            shared_memory_read_only=private_chat_shared_memory_read_only(
+                channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+            ),
             asks_before_publishing=admission.asks_before_publishing,
             confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
             daimon_rule_tools=admission.daimon_rule_tools,
             toolset=admission.toolset,
-            channel_skills=built_with.extra_skills(
-                admission.channel_skills, admission.platform_skill_ids
+            channel_skills=built_with.extra_skills(attached, admission.platform_skill_ids),
+            loadable_skills=built_with.loadable_skills(
+                admission.agent.skills, attached, admission.platform_skill_ids
             ),
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,
@@ -1088,6 +1130,17 @@ async def _prepare_session_for_turn_locked(
                 forced_app_installation_ids=forced_installations,
             )
 
+        receiver_replacement = False
+        if (
+            receiver_offer is not None
+            and not isinstance(decision, ReplaceSession)
+            and recorded is not None
+            and await receiver_offer(admission, recorded, row.ma_session_id)
+        ):
+            receiver_replacement = True
+            reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons
+            decision = ReplaceSession(reasons=tuple(dict.fromkeys((*reasons, "mcp_servers"))))
+
         async def on_current(
             continuity: ContinuityOutcome,
             model_id: str,
@@ -1131,9 +1184,9 @@ async def _prepare_session_for_turn_locked(
             model_choice_id(admission.agent.model) if recorded is None else recorded.pricing_id
         )
 
-        tightening_memory = admission.memory_read_only and (
-            recorded is None or not recorded.memory_read_only
-        )
+        tightening_memory = (
+            admission.memory_read_only and (recorded is None or not recorded.memory_read_only)
+        ) or tightens_shared_memory(recorded, desired)
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
         # it never runs again once the place has moved on.
@@ -1248,6 +1301,7 @@ async def _prepare_session_for_turn_locked(
                 desired=desired,
                 reasons=decision.reasons,
                 fresh_start=fresh_start,
+                receiver_replacement=receiver_replacement,
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
@@ -1305,6 +1359,7 @@ async def _prepare_session_for_turn_locked(
                 ),
                 hold=admission.hold if admission.shared_owner is None else None,
                 slack_turn_context_id=admission.slack_turn_context_id,
+                settings=deps.settings,
             )
 
         if isinstance(decision, ReuseAsIs):

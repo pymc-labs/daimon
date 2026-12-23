@@ -3374,6 +3374,7 @@ async def _fire_with_fake_turn(
     final: str = "Weekly summary: all green.",
     reports_problem: bool = False,
     agent_post_tool: str = "send_message",
+    turn_refusal: Exception | None = None,
 ) -> tuple[RoutineRow, dict[str, object]]:
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -3410,6 +3411,8 @@ async def _fire_with_fake_turn(
 
     async def fake_run_turn(**kwargs: object) -> object:
         seen.update(kwargs)
+        if turn_refusal is not None:
+            raise turn_refusal
         blocks: list[ToolUseBlock] = []
         if agent_posts_to is not None:
             blocks.append(
@@ -3482,6 +3485,30 @@ async def _fire_with_fake_turn(
         after = await get_routine(s, row.id, tenant_id=tenant.id)
     assert after is not None
     return after, seen
+
+
+async def test_claude_channel_routine_records_membership_refusal_without_alerting(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from structlog.testing import capture_logs
+
+    rest = _SentDms()
+    with capture_logs() as logs:
+        after, seen = await _fire_with_fake_turn(
+            db_session,
+            db_session_factory,
+            monkeypatch,
+            destination=("channel", "234"),
+            agent_posts_to=None,
+            send_dm=rest,
+            turn_refusal=AdmissionDenied(reason="membership_unavailable"),
+        )
+    assert seen and after.last_error is not None and "Try again in a minute." in after.last_error
+    assert after.enabled and after.delivery_status is None and not rest.sent
+    assert not any(log["event"] == "routine.fire_failed" for log in logs)
 
 
 async def test_fire_without_destination_is_unchanged(
@@ -4204,6 +4231,15 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         secret=b"a" * 32,
         now=datetime.now(UTC) - timedelta(hours=2),
     )
+    _, scoped_jti, _ = await mint_chat_mcp_token(
+        db_session,
+        account_id=account.id,
+        agent_id=uuid.uuid4(),
+        secret=b"a" * 32,
+        now=old,
+        chat_session_id=str(uuid.uuid4()),
+        receiver_name="reports",
+    )
     receiver_old, receiver_recent, receiver_live, user_label = (uuid.uuid4() for _ in range(4))
     now = datetime.now(UTC)
     for jti, expiry, label in (
@@ -4228,6 +4264,7 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         assert await get_mcp_token(session, jti=expired_jti) is None
         assert await get_mcp_token(session, jti=recent_jti) is not None
         assert await get_mcp_token(session, jti=receiver_old) is None
+        assert await get_mcp_token(session, jti=scoped_jti) is None
         for surviving in (receiver_recent, receiver_live, user_label):
             assert await get_mcp_token(session, jti=surviving) is not None
 
@@ -4953,7 +4990,7 @@ async def _role_gated_fire(
     fetch: Callable[..., Awaitable[object]] | None,
     *,
     send_dm: _SentDms | None = None,
-    gated_name: str = "daimon",
+    gated_name: str | None = "daimon",
     ran_agent_name: str = "daimon",
     fires: int = 1,
 ) -> tuple[RoutineRow, dict[str, object]]:
@@ -4966,7 +5003,11 @@ async def _role_gated_fire(
         monkeypatch,
         destination=None,
         agent_posts_to=None,
-        policy=TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))}),
+        policy=(
+            TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))})
+            if gated_name is not None
+            else TenantAccessPolicy(invoker_role_ids=("123",))
+        ),
         membership_resolver=CachedMembershipResolver(fetch) if fetch is not None else None,  # type: ignore[arg-type]
         send_dm=send_dm,
         ran_agent_name=ran_agent_name,
@@ -5204,15 +5245,19 @@ async def test_routine_refuses_a_non_member_without_pausing(
     assert not rest.sent
 
 
-async def test_routine_role_gated_agent_retries_when_membership_is_unreadable(
+@pytest.mark.parametrize("gated_name", ["daimon", None], ids=["agent-role", "workspace-role"])
+async def test_routine_role_gate_retries_when_membership_is_unreadable(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    gated_name: str | None,
 ) -> None:
     async def fetch(*_args: object) -> object:
         raise RuntimeError("discord down")
 
-    after, seen = await _role_gated_fire(db_session, db_session_factory, monkeypatch, fetch)
+    after, seen = await _role_gated_fire(
+        db_session, db_session_factory, monkeypatch, fetch, gated_name=gated_name
+    )
     assert not seen
     assert after.last_error == "membership_unavailable"
 
@@ -5789,6 +5834,24 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
     return configure
 
 
+async def test_once_uses_the_advisory_engine_for_push_resync(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    app_engine = startup.engine
+    lock_engine = app_engine.execution_options()
+
+    def engine_for_role(_url, *, role, **_kwargs):
+        return {"app": app_engine, "advisory_lock": lock_engine}[role]
+
+    async def resync(*, engine, **_kwargs):
+        assert engine is lock_engine
+
+    drain = unittest.mock.AsyncMock(side_effect=resync)
+    monkeypatch.setattr(scheduler_main, "build_engine", engine_for_role)
+    monkeypatch.setattr(scheduler_main, "_drain_github_push_resync", drain)
+    assert await startup.run("--once", engine=None) == 0
+    drain.assert_awaited_once()
+
+
 async def _receiver_test_provider(settings: Settings) -> AsyncAnthropic:
     return AsyncAnthropic(
         api_key=settings.anthropic.resolved_api_key(),
@@ -5830,6 +5893,141 @@ async def _receiver_state(startup, work):
 
 def _forbid_receiver_calls(*_args, **_kwargs):
     pytest.fail("this startup must not reach that operation")
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_receiver_active_lock_probe_runs_with_empty_queue(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="jwt" if limited else None, interval=3600)
+    erasure_done, tick_blocked = asyncio.Event(), asyncio.Event()
+    probe_started, tick_cancelled = asyncio.Event(), asyncio.Event()
+    real_sweep = scheduler_main.sweep_erasure
+
+    async def sweep(*args, **kwargs):
+        result = await real_sweep(*args, **kwargs)
+        assert result
+        erasure_done.set()
+        return result
+
+    async def tick(**_kwargs):
+        tick_blocked.set()
+        try:
+            await asyncio.Future()
+        finally:
+            tick_cancelled.set()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def install_probe(lock):
+        await watch(lock)
+        raw = lock.raw
+        original = type(raw).fetchval
+
+        async def fetchval(driver, query, *args, **kwargs):
+            if driver is not raw or query != "SELECT 1":
+                return await original(driver, query, *args, **kwargs)
+            await erasure_done.wait()
+            if not limited:
+                await tick_blocked.wait()
+            probe_started.set()
+            raise TimeoutError
+
+        monkeypatch.setattr(type(raw), "fetchval", fetchval)
+
+    monkeypatch.setattr(scheduler_main, "sweep_erasure", sweep)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", install_probe)
+    monkeypatch.setattr(scheduler_main, "OWNER_PROBE_INTERVAL_S", 0)
+
+    run = asyncio.create_task(startup.run())
+    try:
+        await erasure_done.wait()
+        if not limited:
+            await tick_blocked.wait()
+        await asyncio.wait_for(probe_started.wait(), timeout=2)
+        assert await run == 1
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+    assert tick_cancelled.is_set() is not limited
+
+
+async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_startup, monkeypatch):
+    startup = receiver_startup(interval=3600)
+    pending = asyncio.Event()
+    dispatched = []
+    real_probe = scheduler_main._SchedulerLock.probe
+
+    async def probe(owner):
+        pending.set()
+        await real_probe(owner)
+
+    async def tick(**_kwargs):
+        dispatched.append(True)
+
+    async def run_two_ticks(*, tick, **_kwargs):
+        await tick()
+        assert len(dispatched) == 1
+        async with owner._use_connection, asyncio.TaskGroup() as tasks:
+            waiting_tick = tasks.create_task(tick())
+            await pending.wait()
+            startup.handlers[signal.SIGTERM]()
+            await waiting_tick
+            assert not owner.lost.is_set()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal owner
+        await watch(lock)
+        owner = lock
+
+    owner = None
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "probe", probe)
+    monkeypatch.setattr(scheduler_main, "_run_loops", run_two_ticks)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_SCHEDULER_LOCK_CHECK_BUDGET_S", 0.25)
+    assert await startup.run() == 0
+    assert dispatched == [True]
+
+
+async def test_receiver_once_cancels_claim_on_lock_termination(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    backend = None
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal backend
+        await watch(lock)
+        backend = lock.raw.get_server_pid()
+
+    async def tick(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_send_held_owner_notices", _forbid_receiver_calls)
+    run = asyncio.create_task(startup.run("--once"))
+    try:
+        await started.wait()
+        assert backend is not None
+        async with startup.engine.connect() as control:
+            assert await control.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend})
+        assert await asyncio.wait_for(asyncio.shield(run), timeout=2) == 1
+        assert cancelled.is_set()
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
 
 async def test_receiver_pass_runs_once_without_a_provider_key(receiver_startup, monkeypatch):
@@ -6300,10 +6498,22 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
                         text("SELECT pg_terminate_backend(:pid, 500)"),
                         {"pid": backend},
                     )
+                await asyncio.Future()  # confirmed loss must cancel the in-flight exchange
         else:
             startup.handlers[signal.SIGTERM]()
         return _RECEIVER_PREVIEW
 
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    hard_exits = []
+
+    def observe_hard_exit(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if callback is os._exit:
+            hard_exits.append(handle)
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", observe_hard_exit)
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
     try:
@@ -6311,10 +6521,15 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
             code = await startup.run(*(["--once"] if not limited else []))
         assert posts == [_RECEIVER_REQUEST], "the old scheduler must not send a second POST"
         assert code == 1 and len(ownership) == 1 and ownership[0].closed
+        assert len(hard_exits) == 1 and hard_exits[0].cancelled(), (
+            "a finished shutdown must not leave a timer that ends the process"
+        )
         assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
             {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
         ]
-        assert (await _receiver_state(startup, first)).op == "erase"
+        assert (await _receiver_state(startup, first)).op == (
+            "preview" if loss == "terminated" else "erase"
+        )
         assert await _receiver_state(startup, second) == second
     finally:
         if replacement is not None:
@@ -6333,7 +6548,7 @@ async def test_receiver_lock_loss_skips_new_chat_claims(receiver_startup, monkey
         waited.append(True)
         await actual_wait(chats)
 
-    async def no_ownership(_connection, _key):
+    async def no_ownership(_connection, _key, **_kwargs):
         return False
 
     monkeypatch.setattr(scheduler_main, "_holds_scheduler_lock", no_ownership)

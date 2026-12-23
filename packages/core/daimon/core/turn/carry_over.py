@@ -293,6 +293,7 @@ async def carry_over(
             system_blocks=framing.system.blocks if framing.system is not None else (),
             predecessor_session_id=old.session_id,
             files=held_files(target_artifacts),
+            has_previous_session=framing.has_previous_session,
         ),
         mounts=mounts,
     )

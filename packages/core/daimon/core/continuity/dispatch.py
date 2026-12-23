@@ -36,10 +36,10 @@ from daimon.core.continuity.wakes import (
     WakeClaim,
     busy_retry_at,
     claim_wake,
-    is_transient_denial,
     keep_wake,
     list_dispatchable_wakes,
     release_wake,
+    retry_admission_denial,
     settle_wake,
     start_wake,
 )
@@ -52,6 +52,7 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
     TurnNotStarted,
 )
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.protection import protection_state
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -320,14 +321,21 @@ async def dispatch_pending_continuations(
                 else:
                     await _settle(sessionmaker, claim, f"not_started:{exc.result}", now, row=row)
             except AdmissionDenied as exc:
-                # Held to the same gates as a mention: a busy or cooling provider is
-                # offered again, any other refusal is final.
-                if is_transient_denial(exc):
-                    await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
-                else:
-                    await _settle(
-                        sessionmaker, claim, f"admission_denied:{exc.reason}", now, row=row
+                if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
+                    continue
+                reason = f"admission_denied:{exc.reason}"
+                if exc.reason == "membership_unavailable" and not exc.send_attempted:
+                    if settle_before_notice:
+                        await _settle(sessionmaker, claim, reason, now, row=row)
+                    await notify(
+                        row,
+                        admission_refusal_text(exc.reason, RefusalNouns.for_caller(platform)),
+                        reason=reason,
                     )
+                    if not settle_before_notice:
+                        await _settle(sessionmaker, claim, reason, now, row=row)
+                else:
+                    await _settle(sessionmaker, claim, reason, now, row=row)
             except SessionBusyError as busy:
                 # Nothing ran: the same row goes back to pending with its claim refunded.
                 retry_at = busy_retry_at(row, now=now(), not_before=busy.retry_after)

@@ -30,6 +30,7 @@ from daimon.core.discord_membership import (
     discord_client,
     discord_get,
 )
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.routine_delivery import discord_creator_may_post
 from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
 from daimon.core.stores.domain import RoutineDestinationKind
@@ -111,9 +112,18 @@ class DiscordRestDestinationResolver:
             # Discord didn't answer, rate-limited, or sent what can't be read: not a no.
             raise _unchecked(destination_id) from err
 
-    async def _get(self, client: httpx.AsyncClient, path: str) -> _Json | None:
+    async def _get(
+        self, client: httpx.AsyncClient, path: str, *, membership: bool = False
+    ) -> _Json | None:
         response = await discord_get(client, path)
-        if response.status_code in (403, 404):
+        if response.status_code == 403 or (
+            response.status_code == 404
+            and (
+                not membership
+                or classify_discord_member_404(response.status_code, response.content)
+                == "not_member"
+            )
+        ):
             return None
         response.raise_for_status()
         raw: object = response.json()
@@ -170,7 +180,9 @@ class DiscordRestDestinationResolver:
         is_thread_member = False
         if is_private and not (administrator or manage_threads):
             member = await self._get(
-                client, f"channels/{destination_id}/thread-members/{self._owner_id}"
+                client,
+                f"channels/{destination_id}/thread-members/{self._owner_id}",
+                membership=True,
             )
             is_thread_member = member is not None
         if not discord_creator_may_post(
@@ -200,7 +212,7 @@ class DiscordRestDestinationResolver:
     async def _owner_bits(self, client: httpx.AsyncClient, channel: _Json) -> int:
         """The owner's permission bits in `channel`, from their roles and its overwrites."""
         guild, owner = self._guild_id, self._owner_id
-        member = await self._get(client, f"guilds/{guild}/members/{owner}")
+        member = await self._get(client, f"guilds/{guild}/members/{owner}", membership=True)
         guild_data = await self._get(client, f"guilds/{guild}")
         roles = await discord_get(client, f"guilds/{guild}/roles")
         roles.raise_for_status()

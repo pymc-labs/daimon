@@ -19,7 +19,7 @@ from daimon.core._models import (
     WebAudit,
     WebThread,
 )
-from daimon.core.config import Settings, load_settings
+from daimon.core.config import McpIdentitySettings, Settings, load_settings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.retention import sweep
@@ -28,11 +28,12 @@ from daimon.core.stores import retention as retention_store
 from daimon.testing.factories import (
     make_account,
     make_dm_conversation,
+    make_erasure_receiver,
     make_security_audit_event,
     make_tenant,
     make_web_person,
 )
-from sqlalchemy import select, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -183,27 +184,54 @@ async def test_zero_keeps_records_forever(
 
 
 async def test_archived_tenant_is_retired_unless_installed_again(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
     settings: Settings,
 ) -> None:
-    gone = await make_tenant(db_session, workspace_id="gone")
-    back_id = derive_tenant_uuid(platform="discord", workspace_id="back")
-    back = await make_tenant(db_session, workspace_id="back", id=back_id)
-    await db_session.execute(
-        update(Tenant)
-        .where(Tenant.id.in_([gone.id, back.id]))
-        .values(archived_at=datetime.now(UTC) - timedelta(days=40))
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    receiver = make_erasure_receiver()
+    settings = settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(servers=[receiver]),
+        }
     )
-    await db_session.flush()
-    # A reinstall restarts the archive clock before it clears the archive.
-    await provision_tenant(db_session_factory, platform="discord", workspace_id="back")
+    async with sm.begin() as session:
+        gone = await make_tenant(session, workspace_id="1")
+        await make_account(session, tenant=gone, id=uuid.UUID(int=1))
+        back_id = derive_tenant_uuid(platform="discord", workspace_id="back")
+        back = await make_tenant(session, workspace_id="back", id=back_id)
+        await session.execute(
+            update(Tenant)
+            .where(Tenant.id.in_([gone.id, back.id]))
+            .values(archived_at=NOW - timedelta(days=40))
+        )
+        await session.flush()
 
-    await sweep(db_session_factory, settings, now=datetime.now(UTC))
+    await provision_tenant(sm, platform="discord", workspace_id="back")
 
-    retired = dict((await db_session.execute(select(Tenant.id, Tenant.retired_at))).tuples().all())
-    assert retired[gone.id] is not None, "a tenant archived past the window is retired, not deleted"
-    assert retired[back.id] is None, "a tenant being installed again is kept"
+    with capture_logs() as logs:
+        await sweep(sm, settings, now=NOW)
+
+    async with sm() as observer:
+        retired = dict(
+            (await observer.execute(select(Tenant.id, Tenant.retired_at))).tuples().all()
+        )
+        assert retired[gone.id] is not None, (
+            "a tenant archived past the window is retired, not deleted"
+        )
+        assert retired[back.id] is None, "a tenant being installed again is kept"
+
+        assert await erasure_work.pending_ids(observer) == (
+            uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+        ), "automatic retirement uses the enrolled workspace receiver"
+    assert [entry for entry in logs if entry["event"] == "tenant_retirement.erasure_pending"] == [
+        {
+            "event": "tenant_retirement.erasure_pending",
+            "tenant_id": str(gone.id),
+            "log_level": "warning",
+        }
+    ]
+    assert [entry["count"] for entry in logs if entry["event"] == "tenants.retired"] == [1]
 
 
 async def test_a_failing_rule_is_logged_and_the_others_still_run(
@@ -510,3 +538,274 @@ async def test_conversation_clock_covers_private_chats_web_threads_and_cli_outco
     )
     left = set(await db_session.scalars(select(TurnOutcome.session_id)))
     assert left == {"cli-new"}, "an old outcome no tenant owns goes with the deployment clock"
+
+
+@pytest.mark.parametrize("failure", ["capture", "status", "completed_before_status"])
+async def test_automatic_retirement_distinguishes_capture_and_warning_failure(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    receiver = make_erasure_receiver()
+    settings = settings.model_copy(update={"mcp_identity": McpIdentitySettings(servers=[receiver])})
+    account_id = uuid.UUID(int=1)
+    request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        other = await make_tenant(writer, workspace_id="2")
+        await make_account(writer, id=account_id, tenant=target)
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id.in_([target.id, other.id]))
+            .values(
+                archived_at=NOW - timedelta(days=40),
+            )
+        )
+
+    queries = []
+    capture_available = failure != "capture"
+    ensure = erasure_work.ensure_work
+    has_pending = getattr(erasure_work, "has_pending_for_workspace", None)
+
+    async def maybe_fail_capture(session, **kwargs):
+        if not capture_available:
+            raise ValueError("invalid receiver origin")
+        return await ensure(session, **kwargs)
+
+    async def maybe_fail_status(session, *, workspace):
+        queries.append(workspace)
+        if workspace == "discord:1":
+            if failure == "status":
+                await session.execute(text("SELECT 1 / 0"))
+            if failure == "completed_before_status":
+                async with sm.begin() as writer:
+                    saved = await erasure_work.get_pending(writer, request_id=request_id)
+                    assert isinstance(saved, erasure_work.ErasureWorkRow)
+                    assert await erasure_work.apply_answer(
+                        writer,
+                        work=saved,
+                        body=b'{"v":1,"op":"preview","erased":false,"counts":{"records":3}}',
+                    )
+                    saved = await erasure_work.get_pending(writer, request_id=request_id)
+                    assert isinstance(saved, erasure_work.ErasureWorkRow)
+                    assert await erasure_work.apply_answer(
+                        writer,
+                        work=saved,
+                        body=b'{"v":1,"op":"erase","erased":true,"counts":{"records":0}}',
+                    )
+        return await has_pending(session, workspace=workspace)
+
+    monkeypatch.setattr(erasure_work, "ensure_work", maybe_fail_capture)
+    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", maybe_fail_status, raising=False)
+    with capture_logs() as logs:
+        await sweep(sm, settings, now=NOW)
+    failures = [item for item in logs if item["event"] == "retention.tenant_failed"]
+    unavailable = [
+        item["tenant_id"]
+        for item in logs
+        if item["event"] == "tenant_retirement.erasure_status_unavailable"
+    ]
+    assert [item["count"] for item in logs if item["event"] == "tenants.retired"] == [
+        1 if failure == "capture" else 2
+    ]
+    assert [item["tenant_id"] for item in failures] == (
+        [str(target.id)] if failure == "capture" else []
+    )
+    assert unavailable == ([str(target.id)] if failure == "status" else [])
+    assert ("discord:1" in queries) is (failure != "capture")
+    assert all(item["event"] != "tenant_retirement.erasure_pending" for item in logs)
+    async with sm() as observer:
+        finished = dict(
+            (await observer.execute(select(Tenant.id, Tenant.retired_at))).tuples().all()
+        )
+        assert (finished[target.id] is None) is (failure == "capture")
+        assert finished[other.id] is not None
+        pending = await erasure_work.pending_ids(observer)
+        assert pending == ((request_id,) if failure == "status" else ())
+    if failure == "capture":
+        capture_available = True
+        with capture_logs() as recovered:
+            await sweep(sm, settings, now=NOW + timedelta(days=1))
+        assert [line["count"] for line in recovered if line["event"] == "tenants.retired"] == [1]
+        assert [
+            line["tenant_id"]
+            for line in recovered
+            if line["event"] == "tenant_retirement.erasure_pending"
+        ] == [str(target.id)]
+        async with sm() as observer:
+            assert await erasure_work.pending_ids(observer) == (request_id,)
+
+
+async def test_automatic_retirement_logs_no_private_failure_details(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    settings = settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings(servers=[make_erasure_receiver()])}
+    )
+    async with sm.begin() as writer:
+        tenant = await make_tenant(writer, workspace_id="1")
+        await make_account(writer, id=uuid.UUID(int=1), tenant=tenant)
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == tenant.id)
+            .values(
+                archived_at=NOW - timedelta(days=40),
+            )
+        )
+
+    sentinels = (
+        "account-private-marker",
+        "issuer-private-marker",
+        "https://private.example",
+        "credential-private-marker",
+    )
+
+    async def fail_capture(*args, **kwargs):
+        raise ValueError(" ".join(sentinels))
+
+    monkeypatch.setattr(erasure_work, "ensure_work", fail_capture)
+    with capture_logs() as logs:
+        await sweep(sm, settings, now=NOW)
+    failure = [item for item in logs if item["event"] == "retention.tenant_failed"]
+    assert failure == [
+        {
+            "event": "retention.tenant_failed",
+            "tenant_id": str(tenant.id),
+            "error_type": "StoreError",
+            "log_level": "warning",
+        }
+    ]
+    assert all(sentinel not in repr(logs) for sentinel in sentinels)
+    assert any(item["event"] == "retention.rule_incomplete" for item in logs)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "replaced_due",
+        "restored",
+        "rearchived",
+        "completed",
+        "corrupted",
+        "legacy_rearchive_due",
+        "null_archive",
+        "matched_completion",
+    ],
+)
+async def test_retention_rechecks_the_candidate_generation(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    from daimon.core import tenant_retirement
+    from daimon.core.stores import tenant_retirement as store
+    from daimon.core.stores import tenants
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    settings = settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings(servers=[make_erasure_receiver()])}
+    )
+    old = NOW - timedelta(days=40)
+    async with sm.begin() as writer:
+        tenant = await make_tenant(writer, workspace_id="1")
+        await make_account(writer, id=uuid.UUID(int=1), tenant=tenant)
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == tenant.id)
+            .values(
+                archived_at=None if change == "null_archive" else old,
+                retired_at=old - timedelta(seconds=1) if change == "legacy_rearchive_due" else None,
+            )
+        )
+    original = tenants.list_expired_archived_tenants
+    observed = []
+    starts, reads, winner = [], [], []
+    real_begin = store.begin_retirement
+    real_batch = store.purge_batch
+    real_pending = erasure_work.has_pending_for_workspace
+
+    async def change_after_selection(session, **kwargs):
+        picked = await original(session, **kwargs)
+        observed.extend(picked)
+        if change not in ("legacy_rearchive_due", "null_archive", "matched_completion"):
+            reader_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm.begin() as writer:
+                assert await writer.scalar(text("SELECT pg_backend_pid()")) != reader_pid
+                updates = {
+                    "replaced_due": {"created_at": tenant.created_at + timedelta(microseconds=1)},
+                    "restored": {"archived_at": None, "retired_at": None},
+                    "rearchived": {"archived_at": old + timedelta(seconds=1)},
+                    "completed": {"retired_at": old},
+                    "corrupted": {"retired_at": old - timedelta(seconds=1)},
+                }[change]
+                await writer.execute(update(Tenant).where(Tenant.id == tenant.id).values(**updates))
+        return picked
+
+    start_writes = []
+
+    def observe_write(conn, cursor, statement, params, context, executemany):
+        if statement.startswith(("INSERT ", "UPDATE ", "DELETE ")):
+            start_writes.append(statement)
+
+    async def observe_start(session, **kwargs):
+        connection = (await session.connection()).sync_connection
+        event.listen(connection, "before_cursor_execute", observe_write)
+        try:
+            started = await real_begin(session, **kwargs)
+        finally:
+            event.remove(connection, "before_cursor_execute", observe_write)
+        if isinstance(started, store.RetirementStart):
+            starts.append(started.archived_at)
+        return started
+
+    async def complete_concurrently(session, **kwargs):
+        if change == "matched_completion" and not winner:
+            waiting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm() as observer:
+                assert await observer.scalar(text("SELECT pg_backend_pid()")) != waiting_pid
+            winner.append(None)
+            winner[0] = await tenant_retirement.retire_with_result(
+                sm, tenant_id=tenant.id, doors=settings.mcp_identity.doors
+            )
+            assert winner[0] is not None
+            outcome = await real_batch(session, **kwargs)
+            assert outcome is None, "the automatic batch observes the matching manual completion"
+            return outcome
+        return await real_batch(session, **kwargs)
+
+    async def pending(session, *, workspace):
+        reads.append(workspace)
+        return await real_pending(session, workspace=workspace)
+
+    monkeypatch.setattr(tenants, "list_expired_archived_tenants", change_after_selection)
+    monkeypatch.setattr(store, "begin_retirement", observe_start)
+    monkeypatch.setattr(store, "purge_batch", complete_concurrently)
+    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", pending)
+    with capture_logs() as logs:
+        await sweep(sm, settings, now=NOW)
+    assert len(observed) == (0 if change == "null_archive" else 1)
+    should_retire = change in ("legacy_rearchive_due", "matched_completion")
+    if not should_retire:
+        assert start_writes == [], "an altered or ineligible candidate permits no start write"
+        assert starts == [], "an altered or ineligible candidate cannot start retirement"
+    assert [item["count"] for item in logs if item["event"] == "tenants.retired"] == (
+        [1] if should_retire else []
+    )
+    assert starts == {"legacy_rearchive_due": [old], "matched_completion": [old, old]}.get(
+        change, []
+    ), "an altered candidate never writes a fresh start"
+    assert reads == (["discord:1"] if should_retire else [])
+    async with sm() as observer:
+        pending = await erasure_work.pending_ids(observer)
+        assert pending == (
+            (uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),) if should_retire else ()
+        )

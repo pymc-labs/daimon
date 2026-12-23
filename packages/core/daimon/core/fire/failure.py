@@ -32,27 +32,39 @@ async def record_fire_error(
     reason: TerminationReason | None,
     *,
     error_class: str | None = None,
-) -> None:
-    """Record a failure on a FRESH session (never reuse fire's session), then tell the owner.
-
-    The log line carries only a fixed reason and the exception class, never `msg`,
-    which may hold exception text."""
+) -> bool | None:
+    """Return True for a confirmed write, False for uncertainty and None for a winner."""
     fixed = reason.value if reason is not None else msg
-    report_failure(
-        sm,
-        subject.tenant_id,
-        fixed,
-        error_class=error_class,
-        agent_id=subject.agent_id,
-        routine_id=subject.id,
-    )
+
+    def report() -> None:
+        report_failure(
+            sm,
+            subject.tenant_id,
+            fixed,
+            error_class=error_class,
+            agent_id=subject.agent_id,
+            routine_id=subject.id,
+        )
+
     try:
         async with asyncio.timeout(1), sm() as s, s.begin():
             told = await store.fail(s, error=msg, reason=reason)
-    except Exception:
-        log.exception("record_result(error) failed", routine_id=str(subject.id))
-        return
+    except asyncio.CancelledError:
+        report()
+        raise
+    except Exception as error:
+        report()
+        log.warning(
+            "record_result(error) failed",
+            routine_id=str(subject.id),
+            error_class=type(error).__name__,
+        )
+        return False
+    if told is None:
+        return None
+    report()
     store.tell_owner(reason, channel_told=told)
+    return True
 
 
 def report_failure(

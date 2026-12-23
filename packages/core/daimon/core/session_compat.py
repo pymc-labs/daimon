@@ -166,6 +166,12 @@ def _without(urls: tuple[str, ...], excluded: tuple[str, ...]) -> tuple[str, ...
     return tuple(url for url in urls if url not in excluded) if excluded else urls
 
 
+def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
+    return desired.shared_memory_read_only and (
+        recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)
+    )
+
+
 def identity_change_reasons(
     recorded: SessionSnapshot, desired: SessionSnapshot, *, now: datetime | None = None
 ) -> tuple[ChangeReason, ...]:
@@ -180,7 +186,11 @@ def identity_change_reasons(
             "model",
         ),
         (recorded.system_sha256 != desired.system_sha256, "system_prompt"),
-        (recorded.skills_sha256 != desired.skills_sha256, "skills"),
+        (
+            recorded.skills_sha256 != desired.skills_sha256
+            or recorded.loadable_skills != desired.loadable_skills,
+            "skills",
+        ),
         (recorded.environment_id != desired.environment_id, "environment"),
         (recorded.github_mode != desired.github_mode, "github_mode"),
         (
@@ -199,7 +209,11 @@ def identity_change_reasons(
         (recorded.repo_url != desired.repo_url, "repo_url"),
         (recorded.repo_branch != desired.repo_branch, "repo_branch"),
         (recorded.memory_store_id != desired.memory_store_id, "memory_store"),
-        (recorded.memory_read_only != desired.memory_read_only, "memory_access"),
+        (
+            recorded.memory_read_only != desired.memory_read_only
+            or tightens_shared_memory(recorded, desired),
+            "memory_access",
+        ),
         (
             # A session running without the caller's personal store keeps
             # running: adding it is no reason to end a live conversation, and
@@ -213,16 +227,8 @@ def identity_change_reasons(
         ),
         (
             recorded.vault_id != desired.vault_id
-            or (
-                desired.chat_session_id is not None
-                and (
-                    recorded.chat_session_id is None
-                    or (
-                        recorded.door_mount is not None
-                        and recorded.door_mount.execution_vault_id is None
-                    )
-                )
-            ),
+            or recorded.door_mount is not None
+            or (desired.chat_session_id is not None and recorded.chat_session_id is None),
             "vault",
         ),
         # The vault id above is carried over, never re-derived, so only this

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from daimon.core._models import AgentDraft, AgentVersion
+from daimon.core.db import allow_provider_lock_wait
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -45,6 +46,7 @@ class AgentVersionRow(BaseModel):
 
 async def lock_agent_edits(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> None:
     """Wait for, then hold until the transaction ends, the agent's edit lock."""
+    await allow_provider_lock_wait(session)
     await session.execute(
         select(
             func.pg_advisory_xact_lock(

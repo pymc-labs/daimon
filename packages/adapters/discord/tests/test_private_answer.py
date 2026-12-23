@@ -370,6 +370,25 @@ def _admitted(monkeypatch: pytest.MonkeyPatch, cog: DirectMessageCog) -> dict[st
     return fakes
 
 
+async def test_a_membership_lookup_failure_asks_the_asker_to_retry_privately(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant_id = await _tenant(db_session_factory, "720000968")
+    bot, cog = _world(db_session_factory)
+    fakes = _admitted(monkeypatch, cog)
+    fakes["admit_cold_dm"].side_effect = AdmissionDenied(reason="membership_unavailable")
+    token = cog.private_offers.add(_offer(tenant_id))
+    interaction = _interaction(bot, _member(ASKER, INTERNAL))
+
+    await press_private_answer(interaction, token)
+
+    [(text, ephemeral)] = _told(interaction)
+    assert ephemeral and "Try again in a minute." in text
+    fakes["start_cold_dm"].assert_not_awaited()
+    fakes["turn"].assert_not_awaited()
+    interaction.channel.send.assert_not_awaited()
+
+
 @pytest.mark.parametrize("closed", ["create_dm", "send"])
 async def test_a_closed_dm_says_so_privately_and_posts_nothing_in_the_room(
     db_session_factory: async_sessionmaker[AsyncSession],

@@ -2,7 +2,7 @@
 
 Facts (`daimon.core.audience_facts`) are written to the database so the scheduler and MCP
 processes read them. Their only source is a reconcile: one full REST read of the server
-(`audience_rest.DiscordRestReader`) turned into the room rule's inputs. The gateway cache
+(`discord_rest.DiscordRestReader`) turned into the room rule's inputs. The gateway cache
 never decides a fact.
 
 Each server has one owned reconcile task. Startup, the periodic pass, events and a resume
@@ -81,6 +81,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord._guild_identity import tenant_of
 from daimon.adapters.discord.audience_fold import (
     AudienceBasis,
     RoomRow,
@@ -93,18 +94,17 @@ from daimon.adapters.discord.audience_fold import (
 from daimon.adapters.discord.audience_raw import (
     RawChange,
     raw_change,
-    raw_facts_of,
     raw_facts_wanted,
 )
-from daimon.adapters.discord.audience_rest import (
+from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.discord_rest import (
     DiscordRestReader,
     GuildSnapshot,
     ReadFailed,
+    raw_facts_of,
     rooms_from_snapshot,
 )
-from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
-from daimon.adapters.discord.member_sync import tenant_of
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores import discord_raw_facts as raw_store
@@ -549,7 +549,11 @@ class AudienceSync:
             tasks += self._raw_writers.values()
             if not tasks:
                 return
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Not gather: on finished tasks it never yields, so a slot is never freed.
+            done, _ = await asyncio.wait(tasks)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()  # retrieved: settling does not report failures
 
     async def run(self, guilds: Callable[[], Iterable[discord.Guild]]) -> None:
         """Tick at once, then every `RENEW_EVERY_S`, until cancelled. Started by the

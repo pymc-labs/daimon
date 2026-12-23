@@ -625,6 +625,7 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
         else template_mcp.resolve
         if mcp_template
         else None,
+        origin_bound_mcp=mcp_template and deployment.source_capabilities is None,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=None if shared else template_mcp.finalize,
         controls=SessionControls(
@@ -771,4 +772,5 @@ BACKEND = replace(
     prepare_runtime=prepare_tenant_environment,
     shares_agent_threads=True,
     completions=_side_call_completions,
+    reaches_loader=True,
 )

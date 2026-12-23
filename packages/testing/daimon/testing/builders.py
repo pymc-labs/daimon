@@ -15,6 +15,7 @@ from typing import Any
 
 from anthropic.types.beta.file_metadata import FileMetadata
 from anthropic.types.beta.skill_list_response import SkillListResponse
+from daimon.core._models import LeadIntakeExecution, Routine, TurnOrigin
 from daimon.core.config import McpSettings
 from daimon.core.defaults.provisioning import ProvisionResult, provision_tenant
 from daimon.core.ma_resolver import new_resolver_cache
@@ -33,11 +34,66 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def _tenant_id(tenant: TenantRow | uuid.UUID) -> uuid.UUID:
     return tenant if isinstance(tenant, uuid.UUID) else tenant.id
+
+
+async def set_routine_enabled(
+    session: AsyncSession, routine_id: uuid.UUID, *, enabled: bool
+) -> None:
+    """Set the paused fact without changing the schedule or delivery state of the fixture."""
+    await session.execute(update(Routine).where(Routine.id == routine_id).values(enabled=enabled))
+
+
+async def new_routine_execution(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    expires_at: datetime,
+    revision: str | None,
+) -> uuid.UUID:
+    execution_id = uuid.uuid4()
+    session.add(
+        LeadIntakeExecution(
+            tenant_id=tenant_id,
+            id=execution_id,
+            routine_id=routine_id,
+            expires_at=expires_at,
+            routine_revision=revision,
+        )
+    )
+    await session.flush()
+    return execution_id
+
+
+async def update_routine_execution(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    execution_id: uuid.UUID,
+    expires_at: datetime,
+    revision: str | None,
+) -> None:
+    await session.execute(
+        update(LeadIntakeExecution)
+        .where(LeadIntakeExecution.tenant_id == tenant_id, LeadIntakeExecution.id == execution_id)
+        .values(expires_at=expires_at, routine_revision=revision)
+    )
+
+
+async def set_turn_attendance(
+    session: AsyncSession, origin_id: uuid.UUID, *, attended: bool
+) -> None:
+    await session.execute(
+        update(TurnOrigin)
+        .where(TurnOrigin.id == origin_id)
+        .values(attended=attended, human_invocation=attended)
+    )
 
 
 async def new_routine(

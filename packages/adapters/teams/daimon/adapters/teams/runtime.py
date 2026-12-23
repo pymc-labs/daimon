@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from secrets import randbits
 
@@ -27,8 +27,10 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
+from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
 from daimon.core.scope import DeploymentDefault
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
 from daimon.core.turn.outcomes import drain_outcomes
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -166,6 +168,8 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     sessionmaker = build_session_factory(
         engine,
@@ -176,43 +180,56 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
     resolver_cache = new_resolver_cache()
     billing_config = load_billing_config()
     owner_key = randbits(63)
-    async with (
-        hold_owner_key(engine, owner_key),
-        AsyncAnthropic(
-            api_key=settings.anthropic.resolved_api_key(),
-            base_url=str(settings.anthropic.base_url),
-            max_retries=MA_MAX_RETRIES,
-        ) as anthropic,
-        open_legacy_client(settings.anthropic) as legacy_anthropic,
-        httpx.AsyncClient(timeout=30.0) as http_client,
-    ):
-        turn_deps = build_turn_deps(
-            settings,
-            anthropic,
-            sessionmaker,
-            deployment_default=deployment_default,
-            resolver_cache=resolver_cache,
-            billing_config=billing_config,
-            legacy_anthropic=legacy_anthropic,
-        )
-        turn_deps.start_context_providers()
-        try:
-            yield TeamsRuntime(
-                settings=settings,
-                anthropic=anthropic,
-                sessionmaker=sessionmaker,
-                billing_config=billing_config,
-                http_client=http_client,
-                resolver_cache=resolver_cache,
-                turn_deps=turn_deps,
+    lock_engine = build_engine(
+        str(settings.database.url),
+        pool_size=1,
+        max_overflow=3,
+        pool_timeout=settings.database.pool_timeout,
+        role="advisory_lock",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
+    )
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(engine.dispose)
+        stack.push_async_callback(lock_engine.dispose)
+        async with (
+            hold_owner_key(lock_engine, owner_key),
+            AsyncAnthropic(
+                api_key=settings.anthropic.resolved_api_key(),
+                base_url=str(settings.anthropic.base_url),
+                max_retries=MA_MAX_RETRIES,
+            ) as anthropic,
+            open_legacy_client(settings.anthropic) as legacy_anthropic,
+            httpx.AsyncClient(timeout=30.0) as http_client,
+        ):
+            turn_deps = build_turn_deps(
+                settings,
+                anthropic,
+                sessionmaker,
                 deployment_default=deployment_default,
-                mcp_token_probe=probe_bearer_token,
-                owner_key=owner_key,
+                resolver_cache=resolver_cache,
+                billing_config=billing_config,
+                legacy_anthropic=legacy_anthropic,
             )
-        finally:
-            await turn_deps.context_providers.aclose()
-            await turn_deps.provider_clients.aclose()
-            await drain_outcomes()
-            await drain_ops_events()
-            await drain_budget_notices()
-            await engine.dispose()
+            turn_deps.start_context_providers()
+            try:
+                yield TeamsRuntime(
+                    settings=settings,
+                    anthropic=anthropic,
+                    sessionmaker=sessionmaker,
+                    billing_config=billing_config,
+                    http_client=http_client,
+                    resolver_cache=resolver_cache,
+                    turn_deps=turn_deps,
+                    deployment_default=deployment_default,
+                    mcp_token_probe=probe_bearer_token,
+                    owner_key=owner_key,
+                )
+            finally:
+                await finish_cleanup(
+                    turn_deps.context_providers.aclose,
+                    turn_deps.provider_clients.aclose,
+                    drain_outcomes,
+                    drain_ops_events,
+                    drain_budget_notices,
+                    lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
+                )

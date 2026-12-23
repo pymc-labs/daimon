@@ -24,7 +24,6 @@ from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_attachments, notice_fields
 from daimon.adapters.slack.external_access import host_only_notice
 from daimon.adapters.slack.gating import is_external_interactive
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.authz import Subject, origin_ids
 from daimon.core.confirmation import (
@@ -33,7 +32,7 @@ from daimon.core.confirmation import (
     ConfirmationHook,
     ConfirmationPrompt,
 )
-from daimon.core.native_admins import load_live_subject
+from daimon.core.membership import Membership
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.posted_controls.confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
@@ -60,9 +59,14 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     ONLY_ADMIN_MESSAGE,
     SAVE_FAILED_MESSAGE,
     STALE_RULE_MESSAGE,
+    RuleReader,
+    SaveResult,
     allowed_rule_scope,
+    rule_reader,
     save_always_allow,
+    save_and_present,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -122,7 +126,7 @@ class _PostedCard:
     retired: asyncio.Event = field(default_factory=asyncio.Event)
     check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None
     rule_factory: async_sessionmaker[AsyncSession] | None = None
-    rule_subject: Callable[[str], Awaitable[Subject]] | None = None
+    rule_subject: RuleReader | None = None
 
 
 class SlackConfirmationCards:
@@ -198,20 +202,29 @@ class SlackConfirmationCards:
 
         rule_factory = runtime.sessionmaker if runtime is not None else None
 
-        async def rule_subject(clicker: str) -> Subject:
-            from daimon.adapters.slack.admin_caller import admin_caller
+        async def read_membership(clicker: str, db: AsyncSession) -> Membership:
+            from daimon.adapters.slack.admin import resolve_requester
+            from daimon.core.stores.tenants import get_tenant
 
-            if runtime is None or tenant_id is None:
-                return Subject()
-            caller = await admin_caller(client, user_id=clicker)
-            async with runtime.sessionmaker() as session:
-                return await load_live_subject(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="slack",
-                    caller=caller,
-                    action=DelegatedAction.TOOL_RULES,
-                )
+            if tenant_id is None or not team_id:
+                return Membership()
+            tenant = await get_tenant(db, tenant_id)
+            if tenant is None or tenant.external_id != team_id:
+                return Membership()
+            requester = await resolve_requester(client, user_id=clicker, host_team_id=team_id)
+            if requester is None:
+                return Membership()
+            return Membership(
+                is_member=requester.is_host_member,
+                is_admin=requester.is_admin,
+            )
+
+        rule_subject = rule_reader(
+            rule_factory,
+            tenant_id=tenant_id,
+            platform="slack",
+            read_membership=read_membership,
+        )
 
         async def _confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
             if prompt.admin:
@@ -374,7 +387,7 @@ class SlackConfirmationCards:
             card: dict[str, Any] = payload.get("message") or {}
             where: dict[str, Any] = payload.get("channel") or {}
             subject = replace(
-                await posted.rule_subject(clicker),
+                await posted.rule_subject(clicker, None),
                 origin_channel_ids=origin_ids(
                     str(where.get("id") or "") or None,
                     card.get("thread_ts"),
@@ -393,26 +406,37 @@ class SlackConfirmationCards:
         if refusal := self._controls.claim_admin(token):
             await _ephemeral(posted, clicker, refusal)
             return
-        queue_card_edit(
-            _card_update(posted, "approved", answered_by=clicker, how="once"),
-            card_key=("slack", posted.channel, posted.ts),
-            failure_errors=(SlackApiError,),
-            failed_event="slack.tool_confirmation.edit_failed",
+
+        async def present(result: SaveResult) -> None:
+            if result == "saved" and not posted.retired.is_set():
+                how: ConfirmationHow = "always" if scope == "agent" else "channel"
+                await _edit(posted, "approved", answered_by=clicker, how=how)
+
+        save = start_rule_save(
+            save_and_present(
+                save_always_allow(
+                    posted.rule_factory,
+                    reference=reference,
+                    scope=scope,
+                    subject=subject,
+                    clicker=clicker,
+                    reload_subject=posted.rule_subject,
+                ),
+                present,
+            )
         )
-        posted.answered_edit_done.set()
         try:
-            result = await save_always_allow(
-                posted.rule_factory,
-                reference=reference,
-                scope=scope,
-                subject=subject,
-                clicker=clicker,
+            queue_card_edit(
+                _card_update(posted, "approved", answered_by=clicker, how="once"),
+                card_key=("slack", posted.channel, posted.ts),
+                failure_errors=(SlackApiError,),
+                failed_event="slack.tool_confirmation.edit_failed",
             )
         except Exception:
-            result = "failed"
-        if result == "saved" and not posted.retired.is_set():
-            how: ConfirmationHow = "always" if scope == "agent" else "channel"
-            await _edit(posted, "approved", answered_by=clicker, how=how)
+            log.warning("slack.tool_confirmation.edit_failed", exc_info=True)
+        finally:
+            posted.answered_edit_done.set()
+        result = await asyncio.shield(save)
         if result != "saved":
             await _ephemeral(
                 posted,

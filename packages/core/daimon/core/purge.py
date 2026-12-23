@@ -114,11 +114,10 @@ Deliberate carve-outs:
 
 from __future__ import annotations
 
-import asyncio
-import random
 import uuid
 from collections.abc import Iterable
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
+from datetime import timedelta
 from functools import partial
 from typing import Literal
 
@@ -127,8 +126,20 @@ from anthropic import APIError, AsyncAnthropic
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.erasure import ERASABLE, Principal, subject_of
-from daimon.core.errors import UserFacingError
+from daimon.core.config import DoorServer
+from daimon.core.erasure import (
+    ERASABLE,
+    ErasureMembershipChanged,
+    Principal,
+    pause_before_purge_retry,
+    purge_attempt,
+    recording_boundary,
+    retryable_purge_error,
+    subject_of,
+)
+from daimon.core.erasure import PURGE_ATTEMPTS as PURGE_ATTEMPTS
+from daimon.core.erasure import PURGE_LOCK_TIMEOUT as PURGE_LOCK_TIMEOUT
+from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
 from daimon.core.memory_resource import (
     delete_personal_memory_stores_for_account,
@@ -136,6 +147,7 @@ from daimon.core.memory_resource import (
 )
 from daimon.core.provider_purge import ProviderSessionDeleter, delete_provider_sessions
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import artifact_pages, erasure_capture, erasure_work
 from daimon.core.stores import dm_access as dm_access_store
 from daimon.core.stores import github_issued_tokens as github_issued_tokens_store
 from daimon.core.stores import github_links as github_links_store
@@ -146,9 +158,15 @@ from daimon.core.stores import privacy_session_deletes as privacy_deletes_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import security_audit as security_audit_store
 from daimon.core.stores import watches as watches_store
-from daimon.core.stores.domain import PlatformPrincipalRow
+from daimon.core.stores.domain import (
+    ChatPlatform,
+    CliPrincipalRow,
+    PlatformPrincipalRow,
+    WebPersonRow,
+    WebSessionRow,
+)
+from daimon.core.stores.web_sessions import lock_current_person
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -254,6 +272,46 @@ class AccountPurgeResult(BaseModel):
     mux_retained: mux_erasure_store.MuxRetained = Field(
         default_factory=mux_erasure_store.MuxRetained
     )
+    receiver_cleanup_queued: bool = False
+
+    def personal_memory_warning(self, display_name: str) -> str | None:
+        return None
+
+
+class AccountPurgeWithPendingMemory(AccountPurgeResult):
+    """Local deletion committed, but personal-memory cleanup was not confirmed."""
+
+    def personal_memory_warning(self, display_name: str) -> str:
+        return (
+            "We could not confirm deletion of all your personal memories "
+            f"from Anthropic. Ask the person who runs {display_name} to check."
+        )
+
+
+@dataclass(frozen=True)
+class ChatConfirmation:
+    tenant_id: uuid.UUID
+    platform: ChatPlatform
+    platform_user_id: str
+
+
+@dataclass(frozen=True)
+class WebConfirmation:
+    web_session: WebSessionRow
+    person: WebPersonRow
+    session_ttl: timedelta
+
+
+type PurgeConfirmation = ChatConfirmation | WebConfirmation
+
+
+class StalePurgeConfirmation(UserFacingError): ...
+
+
+class ErasureRecordingFailed(UserFacingError): ...
+
+
+class AccountPurgeUncertain(UserFacingError): ...
 
 
 async def _purge_principal_in_session(
@@ -285,11 +343,79 @@ class PrincipalPurgeResult(BaseModel):
     sessions: SessionDeletionReport = Field(default_factory=SessionDeletionReport)
 
 
+_STALE_CONFIRMATION = (
+    "I couldn't verify that this is still your account. "
+    "Nothing was deleted by this request. Open Privacy again."
+)
+_RECORDING_FAILED = (
+    "I couldn't save the deletion requests, so nothing was deleted. Please try again."
+)
+_COMMIT_UNCERTAIN = (
+    "I couldn't confirm whether your account was deleted. "
+    "Please check with the person who runs this service before trying again."
+)
+_PRINCIPAL_RECORDING_FAILED = "Could not preserve connected-server deletion work."
+
+
+async def _purge_principal_transaction(
+    session: AsyncSession,
+    *,
+    principal_id: uuid.UUID,
+    kind: Literal["cli", "platform"],
+    doors: tuple[DoorServer, ...],
+) -> tuple[Principal, PurgeReport] | None:
+    discovered = await identity_store.get_principal_by_id(
+        session, principal_id=principal_id, kind=kind
+    )
+    if discovered is None:
+        return None
+
+    await privacy_deletes_store.lock_account(session, account_id=discovered.account_id)
+    with_tenant = frozenset((discovered.tenant_id,))
+    async with recording_boundary(
+        StoreError(_PRINCIPAL_RECORDING_FAILED), event="purge.recording_failed"
+    ):
+        locked_tenants = await erasure_capture.lock_capture_tenants(session, tenant_ids=with_tenant)
+    principal = (
+        await identity_store.lock_platform_principal(
+            session, principal_id=principal_id, deleting=True
+        )
+        if kind == "platform"
+        else await identity_store.lock_cli_principal_for_delete(session, principal_id=principal_id)
+    )
+    if principal is None:
+        return None
+    if (principal.account_id, principal.tenant_id) != (discovered.account_id, discovered.tenant_id):
+        raise ErasureMembershipChanged
+
+    async with recording_boundary(
+        StoreError(_PRINCIPAL_RECORDING_FAILED), event="purge.recording_failed"
+    ):
+        parents = await erasure_capture.lock_capture_accounts(
+            session, account_ids=(principal.account_id,)
+        )
+        home = parents.get(principal.account_id)
+        if home is None or principal.tenant_id not in locked_tenants:
+            raise StoreError(_PRINCIPAL_RECORDING_FAILED)
+        if principal.tenant_id != home:
+            await erasure_capture.preserve_receivers(
+                session,
+                tenants_by_account={principal.account_id: (principal.tenant_id,)},
+                doors=doors,
+            )
+
+    db_report = await _purge_principal_in_session(session, principal=principal)
+    if db_report.cli_principals + db_report.platform_principals != 1:
+        raise StoreError("The verified identity could not be removed.")
+    return principal, db_report
+
+
 async def purge_principal(
     *,
     sm: async_sessionmaker[AsyncSession],
     principal_id: uuid.UUID,
     kind: Literal["cli", "platform"],
+    doors: tuple[DoorServer, ...],
     anthropic: AsyncAnthropic | None = None,
     legacy_anthropic: AsyncAnthropic | None = None,
 ) -> PrincipalPurgeResult:
@@ -300,24 +426,48 @@ async def purge_principal(
     the DB transaction commits (the DB purge is never rolled back by an
     upstream failure).
     """
-    async with sm() as session, session.begin():
-        principal = (
-            await identity_store.lock_platform_principal(
-                session, principal_id=principal_id, deleting=True
+    for attempt in range(1, PURGE_ATTEMPTS + 1):
+        try:
+            async with purge_attempt(
+                sm,
+                lock_timeout=PURGE_LOCK_TIMEOUT,
+                uncertain=AccountPurgeUncertain(_COMMIT_UNCERTAIN),
+                commit_event="purge.commit_uncertain",
+                rollback_event="purge.rollback_failed",
+                close_event="purge.close_failed",
+            ) as session:
+                removed = await _purge_principal_transaction(
+                    session, principal_id=principal_id, kind=kind, doors=doors
+                )
+        except AccountPurgeUncertain as error:
+            raise StoreError(
+                "I couldn't confirm whether the identity was removed. "
+                "Check its current state before retrying."
+            ) from error
+        except (DBAPIError, ErasureMembershipChanged) as error:
+            if isinstance(error, DBAPIError) and not retryable_purge_error(error):
+                raise
+            log.warning(
+                "purge.principal_retry", phase="transaction", error_type=type(error).__name__
             )
-            if kind == "platform"
-            else await identity_store.get_principal_by_id(
-                session, principal_id=principal_id, kind=kind
-            )
-        )
-        if principal is None:
-            return PrincipalPurgeResult(db=PurgeReport())
-        db_report = await _purge_principal_in_session(session, principal=principal)
-        # Capture before the `async with` block closes the session.
-        tenant_id = principal.tenant_id
-        account_id = principal.account_id
-        queued_names = _queued_name_keys([principal])
-    platform_names.forget_users(queued_names)
+            if attempt == PURGE_ATTEMPTS:
+                raise StoreError(
+                    "The identity changed during removal. "
+                    "Nothing was removed by this request. Try again."
+                ) from error
+            if isinstance(error, DBAPIError):
+                await pause_before_purge_retry(attempt)
+        else:
+            break
+    else:
+        raise AssertionError("unreachable")
+
+    if removed is None:
+        return PrincipalPurgeResult(db=PurgeReport())
+    principal, db_report = removed
+    tenant_id = principal.tenant_id
+    account_id = principal.account_id
+    platform_names.forget_users(_queued_name_keys([principal]))
 
     # DB transaction committed. Upstream deletion is best-effort — a single
     # call, since one principal belongs to exactly one tenant/account.
@@ -358,50 +508,119 @@ def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.Us
     ]
 
 
-class _PrincipalMembershipChanged(Exception):
-    """An identity joined while account erasure was acquiring its locks."""
-
-
 async def _purge_account_transaction(
-    session: AsyncSession, *, account_id: uuid.UUID, discovered: dict[uuid.UUID, Principal]
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    discovered: dict[uuid.UUID, Principal],
+    doors: tuple[DoorServer, ...],
+    confirmation: PurgeConfirmation | None,
 ) -> tuple[
     PurgeReport,
     mux_erasure_store.MuxRetained,
     list[platform_names.UserKey],
     tuple[mux_erasure_store.ProviderSession, ...],
+    bool,
 ]:
-    """Everything `purge_account` deletes locally, in the caller's transaction.
-
-    Takes the account lock, then the erasure locks (see `stores.mux_erasure` for the lock
-    order).
-    """
+    """Acquire the erasure locks and perform every local write in this attempt."""
     await privacy_deletes_store.lock_account(session, account_id=account_id)
-    subject = await subject_of(session, account_id)
+    async with recording_boundary(
+        ErasureRecordingFailed(_RECORDING_FAILED), event="purge.recording_failed"
+    ):
+        home = await erasure_capture.capture_account_home(session, account_id=account_id)
+        subject = await subject_of(session, account_id)
     discovered.update((principal.id, principal) for principal in subject.principals)
-    # The erasure locks, after the account lock above: from here no mux writer of this
-    # account or its principals can start, and those already running have finished.
     await mux_erasure_store.lock_for_erasure(
-        session,
-        account_id=account_id,
-        principal_ids=list(discovered),
+        session, account_id=account_id, principal_ids=list(discovered)
     )
-    # Take the platform rows before deleting any proofs, in the same order as
-    # principal-only erasure. Recheck linkage after a concurrent delete or relink.
-    locked = await identity_store.lock_platform_principals_for_delete(
+
+    tenant_ids = set(subject.tenant_ids)
+    if home is not None:
+        tenant_ids.add(home)
+    async with recording_boundary(
+        ErasureRecordingFailed(_RECORDING_FAILED), event="purge.recording_failed"
+    ):
+        locked_tenants = await erasure_capture.lock_capture_tenants(session, tenant_ids=tenant_ids)
+    locked_platform = await identity_store.lock_platform_principals_for_delete(
         session,
         principal_ids=[p.id for p in discovered.values() if isinstance(p, PlatformPrincipalRow)],
     )
-    # An approval insert holds the shared fence before its account foreign-key lock.
-    # The audit erasure locks that account row, so it must run after the fences.
+    locked_cli = await identity_store.lock_cli_principals_for_delete(
+        session,
+        principal_ids=[p.id for p in discovered.values() if isinstance(p, CliPrincipalRow)],
+    )
+    locked = (*locked_platform, *locked_cli)
+
+    # Page deletion and event delivery both take page locks before watch locks.
+    locked_pages = await artifact_pages.lock_account_pages(session, account_id=account_id)
+    # Audit erasure takes account U. A newly joined principal needs its earlier mux fence.
     watches_count = await watches_store.delete_for_account(session, account_id=account_id)
     await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
-    # The account row now excludes FK inserts. A new identity needs its fence before
-    # this row lock, so the whole transaction must restart in the original lock order.
-    subject = await subject_of(session, account_id)
-    new_principals = {p.id: p for p in subject.principals if p.id not in discovered}
-    if new_principals:
-        discovered.update(new_principals)
-        raise _PrincipalMembershipChanged
+    async with recording_boundary(
+        ErasureRecordingFailed(_RECORDING_FAILED), event="purge.recording_failed"
+    ):
+        current_home = await erasure_capture.capture_account_home(session, account_id=account_id)
+        subject = await subject_of(session, account_id)
+    refreshed = {(type(p), p.id, p.account_id, p.tenant_id) for p in locked}
+    needs_earlier_locks = any(
+        (type(p), p.id, p.account_id, p.tenant_id) not in refreshed for p in subject.principals
+    )
+    if needs_earlier_locks or (current_home is not None and current_home != home):
+        discovered.update((p.id, p) for p in subject.principals)
+        raise ErasureMembershipChanged
+
+    receiver_cleanup_queued = False
+    if current_home is None:
+        if confirmation is not None:
+            raise StalePurgeConfirmation(_STALE_CONFIRMATION)
+    else:
+        current_tenants = subject.tenant_ids | {current_home}
+        if current_tenants - locked_tenants:
+            raise ErasureRecordingFailed(_RECORDING_FAILED)
+
+        async with recording_boundary(
+            ErasureRecordingFailed(_RECORDING_FAILED), event="purge.recording_failed"
+        ):
+            locked_session_ids, locked_person_ids = await erasure_capture.lock_erasure_web_rows(
+                session, account_ids=(account_id,)
+            )
+            if isinstance(confirmation, ChatConfirmation) and not any(
+                principal.tenant_id == confirmation.tenant_id
+                and principal.platform == confirmation.platform
+                and principal.external_id == confirmation.platform_user_id
+                and principal.account_id == account_id
+                for principal in subject.platform
+            ):
+                raise StalePurgeConfirmation(_STALE_CONFIRMATION)
+            if isinstance(confirmation, WebConfirmation):
+                person = confirmation.person
+                web_session = confirmation.web_session
+                if (
+                    person.account_id != account_id
+                    or web_session.current_person_id != person.id
+                    or web_session.tenant_id != person.tenant_id
+                    or web_session.id not in locked_session_ids
+                    or person.id not in locked_person_ids
+                ):
+                    raise StalePurgeConfirmation(_STALE_CONFIRMATION)
+                if (
+                    await lock_current_person(
+                        session,
+                        web_session=web_session,
+                        person=person,
+                        ttl=confirmation.session_ttl,
+                    )
+                    is not None
+                ):
+                    raise StalePurgeConfirmation(_STALE_CONFIRMATION)
+
+            await erasure_capture.preserve_receivers(
+                session, tenants_by_account={account_id: current_tenants}, doors=doors
+            )
+            receiver_cleanup_queued = bool(
+                await erasure_work.for_account(session, account_id=account_id)
+            )
+
     # Account-owned records can outlast the last principal in a tenant.
     subject = replace(subject, tenant_ids={p.tenant_id for p in discovered.values()})
     if subject.tenant_ids:
@@ -410,9 +629,17 @@ async def _purge_account_transaction(
         )
 
     report = PurgeReport()
-    github_account_link = await github_links_store.get_account_link(session, account_id=account_id)
+    github_user_ids = await github_links_store.lock_departing_github_links(
+        session,
+        account_ids=(account_id,),
+    )
     await routines_store.erase_sandbox_setter(session, ids=[str(account_id)])
-    for principal in subject.principals:
+    for tenant_id in sorted({principal.tenant_id for principal in subject.platform}):
+        await dm_access_store.list_rules_for_update(session, tenant_id=tenant_id)
+    for principal in (
+        *sorted(subject.cli, key=lambda row: row.id),
+        *sorted(subject.platform, key=lambda row: row.id),
+    ):
         sub = await _purge_principal_in_session(session, principal=principal)
         report = report.merge(sub)
 
@@ -421,7 +648,7 @@ async def _purge_account_transaction(
     # counts say so). Before the account row goes: operations are also matched by
     # fenced principals, including those a principal-only purge already deleted.
     moved = {principal.id for principal in locked if principal.account_id != account_id}
-    principal_ids = list(discovered.keys() - moved)
+    principal_ids = sorted(discovered.keys() - moved)
     mux_retained = (
         await mux_erasure_store.inventory(
             session, account_id=account_id, principal_ids=principal_ids
@@ -434,20 +661,29 @@ async def _purge_account_transaction(
     )
     # What the principal passes left: account-keyed rows in every discovered tenant,
     # plus rows keyed by the platform users this pass erased.
+    if await artifact_pages.account_pages_changed(
+        session, account_id=account_id, locked_ids=locked_pages
+    ):
+        raise ErasureMembershipChanged
+    deleted_pages, scrubbed_mentions = await artifact_pages.erase_account_pages(
+        session, account_id=account_id, locked_ids=locked_pages
+    )
     counts = {e.key: await e.account(session, subject) for e in ERASABLE if e.account}
+    counts.update(artifacts=deleted_pages, artifact_mentions=scrubbed_mentions)
     # An admin's account id stays in the DM settings they set; the settings are the workspace's.
     await dm_access_store.clear_setter(session, setter=str(account_id))
     await github_issued_tokens_store.erase_requester_identity(session, account_id=account_id)
     # Revoke the person's GitHub router bearers before SET NULL detaches them.
     await github_router_sessions_store.close_for_account(session, account_id=account_id)
     account_count = await accounts_store.delete_account(session, account_id=account_id)
-    github_user_links_count = (
-        await github_links_store.delete_unlinked_user(
-            session, github_user_id=github_account_link.github_user_id
-        )
-        if github_account_link is not None and account_count
-        else 0
-    )
+    if current_home is not None and account_count != 1:
+        raise StoreError("The verified account could not be deleted.")
+    github_user_links_count = 0
+    if account_count:
+        for github_user_id in github_user_ids:
+            github_user_links_count += await github_links_store.delete_unlinked_user(
+                session, github_user_id=github_user_id
+            )
     if account_count or principal_ids or mux_erased.total or mux_retained.total:
         await mux_erasure_store.mark_erased(
             session, account_id=account_id, principal_ids=principal_ids
@@ -464,56 +700,61 @@ async def _purge_account_transaction(
             }
         )
     )
-    return db_report, mux_retained, _queued_name_keys(subject.principals), provider_sessions
-
-
-#: A purge that cannot get the account lock, or loses a deadlock, rolls back whole and
-#: starts again. Writers hold the account lock for one short transaction, so waiting longer
-#: than this means something is stuck, and the person is told the deletion did not happen.
-PURGE_LOCK_TIMEOUT = "5s"
-PURGE_ATTEMPTS = 5
-_RETRYABLE_SQLSTATES = frozenset({"40P01", "55P03"})  # deadlock_detected, lock_not_available
+    return (
+        db_report,
+        mux_retained,
+        _queued_name_keys(subject.principals),
+        provider_sessions,
+        receiver_cleanup_queued,
+    )
 
 
 class AccountPurgeFailed(UserFacingError):
     """The purge could not finish and rolled back: nothing was deleted."""
 
 
-def _retryable(error: DBAPIError) -> bool:
-    cause: object = error.orig
-    state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
-    return state in _RETRYABLE_SQLSTATES
-
-
 async def _purge_account_with_retries(
-    sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    account_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
+    confirmation: PurgeConfirmation | None,
 ) -> tuple[
     PurgeReport,
     mux_erasure_store.MuxRetained,
     list[platform_names.UserKey],
     tuple[mux_erasure_store.ProviderSession, ...],
+    bool,
 ]:
     discovered: dict[uuid.UUID, Principal] = {}
     for attempt in range(1, PURGE_ATTEMPTS + 1):
         try:
-            async with sm() as session, session.begin():
-                await session.execute(text(f"SET LOCAL lock_timeout = '{PURGE_LOCK_TIMEOUT}'"))
+            async with purge_attempt(
+                sm,
+                lock_timeout=PURGE_LOCK_TIMEOUT,
+                uncertain=AccountPurgeUncertain(_COMMIT_UNCERTAIN),
+                commit_event="purge.commit_uncertain",
+                rollback_event="purge.rollback_failed",
+                close_event="purge.close_failed",
+            ) as session:
                 return await _purge_account_transaction(
-                    session, account_id=account_id, discovered=discovered
+                    session,
+                    account_id=account_id,
+                    discovered=discovered,
+                    doors=doors,
+                    confirmation=confirmation,
                 )
-        except (DBAPIError, _PrincipalMembershipChanged) as error:
-            if isinstance(error, DBAPIError) and not _retryable(error):
+        except (DBAPIError, ErasureMembershipChanged) as error:
+            if isinstance(error, DBAPIError) and not retryable_purge_error(error):
                 raise
-            log.warning(
-                "purge.account_retry", account_id=str(account_id), attempt=attempt, error=str(error)
-            )
+            log.warning("purge.account_retry", phase="transaction", error_type=type(error).__name__)
             if attempt == PURGE_ATTEMPTS:
                 raise AccountPurgeFailed(
                     "Deleting your account didn't finish, so nothing was deleted. "
                     "Try again in a minute."
                 ) from error
             if isinstance(error, DBAPIError):
-                await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+                await pause_before_purge_retry(attempt)
     raise AssertionError("unreachable")
 
 
@@ -521,6 +762,8 @@ async def purge_account(
     *,
     sm: async_sessionmaker[AsyncSession],
     account_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
+    confirmation: PurgeConfirmation | None,
     anthropic: AsyncAnthropic | None = None,
     delete_provider: ProviderSessionDeleter | None = None,
     legacy_anthropic: AsyncAnthropic | None = None,
@@ -543,8 +786,14 @@ async def purge_account(
     Other providers' sessions go through `delete_provider`, by default
     `delete_provider_sessions` naming the deployment's `openai_project`.
     """
-    db_report, mux_retained, queued_names, provider_sessions = await _purge_account_with_retries(
-        sm, account_id=account_id
+    (
+        db_report,
+        mux_retained,
+        queued_names,
+        provider_sessions,
+        receiver_cleanup_queued,
+    ) = await _purge_account_with_retries(
+        sm, account_id=account_id, doors=doors, confirmation=confirmation
     )
     platform_names.forget_users(queued_names)
     # Other providers' copies of the conversations, once the erasure has committed.
@@ -563,22 +812,35 @@ async def purge_account(
     # sessions report instead (upstream_error=True) and log for the operator;
     # a failure in one tenant does not skip the remaining tenants. With no
     # Anthropic key the work item stays queued for an install that adds one.
+    sessions = SessionDeletionReport()
+    result_type: type[AccountPurgeResult] = AccountPurgeResult
     if anthropic is not None and anthropic_configured(anthropic):
-        sessions = await retry_account_session_delete(
-            anthropic, sm, account_id=account_id, legacy_anthropic=legacy_anthropic
-        )
-        # The person's own memory stores, archived ones included: deleted
-        # upstream, then unbound. Independent of the session work item, which
-        # exists only while the account still had principals; a store that
-        # could not be deleted keeps its binding, and
-        # `sweep_privacy_session_deletes` finishes it.
-        if not await delete_personal_memory_stores_for_account(
-            anthropic, sm, account_id=account_id
-        ):
+        try:
+            sessions = await retry_account_session_delete(
+                anthropic, sm, account_id=account_id, legacy_anthropic=legacy_anthropic
+            )
+        except Exception as error:
+            log.warning(
+                "purge.provider_cleanup_failed", phase="sessions", error_type=type(error).__name__
+            )
             sessions = replace(sessions, upstream_error=True)
-        return AccountPurgeResult(db=db_report, sessions=sessions, mux_retained=mux_retained)
+        try:
+            if not await delete_personal_memory_stores_for_account(
+                anthropic, sm, account_id=account_id
+            ):
+                result_type = AccountPurgeWithPendingMemory
+        except Exception as error:
+            log.warning(
+                "purge.provider_cleanup_failed", phase="memory", error_type=type(error).__name__
+            )
+            result_type = AccountPurgeWithPendingMemory
 
-    return AccountPurgeResult(db=db_report, mux_retained=mux_retained)
+    return result_type(
+        db=db_report,
+        sessions=sessions,
+        mux_retained=mux_retained,
+        receiver_cleanup_queued=receiver_cleanup_queued,
+    )
 
 
 async def retry_account_session_delete(

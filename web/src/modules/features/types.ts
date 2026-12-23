@@ -29,6 +29,8 @@ export type FeatureView = {
   locked: boolean
   unavailable: string | null
   summary: string
+  /** `backend` when Dynamic is set but runs as On, the model provider being unable to load skills on demand. */
+  fallback?: "backend"
 }
 
 export type FeaturesDoc = { platform: string; features: FeatureView[] }

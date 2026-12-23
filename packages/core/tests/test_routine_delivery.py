@@ -18,6 +18,7 @@ from daimon.core import routine_delivery as routine_delivery_module
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import Settings, WebSettings
+from daimon.core.fire.delivery import claim_still_current
 from daimon.core.routine_delivery import (
     DeliveryOutcome,
     DeliveryTarget,
@@ -45,6 +46,7 @@ from daimon.core.stores.routines import (
     claim_routine_deliveries,
     get_routine,
     record_result,
+    set_last_fired_at,
     settle_routine_delivery,
     update_routine,
 )
@@ -784,22 +786,44 @@ async def test_the_poller_posts_and_settles(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     row = await _routine(db_session)
+    second = await _routine(db_session)
+    await set_last_fired_at(db_session, row.id, last_fired_at=_NOW)
+    await set_last_fired_at(db_session, second.id, last_fired_at=_NOW + timedelta(seconds=1))
     await record_result(db_session, row.id, tail="All green.", error=None, delivery="pending")
+    await record_result(db_session, second.id, tail="Next result.", error=None, delivery="pending")
     await db_session.commit()
     posted: list[str] = []
+    now = _NOW
+
+    def clock() -> datetime:
+        return now
 
     async def post(claimed: RoutineRow) -> DeliveryOutcome:
+        nonlocal now
+        async with db_session_factory() as s:
+            current = await get_routine(s, claimed.id, tenant_id=claimed.tenant_id)
+        assert current is not None
+        if not claim_still_current(current, claimed, clock()):
+            return DeliveryOutcome(status="skipped", note="interrupted")
         posted.append(render_fallback_post(claimed))
+        if len(posted) == 1:
+            now += timedelta(minutes=3)
         return DeliveryOutcome(status="delivered")
 
-    count = await poll_deliveries_once(db_session_factory, platform="discord", post=post, now=_NOW)
-    again = await poll_deliveries_once(db_session_factory, platform="discord", post=post, now=_NOW)
+    count = await poll_deliveries_once(
+        db_session_factory, platform="discord", post=post, now=_NOW, clock=clock
+    )
+    again = await poll_deliveries_once(
+        db_session_factory, platform="discord", post=post, now=clock(), clock=clock
+    )
 
-    assert (count, again) == (1, 0)
-    assert len(posted) == 1 and posted[0].endswith("All green.")
+    assert len(posted) == 2 and posted[0].endswith("All green.")
+    assert posted[1].endswith("Next result.")
+    assert (count, again) == (2, 0)
     async with db_session_factory() as s:
-        after = await get_routine(s, row.id, tenant_id=row.tenant_id)
-    assert after is not None and after.delivery_status == "delivered"
+        for queued in (row, second):
+            after = await get_routine(s, queued.id, tenant_id=queued.tenant_id)
+            assert after is not None and after.delivery_status == "delivered"
 
 
 async def test_a_poster_that_raises_settles_skipped_never_retried(
@@ -858,7 +882,8 @@ async def test_clear_creator_returns_the_policy_or_why_not(
     await db_session.commit()
 
     assert (
-        await clear_creator(db_session_factory, row, platform="discord") == "invoker_not_allowed"
+        await clear_creator(db_session_factory, row, platform="discord")
+        == "creator_membership_unverified"
     ), "missing membership credentials must not grant delivery under an open invoker policy"
 
     cleared = await clear_creator(

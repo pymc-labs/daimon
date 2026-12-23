@@ -153,6 +153,8 @@ class ProviderLaneTurn:
                     if run.mode == "test" and node.builtins not in (None, "none")
                     else STEP_SHELL_NEEDS_GRANT,
                     step=functools.partial(_with_step, step=step),
+                    scope_id=workflow_scope_thread(run.id, lane),
+                    reuse_existing=session_id is not None,
                     model=node.model,
                 )
             except AdmissionDenied as error:

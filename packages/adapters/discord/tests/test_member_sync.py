@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -19,10 +20,16 @@ from daimon.core.stores import connection_requests, connections
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    AsyncSessionTransaction,
+    async_sessionmaker,
+)
 
 from . import audience_fakes as fake
 
@@ -88,11 +95,17 @@ async def test_the_list_follows_reload_and_events(
     assert await _rows(db_session_factory) == {}
 
 
-async def test_a_server_without_an_install_is_not_listed(
+@pytest.mark.parametrize("archived", [False, True])
+async def test_a_server_without_a_live_install_is_not_listed(
+    db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    archived: bool,
 ) -> None:
+    if archived:
+        await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
+        await db_session.commit()
+        await set_provision_status(db_session_factory, tenant_id=tenant_of(_GUILD), archive=True)
     await MemberSync(db_session_factory).reload(_guild())
-
     assert await _rows(db_session_factory) == {}
 
 
@@ -169,28 +182,90 @@ async def test_a_leave_and_a_demotion_during_a_reload_are_not_undone(
 
 
 @pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("failure", [None, "sql", "cancelled"])
 async def test_a_leave_landing_during_the_reload_write_is_written_again(
-    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
-    """A leave noted after the reload laid events over its read, while it writes, is
-    written once more after the reload commits."""
+    """A leave noted after the reload laid events over its read, while it writes, is written
+    once more after the reload commits. When that second write fails, the reload says so."""
     factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with factory.begin() as session:
         await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
     sync = MemberSync(factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC))
-    real = members_store.replace_members
-    leaves: list[asyncio.Task[None]] = []
+    error = {
+        "sql": OperationalError("UPDATE", {}, Exception("transaction failed")),
+        "cancelled": asyncio.CancelledError(),
+    }.get(failure or "")
+    real_begin = factory.begin
+    transactions: list[str] = []
 
-    async def replace_with_a_leave(session: AsyncSession, **kwargs: Any) -> None:
-        leaves.append(asyncio.create_task(sync.left(_GUILD, _PLAIN)))
-        await asyncio.sleep(0.05)
-        await real(session, **kwargs)
+    @asynccontextmanager
+    async def begin():
+        name = ("reload", "leave", "late write")[len(transactions)]
+        transactions.append(name)
+        async with real_begin() as session:
+            yield session
+            if name == "reload":
+                # The list is written but not committed: the leave finds nothing to delete.
+                await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
+            elif name == "late write":
+                assert "33" in await _rows(factory), "the reload brought the leaver back"
+                if error is not None:
+                    raise error
 
-    monkeypatch.setattr(members_store, "replace_members", replace_with_a_leave)
-    await sync.reload(_guild())
-    await asyncio.gather(*leaves)
+    monkeypatch.setattr(factory, "begin", begin)
+    reload = asyncio.create_task(sync.reload(_guild()))
+    (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
+    assert transactions == ["reload", "leave", "late write"]
+    assert type(outcome) is type(error)
+    assert ("33" in await _rows(factory)) is (error is not None), "the leave stands once written"
 
-    assert "33" not in await _rows(factory), "the leave stands after the reload"
+
+@pytest.mark.usefixtures("db_clean")
+async def test_a_reload_cancelled_while_its_late_write_commits_still_removes_the_leaver(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit already under way is not lost: the reload reports the cancel, and the
+    leave still lands."""
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
+    sync = MemberSync(factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC))
+    real_begin, real_exit = factory.begin, AsyncSessionTransaction.__aexit__
+    sessions: list[AsyncSession] = []
+    committing, release = asyncio.Event(), asyncio.Event()
+    exits: list[asyncio.Task[Any] | None] = []
+
+    @asynccontextmanager
+    async def begin():
+        async with real_begin() as session:
+            sessions.append(session)
+            first = len(sessions) == 1
+            yield session
+            if first:
+                await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
+
+    async def held_exit(transaction: Any, exc_type: Any, exc: Any, traceback: Any) -> Any:
+        if len(sessions) == 3 and transaction.session is sessions[2] and exc_type is None:
+            exits.append(asyncio.current_task())
+            committing.set()
+            await release.wait()
+        return await real_exit(transaction, exc_type, exc, traceback)
+
+    monkeypatch.setattr(factory, "begin", begin)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", held_exit)
+    reload = asyncio.create_task(sync.reload(_guild()))
+    try:
+        await asyncio.wait_for(committing.wait(), 5)
+        assert "33" in await _rows(factory), "the reload brought the leaver back"
+        reload.cancel()
+        (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert "33" in await _rows(factory), "the late write is still not committed"
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*filter(None, exits), return_exceptions=True), 5)
+    assert "33" not in await _rows(factory), "the interrupted write committed"
 
 
 async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
@@ -207,7 +282,7 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
     await db_session.commit()
 
     async def never(**_: object) -> None:
-        await asyncio.Event().wait()
+        raise TimeoutError
 
     stuck.chunk.side_effect = never
     real = members_store.replace_members
@@ -217,7 +292,6 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
             raise OperationalError("INSERT", {}, Exception("connection reset"))
         await real(session, **kwargs)
 
-    monkeypatch.setattr("daimon.adapters.discord.member_sync.CHUNK_TIMEOUT_S", 0.05)
     monkeypatch.setattr(members_store, "replace_members", fail_once)
     await MemberSync(db_session_factory).reload_all([stuck, failing, fine])
 

@@ -220,7 +220,9 @@ async def test_purging_an_account_counts_and_clears_its_approval_marks_and_own_b
     await db_session.flush()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id)).db
+    report = (
+        await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=ana.id)
+    ).db
     assert (preview.routine_tool_approvals.count, preview.prompt_rewrite_backups.count) == (2, 1)
     assert (report.routine_tool_approvals, report.prompt_rewrite_backups) == (2, 1)
     assert await store.count_for_account(db_session, account_id=ana.id) == 0

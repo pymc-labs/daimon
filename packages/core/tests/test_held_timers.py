@@ -85,7 +85,9 @@ async def test_erasing_an_account_removes_its_held_timers(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.held_timers.count == 1, "the preview names the held timer"
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert report.db.held_timers == 1
     assert await count_rows(db_session_factory) == 1, "the other person's timer stays"
@@ -103,7 +105,7 @@ async def test_erasing_a_principal_removes_only_its_held_timers(
     await hold(db_session_factory, tenant, "1000")
 
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert report.db.held_timers == 1

@@ -1,4 +1,4 @@
-"""Refuse a reserved receiver before any relay authentication or body read."""
+"""Refuse requests to a reserved receiver on the ordinary relay."""
 
 from __future__ import annotations
 
@@ -30,8 +30,7 @@ class DoorRefusalMiddleware:
                 if match in (Match.FULL, Match.PARTIAL):
                     server = self.doors.get(child_scope["path_params"]["name"])
                     if server is not None:
-                        await _refused(503, "receiver_not_ready", server=server)(
-                            scope, receive, send
-                        )
+                        response = _refused(503, "receiver_not_ready", server=server)
+                        await response(scope, receive, send)
                         return
         await self.app(scope, receive, send)

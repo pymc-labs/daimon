@@ -14,7 +14,7 @@ CONSTANTS Procs,
           AllowLoss,         \* one owner-connection loss on a connected process
           AllowKill,         \* one SIGKILL after SIGTERM
           LegacyOld,         \* Old is pre-lease code: connected, owner lock + heartbeat, never takes the lease
-          BootstrapRule      \* empty lease row: wait until no other owner is alive before connecting
+          BootstrapRule      \* wait for every other live legacy owner
 
 Old == 1
 New == 2
@@ -30,13 +30,14 @@ VARIABLES phase,       \* off | building | ready | connected | exited
           lockHolder,  \* holder of the GATEWAY_KEY advisory lock (0 = free)
           leaseHolder, \* lease row: last recorded holder
           leaseRel,    \* lease row: released_at set
+          acquisition, \* committed acquisition ordinal per process
           claim,       \* none | held | wait | go | taken
           relStage,    \* 0 none, 1 released_at written, 2 unlocked
           everConn,    \* has connected to Discord (history)
           lossSeen, killSeen  \* history: unclean events happened
 
 vars == <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState, lockHolder,
-          leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+          leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 Running(p) == phase[p] \in {"ready", "connected"}
 Legacy(p) == LegacyOld /\ p = Old
@@ -44,7 +45,8 @@ Alive(p) == conn[p] \/ graceOpen[p]            \* owner_is_alive: lock held OR h
 Drop(p) == IF lockHolder = p THEN 0 ELSE lockHolder
 Set(f, p, v) == [f EXCEPT ![p] = v]
 
-Init == /\ phase = [p \in Procs |-> IF p = Old THEN "connected" ELSE "off"]
+InitWith(released) ==
+        /\ phase = [p \in Procs |-> IF p = Old THEN "connected" ELSE "off"]
         /\ gw = [p \in Procs |-> p = Old]
         /\ draining = [p \in Procs |-> FALSE]
         /\ termed = [p \in Procs |-> FALSE]
@@ -53,13 +55,16 @@ Init == /\ phase = [p \in Procs |-> IF p = Old THEN "connected" ELSE "off"]
         /\ graceOpen = [p \in Procs |-> p = Old]
         /\ ownerState = [p \in Procs |-> "ok"]
         /\ lockHolder = IF LegacyOld THEN 0 ELSE Old
-        /\ leaseHolder = IF LegacyOld THEN 0 ELSE Old
-        /\ leaseRel = FALSE
+        /\ leaseHolder = IF LegacyOld /\ ~released THEN 0 ELSE Old
+        /\ leaseRel = released
+        /\ acquisition = [p \in Procs |-> IF p = Old /\ ~LegacyOld THEN 1 ELSE 0]
         /\ claim = [p \in Procs |-> IF p = Old THEN "taken" ELSE "none"]
         /\ relStage = [p \in Procs |-> 0]
         /\ everConn = [p \in Procs |-> p = Old]
         /\ lossSeen = FALSE
         /\ killSeen = FALSE
+
+Init == InitWith(FALSE)
 
 \* ---- New process start-up (no lock, no gateway) ----
 StartNew(p) == /\ phase[p] = "off"
@@ -67,7 +72,7 @@ StartNew(p) == /\ phase[p] = "off"
                /\ (p > New => phase[New] # "off")
                /\ phase' = Set(phase, p, "building")
                /\ UNCHANGED <<gw, draining, termed, drained, conn, graceOpen, ownerState, lockHolder,
-                              leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                              leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 \* build_runtime finished: owner connection, owner lock, heartbeat (runtime.py:50-110, 245-262)
 Build(p) == /\ phase[p] = "building"
@@ -75,7 +80,7 @@ Build(p) == /\ phase[p] = "building"
             /\ conn' = Set(conn, p, TRUE)
             /\ graceOpen' = Set(graceOpen, p, TRUE)
             /\ UNCHANGED <<gw, draining, termed, drained, ownerState, lockHolder, leaseHolder,
-                           leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                           leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 \* ---- Acquire path (designed) ----
 PollLock(p) == /\ phase[p] = "ready" /\ conn[p] /\ ~termed[p]
@@ -83,36 +88,45 @@ PollLock(p) == /\ phase[p] = "ready" /\ conn[p] /\ ~termed[p]
                /\ lockHolder' = p
                /\ claim' = Set(claim, p, IF TrustLockOnly THEN "go" ELSE "held")
                /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
-                              leaseHolder, leaseRel, relStage, everConn, lossSeen, killSeen>>
+                              leaseHolder, leaseRel, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+LegacyOwnersClear(p) ==
+    ~BootstrapRule \/ (\A q \in Procs \ {p} : Legacy(q) => ~Alive(q))
+
+RecordedOwnerClear(p) ==
+    IF leaseHolder = 0 THEN TRUE ELSE leaseRel \/ leaseHolder = p \/ ~Alive(leaseHolder)
+
+ClearToGo(p) == LegacyOwnersClear(p) /\ RecordedOwnerClear(p)
 
 ReadLease(p) == /\ claim[p] = "held" /\ lockHolder = p
-                /\ claim' = Set(claim, p, IF leaseRel \/ leaseHolder = p \/ (leaseHolder = 0 /\ ~BootstrapRule)
-                                          THEN "go" ELSE "wait")
+                /\ claim' = Set(claim, p, IF ClearToGo(p) THEN "go" ELSE "wait")
                 /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
-                               lockHolder, leaseHolder, leaseRel, relStage, everConn, lossSeen, killSeen>>
-
-\* Waiting rule: a recorded holder must be dead; with no recorded holder (bootstrap) no other owner may be alive.
-ClearToGo(p) == IF leaseHolder = 0 THEN \A q \in Procs \ {p} : ~Alive(q) ELSE ~Alive(leaseHolder)
+                               lockHolder, leaseHolder, leaseRel, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 Recheck(p) == /\ claim[p] = "wait" /\ lockHolder = p /\ ClearToGo(p)
               /\ claim' = Set(claim, p, "go")
               /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
-                             lockHolder, leaseHolder, leaseRel, relStage, everConn, lossSeen, killSeen>>
+                             lockHolder, leaseHolder, leaseRel, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-Take(p) == /\ claim[p] = "go" /\ lockHolder = p /\ ~termed[p] /\ ~TrustLockOnly
+TakeEligible(p) == claim[p] = "go" /\ lockHolder = p /\ ~termed[p] /\ ~TrustLockOnly
+
+Take(p) == /\ TakeEligible(p)
            /\ leaseHolder' = p
            /\ leaseRel' = IF ClearOnTake THEN FALSE ELSE leaseRel
+           /\ acquisition' = Set(acquisition, p, 1)
            /\ claim' = Set(claim, p, "taken")
            /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
                           lockHolder, relStage, everConn, lossSeen, killSeen>>
 
-Connect(p) == /\ phase[p] = "ready" /\ ~termed[p] /\ lockHolder = p
-              /\ (claim[p] = "taken" \/ (TrustLockOnly /\ claim[p] = "go"))
+ConnectEligible(p) == /\ phase[p] = "ready" /\ ~termed[p] /\ lockHolder = p
+                      /\ (claim[p] = "taken" \/ (TrustLockOnly /\ claim[p] = "go"))
+
+Connect(p) == /\ ConnectEligible(p)
               /\ gw' = Set(gw, p, TRUE)
               /\ phase' = Set(phase, p, "connected")
               /\ everConn' = Set(everConn, p, TRUE)
               /\ UNCHANGED <<draining, termed, drained, conn, graceOpen, ownerState, lockHolder,
-                             leaseHolder, leaseRel, claim, relStage, lossSeen, killSeen>>
+                             leaseHolder, leaseRel, acquisition, claim, relStage, lossSeen, killSeen>>
 
 \* ---- Shutdown path ----
 Term(p) == /\ Running(p) /\ ~termed[p]
@@ -123,62 +137,81 @@ Term(p) == /\ Running(p) /\ ~termed[p]
            /\ draining' = Set(draining, p, TRUE)
            /\ drained' = Set(drained, p, ~gw[p])
            /\ UNCHANGED <<phase, gw, conn, graceOpen, ownerState, lockHolder, leaseHolder, leaseRel,
-                          claim, relStage, everConn, lossSeen, killSeen>>
+                          claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-DrainDone(p) == /\ Running(p) /\ draining[p] /\ gw[p] /\ ~drained[p]
+DrainDoneEligible(p) == Running(p) /\ (termed[p] \/ draining[p]) /\ gw[p] /\ ~drained[p]
+
+DrainDone(p) == /\ DrainDoneEligible(p)
                 /\ drained' = Set(drained, p, TRUE)
                 /\ UNCHANGED <<phase, gw, draining, termed, conn, graceOpen, ownerState, lockHolder,
-                               leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                               leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-CloseGw(p) == /\ gw[p] /\ drained[p]
-              /\ (UnlockBeforeClose => (relStage[p] = 2 \/ ~conn[p]))
+CloseEligible(p) == /\ gw[p] /\ drained[p]
+                    /\ (UnlockBeforeClose => (relStage[p] = 2 \/ ~conn[p]))
+
+CloseGw(p) == /\ CloseEligible(p)
               /\ gw' = Set(gw, p, FALSE)
               /\ UNCHANGED <<phase, draining, termed, drained, conn, graceOpen, ownerState, lockHolder,
-                             leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                             leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-WriteReleased(p) == /\ Running(p) /\ termed[p] /\ drained[p] /\ everConn[p]
-                    /\ (UnlockBeforeClose \/ ~gw[p])
-                    /\ ~Legacy(p) /\ conn[p] /\ ownerState[p] = "ok" /\ lockHolder = p /\ relStage[p] = 0
+ReleaseEligible(p) == /\ Running(p) /\ termed[p] /\ drained[p] /\ everConn[p]
+                      /\ (UnlockBeforeClose \/ ~gw[p])
+                      /\ ~Legacy(p) /\ conn[p] /\ ownerState[p] = "ok"
+                      /\ lockHolder = p /\ relStage[p] = 0
+
+WriteReleased(p) == /\ ReleaseEligible(p)
                     /\ leaseHolder' = p /\ leaseRel' = TRUE
                     /\ relStage' = Set(relStage, p, 1)
                     /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
-                                   lockHolder, claim, everConn, lossSeen, killSeen>>
+                                   lockHolder, claim, acquisition, everConn, lossSeen, killSeen>>
 
 Unlock(p) == /\ relStage[p] = 1 /\ conn[p] /\ lockHolder = p
              /\ lockHolder' = 0
              /\ relStage' = Set(relStage, p, 2)
              /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, ownerState,
-                            leaseHolder, leaseRel, claim, everConn, lossSeen, killSeen>>
+                            leaseHolder, leaseRel, claim, acquisition, everConn, lossSeen, killSeen>>
 
 \* Graceful runtime teardown: heartbeat row deleted and owner lock released if the connection is alive.
-Exit(p) == /\ Running(p) /\ ~gw[p]
-           /\ (termed[p] \/ ownerState[p] = "lost")
-           /\ (~everConn[p] \/ Legacy(p) \/ relStage[p] = 2 \/ ~conn[p] \/ ownerState[p] = "lost")
-           /\ phase' = Set(phase, p, "exited")
-           /\ graceOpen' = Set(graceOpen, p, IF conn[p] THEN FALSE ELSE graceOpen[p])
-           /\ conn' = Set(conn, p, FALSE)
-           /\ lockHolder' = Drop(p)
-           /\ UNCHANGED <<gw, draining, termed, drained, ownerState, leaseHolder, leaseRel, claim,
-                          relStage, everConn, lossSeen, killSeen>>
+ExitEligible(p) == /\ Running(p) /\ ~gw[p]
+                   /\ (termed[p] \/ ownerState[p] = "lost")
+                   /\ (~everConn[p] \/ Legacy(p) \/ relStage[p] = 2
+                       \/ ~conn[p] \/ ownerState[p] = "lost")
 
-\* os._exit after ownership_lost (__main__.py:30-40): gateway socket dies with the process.
-HardExit(p) == /\ Running(p) /\ ownerState[p] = "lost"
+ExitWith(p, serverGone) ==
+           /\ ExitEligible(p)
+           /\ phase' = Set(phase, p, "exited")
+           /\ graceOpen' = Set(graceOpen, p, IF serverGone /\ conn[p] THEN FALSE ELSE graceOpen[p])
+           /\ conn' = (IF serverGone THEN Set(conn, p, FALSE) ELSE conn)
+           /\ lockHolder' = (IF serverGone THEN Drop(p) ELSE lockHolder)
+           /\ UNCHANGED <<gw, draining, termed, drained, ownerState, leaseHolder, leaseRel, claim,
+                          relStage, acquisition, everConn, lossSeen, killSeen>>
+
+Exit(p) == ExitWith(p, TRUE)
+
+\* os._exit after ownership_lost (__main__.py:37–46).
+HardExitWith(p, serverGone) ==
+               /\ Running(p) /\ ownerState[p] = "lost"
                /\ phase' = Set(phase, p, "exited")
                /\ gw' = Set(gw, p, FALSE)
-               /\ conn' = Set(conn, p, FALSE)
-               /\ lockHolder' = Drop(p)
+               /\ conn' = (IF serverGone THEN Set(conn, p, FALSE) ELSE conn)
+               /\ lockHolder' = (IF serverGone THEN Drop(p) ELSE lockHolder)
                /\ UNCHANGED <<draining, termed, drained, graceOpen, ownerState, leaseHolder, leaseRel,
-                              claim, relStage, everConn, lossSeen, killSeen>>
+                              claim, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+HardExit(p) == HardExitWith(p, TRUE)
 
 \* docker stop timeout (95 s) then SIGKILL (deploy.yml:372).
-Kill(p) == /\ AllowKill /\ ~killSeen /\ Running(p) /\ termed[p]
+KillWith(p, serverGone) ==
+           /\ AllowKill /\ ~killSeen /\ Running(p) /\ termed[p]
            /\ phase' = Set(phase, p, "exited")
            /\ gw' = Set(gw, p, FALSE)
-           /\ conn' = Set(conn, p, FALSE)
-           /\ lockHolder' = Drop(p)
+           /\ conn' = (IF serverGone THEN Set(conn, p, FALSE) ELSE conn)
+           /\ lockHolder' = (IF serverGone THEN Drop(p) ELSE lockHolder)
            /\ killSeen' = TRUE
            /\ UNCHANGED <<draining, termed, drained, graceOpen, ownerState, leaseHolder, leaseRel,
-                          claim, relStage, everConn, lossSeen>>
+                          claim, relStage, acquisition, everConn, lossSeen>>
+
+Kill(p) == KillWith(p, TRUE)
 
 \* ---- Owner connection loss on a connected process (runtime.py:130-166) ----
 ConnLoss(p) == /\ AllowLoss /\ ~lossSeen /\ Running(p) /\ gw[p] /\ conn[p]
@@ -186,37 +219,76 @@ ConnLoss(p) == /\ AllowLoss /\ ~lossSeen /\ Running(p) /\ gw[p] /\ conn[p]
                /\ lockHolder' = Drop(p)
                /\ lossSeen' = TRUE
                /\ UNCHANGED <<phase, gw, draining, termed, drained, graceOpen, ownerState, leaseHolder,
-                              leaseRel, claim, relStage, everConn, killSeen>>
+                              leaseRel, claim, relStage, acquisition, everConn, killSeen>>
 
 Probe(p) == /\ Running(p) /\ ownerState[p] = "ok" /\ ~conn[p]
             /\ ownerState' = Set(ownerState, p, "retry")
             /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, lockHolder,
-                           leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                           leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-\* Reacquire owner lock (heartbeat unexpired) and, designed, the gateway lock if still free.
-Recover(p) == /\ Running(p) /\ ownerState[p] = "retry" /\ graceOpen[p] /\ (Legacy(p) \/ lockHolder = 0)
-              /\ conn' = Set(conn, p, TRUE)
-              /\ lockHolder' = IF Legacy(p) THEN lockHolder ELSE p
+\* The acquisition advance commits before the replacement retakes the gateway lock.
+\* discord_gateway_lease.py:157–188 and runtime.py:105–122.
+AcquireOwner(p) == /\ Running(p) /\ ownerState[p] = "retry" /\ graceOpen[p]
+                   /\ conn' = Set(conn, p, TRUE)
+                   /\ ownerState' = Set(ownerState, p, "owner_locked")
+                   /\ UNCHANGED <<phase, gw, draining, termed, drained, graceOpen, lockHolder,
+                                  leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+RecoveryLeaseMatches(p) == leaseHolder = p /\ ~leaseRel
+
+AdvanceAcquisition(p) == /\ ownerState[p] = "owner_locked" /\ ~Legacy(p)
+                         /\ RecoveryLeaseMatches(p) /\ acquisition[p] = 1
+                         /\ acquisition' = Set(acquisition, p, 2)
+                         /\ ownerState' = Set(ownerState, p, "advanced")
+                         /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen,
+                                        lockHolder, leaseHolder, leaseRel, claim, relStage,
+                                        everConn, lossSeen, killSeen>>
+
+Retake(p) == /\ ownerState[p] = "advanced" /\ conn[p] /\ lockHolder = 0
+             /\ lockHolder' = p
+             /\ ownerState' = Set(ownerState, p, "retaken")
+             /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, leaseHolder,
+                            leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+Revalidate(p) == /\ ownerState[p] = "retaken" /\ conn[p] /\ lockHolder = p
+                 /\ RecoveryLeaseMatches(p) /\ acquisition[p] = 2
+                 /\ ownerState' = Set(ownerState, p, "revalidated")
+                 /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, lockHolder,
+                                leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+Recover(p) == /\ conn[p]
+              /\ (ownerState[p] = "revalidated" \/ (Legacy(p) /\ ownerState[p] = "owner_locked"))
               /\ ownerState' = Set(ownerState, p, "ok")
-              /\ UNCHANGED <<phase, gw, draining, termed, drained, graceOpen, leaseHolder, leaseRel,
-                             claim, relStage, everConn, lossSeen, killSeen>>
+              /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, graceOpen, lockHolder,
+                             leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
-GiveUp(p) == /\ Running(p) /\ ownerState[p] = "retry"
+RecoveryFailed(p) == /\ \/ (ownerState[p] = "owner_locked" /\ ~Legacy(p) /\ ~RecoveryLeaseMatches(p))
+                        \/ (ownerState[p] = "advanced" /\ lockHolder # 0)
+                        \/ (ownerState[p] = "retaken" /\ ~RecoveryLeaseMatches(p))
+                     /\ ownerState' = Set(ownerState, p, "failed")
+                     /\ conn' = Set(conn, p, FALSE)
+                     /\ lockHolder' = Drop(p)
+                     /\ UNCHANGED <<phase, gw, draining, termed, drained, graceOpen, leaseHolder,
+                                    leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
+
+GiveUp(p) == /\ Running(p) /\ ownerState[p] \in {"retry", "failed"}
              /\ ownerState' = Set(ownerState, p, "lost")
              /\ draining' = Set(draining, p, TRUE)
              /\ UNCHANGED <<phase, gw, termed, drained, conn, graceOpen, lockHolder, leaseHolder,
-                            leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                            leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 \* Heartbeat age passes OWNER_LOSS_GRACE_S. Sound only because the holder stops within it (assumption A5).
 GraceElapsed(p) == /\ graceOpen[p] /\ ~conn[p] /\ (ShortGrace \/ phase[p] = "exited")
                    /\ graceOpen' = Set(graceOpen, p, FALSE)
                    /\ UNCHANGED <<phase, gw, draining, termed, drained, conn, ownerState, lockHolder,
-                                  leaseHolder, leaseRel, claim, relStage, everConn, lossSeen, killSeen>>
+                                  leaseHolder, leaseRel, claim, relStage, acquisition, everConn, lossSeen, killSeen>>
 
 Next == \E p \in Procs :
           \/ StartNew(p) \/ Build(p) \/ PollLock(p) \/ ReadLease(p) \/ Recheck(p) \/ Take(p)
           \/ Connect(p) \/ Term(p) \/ DrainDone(p) \/ CloseGw(p) \/ WriteReleased(p) \/ Unlock(p)
-          \/ Exit(p) \/ HardExit(p) \/ Kill(p) \/ ConnLoss(p) \/ Probe(p) \/ Recover(p)
+          \/ Exit(p) \/ HardExit(p) \/ Kill(p) \/ ConnLoss(p) \/ Probe(p)
+          \/ AcquireOwner(p) \/ AdvanceAcquisition(p) \/ Retake(p) \/ Revalidate(p)
+          \/ Recover(p) \/ RecoveryFailed(p)
           \/ GiveUp(p) \/ GraceElapsed(p)
 
 Spec == Init /\ [][Next]_vars
@@ -226,7 +298,9 @@ Spec == Init /\ [][Next]_vars
 Fair == /\ \A p \in Procs : WF_vars(StartNew(p) \/ Build(p) \/ PollLock(p) \/ ReadLease(p) \/ Recheck(p)
                                    \/ Take(p) \/ Connect(p) \/ DrainDone(p) \/ CloseGw(p)
                                    \/ WriteReleased(p) \/ Unlock(p) \/ Exit(p) \/ HardExit(p)
-                                   \/ Probe(p) \/ Recover(p) \/ GiveUp(p) \/ GraceElapsed(p))
+                                   \/ Probe(p) \/ AcquireOwner(p) \/ AdvanceAcquisition(p) \/ Retake(p)
+                                   \/ Revalidate(p) \/ Recover(p) \/ RecoveryFailed(p)
+                                   \/ GiveUp(p) \/ GraceElapsed(p))
         /\ WF_vars(Term(Old))
 FairSpec == Spec /\ Fair
 
@@ -234,6 +308,7 @@ FairSpec == Spec /\ Fair
 TypeOK == /\ phase \in [Procs -> {"off", "building", "ready", "connected", "exited"}]
           /\ lockHolder \in Procs \cup {0}
           /\ leaseHolder \in Procs \cup {0}
+          /\ acquisition \in [Procs -> 0..2]
 
 \* (a) never two processes on the gateway at once
 AtMostOneHandler == Cardinality({p \in Procs : gw[p]}) <= 1
@@ -247,7 +322,12 @@ GapBounded == (~lossSeen /\ ~killSeen /\ (\A p \in Procs : ~gw[p]) /\ ~everConn[
 \* witnesses: each is meant to be violated
 NoUncleanHandover == ~(lossSeen /\ everConn[New])
 NoKillHandover == ~(killSeen /\ everConn[New])
-NoRecovery == ~(lossSeen /\ conn[Old] /\ Running(Old))
+NoRecovery ==
+    ~( /\ lossSeen
+       /\ acquisition[Old] = 2
+       /\ ownerState[Old] = "ok"
+       /\ Running(Old) /\ gw[Old] /\ conn[Old]
+       /\ lockHolder = Old /\ leaseHolder = Old /\ ~leaseRel )
 NoWaiting == claim[New] # "wait"
 
 NewEventuallyConnects == <>(everConn[New])

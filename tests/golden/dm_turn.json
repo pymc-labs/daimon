@@ -67,6 +67,7 @@
           "repo_url": null,
           "repo_urls": [],
           "schema_version": 1,
+          "shared_memory_read_only": true,
           "skills_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
           "system_sha256": null,
           "token_repo_urls": [],
@@ -76,7 +77,7 @@
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
         "id": "<id:21>",
-        "identity_fingerprint": "4e5624180540ca86426da3bbcc3bf53f015c99826e3a130b46311229bfc28637",
+        "identity_fingerprint": "8231e0770ae0bc2129a5c1dc3eca04e03358177747a84d8ec3539a78d14fce0d",
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:5>",
         "mutable_fingerprint": "4095edf754051cfcb314c64fa5fe8e77959e78aa96ae5dadda8d54d77a735f43",
@@ -613,8 +614,8 @@
           },
           "resources": [
             {
-              "access": "read_write",
-              "instructions": "This is the agent's shared memory: everyone who talks to this agent, in every channel, sees it. Check it before starting any task. Record durable team and agent knowledge here: project conventions, decisions, facts about the work, how tools and skills behave, and corrections to how you work. Never record anything personal here: a person's preferences or facts about a specific person go in that person's personal memory, and nothing from a personal memory is ever copied into this one. Keep files small and focused (one topic per file); update existing files instead of appending duplicates. Do not store secrets, credentials, or transient conversation details.",
+              "access": "read_only",
+              "instructions": "The agent's shared memory is read-only in private chats. Consult it when useful. Do not write to it. Save durable preferences and facts about this person in their personal memory when it is writable. Save shared team knowledge from a room where shared memory is writable.",
               "memory_store_id": "<id:4>",
               "type": "memory_store"
             },
@@ -684,9 +685,9 @@
           "outcome_evaluations": [],
           "resources": [
             {
-              "access": "read_write",
+              "access": "read_only",
               "description": null,
-              "instructions": "This is the agent's shared memory: everyone who talks to this agent, in every channel, sees it. Check it before starting any task. Record durable team and agent knowledge here: project conventions, decisions, facts about the work, how tools and skills behave, and corrections to how you work. Never record anything personal here: a person's preferences or facts about a specific person go in that person's personal memory, and nothing from a personal memory is ever copied into this one. Keep files small and focused (one topic per file); update existing files instead of appending duplicates. Do not store secrets, credentials, or transient conversation details.",
+              "instructions": "The agent's shared memory is read-only in private chats. Consult it when useful. Do not write to it. Save durable preferences and facts about this person in their personal memory when it is writable. Save shared team knowledge from a room where shared memory is writable.",
               "memory_store_id": "<id:4>",
               "mount_path": null,
               "name": null,

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
@@ -50,6 +49,7 @@ from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.untrusted import UNTRUSTED_NOTE
+from daimon.testing.stopped_clock import stopped_clock
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -211,16 +211,17 @@ async def test_a_rate_limited_fetch_does_not_wait_out_retry_after() -> None:
             payload={"ok": False, "error": "ratelimited"},
             repeat=True,
         )
-        started = time.monotonic()
-        xml = await build_channel_context_xml(
-            client,
-            channel=_CHANNEL,
-            trigger_ts=_TRIGGER,
-            user_query="q",
-            read_policy=_read_policy(),
-        )
+        with stopped_clock() as clock:
+            xml = await clock.finish(
+                build_channel_context_xml(
+                    client,
+                    channel=_CHANNEL,
+                    trigger_ts=_TRIGGER,
+                    user_query="q",
+                    read_policy=_read_policy(),
+                )
+            )  # The 429 returns without waiting for Retry-After.
         requests = _history_requests(mock)
-    assert time.monotonic() - started < 5, "a 429 must not hold the turn for Retry-After"
     assert len(requests) == 1, "a rate-limited fetch is not retried"
     assert _envelope(xml).attrib["status"] == "unavailable"
 
@@ -237,8 +238,11 @@ async def test_dropping_the_rate_limit_wait_keeps_the_callers_session() -> None:
 
 
 async def test_a_fetch_past_the_timeout_leaves_the_context_unavailable() -> None:
+    asked = asyncio.Event()
+
     async def slow(_url: Any, **_kwargs: Any) -> CallbackResult:
-        await asyncio.sleep(1)
+        asked.set()
+        await asyncio.Event().wait()
         return CallbackResult(payload={"ok": True, "messages": _channel_page()})
 
     with (
@@ -246,15 +250,20 @@ async def test_a_fetch_past_the_timeout_leaves_the_context_unavailable() -> None
         AioResponsesMock() as mock,
     ):
         mock.get(_HISTORY, callback=slow, repeat=True)
-        started = time.monotonic()
-        xml = await build_channel_context_xml(
-            AsyncWebClient(token="xoxb-test"),
-            channel=_CHANNEL,
-            trigger_ts=_TRIGGER,
-            user_query="q",
-            read_policy=_read_policy(),
-        )
-    assert time.monotonic() - started < 0.5, "the fetch is abandoned at the timeout"
+        with stopped_clock() as clock:
+            building = asyncio.create_task(
+                build_channel_context_xml(
+                    AsyncWebClient(token="xoxb-test"),
+                    channel=_CHANNEL,
+                    trigger_ts=_TRIGGER,
+                    user_query="q",
+                    read_policy=_read_policy(),
+                )
+            )
+            await clock.finish(asked.wait())
+            await clock.advance(0.011)
+            assert building.done(), "the fetch is abandoned at the timeout"
+            xml = building.result()
     assert _envelope(xml).attrib["status"] == "unavailable"
 
 

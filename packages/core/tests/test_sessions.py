@@ -2858,8 +2858,10 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
     from daimon.core.mcp_server_url import is_session_mcp_url
     from daimon.core.session_snapshot import snapshot_from_created_session
     from daimon.core.session_update_ops import apply_update_ops
+    from daimon.core.tool_safety import ToolSafetyPolicy
     from mux.testing.isolated_sdk import build_async_anthropic
     from sqlalchemy import text
+    from structlog.testing import capture_logs
 
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
@@ -2967,7 +2969,7 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
             agent_uuid=agent_id,
             session_factory=db_session_factory,
             mcp_settings=mcp,
-            tool_safety=OPEN_TOOL_SAFETY,
+            tool_safety=ToolSafetyPolicy(enabled=True),
         )
 
     if routine:
@@ -2998,7 +3000,9 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
         created = [first_routine, human]
         assert slots[shared_id][0]["metadata"]["daimon_chat_jti"] != shared_jti
     else:
-        created = [await create(), await create()]
+        with capture_logs() as logs:
+            created = [await create(), await create()]
+        assert all(log["event"] != "session.reserved_mcp_server_healed" for log in logs)
     first, second = created
     assert first.metadata["daimon_chat_session_id"] != second.metadata["daimon_chat_session_id"]
     assert set(first.vault_ids) & set(second.vault_ids) == {shared_id}

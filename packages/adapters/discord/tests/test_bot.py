@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import suppress
 from dataclasses import replace
 from decimal import Decimal
 from functools import partial
@@ -785,6 +784,34 @@ def _make_sweep_guild(guild_id: int) -> MagicMock:
     return guild
 
 
+async def _finish_bot_work(bot, *callbacks):
+    owned = set(callbacks)
+    try:
+        async with asyncio.timeout(5):
+            if owned:
+                await asyncio.gather(*owned)
+            while bot._bg_tasks:
+                batch = tuple(bot._bg_tasks)
+                owned.update(batch)
+                await asyncio.gather(*batch)
+    finally:
+        owned.update(bot._bg_tasks)
+        pending = [task for task in owned if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            async with asyncio.timeout(5):
+                await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _ready_and_finish(bot):
+    try:
+        async with asyncio.timeout(5):
+            await bot.on_ready()
+    finally:
+        await _finish_bot_work(bot)
+
+
 class TestOnReadySweepProvisioning:
     """on_ready sweep provision branch passes clear_archive=True and
     posts the welcome embed before spawning the seed (#144-3)."""
@@ -891,8 +918,7 @@ class TestOnReadySweepProvisioning:
             # first so no on_ready work survives into that teardown or the next
             # test's schema wipe.
             release_seed.set()
-            while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-                await asyncio.gather(*list(bot._bg_tasks), return_exceptions=True)
+            await _finish_bot_work(bot)
         assert not bot._bg_tasks  # pyright: ignore[reportPrivateUsage]
         assert seed_finished.is_set()
 
@@ -928,12 +954,7 @@ class TestOnReadySweepProvisioning:
         bot.tree.clear_commands = MagicMock()  # type: ignore[method-assign]
         bot.tree.sync = AsyncMock()  # type: ignore[method-assign]
 
-        await bot.on_ready()
-        # Drain bg tasks so the terminal embed is posted.
-        while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-            import asyncio as _asyncio
-
-            await _asyncio.gather(*list(bot._bg_tasks))  # pyright: ignore[reportPrivateUsage]
+        await _ready_and_finish(bot)
 
         sys_ch = mock_guild.system_channel
         assert len(sys_ch.shown) >= 2, (  # pyright: ignore[reportUnknownMemberType]
@@ -984,11 +1005,7 @@ class TestOnReadySweepWidenedReconcile:
         bot.tree.clear_commands = MagicMock()  # type: ignore[method-assign]
         bot.tree.sync = AsyncMock()  # type: ignore[method-assign]
 
-        await bot.on_ready()
-        while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-            import asyncio as _asyncio
-
-            await _asyncio.gather(*list(bot._bg_tasks))  # pyright: ignore[reportPrivateUsage]
+        await _ready_and_finish(bot)
 
         mock_reconcile.assert_awaited_once()
         assert mock_reconcile.await_args is not None
@@ -1033,11 +1050,7 @@ class TestOnReadySweepWidenedReconcile:
         bot.tree.clear_commands = MagicMock()  # type: ignore[method-assign]
         bot.tree.sync = AsyncMock()  # type: ignore[method-assign]
 
-        await bot.on_ready()
-        while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-            import asyncio as _asyncio
-
-            await _asyncio.gather(*list(bot._bg_tasks))  # pyright: ignore[reportPrivateUsage]
+        await _ready_and_finish(bot)
 
         reconciled_tenant_ids = {c.kwargs["tenant_id"] for c in mock_reconcile.await_args_list}
         assert tenant_pending in reconciled_tenant_ids, (
@@ -1074,11 +1087,7 @@ class TestOnReadySweepWidenedReconcile:
             patch.object(bot.tree, "clear_commands") as clear_commands,
             patch.object(bot.tree, "sync", new_callable=AsyncMock) as sync,
         ):
-            await bot.on_ready()
-            while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-                import asyncio as _asyncio
-
-                await _asyncio.gather(*list(bot._bg_tasks))  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
 
         mock_reconcile.assert_awaited_once()
         assert mock_reconcile.await_args is not None
@@ -1105,33 +1114,44 @@ class TestOnReadySweepWidenedReconcile:
         guild_id = 900000015
         result = await provision_workspace(db_session_factory, str(guild_id))
         tenant_id = result.tenant_id
-        release = asyncio.Event()
+        release, first_entered, second_entered = (asyncio.Event() for _ in range(3))
         calls = 0
 
         async def reconcile(*_args: object, **_kwargs: object) -> ApplyReport:
             nonlocal calls
             calls += 1
             if calls == 1:
+                first_entered.set()
                 await release.wait()
+            else:
+                second_entered.set()
             return ApplyReport()
 
         mock_reconcile.side_effect = reconcile
         bot = make_bot(_make_runtime(db_session_factory))
-        unjoined = asyncio.create_task(
-            bot._reconcile_unjoined_tenant_defaults(tenant_id)  # pyright: ignore[reportPrivateUsage]
-        )
-        while calls == 0:
-            await asyncio.sleep(0)
-        await set_provision_status(db_session_factory, tenant_id=tenant_id, status="pending")
         with patch.object(bot, "_post_to_guild", new_callable=AsyncMock):
-            seed = asyncio.create_task(
-                bot._seed_tenant_defaults(  # pyright: ignore[reportPrivateUsage]
-                    tenant_id=tenant_id, guild=_make_sweep_guild(guild_id), was_ready=False
-                )
-            )
-            await asyncio.sleep(0)
-            release.set()
-            await asyncio.gather(unjoined, seed)
+            unjoined = asyncio.create_task(bot._reconcile_unjoined_tenant_defaults(tenant_id))
+            tasks = [unjoined]
+            try:
+                async with asyncio.timeout(5):
+                    await first_entered.wait()
+                    await set_provision_status(
+                        db_session_factory, tenant_id=tenant_id, status="pending"
+                    )
+                    tasks.append(
+                        asyncio.create_task(
+                            bot._seed_tenant_defaults(
+                                tenant_id=tenant_id,
+                                guild=_make_sweep_guild(guild_id),
+                                was_ready=False,
+                            )
+                        )
+                    )
+                    await second_entered.wait()
+                    assert not unjoined.done()
+            finally:
+                release.set()
+                await _finish_bot_work(bot, *tasks)
 
         assert calls == 2, "the join seed must not be skipped by the unjoined refresh"
         async with db_session_factory() as session:
@@ -1151,11 +1171,7 @@ class TestOnReadySweepWidenedReconcile:
         await set_provision_status(db_session_factory, tenant_id=result.tenant_id, archive=True)
         bot = make_bot(_make_runtime(db_session_factory))
         with patch.object(bot.tree, "sync", new_callable=AsyncMock):
-            await bot.on_ready()
-            while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
-                import asyncio as _asyncio
-
-                await _asyncio.gather(*list(bot._bg_tasks))  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
         mock_reconcile.assert_not_awaited()
 
     async def test_a_repeated_on_ready_redoes_only_what_has_not_succeeded(
@@ -1196,11 +1212,9 @@ class TestOnReadySweepWidenedReconcile:
             patch.object(bot.tree, "sync", new_callable=AsyncMock) as sync,
             patch.object(bot.tree, "clear_commands", new_callable=MagicMock),
         ):
-            await bot.on_ready()
-            await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
             first_reconciles, first_syncs = len(reconciled), sync.await_count
-            await bot.on_ready()
-            await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
 
         assert (first_reconciles, first_syncs) == (2, 3), (
             "the first on_ready reconciles both tenants and syncs both guilds plus global"
@@ -1238,11 +1252,9 @@ class TestOnReadySweepWidenedReconcile:
             patch.object(bot.tree, "sync", new_callable=AsyncMock),
             patch.object(bot.tree, "clear_commands", new_callable=MagicMock),
         ):
-            await bot.on_ready()
-            await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
-            bot._connection._guilds = {guild_id: _make_sweep_guild(guild_id)}  # pyright: ignore[reportPrivateUsage]
-            await bot.on_ready()
-            await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
+            bot._connection._guilds = {guild_id: _make_sweep_guild(guild_id)}
+            await _ready_and_finish(bot)
 
         seeded = [c.kwargs["tenant_id"] for c in seed.await_args_list]
         assert seeded == [tenant_id], "the guild back at the second on_ready is seeded"
@@ -1274,8 +1286,7 @@ class TestOnReadySweepWidenedReconcile:
             patch.object(bot.tree, "sync", new_callable=AsyncMock) as sync,
             patch.object(bot.tree, "clear_commands", new_callable=MagicMock),
         ):
-            await bot.on_ready()
-            await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+            await _ready_and_finish(bot)
 
         synced = [c.kwargs.get("guild") for c in sync.await_args_list]
         assert [g.id for g in synced if g is not None] == [later_id], (
@@ -2361,14 +2372,32 @@ class TestGuildInstallLifecycle:
         guild = MagicMock(spec=discord.Guild)
         guild.id = guild_id
         guild.name = "Rejoined Guild"
+        guild.unavailable = False
         runtime = _make_runtime(db_session_factory)
         runtime.settings.billing = BillingSettings(signup_credit=Decimal("0"))
         bot = make_bot(runtime)
+        await bot._async_setup_hook()
         await provision_tenant(db_session_factory, platform="discord", workspace_id=str(guild_id))
 
         remove_entered = asyncio.Event()
         release_remove = asyncio.Event()
         join_unarchived = asyncio.Event()
+        join_waiting = asyncio.Event()
+
+        class ObservedLock(asyncio.Lock):
+            async def acquire(self) -> bool:
+                if self.locked():
+                    join_waiting.set()
+                return await super().acquire()
+
+        bot._guild_lifecycle_locks[guild_id] = ObservedLock()
+        tasks = []
+        schedule_event = bot._schedule_event
+
+        def capture(*args, **kwargs):
+            task = schedule_event(*args, **kwargs)
+            tasks.append(task)
+            return task
 
         async def delayed_status(
             session_factory: async_sessionmaker[AsyncSession],
@@ -2400,24 +2429,21 @@ class TestGuildInstallLifecycle:
             patch.object(bot, "_post_to_guild", new_callable=AsyncMock),
             patch.object(bot, "_seed_tenant_defaults", new_callable=AsyncMock),
             patch.object(bot.tree, "sync", new_callable=AsyncMock),
+            patch.object(bot, "_schedule_event", capture),
         ):
             # discord.py removes the old guild from its cache before dispatching
             # guild_remove, so the old callback enters its archive write now.
-            remove_task = asyncio.create_task(bot.on_guild_remove(guild))
-            await remove_entered.wait()
-
-            # parse_guild_create adds the rejoined guild before dispatching join.
-            bot._connection._guilds[guild_id] = guild  # pyright: ignore[reportPrivateUsage]
-            join_task = asyncio.create_task(bot.on_guild_join(guild))
-            # Let an unguarded join finish its unarchive write while the older
-            # remove write is still paused. With the lifecycle lock, join waits
-            # until remove is released, so the bounded wait expires instead.
-            with suppress(TimeoutError):
-                await asyncio.wait_for(join_unarchived.wait(), timeout=2.0)
-            release_remove.set()
-            await asyncio.gather(remove_task, join_task)
-            for task in tuple(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
-                await task
+            bot.dispatch("guild_remove", guild)
+            try:
+                await asyncio.wait_for(remove_entered.wait(), 5)
+                # The SDK caches the returning guild before dispatching its join.
+                bot._connection._guilds[guild_id] = guild  # pyright: ignore[reportPrivateUsage]
+                bot.dispatch("guild_join", guild)
+                await asyncio.wait_for(join_waiting.wait(), 5)
+                assert not join_unarchived.is_set(), "the rejoin waits while the old write is held"
+            finally:
+                release_remove.set()
+                await _finish_bot_work(bot, *tasks)
 
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
         async with db_session_factory() as session:
@@ -2454,9 +2480,7 @@ class TestGuildInstallLifecycle:
             patch.object(bot.tree, "sync", new_callable=AsyncMock) as sync,
             patch.object(bot.tree, "clear_commands", new_callable=MagicMock) as clear_commands,
         ):
-            await bot.on_ready()
-            for task in tuple(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
-                await task
+            await _ready_and_finish(bot)
 
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=guild_id)
         async with db_session_factory() as session:
@@ -2563,10 +2587,10 @@ async def test_cancelled_input_before_first_card_remains_replayable(
         await asyncio.wait_for(entered.wait(), timeout=5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, 5)
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
     restarted = make_bot(_make_runtime(db_session_factory))
     restarted._handle_mention = AsyncMock()
     await restarted.on_message(message, startup_replay=True)
@@ -2640,8 +2664,11 @@ async def test_startup_scan_replays_unseen_addressed_messages_through_live_gates
         )
         await finish_messages(session, tenant_id=tenant.tenant_id, message_ids=(str(base),))
         await session.commit()
-    await bot._replay_missed_messages()
-    await asyncio.gather(*tuple(bot._bg_tasks))
+    try:
+        async with asyncio.timeout(5):
+            await bot._replay_missed_messages()
+    finally:
+        await _finish_bot_work(bot)
     bot._handle_mention.assert_awaited_once_with(
         missed, guild_id, tenant.tenant_id, created_thread_ids=[]
     )

@@ -10,6 +10,7 @@ import shutil
 import tarfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import cast
 
 import httpx
@@ -1721,11 +1722,12 @@ async def test_conflicting_measured_wal_update_preserves_original_blob(tmp_path)
 @pytest.mark.parametrize("lost_ack", [False, True])
 @pytest.mark.parametrize("cleanup_timeout", [False, True])
 async def test_divergence_seals_appends_until_remote_merge_succeeds_in_same_process(
-    tmp_path, monkeypatch, lost_ack, cleanup_timeout
-):
+    tmp_path: Path, lost_ack: bool, cleanup_timeout: bool
+) -> None:
     from daimon_harness.errors import HarnessError
     from mux.drivers.selfhosted.wire import TurnRequest
 
+    from .conftest import first_cleanup_timeout
     from .test_sequence_ratchet import fail_local_commits, free_local_space
 
     class Storage(MemoryBlobs):
@@ -1762,52 +1764,26 @@ async def test_divergence_seals_appends_until_remote_merge_succeeds_in_same_proc
             )
             return history
 
-    from daimon_harness import service
-
-    cleanup_entered, retry_cleanup = asyncio.Event(), asyncio.Event()
-    original_stop = TurnContext.stop_workers
-    attempts = 0
-
-    async def transient_timeout(context):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            cleanup_entered.set()
-            # Exercise the coordinator's actual bounded cleanup timeout.
-            await asyncio.Event().wait()
-        await retry_cleanup.wait()
-        await original_stop(context)
-
-    if cleanup_timeout:
-        monkeypatch.setattr(service, "CLEANUP_TIMEOUT", 0.05)
-        monkeypatch.setattr(service, "CLEANUP_RETRY_DELAY", 0.01)
-        monkeypatch.setattr(TurnContext, "stop_workers", transient_timeout)
-
     blobs = Storage()
     async with harness(tmp_path, blobs, Model()) as (supervisor, client):
         request = TurnRequest.model_validate(turn())
-        assert (await client.post("/v0/turns", json=turn())).status_code == 202
-        await asyncio.gather(supervisor.tasks["turn-1"], return_exceptions=True)
-        remote_before = blobs.blobs.copy()
-        assert supervisor.journal.diverged
-        with pytest.raises(HarnessError, match="diverged"):
-            await supervisor.io(supervisor.journal.append, request, "status_running", {})
-        with pytest.raises(HarnessError, match="diverged"):
-            await supervisor.io(supervisor.recover)
+        async with first_cleanup_timeout(supervisor, request.turn_id, enabled=cleanup_timeout):
+            assert (await client.post("/v0/turns", json=turn())).status_code == 202
+            await asyncio.gather(supervisor.tasks["turn-1"], return_exceptions=True)
+            remote_before = blobs.blobs.copy()
+            assert supervisor.journal.diverged
+            with pytest.raises(HarnessError, match="diverged"):
+                await supervisor.io(supervisor.journal.append, request, "status_running", {})
+            with pytest.raises(HarnessError, match="diverged"):
+                await supervisor.io(supervisor.recover)
+            if cleanup_timeout:
+                assert supervisor.cleanup_failures["turn-1"] == 1
+            await supervisor.io(free_local_space, supervisor.journal)
+            blobs.lose_ack, blobs.offline = False, True
         if cleanup_timeout:
-            await asyncio.wait_for(cleanup_entered.wait(), 2)
-            assert supervisor.cleanup_failures["turn-1"] == 1
-            cleanup = supervisor.cleanups["turn-1"]
-        await supervisor.io(free_local_space, supervisor.journal)
-        blobs.lose_ack, blobs.offline = False, True
-        if cleanup_timeout:
-            retry_cleanup.set()
-            await asyncio.wait_for(asyncio.shield(cleanup), 2)
-            await asyncio.sleep(0)  # Retire completed lease bookkeeping.
             assert not supervisor.contexts
             assert not supervisor.cleanups
             assert not supervisor.cleanup_results
-            assert attempts == 2
         assert (await client.get("/v0/sessions/session-1/events")).status_code == 503
         with pytest.raises(HarnessError, match="diverged"):
             await supervisor.io(supervisor.checkpoints.write_ahead, supervisor.journal, request)

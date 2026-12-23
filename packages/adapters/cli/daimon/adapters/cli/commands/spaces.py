@@ -39,20 +39,22 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Hashable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Final, Literal, NamedTuple, Never, cast
+from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
+from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings, load_settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.errors import DaimonError
 from daimon.core.observability import redact_text
@@ -77,6 +79,7 @@ from daimon.core.spaces import (
 from daimon.core.spaces_convert import convert_space
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
     PolicyBase,
     audience_mode,
     load_access_policy_and_revision,
@@ -153,6 +156,10 @@ _CONVERSION_INSTRUCTION: Final = (
 
 class SpacesRefused(DaimonError):
     """A Spaces file or an apply that cannot go ahead; nothing was changed."""
+
+
+class SpacesVerificationFailed(DaimonError):
+    """The write committed but its result was not verified."""
 
 
 @spaces_app.callback()
@@ -573,7 +580,7 @@ def _two_pins(
     for room in sorted({*want, *now}):
         agent = agents.get(room)
         pin = pins.get(room)
-        if agent is None or agent == default_agent or (pin and pin.kind == "room_set"):
+        if not space_store.competing_pin(agent, default_agent, pin.kind if pin else None):
             continue
         if room in want:
             conflicts.append(
@@ -708,13 +715,13 @@ async def _plan(
     problems += _everyone_problems(after, guild) + carried_problems
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
-    prepared = status is not None and status.prepared_at is not None
+    default_agent = space_store.pin_default(status, default_agent)
     conflicts, leaving = _two_pins(
         after,
         before,
         pins,
         await space_store.agent_pins(session, tenant_id=tenant_id),
-        status.default_agent_name if status is not None and prepared else default_agent,
+        default_agent,
         names,
     )
     return _Plan(
@@ -1225,6 +1232,49 @@ def _refusal(
     return None
 
 
+async def _verify_applied(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    revision: int,
+    proposal: str,
+    rooms: Mapping[str, tuple[str, ...]],
+) -> None:
+    try:
+        async with read_only_snapshot(sessions) as session:
+            policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+            ids = await space_store.space_ids(session, tenant_id=tenant_id)
+            pins = await space_store.room_pins(session, tenant_id=tenant_id)
+    except Exception as err:
+        if not isinstance(err, AccessPolicyUnreadable) and not is_database_io_failure(err):
+            raise
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but verification could not finish. "
+            "Check the database and run daimon spaces check again before applying anything else."
+        ) from err
+    actual_digest = canonical_policy_sha256(policy.model_dump(mode="json"))
+    expected_ids = {name: space_store.named_space_id(tenant_id, name) for name in rooms}
+    expected_pins = {room: name for name, assigned in rooms.items() for room in assigned}
+    actual_pins = {room: pin.label for room, pin in pins.items() if pin.kind == "space"}
+    if base.rev != revision:
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the settings changed before "
+            "verification. Run daimon spaces check again before continuing."
+        )
+    if actual_digest != proposal:
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the saved settings differ from "
+            "the checked file. Stop and run daimon spaces check again."
+        )
+    if not all(ids.named.get(name) == value for name, value in expected_ids.items()) or (
+        actual_pins != expected_pins
+    ):
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the room assignments do not match. "
+            "Stop and run daimon spaces check again."
+        )
+
+
 async def spaces_apply(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -1266,6 +1316,13 @@ async def spaces_apply(
                 f"{_kept_for_agent(plan.names, err.room, err.agent, space)} It was pinned to the "
                 "agent after the check. Nothing was changed."
             ) from err
+    await _verify_applied(
+        sessions,
+        tenant_id=tenant_id,
+        revision=rev,
+        proposal=plan.proposal,
+        rooms=plan.rooms,
+    )
     lines = [f"- {line}" for line in plan.changes] or ["- Nothing changed in the Spaces."]
     if plan.carried_note is not None:
         lines.append(plan.carried_note)
@@ -1274,6 +1331,7 @@ async def spaces_apply(
         lines += ["Stored with these warnings; apply refuses them once the switch is On:"]
         lines += [f"- {w}" for w in plan.warnings]
     lines.append(f"Stored as access settings revision {rev}.")
+    lines.append("Verified the stored access settings and room assignments.")
     lines.append(
         "Nothing changes for any room or person until the spaces switch is On here."
         if stage_only
@@ -1433,16 +1491,6 @@ def _publish_conversion(output: Path, data: bytes) -> None:
             # Keep the original refusal or I/O error when publication also failed.
 
 
-def _write_all(stream: BinaryIO, data: bytes) -> None:
-    remaining = memoryview(data)
-    while remaining:
-        written = stream.write(remaining)
-        if not written:
-            raise OSError("stdout write made no progress")
-        remaining = remaining[written:]
-    stream.flush()
-
-
 @spaces_app.command("convert")
 def spaces_convert_command(
     ctx: typer.Context,
@@ -1491,13 +1539,9 @@ def spaces_convert_command(
 
     destination = None if output is None else Path(output)
     if destination is None:
-        stdout = sys.stdout.buffer
         try:
-            _write_all(stdout, data)
+            write_all(sys.stdout.buffer, data)
         except OSError:
-            # A second failed flush during interpreter shutdown would replace the exit code.
-            with suppress(OSError):
-                stdout.close()
             _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
     else:
         try:
@@ -1544,7 +1588,7 @@ def spaces_check_command(
 
     async def run() -> None:
         nonlocal code
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role="migrate") as rt:
             code = await spaces_check(
                 sessions=rt.sessionmaker,
                 console=console,
@@ -1575,7 +1619,7 @@ def spaces_apply_command(
 
     async def run() -> None:
         settings = load_settings()
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await spaces_apply(
                 sessions=rt.sessionmaker,
                 console=console,
@@ -1603,7 +1647,7 @@ def spaces_export_command(
     console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role="migrate") as rt:
             text = await spaces_export(
                 sessions=rt.sessionmaker, selector=_selector(ctx, tenant, guild)
             )

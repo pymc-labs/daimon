@@ -774,6 +774,68 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     assert await identity_counts(committing_sessionmaker) == counts
 
 
+@pytest.mark.parametrize(("platform", "url"), [("discord", D19), ("discord", DA), ("slack", S19)])
+async def test_personal_access_expiry_is_resource_bound(personal_app, monkeypatch, platform, url):
+    import time
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from daimon.adapters.mcp.hub.personal import PersonalLogin
+
+    build, upstream, _ = personal_app
+    app, oauth, _, resources = build()
+    async with browser(app) as client:
+        client_id = await register(client, platform)
+        tokens = await login(client, platform, client_id, url)
+        ordinary = await login(client, platform, client_id)
+
+    binding, resource = oauth[platform], resources[url]
+    access = tokens["access_token"]
+    identity = await binding.authenticate(resource, access)
+    assert isinstance(identity, PersonalLogin)
+    before = len(upstream.requests)
+    issuer = binding._providers[url].proxy.jwt_issuer
+    claims = issuer.verify_token(access, expected_token_use="access")
+    expiry = binding.access_expiry(identity.resource, access)
+    assert expiry == datetime.fromtimestamp(claims["exp"], UTC)
+    assert expiry.tzinfo is UTC
+
+    for other in resources.values():
+        if other != resource:
+            assert oauth[other.platform].access_expiry(other, access) is None
+    assert binding.access_expiry(replace(resource, workspace_id="other"), access) is None
+    assert binding.access_expiry(replace(resource, server="other"), access) is None
+    assert binding.access_expiry(replace(resource, url=url + "/"), access) is None
+    assert binding.access_expiry(resource, ordinary["access_token"]) is None
+    if platform == "discord":
+        assert binding.access_expiry(resource, tokens["refresh_token"]) is None
+    body, signature = access.rsplit(".", 1)
+    changed = "A" if signature[0] != "A" else "B"
+    for invalid in ("", "malformed", f"{body}.{changed}{signature[1:]}"):
+        assert binding.access_expiry(resource, invalid) is None
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "time", lambda: claims["exp"] + 86400)
+        assert binding.access_expiry(resource, access) is None
+    assert len(upstream.requests) == before
+
+
+def test_personal_access_expiry_requires_exact_audience_and_integer_seconds():
+    from datetime import UTC, datetime
+
+    from daimon.adapters.mcp.hub import personal
+
+    resource = personal.personal_resource(ROOT, "discord", "19", "records")
+    read = personal._expiry_from_verified_claims
+    claims = {"aud": D19, "exp": 2_000_000_000}
+    assert read(resource, claims) == datetime(2033, 5, 18, 3, 33, 20, tzinfo=UTC)
+    assert read(resource, {"aud": D19}) is None
+    assert read(resource, {"exp": claims["exp"]}) is None
+    for audience in (DA, D19 + "/", [D19], [D19, DA]):
+        assert read(resource, {**claims, "aud": audience}) is None
+    for exp in (None, True, False, "2000000000", 2_000_000_000.5, 253_402_300_800, 10**100):
+        assert read(resource, {**claims, "exp": exp}) is None
+
+
 @pytest.mark.parametrize(
     "case",
     [

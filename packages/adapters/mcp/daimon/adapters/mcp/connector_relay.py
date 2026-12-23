@@ -17,14 +17,22 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
+from daimon.adapters.mcp.auth.verifier import (
+    CHAT_EXECUTION_CLAIM,
+    TOKEN_JTI_CLAIM,
+    DaimonJWTVerifier,
+)
+from daimon.adapters.mcp.door_relay import SessionRequest, receiver_tool_error, served_receiver
+from daimon.adapters.mcp.door_transport import canonical_path
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -32,11 +40,16 @@ from daimon.core.connector_relay import (
     ToolsCache,
     relay_verdict,
 )
+from daimon.core.db_transient import is_database_io_failure
+from daimon.core.door_hosted import HostedCredential
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors
+from daimon.core.mcp_auth import SessionCredential
+from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
+from daimon.core.mcp_identity import PRIVATE_DRAFT, SESSION_KIND_CLAIM, parse_session_kind
+from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
@@ -48,8 +61,10 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
@@ -62,6 +77,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from cryptography.fernet import MultiFernet
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.core.config import Settings
@@ -114,8 +130,13 @@ class RelayTurn:
 
 
 LoadConnectors = Callable[["RelayTurn", "TurnOriginRow"], Awaitable[Mapping[str, Connector]]]
+LoadHostedAgent = Callable[
+    ["RelayTurn", "TurnOriginRow"],
+    Awaitable[tuple[Mapping[str, Connector], "BetaManagedAgentsAgent"] | None],
+]
 TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
 OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
+SignedDoor = Callable[[SessionRequest], Awaitable[Response]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
 
@@ -131,8 +152,8 @@ def _uuid(raw: object) -> uuid.UUID | None:
         return None
 
 
-def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
-    """The turn a provider-turn or self-hosted chat credential names; None for any other."""
+def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
+    """The turn that any chat credential names; `relay_turn` and `session_credential` pick."""
     account, tenant = _uuid(claims.get("sub")), _uuid(claims.get("tenant_id"))
     agent, session = _uuid(claims.get("chat_agent_id")), claims.get("chat_session_id")
     platform, exp = claims.get("platform"), claims.get("exp")
@@ -144,12 +165,6 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         or not session
         or not isinstance(platform, str)
         or claims.get(CHAT_EXECUTION_CLAIM) is not True
-        # A provider turn's credential (cards) or a self-hosted harness's (asks itself);
-        # Managed Agents call connectors natively. Only a pressed card names a call.
-        or (
-            claims.get("no_confirmation_surface") is not True
-            and (claims.get("anthropic_disabled") is not True or "confirmed_call" in claims)
-        )
         # A malformed binding must not read as "no requester": refuse it, as identity does.
         or any(
             claims.get(name) is not None and _uuid(claims.get(name)) is None
@@ -180,6 +195,60 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
     )
 
 
+def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
+    """The turn a provider-turn or self-hosted chat credential names; None for any other."""
+    # A provider turn's credential (cards) or a self-hosted harness's (asks itself);
+    # Managed Agents call connectors natively. Only a pressed card names a call.
+    if claims.get("no_confirmation_surface") is True or (
+        claims.get("anthropic_disabled") is True and "confirmed_call" not in claims
+    ):
+        return _chat_turn(claims)
+    return None
+
+
+def session_credential(claims: Mapping[str, object]) -> SessionCredential | None:
+    """The Managed Agents session a chat credential names; None for one `relay_turn` serves."""
+    turn, hold = _chat_turn(claims), claims.get(HOLD_CLAIM)
+    if (
+        turn is None
+        or claims.get("no_confirmation_surface") is True
+        or claims.get("anthropic_disabled") is True
+        or turn.shared
+        or turn.confirmed_call_id is not None
+        or turn.token_jti is None
+        or turn.expires_at is None
+    ):
+        return None
+    asker = claims.get("platform_user_id")
+    raw_routine = claims.get("routine_id")
+    routine = _uuid(raw_routine)
+    if raw_routine is not None and (
+        routine is None or turn.execution_id is None or turn.workflow_run_id is not None
+    ):
+        return None
+    if raw_routine is None and turn.execution_id is not None and turn.workflow_run_id is None:
+        return None
+    try:
+        return SessionCredential(
+            tenant_id=turn.tenant_id,
+            account_id=turn.account_id,
+            agent_id=turn.agent_id,
+            grant=turn.chat_session_id,
+            hold=None if hold is None else parse_hold_claim(hold),
+            jti=turn.token_jti,
+            expires_at=turn.expires_at,
+            asker_user_id=asker if isinstance(asker, str) else None,
+            session_kind=parse_session_kind(claims.get(SESSION_KIND_CLAIM)),
+            routine_execution=(
+                (routine, turn.execution_id)
+                if routine is not None and turn.execution_id is not None
+                else None
+            ),
+        )
+    except ValueError:
+        return None
+
+
 def _reply(request_id: JsonValue, result: Mapping[str, JsonValue]) -> Response:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": dict(result)})
 
@@ -190,8 +259,47 @@ def _error(request_id: JsonValue, code: int, message: str) -> Response:
     )
 
 
+def _handshake(request_id: JsonValue, method: str, key: str) -> Response | None:
+    """The answer to anything but a list or a call, alike for connectors and receivers."""
+    if method == "initialize":
+        return _reply(
+            request_id,
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": key, "version": "0"},
+            },
+        )
+    if method == "ping":
+        return _reply(request_id, {})
+    if method not in ("tools/list", "tools/call"):
+        return _error(request_id, -32601, "Method not found")
+    return None
+
+
+def _hosted_unavailable(request_id: JsonValue, method: str) -> Response:
+    if method == "tools/list":
+        return _reply(request_id, {"tools": []})
+    return receiver_tool_error(request_id, "I couldn’t use this data server. Please try again.")
+
+
 def _tool_text(text: str) -> dict[str, JsonValue]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+async def _read_message(
+    request: Request,
+) -> tuple[dict[str, JsonValue], bytes] | Response:
+    body = await read_capped_body(request)
+    if body is None:
+        return Response(status_code=413)
+    try:
+        message = strict_json(body.decode("utf-8"))
+    except (McpCallError, UnicodeDecodeError):
+        return _error(None, -32700, "Parse error")
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        return _error(None, -32600, "Invalid request")
+    return message, body
 
 
 class ConnectorRelay:
@@ -212,13 +320,17 @@ class ConnectorRelay:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic: Callable[[], float] = time.monotonic,
         world: FakeWorld | None = None,
+        signed_door: SignedDoor | None = None,
+        load_hosted_agent: LoadHostedAgent | None = None,
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
+        self._route_prefix = urlsplit(public_url).path.rstrip("/") + RELAY_PATH
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
+        self._load_hosted_agent = load_hosted_agent
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
-        self._world = world
+        self._world, self._signed_door = world, signed_door
         self._connectors: dict[
             tuple[uuid.UUID, uuid.UUID, bool], tuple[float, Mapping[str, Connector]]
         ]
@@ -226,85 +338,270 @@ class ConnectorRelay:
 
     async def handle(self, request: Request) -> Response:
         header = request.headers.get("authorization", "")
-        if not header.lower().startswith("bearer "):
-            return Response(status_code=401)
-        access = await self._auth.verify_token(header[len("bearer ") :])
-        if access is None:
-            return Response(status_code=401)
-        turn = relay_turn(access.claims)
-        if turn is None:
+        key = str(request.path_params["server_key"])
+        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
+        access = None
+        if header.lower().startswith("bearer "):
+            token = header[len("bearer ") :]
+            if (
+                declared
+                and isinstance(self._auth, DaimonJWTVerifier)
+                and canonical_path(request, f"{self._route_prefix}/{key}")
+            ):
+                try:
+                    access = await self._auth.verify_receiver_token(token, receiver=key)
+                except Exception as error:
+                    if request.method != "POST" or not is_database_io_failure(error):
+                        raise
+                    parsed = await _read_message(request)
+                    if isinstance(parsed, Response):
+                        raise
+                    message, _ = parsed
+                    method = message["method"]
+                    answer: Response | None = None
+                    if "id" not in message:
+                        if method == "notifications/initialized":
+                            answer = Response(status_code=202)
+                    elif method == "tools/list":
+                        answer = _reply(message["id"], {"tools": []})
+                    elif method == "initialize":
+                        answer = _handshake(message["id"], "initialize", key)
+                    if answer is None:
+                        raise
+                    log.warning(
+                        "door.verifier_unavailable",
+                        server=key,
+                        method=method,
+                        error_type=type(error).__name__,
+                    )
+                    return answer
+            else:
+                access = await self._auth.verify_token(token)
+        claims = access.claims if access is not None else {}
+        turn = relay_turn(claims)
+        credential = session_credential(claims)
+        # The verifier sets this from the registered provider-turn surface,
+        # including before the credential is bound to an origin.
+        hosted_receiver = declared and claims.get("no_confirmation_surface") is True
+        unverified = turn is None and credential is None
+        if (
+            unverified
+            and not hosted_receiver
+            and (
+                claims.get("anthropic_disabled") is True
+                or claims.get("no_confirmation_surface") is True
+            )
+        ):
             return Response(status_code=403)
-        if not deployment_on(self._settings, FEATURE, turn.platform):
-            return Response(status_code=404)
+        if unverified and not hosted_receiver and (request.method != "POST" or not declared):
+            return Response(status_code=401 if access is None else 403)
+        if turn is not None or hosted_receiver:
+            platform = turn.platform if turn is not None else claims.get("platform")
+            if not isinstance(platform, str) or not deployment_on(
+                self._settings, FEATURE, platform
+            ):
+                return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
-        body = await read_capped_body(request)
-        if body is None:
-            return Response(status_code=413)
-        try:
-            message = strict_json(body.decode("utf-8"))
-        except (McpCallError, UnicodeDecodeError):
-            return _error(None, -32700, "Parse error")
-        if not isinstance(message, dict) or not isinstance(method := message.get("method"), str):
-            return _error(None, -32600, "Invalid request")
+        parsed = await _read_message(request)
+        if isinstance(parsed, Response):
+            return parsed
+        message, raw_body = parsed
+        method = str(message["method"])
         request_id = message.get("id")
+        if unverified and not hosted_receiver:
+            if method == "notifications/initialized":
+                return Response(status_code=202)
+            if method in ("initialize", "ping") and "id" in message:
+                answer = _handshake(request_id, method, key)
+                assert answer is not None
+                return answer
+            if method == "tools/list" and "id" in message:
+                return _reply(request_id, {"tools": []})
+            return Response(status_code=401)
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
+        if (hosted_receiver or (credential is not None and declared)) and (
+            method == "notifications/initialized"
+        ):
+            return Response(status_code=202)
         if "id" not in message:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
-        if is_eval_tenant(turn.tenant_id):
-            key = str(request.path_params["server_key"])
-            return await answer_relayed(self._world, access.claims, key, message)
-        origin = await self._origin(turn)
+        if credential is not None:
+            return await self._session_request(key, credential, claims, message, raw_body)
+        if turn is not None and is_eval_tenant(turn.tenant_id):
+            return await answer_relayed(self._world, claims, key, message)
+        if hosted_receiver and (answer := _handshake(request_id, method, key)) is not None:
+            return answer
+        saved = None
+        ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
+        try:
+            async with asyncio.timeout_at(ready_by if hosted_receiver else None):
+                origin = await self._origin(turn) if turn is not None else None
+                connector = None
+                if origin is not None and turn is not None:
+                    if hosted_receiver and self._load_hosted_agent is not None:
+                        loaded = await self._load_hosted_agent(turn, origin)
+                        if loaded is None:
+                            return _hosted_unavailable(request_id, method)
+                        connectors, saved = loaded
+                    else:
+                        connectors = await self._turn_connectors(turn, origin)
+                    connector = connectors.get(key)
+        except Exception as error:
+            if not hosted_receiver or not (
+                isinstance(error, TimeoutError) or is_database_io_failure(error)
+            ):
+                raise
+            return _hosted_unavailable(request_id, method)
+        if hosted_receiver and connector is None:
+            served = served_receiver(self._settings, key)
+            asker = claims.get("platform_user_id")
+            write_call = (
+                method == "tools/call" and params.get("name") == PRIVATE_DRAFT
+            ) or self._calls_declared_write(key, message, claims)
+            if (
+                turn is not None
+                and turn.platform == "discord"
+                and not (turn.shared or turn.held or SEAL_CLAIM in claims)
+                and turn.token_jti is not None
+                and turn.expires_at is not None
+                and turn.confirmed_call_id is None
+                and origin is not None
+                and str(origin.id) == turn.chat_session_id
+                and origin.attended
+                and served is not None
+                and saved is not None
+                and served[1].workspaces == frozenset({f"discord:{claims.get('external_id')}"})
+                and isinstance(asker, str)
+                and asker.strip()
+                and self._signed_door is not None
+                and method in ("tools/list", "tools/call")
+                and not write_call
+            ):
+                hosted = HostedCredential(
+                    turn.tenant_id,
+                    turn.account_id,
+                    turn.agent_id,
+                    turn.chat_session_id,
+                    turn.token_jti,
+                    turn.expires_at,
+                    asker,
+                )
+                return await self._signed_door(
+                    SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
+                )
+            if method == "tools/list":
+                return _reply(request_id, {"tools": []})
+            message_text = (
+                "I can read company data, but I can’t make changes or save Gmail drafts here."
+                if write_call
+                else REFUSE_NO_ELIGIBLE_SPACE
+            )
+            return receiver_tool_error(request_id, message_text)
         if origin is None:
             return Response(status_code=403)
-        key = str(request.path_params["server_key"])
-        connector = (await self._turn_connectors(turn, origin)).get(key)
         if connector is None:
             return Response(status_code=404)
-        if method == "initialize":
-            return _reply(
-                request_id,
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": key, "version": "0"},
-                },
-            )
-        if method == "ping":
-            return _reply(request_id, {})
-        if method not in ("tools/list", "tools/call"):
-            return _error(request_id, -32601, "Method not found")
+        assert turn is not None
+        if (answer := _handshake(request_id, method, key)) is not None:
+            return answer
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
-        token = await self._token_for(turn, connector)
-        if token is None:
-            log.info(
-                "connector_relay.reconnect_needed",
-                server_key=key,
-                tenant_id=str(turn.tenant_id),
-                account_id=str(turn.requester),
-            )
-            self._report(turn, "connector.reconnect_needed", key, "no_token")
-            github = is_github_connector(connector.url, self._public_url)
-            return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
+        failure_kind = "refresh"
         try:
+            token = await self._token_for(turn, connector)
+            failure_kind = "transport"
+            if token is None:
+                log.info(
+                    "connector_relay.reconnect_needed",
+                    server_key=key,
+                    tenant_id=str(turn.tenant_id),
+                    account_id=str(turn.requester),
+                )
+                self._report(turn, "connector.reconnect_needed", key, "no_token")
+                github = is_github_connector(connector.url, self._public_url)
+                return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
             if method == "tools/list":
                 listed = await self._list(turn, connector, token)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(request_id, await self._call(turn, origin, connector, token, params))
-        except McpCallError as error:
+        except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
+            kind = error.kind if isinstance(error, McpCallError) else failure_kind
             log.warning(
                 "connector_relay.call_failed",
                 server_key=key,
-                kind=error.kind,
+                kind=kind,
                 tenant_id=str(turn.tenant_id),
                 account_id=str(turn.requester),
             )
-            self._report(turn, "connector.call_failed", key, error.kind)
+            self._report(turn, "connector.call_failed", key, kind)
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
+
+    def _calls_declared_write(
+        self,
+        key: str,
+        message: Mapping[str, JsonValue],
+        claims: Mapping[str, object],
+        *,
+        room_only: bool = False,
+    ) -> bool:
+        """Whether this calls a write of a receiver that serves the caller's own workspace."""
+        if message["method"] != "tools/call" or not isinstance(
+            params := message.get("params"), dict
+        ):
+            return False
+        tool = params.get("name")
+        if not isinstance(tool, str) or (room_only and tool == PRIVATE_DRAFT):
+            return False
+        workspace = frozenset({f"{claims.get('platform')}:{claims.get('external_id')}"})
+        return any(
+            door.name == key
+            and door.workspaces == workspace
+            and dict(door.door.tools).get(tool) in ("write", "needs_a_person")
+            for door in self._settings.mcp_identity.doors
+        )
+
+    async def _session_request(
+        self,
+        key: str,
+        credential: SessionCredential,
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+    ) -> Response:
+        """A Managed Agents session's request. It calls its connectors itself, so the only
+        thing here for it is a declared signed receiver of its own workspace. The signed
+        handler reads the agent's connectors afresh for each call, and refuses a shared name.
+
+        Connecting is answered whatever the place, turn or declaration, because a refused
+        session goes without the tools for that turn.
+        """
+        request_id, method = message["id"], str(message["method"])
+        if (answer := _handshake(request_id, method, key)) is not None:
+            return answer
+        served = served_receiver(self._settings, key)
+        workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
+        if served is not None and not is_eval_tenant(credential.tenant_id):
+            if served[1].workspaces == frozenset({workspace}):
+                if self._calls_declared_write(key, message, claims, room_only=True) and (
+                    self._signed_door is None
+                    or credential.session_kind != "room"
+                    or credential.hold is not None
+                    or credential.routine_execution is not None
+                ):
+                    return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
+                if self._signed_door is not None:
+                    return await self._signed_door(
+                        SessionRequest(credential, *served, message, raw_body)
+                    )
+            if method == "tools/call":
+                return receiver_tool_error(request_id, REFUSED_TEXT)
+        if method == "tools/list":
+            return _reply(request_id, {"tools": []})
+        return _error(request_id, -32001, REFUSED_TEXT)
 
     def _report(self, turn: RelayTurn, code: OpsCode, key: str, reason: str) -> None:
         report_ops_event(
@@ -667,7 +964,11 @@ async def record_connectors(
 
 
 def build_connector_relay(
-    runtime: McpRuntime, auth: TokenVerifier, public_url: str
+    runtime: McpRuntime,
+    auth: TokenVerifier,
+    public_url: str,
+    *,
+    signed_door: SignedDoor | None = None,
 ) -> ConnectorRelay:
     """The relay over this server's runtime: the agent's source spec, R1 tokens, own cards."""
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -704,6 +1005,28 @@ def build_connector_relay(
             return {}
         return connectors_of(spec) if turn.carded else harness_connectors(spec)
 
+    async def load_hosted_agent(
+        turn: RelayTurn, origin: TurnOriginRow
+    ) -> tuple[Mapping[str, Connector], BetaManagedAgentsAgent] | None:
+        from anthropic import AnthropicError
+        from daimon.core.anthropic_guard import AnthropicDisabled
+        from daimon.core.mux_backend import resource_scope
+        from daimon.core.mux_compat import retrieve_agent, source_agent_record
+        from mux.errors import ProviderError
+
+        scope = resource_scope(tenant_id=str(turn.tenant_id))
+        try:
+            saved = await retrieve_agent(
+                runtime.client, origin.responder_ma_agent_id, scope=scope, records=sessionmaker
+            )
+        except (AnthropicDisabled, AnthropicError, ProviderError, ValueError):
+            return None
+        source = source_agent_record(saved, scope)
+        if source is None:
+            return None
+        found = connectors_of(source.spec)
+        return (route_github(found, public_url) if routers.configured else found), saved
+
     async def token_for(turn: RelayTurn, connector: Connector) -> str | None:
         if runtime.fernet is None:
             return None
@@ -738,4 +1061,6 @@ def build_connector_relay(
         token_for=token_for,
         post_card=post_card,
         world=runtime.eval_world,
+        signed_door=signed_door,
+        load_hosted_agent=load_hosted_agent,
     )

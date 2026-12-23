@@ -14,6 +14,8 @@ import discord
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.outbound.mentions import ping_users
 from discord.channel import _guild_channel_factory  # pyright: ignore[reportPrivateUsage]
 from fastmcp.exceptions import ToolError
@@ -97,7 +99,7 @@ async def _resolve_member(  # pyright: ignore[reportUnusedFunction]  # used by _
         # builds the role cache from them, so no separate roles request is needed.
         guild = await c.fetch_guild(int(guild_id))
     except discord.NotFound as e:
-        raise ToolError("guild not found") from e
+        raise ToolFailedForNow("Daimon couldn't check your Discord membership. Try again.") from e
     # Register this hydrated guild in the connection-state cache so a subsequent
     # ``client.fetch_channel`` reuses it instead of minting a new (empty) guild
     # via ``_get_or_create_unavailable_guild`` — which would lose the role cache
@@ -106,7 +108,9 @@ async def _resolve_member(  # pyright: ignore[reportUnusedFunction]  # used by _
     try:
         member = await guild.fetch_member(int(user_id))
     except discord.NotFound as e:
-        raise ToolError("caller is not a member of this guild") from e
+        if classify_discord_member_404(e.status, {"code": e.code}) == "not_member":
+            raise ToolError("caller is not a member of this guild") from e
+        raise ToolFailedForNow("Daimon couldn't check your Discord membership. Try again.") from e
     return guild, member
 
 
@@ -143,20 +147,12 @@ async def _fetch_known_channels(  # pyright: ignore[reportUnusedFunction]  # use
 ) -> list[discord.abc.GuildChannel]:
     """The server's channels by REST, leaving out any type discord.py does not know.
 
-    `Guild.fetch_channels` raises `InvalidData` for one unknown type, which would fail the
-    whole call. On that error the raw list is read again and built with the library's own
-    factory, skipping the unknown. A skipped channel is never listed and has no cached
+    Build the raw list with the library's own factory, skipping unknown types in the
+    same response. A skipped channel is never listed and has no cached
     permission, so a read or search of it is resolved one by one and refused as not found
     (`_resolve_channel`). Only the count and the types are logged, never a name.
 
-    A copy of `daimon.adapters.discord.audience_sync._fetch_known_channels`: the adapters
-    may not import each other and `daimon-core` does not depend on discord.py. Keep the
-    two in step.
     """
-    try:
-        return list(await guild.fetch_channels())
-    except discord.InvalidData:
-        pass
     raw: list[Any] = await guild._state.http.get_all_guild_channels(guild.id)  # pyright: ignore[reportPrivateUsage]
     channels: list[discord.abc.GuildChannel] = []
     skipped: list[int] = []
@@ -166,10 +162,11 @@ async def _fetch_known_channels(  # pyright: ignore[reportUnusedFunction]  # use
             skipped.append(data["type"])
             continue
         channels.append(factory(guild=guild, state=guild._state, data=data))  # pyright: ignore[reportPrivateUsage]
-    log.warning(
-        "discord.channel_type_skipped",
-        guild_id=str(guild.id),
-        count=len(skipped),
-        types=sorted(set(skipped)),
-    )
+    if skipped:
+        log.warning(
+            "discord.channel_type_skipped",
+            guild_id=str(guild.id),
+            count=len(skipped),
+            types=sorted(set(skipped)),
+        )
     return channels

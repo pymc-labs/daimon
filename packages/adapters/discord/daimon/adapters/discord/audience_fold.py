@@ -1,6 +1,6 @@
 """Folds Discord's raw gateway events into a server's room-rule inputs. Pure: no I/O.
 
-A fold starts from one strict REST read (`audience_rest.GuildSnapshot`) and applies the
+A fold starts from one strict REST read (`discord_rest.GuildSnapshot`) and applies the
 audience events that came after it, one at a time, through the read's own strict parsers:
 
 - a member added or updated is replaced by the payload's member (its full role list);
@@ -46,16 +46,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, NamedTuple
 
-from daimon.adapters.discord.audience_rest import (
-    GuildSnapshot,
-    ReadFailed,
-    channel_from_payload,
-    id_from_payload,
-    member_from_payload,
-    member_id_from_payload,
-    role_from_payload,
-    rooms_from_snapshot,
-)
 from daimon.core.audience_facts import (
     _ROOMS,  # pyright: ignore[reportPrivateUsage]  # the room rule's own list of room types
     AudienceChannel,
@@ -65,6 +55,16 @@ from daimon.core.channel_visibility import (
     DiscordMember,
     discord_base_permissions,
     discord_can_view,
+)
+from daimon.core.discord_rest import (
+    GuildSnapshot,
+    ReadFailed,
+    channel_from_payload,
+    id_from_payload,
+    member_from_payload,
+    member_id_from_payload,
+    role_from_payload,
+    rooms_from_snapshot,
 )
 from daimon.core.stores.audience_facts import StoredRoom
 

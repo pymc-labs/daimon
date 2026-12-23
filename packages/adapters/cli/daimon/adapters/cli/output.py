@@ -1,13 +1,32 @@
-"""Uniform table/JSON emission for list/get commands."""
+"""CLI output delivery and uniform table/JSON rendering."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from contextlib import suppress
+from typing import BinaryIO
 
 from pydantic import BaseModel
 from rich.console import Console
 from rich.table import Table
+
+
+def write_all(stream: BinaryIO, data: bytes) -> None:
+    """Write and flush a command stream, closing it on device failure."""
+    try:
+        remaining = memoryview(data)
+        while remaining:
+            written = stream.write(remaining)
+            if not written:
+                raise OSError("output write made no progress")
+            remaining = remaining[written:]
+        stream.flush()
+    except OSError:
+        # A second failed flush during interpreter shutdown would replace the exit code.
+        with suppress(OSError):
+            stream.close()
+        raise
 
 
 def render_table(

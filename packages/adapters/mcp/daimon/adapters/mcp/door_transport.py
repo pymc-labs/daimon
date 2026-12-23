@@ -6,24 +6,30 @@ import asyncio
 import json
 import math
 import ssl
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import cast
+from typing import Final, cast
 
 import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
-from daimon.core.mcp_identity import RELAY_PATH, IdentitySigner, ReservedAudience
+from daimon.core.door_selection import PRIVATE_DRAFT
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
-from daimon_door import Document, JsonValue, strict_json
+from daimon_door import Document, GateOff, JsonValue, LiveCaller, Placed, Read, strict_json
 from starlette.requests import ClientDisconnect, Request
 
 log = structlog.get_logger(__name__)
 _METHODS = frozenset(
     {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
 )
+_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+_NEWEST_PROTOCOL = max(_PROTOCOLS)
+# JSON-RPC invalid request, method not found, and invalid params.
+REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +52,7 @@ class BufferedDoorReply:
     status: int
     answer: dict[str, JsonValue] | None = None
     call_id_digest: str | None = None
-    audience: str | None = None
+    audience: str | None = field(default=None, repr=False)
     catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
 
 
@@ -57,8 +63,47 @@ class DoorRequest:
 
 
 def request_envelope(content: bytes) -> dict[str, JsonValue]:
-    """Refuse batches and caller-supplied signing metadata before dispatch."""
-    body = strict_json(content.decode("utf-8"))
+    """Refuse batches and rebuild the request without caller metadata before dispatch."""
+    return _request_body(strict_json(content.decode("utf-8")))
+
+
+def normalize_door_body(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    _validate_json(body)
+    return _request_body(body)
+
+
+def encode_door_body(body: dict[str, JsonValue]) -> bytes:
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def _validate_json(value: object) -> None:
+    if value is None or type(value) is bool:
+        return
+    if type(value) is int:
+        str(value)
+        return
+    if type(value) is float and math.isfinite(value):
+        return
+    if type(value) is str:
+        value.encode("utf-8")
+        return
+    if type(value) is list:
+        for item in cast("list[object]", value):
+            _validate_json(item)
+        return
+    if type(value) is dict:
+        for key, item in cast("dict[object, object]", value).items():
+            if type(key) is not str:
+                raise ValueError("invalid JSON key")
+            key.encode("utf-8")
+            _validate_json(item)
+        return
+    raise ValueError("invalid JSON value")
+
+
+def _request_body(body: JsonValue) -> dict[str, JsonValue]:
     if (
         not isinstance(body, dict)
         or body.get("jsonrpc") != "2.0"
@@ -74,9 +119,31 @@ def request_envelope(content: bytes) -> dict[str, JsonValue]:
     elif not isinstance(body.get("id"), int | str) or isinstance(body["id"], bool):
         raise ValueError("invalid request ID")
     params = body.get("params", {})
-    if not isinstance(params, dict) or "_meta" in params:
+    if not isinstance(params, dict):
         raise ValueError("invalid params")
-    if method == "tools/call":
+    # The caller's `_meta` is ignored, so it can never stand in for Daimon's signed audience.
+    params = {key: value for key, value in params.items() if key != "_meta"}
+    outbound: dict[str, JsonValue] = {"jsonrpc": "2.0", "method": method}
+    if "id" in body:
+        outbound["id"] = body["id"]
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        client = params.get("clientInfo")
+        if (
+            not isinstance(version, str)
+            or not isinstance(params.get("capabilities"), dict)
+            or not isinstance(client, dict)
+            or not isinstance(client.get("name"), str)
+            or not isinstance(client.get("version"), str)
+        ):
+            raise ValueError("invalid initialization")
+        outbound["params"] = {
+            # MCP: a server answers an unknown version with one it supports.
+            "protocolVersion": version if supported_door_protocol(version) else _NEWEST_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": client["name"], "version": client["version"]},
+        }
+    elif method == "tools/call":
         args = params.get("arguments")
         if (
             set(params) - {"name", "arguments"}
@@ -84,10 +151,15 @@ def request_envelope(content: bytes) -> dict[str, JsonValue]:
             or (args is not None and not isinstance(args, dict))
         ):
             raise ValueError("invalid call")
-        body["params"] = {"name": params["name"], "arguments": {} if args is None else args}
-    if method == "tools/list" and params:
-        raise ValueError("paginated listing")
-    return body
+        outbound["params"] = {"name": params["name"], "arguments": {} if args is None else args}
+    elif method == "tools/list":
+        if params:
+            raise ValueError("paginated listing")
+        if "params" in body:
+            outbound["params"] = {}
+    elif method not in ("ping", "notifications/initialized"):
+        raise ValueError("invalid method")
+    return outbound
 
 
 def _response_envelope(
@@ -127,8 +199,8 @@ def _response_envelope(
     return answer
 
 
-def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
-    """Release a single catalogue page containing only authorized reads."""
+def _catalogue(result: dict[str, JsonValue], names: frozenset[str]) -> None:
+    """Release a single catalogue page containing only authorized tools."""
     tools = result.get("tools")
     if not isinstance(tools, list) or "nextCursor" in result:
         raise ValueError("partial tool catalogue")
@@ -141,7 +213,7 @@ def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
         ):
             raise ValueError("invalid tool catalogue")
         found[name] = tool
-    result["tools"] = [tool for name, tool in found.items() if name in reads]
+    result["tools"] = [tool for name, tool in found.items() if name in names]
 
 
 def _public_object(value: object) -> dict[str, JsonValue]:
@@ -246,17 +318,101 @@ def _public_content(value: JsonValue) -> dict[str, JsonValue]:
             raise ValueError("invalid receiver response")
 
 
-def _public_catalogue(result: dict[str, JsonValue]) -> list[JsonValue]:
+def _schema_members(root: JsonValue) -> Iterator[str | None]:
+    """Yield non-declaration keys and flag malformed declarations with None."""
+    # Only a schema keyword can introduce a map of user-defined names.
+    schemas = [root]
+    other: list[JsonValue] = []
+    while schemas:
+        node = schemas.pop()
+        if not isinstance(node, dict):
+            other.append(node)
+            continue
+        yield from node
+        for key, value in node.items():
+            if key in (
+                "properties",
+                "patternProperties",
+                "$defs",
+                "definitions",
+                "dependentSchemas",
+                "dependencies",
+                "dependentRequired",
+            ) and isinstance(value, dict):
+                for name, child in value.items():
+                    if (
+                        key in ("dependencies", "dependentRequired")
+                        and isinstance(child, list)
+                        and all(isinstance(item, str) for item in child)
+                    ):
+                        continue
+                    if key == "dependentRequired" or not isinstance(child, dict | bool):
+                        yield None
+                        yield name
+                        other.append(child)
+                        continue
+                    schemas.append(child)
+            elif key in ("allOf", "anyOf", "oneOf", "prefixItems", "items") and isinstance(
+                value, list
+            ):
+                schemas.extend(value)
+            elif key in (
+                "items",
+                "additionalItems",
+                "additionalProperties",
+                "unevaluatedItems",
+                "unevaluatedProperties",
+                "contains",
+                "propertyNames",
+                "contentSchema",
+                "if",
+                "then",
+                "else",
+                "not",
+            ):
+                schemas.append(value)
+            else:
+                other.append(value)
+
+    # A default or extension cannot create a name exemption by nesting "properties".
+    while other:
+        item = other.pop()
+        if isinstance(item, dict):
+            yield from item
+            other.extend(item.values())
+        elif isinstance(item, list):
+            other.extend(item)
+
+
+def _ordinary_schema_violation(key: str | None) -> bool:
+    return key is not None and (key == "_meta" or key.startswith("daimon/"))
+
+
+def _personal_schema_violation(key: str | None) -> bool:
+    return (
+        key is None
+        or _ordinary_schema_violation(key)
+        or key in ("audience", "withheld", "privateComparison")
+        or key.lower() in ("headers", "authorization")
+    )
+
+
+def _check_schema(root: JsonValue, forbidden: Callable[[str | None], bool]) -> None:
+    if any(forbidden(key) for key in _schema_members(root)):
+        raise ValueError("invalid receiver response")
+
+
+def _public_catalogue(
+    result: dict[str, JsonValue], ordered_reads: tuple[str, ...] | None
+) -> list[JsonValue]:
     if "nextCursor" in result:
         raise ValueError("invalid receiver response")
-    projected: list[JsonValue] = []
-    names: set[str] = set()
+    found: dict[str, dict[str, JsonValue]] = {}
     for item in _public_array(result.get("tools")):
         tool = _public_object(item)
         name = tool.get("name")
-        if not isinstance(name, str) or name in names:
+        if not isinstance(name, str) or name in found:
             raise ValueError("invalid receiver response")
-        names.add(name)
         public = _public_fields(tool, "name", optional=("description",))
         public["inputSchema"] = _copy_public_data(
             _public_object(tool.get("inputSchema")), strip_metadata=False
@@ -265,8 +421,23 @@ def _public_catalogue(result: dict[str, JsonValue]) -> list[JsonValue]:
             public["outputSchema"] = _copy_public_data(
                 _public_object(tool["outputSchema"]), strip_metadata=False
             )
-        projected.append(public)
-    return projected
+        found[name] = public
+    if ordered_reads is None:
+        names = tuple(found)
+        forbidden = _ordinary_schema_violation
+    else:
+        names = ordered_reads
+        forbidden = _personal_schema_violation
+    visible: list[JsonValue] = []
+    for name in names:
+        if name not in found:
+            raise ValueError("invalid receiver response")
+        tool = found[name]
+        _check_schema(tool["inputSchema"], forbidden)
+        if "outputSchema" in tool:
+            _check_schema(tool["outputSchema"], forbidden)
+        visible.append(tool)
+    return visible
 
 
 def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -277,6 +448,8 @@ def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonV
             _public_object(capabilities["tools"])
             public_capabilities["tools"] = {}
         public = _public_fields(result, "protocolVersion")
+        if public["protocolVersion"] not in _PROTOCOLS:
+            raise ValueError("invalid receiver response")
         public["capabilities"] = public_capabilities
         public["serverInfo"] = _public_fields(
             _public_object(result.get("serverInfo")), "name", "version"
@@ -284,8 +457,8 @@ def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonV
         return public
     if method == "ping":
         return {}
-    if method == "tools/list":
-        return {"tools": _public_catalogue(result)}
+    if method != "tools/call":
+        raise ValueError("invalid receiver response")
 
     public: dict[str, JsonValue] = {
         "content": [_public_content(item) for item in _public_array(result.get("content"))]
@@ -305,6 +478,15 @@ def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonV
 def public_door_answer(
     admitted: DoorRequest,
     reply: BufferedDoorReply,
+) -> dict[str, JsonValue] | None:
+    return project_door_reply(admitted, reply, ordered_reads=None)
+
+
+def project_door_reply(
+    admitted: DoorRequest,
+    reply: BufferedDoorReply,
+    *,
+    ordered_reads: tuple[str, ...] | None,
 ) -> dict[str, JsonValue] | None:
     method = admitted.body.get("method")
     if not isinstance(method, str) or method not in _METHODS or type(reply.status) is not int:
@@ -337,40 +519,50 @@ def public_door_answer(
         public["error"] = {"code": code, "message": message}
     else:
         try:
-            public["result"] = _public_result(method, _public_object(answer["result"]))
+            result = _public_object(answer["result"])
+            if method == "tools/list":
+                public["result"] = {"tools": _public_catalogue(result, ordered_reads)}
+            else:
+                public["result"] = _public_result(method, result)
         except (ValueError, RecursionError):
             raise ValueError("invalid receiver response") from None
     return public
 
 
-def canonical_door_post(request: Request, name: str) -> bool:
-    return canonical_post(request, f"{RELAY_PATH}/{name}")
+def door_bearer(request: Request) -> str | None:
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) != 1:
+        return None
+    (header,) = authorization
+    token = header[7:]
+    if (
+        header[:7].lower() != "bearer "
+        or not token
+        or "," in token
+        or any(char.isspace() for char in token)
+    ):
+        return None
+    return token
 
 
 def canonical_post(request: Request, path: str) -> bool:
+    return request.method == "POST" and canonical_path(request, path)
+
+
+def canonical_path(request: Request, path: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
     root = request.scope.get("root_path", "").rstrip("/")
     actual = request.scope["path"]
     return (
-        request.method == "POST"
-        and actual in (path, root + path)
+        actual in (path, root + path)
         and request.scope.get("raw_path") == actual.encode("utf-8")
         and not request.scope.get("query_string")
     )
 
 
-async def parse_door_request(
-    request: Request,
-    server: DoorServer,
-) -> DoorRequest | BufferedDoorReply:
-    if not canonical_door_post(request, server.name):
-        return BufferedDoorReply(503)
-    return await parse_door_body(request)
-
-
 def supported_door_protocol(protocol: str) -> bool:
-    return protocol in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+    return protocol in _PROTOCOLS
 
 
 async def parse_door_body(
@@ -385,7 +577,10 @@ async def parse_door_body(
         return BufferedDoorReply(400)
     protocol = request.headers.get("MCP-Protocol-Version", PROTOCOL_VERSION)
     if not supported_door_protocol(protocol):
-        return BufferedDoorReply(400)
+        # No version is agreed before `initialize`, so an unknown header is ignored there.
+        if body["method"] != "initialize":
+            return BufferedDoorReply(400)
+        protocol = PROTOCOL_VERSION
     return DoorRequest(body, protocol)
 
 
@@ -398,42 +593,88 @@ async def buffer_door_reply(
     document: Document | None,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    sign_by: float | None = None,
+    listed_names: tuple[str, ...] | None = None,
+    signed_arguments: str | None = None,
+    on_write_exchange: Callable[[], None] | None = None,
 ) -> BufferedDoorReply:
-    """Buffer one exchange using an authorized audience. The caller must recheck before release."""
-    method = admitted.body["method"]
+    """Buffer one exchange using an authorized audience and the signing deadline."""
+    try:
+        body = normalize_door_body(admitted.body)
+    except (ValueError, RecursionError):
+        return BufferedDoorReply(400)
+    method = body["method"]
     protocol = admitted.protocol
-    reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
+    if not supported_door_protocol(protocol):
+        return BufferedDoorReply(400)
+    if method == "initialize":
+        # The header names the version the body asks for.
+        params = body["params"]
+        assert isinstance(params, dict)
+        protocol = params["protocolVersion"]
+        assert isinstance(protocol, str)
+    reads = frozenset(
+        tool for tool, kind in server.door.tools if kind == "read" and tool != PRIVATE_DRAFT
+    )
+    draft = False
     if method == "tools/call":
-        params = admitted.body["params"]
+        params = body["params"]
         assert isinstance(params, dict)
         name = params["name"]
         assert isinstance(name, str)
-        if document is None or name not in reads:
+        draft = (
+            name == PRIVATE_DRAFT
+            and dict(server.door.tools).get(name) == "write"
+            and document is not None
+            and isinstance(document.operation, GateOff)
+            and document.operation.by == "rule"
+            and isinstance(document.caller, LiveCaller)
+            and isinstance(document.place, Placed)
+            and document.place.kind == "private"
+            and signed_arguments is not None
+        )
+        if not draft and not (
+            document is not None
+            and isinstance(document.operation, Read)
+            and name in reads
+            and signed_arguments is None
+        ):
             return BufferedDoorReply(403)
     elif document is not None:
         return BufferedDoorReply(400)
 
     try:
-        token, audience, call_digest = signer.door_token(server, workspace, now, document)
+        if sign_by is not None and not (asyncio.get_running_loop().time() < sign_by):
+            return BufferedDoorReply(503)
+        draft_kwargs = {"draft_arguments": signed_arguments} if draft else {}
+        token, audience, call_digest = signer.door_token(
+            server, workspace, now, document, **draft_kwargs
+        )
     except ReservedAudience:
         return BufferedDoorReply(503)
-    body = dict(admitted.body)
     if audience is not None:
-        params = admitted.body["params"]
+        params = body["params"]
         assert isinstance(params, dict)
-        signed_params = dict(params)
-        body["params"] = signed_params
-        signed_params["_meta"] = {"daimon/audience": audience}
-    outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+        metadata: dict[str, JsonValue] = {"daimon/audience": audience}
+        if draft and signed_arguments is not None:
+            metadata["daimon/arguments"] = signed_arguments
+        params["_meta"] = metadata
+    outbound = encode_door_body(body)
     if len(outbound) > MAX_RESPONSE_BYTES:
         return BufferedDoorReply(413)
     trust = ssl.create_default_context()
     if server.ca_certificate is not None:
         trust.load_verify_locations(cadata=server.ca_certificate)
     if audience is not None:
-        log.info("door.read_signed", server=server.name, call_id_digest=call_digest)
+        log.info(
+            "door.write_signed" if draft else "door.read_signed",
+            server=server.name,
+            call_id_digest=call_digest,
+        )
     catalogue = None
     try:
+        if draft and on_write_exchange is not None:
+            on_write_exchange()
         status, answer = await _exchange(
             server, trust, token, outbound, protocol, body.get("id"), transport
         )
@@ -441,7 +682,16 @@ async def buffer_door_reply(
             result = answer["result"]
             assert isinstance(result, dict)
             catalogue = _catalogue_evidence(result)
-            _catalogue(result, reads)
+            names = reads if listed_names is None else reads.intersection(listed_names)
+            if listed_names is not None:
+                names |= frozenset(
+                    name
+                    for name, kind in server.door.tools
+                    if kind != "read"
+                    and name in listed_names
+                    and (name == PRIVATE_DRAFT or server.door.public_card(name))
+                )
+            _catalogue(result, names)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
     return BufferedDoorReply(status, answer, call_digest, audience, catalogue)

@@ -32,7 +32,7 @@ from daimon.core.session_snapshot import (
     snapshot_from_created_session,
 )
 from daimon.core.sessions import create_session
-from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
@@ -41,6 +41,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 _PUBLIC_URL = "https://daimon.example.com/mcp"
 _ROUTER_URL = github_router_url(_PUBLIC_URL)
@@ -88,13 +89,19 @@ _SECOND_INSTALLATION_REFUSED = (
 )
 
 
-def _github_agent(*, with_github: bool = True) -> BetaManagedAgentsAgent:
-    servers = [{"name": "github", "type": "url", "url": GITHUB_COPILOT_MCP_URL}]
+def _github_agent(
+    *, with_github: bool = True, daimon_url: str | None = None
+) -> BetaManagedAgentsAgent:
+    servers = (
+        [{"name": "github", "type": "url", "url": GITHUB_COPILOT_MCP_URL}] if with_github else []
+    )
+    if daimon_url is not None:
+        servers.append({"name": "daimon-mcp", "type": "url", "url": daimon_url})
     return ma_agent(
         id="ag_router",
         name="router-agent",
         model="claude-opus-4-7",
-        mcp_servers=servers if with_github else [],
+        mcp_servers=servers,
     )
 
 
@@ -166,6 +173,7 @@ async def _create(
     agent: BetaManagedAgentsAgent | None = None,
     mcp: McpSettings | None = _MCP,
     status: int = 200,
+    tool_safety: ToolSafetyPolicy = OPEN_TOOL_SAFETY,
 ) -> None:
     await create_session(
         build_fake_anthropic_http(harness.handler(status=status)),
@@ -176,7 +184,7 @@ async def _create(
         agent_uuid=uuid.uuid4(),
         session_factory=factory,
         fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        tool_safety=OPEN_TOOL_SAFETY,
+        tool_safety=tool_safety,
         github_mcp_router=enabled,
     )
 
@@ -192,10 +200,11 @@ async def _records(
 
 
 @pytest.mark.parametrize(
-    "grant_view",
+    ("grant_view", "daimon_url"),
     [
-        pytest.param(_TWO_INSTALLATIONS, id="two-installations"),
-        pytest.param(_ONE_INSTALLATION_TWO_CHUNKS, id="one-installation-two-chunks"),
+        pytest.param(_TWO_INSTALLATIONS, _PUBLIC_URL, id="two-installations"),
+        pytest.param(_ONE_INSTALLATION_TWO_CHUNKS, _PUBLIC_URL, id="one-installation-two-chunks"),
+        pytest.param(_TWO_INSTALLATIONS, "https://foreign.example/mcp", id="foreign-reserved-url"),
     ],
 )
 async def test_a_multi_token_session_is_routed(
@@ -203,12 +212,21 @@ async def test_a_multi_token_session_is_routed(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     grant_view: object,
+    daimon_url: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
     harness = _Harness(monkeypatch, grant_view)
 
-    await _create(harness, db_session_factory, tenant.id)
+    agent = _github_agent(daimon_url=daimon_url)
+    with capture_logs() as logs:
+        await _create(
+            harness,
+            db_session_factory,
+            tenant.id,
+            agent=agent,
+            tool_safety=ToolSafetyPolicy(enabled=True),
+        )
 
     (record,) = await _records(db_session_factory, tenant.id)
     assert record.closed_at is None
@@ -220,8 +238,23 @@ async def test_a_multi_token_session_is_routed(
     assert hashlib.sha256(written["bearer"].encode()).digest() == record.credential_sha256
     (body,) = harness.bodies
     assert body["metadata"][MA_METADATA_KEY_GITHUB_TRANSPORT] == "router"
-    assert body["agent"]["mcp_servers"] == [{"name": "github", "type": "url", "url": _ROUTER_URL}]
+    assert body["agent"]["mcp_servers"] == [
+        {"name": "github", "type": "url", "url": _ROUTER_URL},
+        {"name": "daimon-mcp", "type": "url", "url": _PUBLIC_URL},
+    ]
     assert written["bearer"] not in json.dumps(body), "the bearer only reaches the vault"
+    healing_warnings = [log for log in logs if log["event"] == "session.reserved_mcp_server_healed"]
+    assert healing_warnings == (
+        []
+        if daimon_url == _PUBLIC_URL
+        else [
+            {
+                "event": "session.reserved_mcp_server_healed",
+                "log_level": "warning",
+                "agent_id": agent.id,
+            }
+        ]
+    )
 
 
 @pytest.mark.parametrize(

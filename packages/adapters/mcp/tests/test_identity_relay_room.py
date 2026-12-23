@@ -8,7 +8,6 @@ import dataclasses
 import datetime as dt
 import json
 import pickle
-import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1030,13 +1029,14 @@ async def test_a_live_dm_routine_fire_names_its_routine_owner_and_dm(
     )
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key, SERVER, turn_wait=SLOW) as client:
-        started = time.monotonic()
-        await _post(client, token, _LIST)
-        elapsed = time.monotonic() - started
+        with structlog.testing.capture_logs() as logs:
+            await _post(client, token, _LIST)
     (sent,) = upstream.requests
     listed = {k: v for k, v in _identity(sent, key).items() if k not in _PER_TOKEN}
     assert listed == on, "its tool listing signs the same routine claims"
-    assert elapsed < 1.0, f"at once, the fire's turn already holding the grant: {elapsed:.2f}s"
+    assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"], (
+        "at once, the fire's turn already holding the grant"
+    )
 
 
 _CHECKS = {

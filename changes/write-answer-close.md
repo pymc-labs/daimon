@@ -1,0 +1,1 @@
+- **An approved change shows its real result.** After you approved a change, Daimon could say that it couldn't confirm whether the change was saved, although the data server had answered. This happened with every data server on Google Cloud Run.

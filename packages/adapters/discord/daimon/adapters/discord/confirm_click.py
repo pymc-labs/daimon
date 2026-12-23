@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import aiohttp
 import structlog
 from daimon.core.discord_card import component_text
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.security_audit import append_event
 
@@ -553,8 +554,10 @@ class ConfirmClicker:
             member = cast(
                 dict[str, Any], await state.http.get_member(guild.id, int(request.as_user_id))
             )
-        except discord.HTTPException:
-            raise _Refused("the clicker is not a member of this server") from None
+        except discord.HTTPException as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+                raise _Refused("the clicker is not a member of this server") from None
+            raise _Refused("could not check the clicker's Discord membership", "error") from None
         raw_channel = cast(dict[str, Any], await state.http.get_channel(channel.id))
         member_obj = discord.Member(data=member, guild=guild, state=state)  # pyright: ignore[reportArgumentType]  # Discord's member payload
         me = cast(discord.Member | None, guild.me)  # None until the guild is chunked

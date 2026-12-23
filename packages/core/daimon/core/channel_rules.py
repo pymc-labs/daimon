@@ -27,6 +27,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelReaders, ChannelWriters, TenantAccessPolicy
 from daimon.core.agent_fork import fork_agent, fork_host_agent
+from daimon.core.agent_ownership import agent_name_lock, agent_records_in_transaction
 from daimon.core.agent_pins import agent_aliases, agent_pin_names
 from daimon.core.agent_reach import load_agent_reach
 from daimon.core.authz import Action, AgentRef, Decision, Place, Subject, authorize
@@ -65,6 +66,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive,
+    lock_policy_writes_exclusive_retrying,
     policy_write_transaction,
     set_access_policy,
 )
@@ -868,7 +870,6 @@ async def set_channel_rule(
         raise ChannelRuleRefused(found.refusal, agent_name=found.name or source)
     async with sessionmaker() as session:
         ruled = (await load_access_policy(session, tenant_id=tenant_id)).agent_rules.keys()
-    source_agent: _PolicyAgent | None = None
     if resource_host is None:
         taken = {
             agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
@@ -876,116 +877,119 @@ async def set_channel_rule(
                 anthropic, tenant_id=tenant_id, records=sessionmaker
             )
         }
-        new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
-        # The agent looked up before the lock (`known`) when it's there.
-        source_agent = known.get(source) or await find_agent_by_daimon_tag(
-            anthropic, tenant_id=tenant_id, name=source, records=sessionmaker
-        )
-        if start_copy is None:
-            if source_agent is None:
-                # Gone or renamed since it was named here: refuse rather than copy an
-                # agent whose provider was never read.
-                raise DaimonError(
-                    f"I couldn't find {source} just now, so nothing was copied. Try again "
-                    "in a moment. Nothing was changed."
-                )
-            await _refuse_a_copy_off_claude(
-                sessionmaker, tenant_id=tenant_id, source_name=source, source_agent=source_agent
-            )
-        made = await fork_agent(
-            anthropic,
-            sessionmaker,
-            tenant_id=tenant_id,
-            source_name=source,
-            new_name=new_name,
-            public_url=public_url,
-            subject=subject,
-            default_agent_name=default.agent_name,
-            extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
-            # The channel's copy stands in for the same agent: same owner.
-            owner="source",
-        )
     else:
         taken = {
             (row.agent.spec.metadata or {}).get(MA_METADATA_KEY_NAME) or row.agent.spec.name
             for row in await resource_host.agents()
         }
-        new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
-        made = await fork_host_agent(
-            resource_host,
-            sessionmaker,
-            source_name=source,
-            new_name=new_name,
-            public_url=public_url,
-            subject=subject,
-            default_agent_name=default.agent_name,
-            extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
-        )
-
-    start_failed = False
-    try:
-        if start_copy is not None and resource_host is None:
-            # Before the channel names it: a copy that can't start on its source's
-            # provider is archived below with any other refused copy.
-            start_failed = True
-            if source_agent is None:
-                raise DaimonError(
-                    f"I couldn't read {source}'s model provider, so its copy wasn't kept. "
-                    "Try again in a moment."
+    new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
+    source_agent: _PolicyAgent | None = None
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=new_name):
+        if resource_host is None:
+            # The agent looked up before the lock (`known`) when it's there.
+            source_agent = known.get(source) or await find_agent_by_daimon_tag(
+                anthropic, tenant_id=tenant_id, name=source, records=sessionmaker
+            )
+            if start_copy is None:
+                if source_agent is None:
+                    # Gone or renamed since it was named here: refuse rather than copy an
+                    # agent whose provider was never read.
+                    raise DaimonError(
+                        f"I couldn't find {source} just now, so nothing was copied. Try again "
+                        "in a moment. Nothing was changed."
+                    )
+                await _refuse_a_copy_off_claude(
+                    sessionmaker, tenant_id=tenant_id, source_name=source, source_agent=source_agent
                 )
-            await start_copy(source, source_agent.id, new_name, made.agent.id)
-            start_failed = False
-        async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-            await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
-            await lock_access_policy(session, tenant_id=tenant_id)
-            await write_channel_default(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=channel_id,
-                agent_name=new_name,
-                actor_account_id=actor_account_id,
-                surface=surface,
-                set_by_admin=subject.is_admin and not subject.via_agent_key,
-            )
-            # The copy is the channel's default now; the rule is checked against the
-            # rule the caller read, which this transaction has not changed.
-            change, found = await _write_rule(
-                anthropic,
-                session,
-                ask,
-                tenant_id=tenant_id,
-                platform=platform,
-                default=default,
-                known={new_name: made.agent},
-                resource_host=resource_host,
-                records=sessionmaker,
-            )
-            if found is not None and found.refusal is not None:
-                raise ChannelRuleRefused(found.refusal, agent_name=new_name)
-    except BaseException as exc:
-        # Re-raised: a copy no channel got, refused or not, must not linger; nor may a
-        # cancellation stop its removal (`_despite_cancellation`).
-        removed = await _despite_cancellation(
-            _archive_unused_copy(
+            made = await fork_agent(
                 anthropic,
                 sessionmaker,
                 tenant_id=tenant_id,
-                channel_id=channel_id,
-                name=new_name,
-                agent_id=made.agent.id,
-                resource_host=resource_host,
-                # The channel is named only after the start, so it can't name this one.
-                named_impossible=start_failed,
+                source_name=source,
+                new_name=new_name,
+                public_url=public_url,
+                subject=subject,
+                default_agent_name=default.agent_name,
+                extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
+                # The channel's copy stands in for the same agent: same owner.
+                owner="source",
             )
-        )
-        if start_failed and not removed and isinstance(exc, Exception):
-            raise DaimonError(
-                f"{new_name} couldn't start on its source's model provider, and removing "
-                "it failed too, so it may still exist on Claude. Ask an admin to archive "
-                f"{new_name}."
-            ) from exc
-        raise
+        else:
+            made = await fork_host_agent(
+                resource_host,
+                sessionmaker,
+                source_name=source,
+                new_name=new_name,
+                public_url=public_url,
+                subject=subject,
+                default_agent_name=default.agent_name,
+                extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
+            )
+
+        start_failed = False
+        try:
+            if start_copy is not None and resource_host is None:
+                # Before the channel names it: a copy that can't start on its source's
+                # provider is archived below with any other refused copy.
+                start_failed = True
+                if source_agent is None:
+                    raise DaimonError(
+                        f"I couldn't read {source}'s model provider, so its copy wasn't kept. "
+                        "Try again in a moment."
+                    )
+                await start_copy(source, source_agent.id, new_name, made.agent.id)
+                start_failed = False
+            async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+                await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
+                await lock_access_policy(session, tenant_id=tenant_id)
+                await write_channel_default(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    agent_name=new_name,
+                    actor_account_id=actor_account_id,
+                    surface=surface,
+                    set_by_admin=subject.is_admin and not subject.via_agent_key,
+                )
+                # The copy is the channel's default now; the rule is checked against the
+                # rule the caller read, which this transaction has not changed.
+                change, found = await _write_rule(
+                    anthropic,
+                    session,
+                    ask,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    default=default,
+                    known={new_name: made.agent},
+                    resource_host=resource_host,
+                    records=sessionmaker,
+                )
+                if found is not None and found.refusal is not None:
+                    raise ChannelRuleRefused(found.refusal, agent_name=new_name)
+        except BaseException as exc:
+            # Re-raised: a copy no channel got, refused or not, must not linger; nor may a
+            # cancellation stop its removal (`_despite_cancellation`).
+            removed = await _despite_cancellation(
+                _archive_unused_copy(
+                    anthropic,
+                    sessionmaker,
+                    tenant_id=tenant_id,
+                    channel_id=channel_id,
+                    name=new_name,
+                    agent_id=made.agent.id,
+                    resource_host=resource_host,
+                    # The channel is named only after the start, so it can't name this one.
+                    named_impossible=start_failed,
+                )
+            )
+            if start_failed and not removed and isinstance(exc, Exception):
+                raise DaimonError(
+                    f"{new_name} couldn't start on its source's model provider, and removing "
+                    "it failed too, so it may still exist on Claude. Ask an admin to archive "
+                    f"{new_name}."
+                ) from exc
+            raise
     change = replace(change, copied_from=source, dropped_skills=made.dropped_skills)
     return await _with_network_warning(
         anthropic,
@@ -1123,19 +1127,25 @@ async def set_agent_rule(
     agent = await find_agent_by_daimon_tag(
         anthropic, tenant_id=tenant_id, name=agent_name, records=sessionmaker
     )
-    if agent is None and (
-        runs_in is not None
-        or agent_name
-        in agent_aliases(
-            await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessionmaker)
-        )
-    ):
+    if agent is None and runs_in is not None:
         raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
-    pins = agent_pin_names(agent.name, agent.metadata) if agent is not None else ()
-    names = tuple(n for n in (agent_name, *pins) if n)
+    original_id = agent.id if agent is not None else None
     target = tuple(dict.fromkeys(runs_in)) if runs_in is not None else None
-    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-        await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=agent_name) as session:
+        records = await agent_records_in_transaction(session)
+        agent = await find_agent_by_daimon_tag(
+            anthropic, tenant_id=tenant_id, name=agent_name, records=records
+        )
+        if (agent.id if agent is not None else None) != original_id:
+            raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
+        if agent is None and agent_name in agent_aliases(
+            await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        ):
+            raise ChannelRuleRefused("agent_not_found", agent_name=agent_name)
+        pins = agent_pin_names(agent.name, agent.metadata) if agent is not None else ()
+        names = tuple(n for n in (agent_name, *pins) if n)
+        # All provider lookups finish before taking the policy lock.
+        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
         decision = authorize(

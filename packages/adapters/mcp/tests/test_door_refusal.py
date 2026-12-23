@@ -1,4 +1,4 @@
-"""A reserved receiver is found by its relay name but cannot run yet."""
+"""A reserved receiver has one signed entrance and no ordinary relay authority."""
 
 from __future__ import annotations
 
@@ -33,14 +33,15 @@ from starlette.applications import Starlette
 from starlette.routing import Mount, Route
 
 
-def _settings(*, mixed: bool = False, with_signer: bool = False) -> Settings:
+def _settings(*, mixed: bool = False, with_signer: bool = False, eligible: bool = True) -> Settings:
     door = {
         "name": "orchard-ledger",
         "url": "https://orchard.example/mcp",
         "issuer": "daimon",
         "audience": "orchard-ledger",
         "workspaces": ["discord:1"],
-        "agents": ["example-agent"],
+        "agents": ["example-agent"] if eligible else [],
+        "channel_scoped": False,
         "door": {"tools": [["summary", "read"]]},
     }
     ordinary = (
@@ -116,16 +117,12 @@ def test_app_constructs_clients_for_ordinary_entries_only(
 
 @pytest.mark.parametrize(("mixed", "with_signer"), [(False, False), (True, True)])
 @pytest.mark.parametrize("prefix", ["", "/prefix", "/mcp-identity"])
-async def test_mounted_door_refuses_all_methods_before_reading_the_body(
+async def test_reserved_mount_always_refuses_without_reading(
     sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
     mixed: bool,
     prefix: str,
     with_signer: bool,
 ) -> None:
-    settings = _settings(mixed=mixed, with_signer=with_signer)
-    verifier = StaticTokenVerifier(tokens={})
-    verifications = 0
     effects: list[str] = []
 
     class CountedSessions:
@@ -146,47 +143,22 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
                 raise AssertionError("the reserved route began SQL")
             return sessionmaker.begin()
 
-    class CountedTransport:
-        async def send(self, *_args: object, **_kwargs: object) -> None:
-            effects.append("transport")
-            raise AssertionError("the reserved route sent upstream")
+    class SealedVerifier(StaticTokenVerifier):
+        async def verify_token(self, token: str) -> None:
+            effects.append("token")
+            raise AssertionError("the ordinary verifier read a bearer")
 
     counted_sessions = CountedSessions()
-    monkeypatch.setattr(
-        identity_relay,
-        "build_relay_clients",
-        lambda _servers: {"orchard-ledger": CountedTransport()},
+    app = create_mcp_app(
+        settings=_settings(mixed=mixed, with_signer=with_signer),
+        sessionmaker=counted_sessions,  # type: ignore[arg-type]
+        auth=SealedVerifier(tokens={}),
     )
-
-    async def forbidden_verify(_token: str) -> None:
-        nonlocal verifications
-        verifications += 1
-        raise AssertionError("verification reached")
-
-    monkeypatch.setattr(verifier, "verify_token", forbidden_verify)
-    app = create_mcp_app(settings=settings, sessionmaker=counted_sessions, auth=verifier)  # type: ignore[arg-type]
     counted_sessions.armed = True
-    for name in (
-        "_bearer_tenant",
-        "read_capped_body",
-        "_await_turn",
-        "_held_in_audience_mode_on",
-        "_listed_as_builtin",
-        "_wake_link",
-        "_relay_reads",
-        "_report_relay",
-        "answer_relayed",
-        "requester",
-        "verify",
-        "report_ops_event",
-    ):
-        monkeypatch.setattr(
-            identity_relay,
-            name,
-            lambda *_args, _name=name, **_kwargs: effects.append(_name) or pytest.fail(_name),
-        )
+    assert [route.path for route in app.routes if "mcp-identity" in getattr(route, "path", "")] == [
+        RELAY_ROUTE
+    ], "no personal entrance is served"
     mounted = Starlette(routes=[Mount(prefix, app=app)]) if prefix else app
-    reads = 0
 
     async def sealed(
         scope: dict[str, Any],
@@ -194,35 +166,56 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
         send: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> None:
         async def counted_receive() -> dict[str, Any]:
-            nonlocal reads
-            reads += 1
+            effects.append("body")
             raise AssertionError("the reserved route read the request body")
 
         await mounted(scope, counted_receive, send)
 
+    path = prefix + "/mcp-identity/orchard-ledger"
+    stale = {"authorization": "Bearer stale"}
+    closed = (503, b"", None)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=sealed), base_url="https://app.example"
     ) as client:
-        for ending in ("", "/"):
-            for index, method in enumerate(
-                ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH")
-            ):
-                path = prefix + "/mcp-identity/orchard-ledger" + ending
-                authorization = (None, "malformed", "Bearer stale", "Bearer valid", "Bearer held")[
-                    index % 5
-                ]
-                response = await client.request(
-                    method,
-                    path,
-                    content=b"not json?",
-                    follow_redirects=False,
-                    headers={"authorization": authorization} if authorization is not None else {},
-                )
-                assert (response.status_code, response.content) == (503, b"")
-                assert reads == 0
-                assert not {"location", "retry-after", "www-authenticate"} & set(response.headers)
-    assert verifications == 0
+
+        async def answer(method: str, target: str, headers: dict[str, str]) -> object:
+            response = await client.request(method, target, content=b"not json?", headers=headers)
+            assert not {"location", "retry-after", "www-authenticate"} & set(response.headers)
+            return response.status_code, response.content, response.headers.get("allow")
+
+        for method in ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH"):
+            for headers in ({}, stale, {"authorization": "Bearer session-credential"}):
+                assert await answer(method, path, headers) == closed, method
+        for other in (path + "/", path + "?probe=1", path.replace("orchard", "%6Frchard")):
+            for method in ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH"):
+                assert await answer(method, other, stale) == closed, (method, other)
+        if mixed:
+            assert await answer("POST", prefix + "/mcp-identity/billing", {}) == (401, b"", None)
     assert effects == []
+
+
+async def test_an_ineligible_receiver_reads_nothing(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """It is declared and the app can sign, but no agent may use it."""
+    app = create_mcp_app(
+        settings=_settings(with_signer=True, eligible=False),
+        sessionmaker=sessionmaker,
+        auth=StaticTokenVerifier(tokens={}),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as client:
+        for method, expected in (
+            ("POST", (503, None)),
+            ("GET", (503, None)),
+            ("DELETE", (503, None)),
+        ):
+            response = await client.request(
+                method, "/mcp-identity/orchard-ledger", headers={"authorization": "Bearer stale"}
+            )
+            assert (response.status_code, response.headers.get("allow")) == expected, method
+            assert response.content == b""
 
 
 async def test_standalone_handler_refuses_a_typed_door_before_verification(
@@ -446,10 +439,12 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
     from daimon.core import bundle_handle
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import RelayBinding
     from daimon.core.slack_file_token import verify_file_token
     from daimon.testing.factories import make_account, make_tenant
+
+    from packages.core.tests.test_mcp_auth import historical_receiver_credential
 
     settings = _settings(mixed=True)
     (registration,) = eligible_door_registrations(settings)
@@ -459,9 +454,8 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
         tenant = await make_tenant(db, platform="discord", workspace_id="1")
         account = await make_account(db, tenant=tenant)
         agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example")
-        issued = await mint_door_mcp_token(
+        token, _, _ = await historical_receiver_credential(
             db,
-            settings=settings,
             authority=DoorAuthority(
                 registration,
                 tenant.id,
@@ -471,7 +465,6 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                 None,
                 frozenset(),
             ),
-            jti=uuid4(),
             secret=secret,
             now=now,
         )
@@ -504,7 +497,7 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                 )
             ]
         )
-        authorization = {"authorization": f"Bearer {issued.token}"}
+        authorization = {"authorization": f"Bearer {token}"}
         for app in (mounted, standalone):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="https://app.example"
@@ -522,9 +515,9 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                     )
                     assert mcp.status_code == 401
 
-    file_ref = verify_file_token(issued.token, secret=secret.decode(), now=int(now.timestamp()))
+    file_ref = verify_file_token(token, secret=secret.decode(), now=int(now.timestamp()))
     handle = bundle_handle.verify(
-        secret.decode(), issued.token, tenant_id=tenant.id, agent_id=agent_id, now=now
+        secret.decode(), token, tenant_id=tenant.id, agent_id=agent_id, now=now
     )
     assert file_ref is None
     assert handle is None
@@ -556,8 +549,7 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE
     from daimon.core import bundle_handle
     from daimon.core.billing import BillingConfig
-    from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.mcp_auth import mint_personal_read_key, verify_door_mcp_token
+    from daimon.core.mcp_auth import mint_personal_read_key
     from daimon.core.slack_file_token import verify_file_token
     from daimon.core.stores.accounts import set_role
     from daimon.core.stores.domain import PersonalKeyOwner, Role
@@ -664,19 +656,6 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                 reserved = await client.post("/mcp-identity/orchard-ledger")
                 assert (reserved.status_code, reserved.content) == (503, b"")
 
-    (registration,) = eligible_door_registrations(settings)
-    async with sessionmaker() as db:
-        assert (
-            await verify_door_mcp_token(
-                db,
-                settings=settings,
-                registration=registration,
-                token=issued.token,
-                secret=secret.encode(),
-                now=now,
-            )
-            is None
-        )
     assert verify_file_token(issued.token, secret=secret, now=int(now.timestamp())) is None
     assert (
         bundle_handle.verify(

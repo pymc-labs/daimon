@@ -20,7 +20,6 @@ from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, C
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import DoorChoice, door_pair, door_pair_present
 from daimon.core.place_decision import Restriction
-from daimon.core.session_snapshot import DoorMount
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -51,7 +50,7 @@ from daimon_door import digest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..test_door_comparison import _slot
-from ..test_door_selection import _settings
+from ..test_door_selection import REVISE, _settings
 from .conftest import (
     CancelMode,
     TurnCancelProbe,
@@ -423,19 +422,18 @@ def installed_reads():
                     ["detail", "read"],
                     ["rewrite", "write"],
                     ["publish", "needs_a_person"],
-                ]
+                    ["revise", "write"],
+                ],
+                "cards": {"revise": REVISE},
             }
         }
     )
     (registration,) = eligible_door_registrations(settings)
+    registration = registration.for_session(str(settings.mcp.public_url))
     choice = DoorChoice(registration, ("summary",))
     server, toolset = door_pair(choice)
     assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="summary")
     return settings, _slot(registration), choice
-
-
-def _mount(slot):
-    return DoorMount(relay_vault_id="vault-1", slots=(slot,))
 
 
 def _event(tool_use_id, message=None):
@@ -472,6 +470,8 @@ def _event(tool_use_id, message=None):
         ("exact-deny", _ACCESS),
         ("wildcard-ask", _ACCESS),
         ("wildcard-deny", _ACCESS),
+        ("read-beside-write", None),
+        ("revise", _ACCESS),
     ],
 )
 async def test_generated_read_is_confirmed_without_ordinary_approval(
@@ -479,7 +479,7 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
 ):
     settings, slot, choice = installed_reads
     fake = FakeAnthropic()
-    tool = case if case in ("unknown", "rewrite", "publish") else "summary"
+    tool = case if case in ("unknown", "rewrite", "publish", "revise") else "summary"
     (_replay_script if replayed else _script)(fake, ("tu_read", "reports", tool))
     ordinary_calls = []
     observed = []
@@ -494,6 +494,10 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
         assert not door_pair_present(
             choice, servers=(server,), tools=(toolset,), tool_name="summary"
         )
+    elif case in ("read-beside-write", "revise"):
+        choice = replace(choice, writes=("revise",))
+        server, toolset = door_pair(choice)
+        assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name=tool)
     elif case == "changed-digest":
         slot = slot.model_copy(update={"digest": digest("changed")})
     elif case == "url-alias":
@@ -531,7 +535,7 @@ async def test_generated_read_is_confirmed_without_ordinary_approval(
         )
 
     posture = door_posture(
-        PolicyApproval(decide=ordinary, observe=observed.append), mount=_mount(slot), decide=decide
+        PolicyApproval(decide=ordinary, observe=observed.append), receivers=(slot,), decide=decide
     )
     final = await run_turn_on_leg(fake, tool_confirmation=posture)
     assert final.error is None
@@ -565,6 +569,7 @@ def test_pure_pause_will_not_approve_an_unseen_tool(installed_reads, enabled):
     door["door"] = {"tools": [["unknown", "read"]]}
     settings = _settings(reports=door)
     (registration,) = eligible_door_registrations(settings)
+    registration = registration.for_session(str(settings.mcp.public_url))
     assert registration != original.registration
     choice = DoorChoice(registration, ("unknown",))
     server, toolset = door_pair(choice)
@@ -624,7 +629,7 @@ async def test_generated_posture_preserves_ordinary_and_unseen_calls(
     final = await run_turn_on_leg(
         fake,
         tool_confirmation=door_posture(
-            PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated
+            PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated
         ),
     )
     assert final.error is None
@@ -668,7 +673,7 @@ async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads
 
     posture = door_posture(
         PolicyApproval(decide=decide_ordinary, observe=observed.append),
-        mount=_mount(slot),
+        receivers=(slot,),
         decide=generated,
     )
     async with asyncio.timeout(2):
@@ -707,7 +712,7 @@ async def test_replayed_generated_id_is_decided_only_once(installed_reads):
     async def ordinary(call):
         pytest.fail("an ordinary decider received the generated call")
 
-    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    posture = door_posture(PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated)
     final = await run_turn_on_leg(fake, tool_confirmation=posture)
     assert final.error is None
     assert decided == ["tu_read"]
@@ -726,7 +731,7 @@ async def test_generated_decider_failure_propagates_without_fallback(installed_r
     async def ordinary(call):
         pytest.fail("ordinary approval must not answer a failed generated decision")
 
-    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    posture = door_posture(PolicyApproval(decide=ordinary), receivers=(slot,), decide=generated)
     with pytest.raises(RuntimeError, match="^evidence collection failed$"):
         await run_turn_on_leg(fake, tool_confirmation=posture)
     assert not any(event["result"] == "allow" for event in _confirmations(fake))
@@ -769,7 +774,7 @@ async def test_stop_during_generated_decision_retires_ordinary_approval(installe
 
     posture = door_posture(
         PolicyApproval(decide=ordinary, observe=observed.append),
-        mount=_mount(slot),
+        receivers=(slot,),
         decide=generated,
     )
     with _stamped_execution():
@@ -963,40 +968,51 @@ async def test_a_stalled_denial_send_cannot_hold_the_turn_past_its_budget(
     """Review regression (round 2): cleanup after a ceiling breach awaited the
     best-effort deny with no bound, so an MA outage defeated the ceiling."""
     import daimon.core.turn.driver as driver_mod
+    from daimon.testing.stopped_clock import stopped_clock
 
     monkeypatch.setattr(driver_mod, "CLEANUP_BUDGET_S", 0.2)
     fa = FakeAnthropic()
     _script(fa, ("tu_write", "linear", "create_issue"))
     real_send = fa.beta.sessions.events.send
+    shown, denying = asyncio.Event(), asyncio.Event()
 
     async def stalled_send(session_id: str, *, events: list[dict[str, object]]) -> object:
         if any(e["type"] == "user.tool_confirmation" for e in events):
+            denying.set()
             await asyncio.Event().wait()  # MA never answers
         return await real_send(session_id, events=events)
 
     fa.beta.sessions.events.send = stalled_send  # type: ignore[method-assign]
 
     async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        shown.set()
         await asyncio.Event().wait()  # nobody clicks
         return "approved"
 
-    started = asyncio.get_running_loop().time()
-    final = await asyncio.wait_for(
-        run_turn_on_leg(
-            fa,
-            user_message="file a bug",
-            tool_confirmation=PolicyApproval(
-                decide=interactive_decider(_ON, requester_platform_user_id="U1", confirm=card)
-            ),
-            deadline=datetime.now(UTC) + timedelta(milliseconds=100),
-        ),
-        timeout=5,
-    )
-    elapsed = asyncio.get_running_loop().time() - started
+    now = datetime.now(UTC)
+    with stopped_clock() as clock:
+        async with asyncio.TaskGroup() as tasks:
+            turning = tasks.create_task(
+                run_turn_on_leg(
+                    fa,
+                    user_message="file a bug",
+                    tool_confirmation=PolicyApproval(
+                        decide=interactive_decider(
+                            _ON, requester_platform_user_id="U1", confirm=card
+                        )
+                    ),
+                    deadline=now + timedelta(milliseconds=100),
+                    now=lambda: now,
+                )
+            )
+            await clock.finish(shown.wait())
+            await clock.advance(0.101)
+            await clock.finish(denying.wait())
+            await clock.advance(0.201)
+            final = await clock.finish(turning)
     await asyncio.sleep(0)
 
     assert final.error is not None and final.error.kind == "ceiling"
-    assert elapsed < 1.5, f"cleanup must stay within its budget, took {elapsed:.2f}s"
     assert not [t for t in asyncio.all_tasks() if t.get_name() == "turn.decide_blocked"]
     assert all(e["result"] != "allow" for e in _confirmations(fa))
 
@@ -1518,8 +1534,12 @@ async def test_an_unattended_turn_gates_before_its_message_and_each_confirmation
     assert all(o["max_retries"] in {0, 2} for o in fa.options)
 
 
-async def test_a_failed_confirmation_gate_sends_no_confirmation() -> None:
+@pytest.mark.parametrize("membership_unavailable", [False, True])
+async def test_a_failed_confirmation_gate_sends_no_confirmation(
+    membership_unavailable: bool,
+) -> None:
     from daimon.core.turn.driver import unattended_sends
+    from daimon.core.turn.errors import AdmissionDenied
 
     fa = FakeAnthropic()
     _script(fa, ("tu_read", "linear", "get_issue"))
@@ -1529,15 +1549,28 @@ async def test_a_failed_confirmation_gate_sends_no_confirmation() -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
+            if membership_unavailable:
+                raise AdmissionDenied(reason="membership_unavailable")
             raise RuntimeError("session update refused")
 
-    with unattended_sends(gate), pytest.raises(RuntimeError, match="refused"):
+    expected = AdmissionDenied if membership_unavailable else RuntimeError
+    with unattended_sends(gate), pytest.raises(expected) as refused:
         await run_turn_on_leg(
             fa,
             user_message="nightly",
             tool_confirmation=PolicyApproval(decide=unattended_decider(_ON)),
         )
     assert not [e for e in _confirmations(fa) if e["result"] == "allow"]
+    if membership_unavailable:
+        assert isinstance(refused.value, AdmissionDenied) and refused.value.send_attempted
+        assert (
+            sum(
+                event["type"] == "user.message"
+                for _, batch in fa.beta.sessions.events.sent_events
+                for event in batch
+            )
+            == 1
+        )
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
@@ -1910,6 +1943,27 @@ async def test_stamped_unsent_batch_retires_without_denial(monkeypatch, outside_
     assert [
         event["type"] for _, batch in fa.beta.sessions.events.sent_events for event in batch
     ] == ["user.message", "user.interrupt"]
+
+
+async def test_stop_retires_a_proof_from_a_denied_decision():
+    fake = _confirmation_at_stop()
+    cancel = asyncio.Event()
+    retired = asyncio.Event()
+
+    async def retire():
+        retired.set()
+
+    async def decide(_call):
+        cancel.set()
+        return ToolConfirmationResult(allow=False, retire_unsent=retire)
+
+    async with asyncio.timeout(3):
+        final = await run_turn_on_leg(
+            fake, cancel=cancel, tool_confirmation=PolicyApproval(decide=decide)
+        )
+    assert final.termination is TerminationReason.INTERRUPTED
+    assert retired.is_set()
+    assert all(event["result"] == "deny" for event in _confirmations(fake))
 
 
 async def test_nested_execution_does_not_inherit_stamped_cleanup():

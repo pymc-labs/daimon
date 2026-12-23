@@ -538,7 +538,11 @@ def features_import_env_command() -> None:
 
     async def run() -> None:
         settings = load_settings()
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session, session.begin():
+        async with (
+            build_runtime(settings, role="migrate") as rt,
+            rt.sessionmaker() as session,
+            session.begin(),
+        ):
             count = await import_env(session, settings)
         console.print(f"wrote {count} setting(s)")
 

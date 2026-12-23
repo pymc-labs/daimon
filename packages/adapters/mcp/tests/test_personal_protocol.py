@@ -12,7 +12,6 @@ from daimon.adapters.mcp.door_transport import (
     CatalogueUnreadable,
     DoorRequest,
     buffer_door_reply,
-    parse_door_request,
     public_door_answer,
 )
 from daimon.core.chat_history import DISCORD as WORKSPACE_PLATFORM
@@ -217,15 +216,13 @@ async def test_personal_request_requires_its_exact_raw_path(
 
 
 @pytest.mark.parametrize(
-    ("headers", "chunks", "personal", "personal_reads", "ordinary", "ordinary_reads"),
+    ("headers", "chunks", "personal", "personal_reads"),
     [
         pytest.param(
             (AUTH, (b"Authorization", b"Bearer example"), BAD_VERSION),
             OVERFLOW,
             401,
             [],
-            413,
-            [1_048_576, 1],
             id="duplicate-auth-before-version-and-overflow",
         ),
         pytest.param(
@@ -233,8 +230,6 @@ async def test_personal_request_requires_its_exact_raw_path(
             OVERFLOW,
             400,
             [],
-            413,
-            [1_048_576, 1],
             id="duplicate-version-before-overflow",
         ),
         pytest.param(
@@ -242,15 +237,11 @@ async def test_personal_request_requires_its_exact_raw_path(
             (b"{",),
             400,
             [],
-            400,
-            [1],
             id="unsupported-version-before-json",
         ),
         pytest.param(
             (VERSION,),
             OVERFLOW,
-            413,
-            [1_048_576, 1],
             413,
             [1_048_576, 1],
             id="streamed-overflow",
@@ -260,16 +251,12 @@ async def test_personal_request_requires_its_exact_raw_path(
             (PING[:16], PING[16:]),
             "2025-11-25",
             [16, len(PING) - 16],
-            "2025-11-25",
-            [16, len(PING) - 16],
             id="chunked-request",
         ),
         pytest.param(
             ((b"MCP-Protocol-Version", b"2025-11-25"),),
             (PING,),
             "2025-11-25",
-            [len(PING)],
-            "2025-06-18",
             [len(PING)],
             id="header-name-case",
         ),
@@ -278,8 +265,6 @@ async def test_personal_request_requires_its_exact_raw_path(
             (PING,),
             401,
             [],
-            "2025-06-18",
-            [len(PING)],
             id="identical-bearers",
         ),
         pytest.param(
@@ -287,8 +272,6 @@ async def test_personal_request_requires_its_exact_raw_path(
             (PING,),
             400,
             [],
-            "2025-11-25",
-            [len(PING)],
             id="identical-versions",
         ),
         pytest.param(
@@ -296,22 +279,14 @@ async def test_personal_request_requires_its_exact_raw_path(
             (PING,),
             "2025-06-18",
             [len(PING)],
-            "2025-06-18",
-            [len(PING)],
             id="single-bearer-left-to-authenticator",
         ),
-        pytest.param((), (b"{",), 400, [1], 400, [1], id="malformed-json"),
-        pytest.param(
-            (), (b"{", None), 400, [1, "disconnect"], 400, [1, "disconnect"], id="disconnect"
-        ),
-        pytest.param(
-            (), (b"[" + PING + b"]",), 400, [len(PING) + 2], 400, [len(PING) + 2], id="batch"
-        ),
+        pytest.param((), (b"{",), 400, [1], id="malformed-json"),
+        pytest.param((), (b"{", None), 400, [1, "disconnect"], id="disconnect"),
+        pytest.param((), (b"[" + PING + b"]",), 400, [len(PING) + 2], id="batch"),
         pytest.param(
             (),
             (b'{"jsonrpc":"2.0","id":9,"method":"ping","method":"tools/list"}',),
-            400,
-            [62],
             400,
             [62],
             id="duplicate-member",
@@ -321,15 +296,11 @@ async def test_personal_request_requires_its_exact_raw_path(
             (b'{"jsonrpc":"2.0","id":true,"method":"ping"}',),
             400,
             [43],
-            400,
-            [43],
             id="boolean-id",
         ),
         pytest.param(
             (),
             (b'{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"cursor":"more"}}',),
-            400,
-            [73],
             400,
             [73],
             id="cursor",
@@ -339,9 +310,7 @@ async def test_personal_request_requires_its_exact_raw_path(
             (
                 b'{"jsonrpc":"2.0","id":9,"method":"ping","params":{"_meta":{"identity":"example"}}}',
             ),
-            400,
-            [82],
-            400,
+            "2025-06-18",
             [82],
             id="protocol-metadata",
         ),
@@ -352,8 +321,6 @@ async def test_personal_request_requires_its_exact_raw_path(
             ),
             400,
             [95],
-            400,
-            [95],
             id="caller-audience",
         ),
         pytest.param(
@@ -361,32 +328,18 @@ async def test_personal_request_requires_its_exact_raw_path(
             (b'{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}',),
             400,
             [61],
-            400,
-            [61],
             id="request-id-on-notification",
         ),
     ],
 )
-async def test_personal_request_uses_the_same_bounded_envelope(
-    headers, chunks, personal, personal_reads, ordinary, ordinary_reads
-):
+async def test_personal_request_uses_a_bounded_envelope(headers, chunks, personal, personal_reads):
     personal_request, observed_personal = _request(chunks, raw_path=PATH.encode(), headers=headers)
-    ordinary_request, observed_ordinary = _request(
-        chunks,
-        path=ORDINARY_PATH,
-        raw_path=ORDINARY_PATH.encode(),
-        headers=headers,
-    )
-
-    personal_reply = await personal_protocol.parse_personal_request(personal_request, path=PATH)
-    ordinary_reply = await parse_door_request(ordinary_request, _registration(DECLARATION))
-    for reply, expected in ((personal_reply, personal), (ordinary_reply, ordinary)):
-        if isinstance(expected, str):
-            assert reply == DoorRequest({"jsonrpc": "2.0", "id": 9, "method": "ping"}, expected)
-        else:
-            assert reply == BufferedDoorReply(expected)
+    reply = await personal_protocol.parse_personal_request(personal_request, path=PATH)
+    if isinstance(personal, str):
+        assert reply == DoorRequest({"jsonrpc": "2.0", "id": 9, "method": "ping"}, personal)
+    else:
+        assert reply == BufferedDoorReply(personal)
     assert observed_personal == personal_reads
-    assert observed_ordinary == ordinary_reads
 
 
 @pytest.mark.parametrize(
@@ -843,12 +796,18 @@ _EXTRAS = {
             {"jsonrpc": "2.0", "id": "7", "method": "initialize", "params": _INIT},
             id="initialize",
         ),
+        pytest.param(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+            _INIT | {"protocolVersion": "2099-01-01"},
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": _INIT},
+            id="unknown-version",
+        ),
         pytest.param(json.loads(PING), _EXTRAS, json.loads(PING), id="ping"),
         pytest.param(json.loads(ACK), _EXTRAS, json.loads(ACK), id="initialized"),
     ],
 )
 async def test_personal_handshake_forwards_only_protocol_fields(base, params, expected):
-    original = base | {"params": params}
+    original = base | {"params": params | {"_meta": {"daimon/audience": "client-only"}}}
     raw = json.dumps(original).encode()
     chunks = (raw[:12], raw[12:])
     request, reads = _request(chunks, raw_path=PATH.encode(), headers=(VERSION,))
@@ -864,22 +823,14 @@ async def test_personal_handshake_forwards_only_protocol_fields(base, params, ex
     reply = await _exchange(READ_DECLARATION, admitted, response)
     assert (reply.status, reply.audience) == (response.status_code, None)
 
-    ordinary, _ = _request(
-        chunks, path=ORDINARY_PATH, raw_path=ORDINARY_PATH.encode(), headers=(VERSION,)
-    )
-    assert await parse_door_request(ordinary, _registration(READ_DECLARATION)) == DoorRequest(
-        original, "2025-11-25"
-    )
-
 
 @pytest.mark.parametrize(
     "params",
     [
         {"identity": "example"},
-        _INIT | {"protocolVersion": "unsupported"},
+        _INIT | {"protocolVersion": 1},
         _INIT | {"capabilities": []},
         _INIT | {"clientInfo": {"name": "editor", "version": 1}},
-        _INIT | {"_meta": {}},
     ],
 )
 async def test_personal_initialize_requires_valid_parameters(params):
@@ -927,49 +878,53 @@ def test_personal_initialize_projection(failed):
 
 @pytest.mark.parametrize("field", ["inputSchema", "outputSchema"])
 @pytest.mark.parametrize(
-    "fragment",
+    ("fragment", "ordinary_refuses"),
     [
-        {"_meta": {"daimon/audience": "private-marker"}},
-        {"daimon/withheld": True},
-        {"properties": {"_meta": {"daimon/audience": "private-marker"}}},
-        {"$defs": {"row": {"anyOf": [{"items": {"_meta": "private-marker"}}]}}},
-        {"additionalProperties": {"privateComparison": {"value": "private-marker"}}},
-        {"if": {"headers": {"Authorization": "private-marker"}}},
-        {"then": {"AUTHORIZATION": "private-marker"}},
-        {"else": {"audience": "private-marker"}},
-        {"not": {"withheld": True}},
-        {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]},
-        {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]},
-        {"properties": {"daimon/audience": "private-marker"}},
-        {"dependentRequired": {"row": {"type": "string"}}},
-        {"dependencies": {"row": ["count", 1]}},
-    ],
-    ids=[
-        "root",
-        "prefix",
-        "property",
-        "nested",
-        "comparison",
-        "headers",
-        "authorization",
-        "audience",
-        "withheld",
-        "extension",
-        "literal",
-        "bad-map",
-        "bad-dependent-required",
-        "bad-dependencies",
+        pytest.param({"_meta": {"daimon/audience": "private-marker"}}, True, id="root"),
+        pytest.param({"daimon/withheld": True}, True, id="prefix"),
+        pytest.param(
+            {"properties": {"_meta": {"daimon/audience": "private-marker"}}}, True, id="property"
+        ),
+        pytest.param(
+            {"$defs": {"row": {"anyOf": [{"items": {"_meta": "private-marker"}}]}}},
+            True,
+            id="nested",
+        ),
+        pytest.param(
+            {"additionalProperties": {"privateComparison": {"value": "private-marker"}}},
+            False,
+            id="comparison",
+        ),
+        pytest.param({"if": {"headers": {"Authorization": "private-marker"}}}, False, id="headers"),
+        pytest.param({"then": {"AUTHORIZATION": "private-marker"}}, False, id="authorization"),
+        pytest.param({"else": {"audience": "private-marker"}}, False, id="audience"),
+        pytest.param({"not": {"withheld": True}}, False, id="withheld"),
+        pytest.param(
+            {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]}, True, id="extension"
+        ),
+        pytest.param(
+            {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]}, True, id="literal"
+        ),
+        pytest.param({"properties": {"daimon/audience": "private-marker"}}, True, id="bad-map"),
+        pytest.param(
+            {"dependentRequired": {"row": {"type": "string"}}}, False, id="bad-dependent-required"
+        ),
+        pytest.param({"dependencies": {"row": ["count", 1]}}, False, id="bad-dependencies"),
     ],
 )
-async def test_personal_listing_refuses_schema_metadata(field, fragment):
+async def test_personal_listing_refuses_schema_metadata(field, fragment, ordinary_refuses):
     tool = READ | {field: {"type": "object"} | fragment}
     reply = await _listing(READ_DECLARATION, {"tools": [tool]})
     admitted = DoorRequest(LIST, "2025-06-18")
-    assert public_door_answer(admitted, reply) == {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "result": {"tools": [tool]},
-    }
+    if ordinary_refuses:
+        with pytest.raises(ValueError, match="^invalid receiver response$"):
+            public_door_answer(admitted, reply)
+    else:
+        assert public_door_answer(admitted, reply) == {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"tools": [tool]},
+        }
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         personal_protocol.public_personal_answer(
             admitted, reply, declaration=READ_DECLARATION, permitted_reads=("summary",)

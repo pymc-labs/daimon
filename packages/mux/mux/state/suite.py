@@ -14,7 +14,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from mux.contracts.config import ConfigRevision, resolve_default
@@ -23,8 +23,9 @@ from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
 from mux.errors import BindingConflict, OperationConflict, ScopeViolation
+from mux.state import lease as leases
 from mux.state.journal import JournalEntry
-from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
+from mux.state.lease import Lease, LeaseBusy, LeaseState, Slot, StaleFence
 from mux.state.operations import InvalidTransition, SendClaimed, recovery, request_digest
 from mux.state.store import (
     ConfigRevisionConflict,
@@ -370,6 +371,11 @@ async def check_a_slot_bound_operation_needs_its_own_lease(make: StoreMaker) -> 
     forged_turn = mine.model_copy(update={"turn_id": "turn_9"})
     with raises(StaleFence):
         await store.claim_send(SCOPE, "k", now=NOW, fence=forged_turn)
+    earlier = mine.model_copy(update={"acquired_at": NOW - timedelta(microseconds=1)})
+    with raises(StaleFence):
+        await store.claim_send(SCOPE, "k", now=NOW, fence=earlier)
+    pending = await store.get_operation(SCOPE, "k")
+    assert pending is not None and pending.operation.status == "pending"
     await store.claim_send(SCOPE, "k", now=NOW, fence=mine)
 
 
@@ -377,18 +383,50 @@ async def check_lease_one_root_turn_and_monotonic_fence(make: StoreMaker) -> Non
     store = make()
     first = await _lease(store)
     assert first.fence == 1 and not first.took_over
+    identical = await store.acquire_lease(
+        PRIVATE_A,
+        holder=first.holder,
+        turn_id=first.turn_id,
+        now=NOW + timedelta(seconds=1),
+        ttl=TTL * 2,
+    )
+    assert identical == first
     with raises(LeaseBusy):
         await _lease(store, holder="w2")
     # Another caller's private slot on the same thread is its own lease.
     assert (await _lease(store, Slot(thread=THREAD, account_id="a2"), "w2")).fence == 1
+    earlier = first.model_copy(update={"acquired_at": NOW - timedelta(microseconds=1)})
+    with raises(StaleFence):
+        await store.release_lease(earlier)
     await store.release_lease(first)
     await store.release_lease(first)
-    second = await _lease(store, holder="w2")
-    assert second.fence == 2
+    tied = await _lease(store)
+    assert tied.fence == 2 and tied.acquired_at == first.acquired_at
+    with raises(StaleFence):
+        await store.release_lease(first)
+    await store.release_lease(tied)
+    regressed_at = NOW - timedelta(microseconds=1)
+    regressed = await store.acquire_lease(
+        PRIVATE_A, holder=first.holder, turn_id=first.turn_id, now=regressed_at, ttl=TTL
+    )
+    assert regressed.fence == 3 and regressed.acquired_at == regressed_at
+    earlier = regressed.model_copy(update={"acquired_at": NOW})
+    with raises(StaleFence):
+        await store.renew_lease(regressed, now=regressed.expires_at, ttl=TTL)
+    with raises(StaleFence):
+        await store.release_lease(earlier)
+    successor = await store.acquire_lease(
+        PRIVATE_A, holder="w2", turn_id=first.turn_id, now=regressed.expires_at, ttl=TTL
+    )
+    assert successor.fence == 4 and successor.took_over
     with raises(StaleFence):
         await store.release_lease(first)
     with raises(StaleFence):
-        await store.renew_lease(second.model_copy(update={"holder": "w1"}), now=NOW, ttl=TTL)
+        await store.renew_lease(successor.model_copy(update={"holder": "w1"}), now=NOW, ttl=TTL)
+    await store.release_lease(successor)
+    await store.release_lease(successor)
+    with raises(StaleFence):
+        await store.release_lease(first)
 
 
 async def check_stale_fence_cannot_commit(make: StoreMaker) -> None:
@@ -405,8 +443,107 @@ async def check_stale_fence_cannot_commit(make: StoreMaker) -> None:
         await store.append_events(SESSION, [_message("e1")], fence=old, cursor="c1", now=later)
     with raises(StaleFence):
         await store.renew_lease(old, now=later, ttl=TTL)
+    wrong_instant = new.model_copy(update={"acquired_at": later - timedelta(microseconds=1)})
+    with raises(StaleFence):
+        await store.append_events(
+            SESSION, [_message("e2")], fence=wrong_instant, cursor="c2", now=later
+        )
+    claimed = await store.claim_send(SCOPE, "k", now=later, fence=new)
+    with raises(StaleFence):
+        await store.advance_operation(SCOPE, "k", "processed", now=later, fence=wrong_instant)
     assert await store.read_events(SESSION.id) == []
+    assert await store.get_operation(SCOPE, "k") == claimed
     await store.append_events(SESSION, [], fence=new, cursor="c1", now=later)
+    await store.advance_operation(SCOPE, "k", "processed", now=later, fence=new)
+
+
+async def check_renewal_preserves_the_stored_acquisition(make: StoreMaker) -> None:
+    store = make()
+    initial = await _lease(store)
+    renewed_at = NOW + timedelta(seconds=1)
+    for instant in (
+        NOW - timedelta(microseconds=1),
+        NOW.replace(tzinfo=None),
+        datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2))),
+        datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(-timedelta(hours=2))),
+    ):
+        earlier = initial.model_copy(update={"acquired_at": instant})
+        with raises(StaleFence):
+            await store.renew_lease(earlier, now=renewed_at, ttl=TTL)
+    state = LeaseState(slot=initial.slot, last_fence=initial.fence, active=initial)
+    for different in (
+        state.model_copy(update={"slot": SHARED}),
+        state.model_copy(update={"last_fence": initial.fence + 1}),
+    ):
+        with raises(StaleFence):
+            leases.check(different, initial, NOW)
+        with raises(StaleFence):
+            leases.renew(different, initial, now=NOW, ttl=TTL)
+        with raises(StaleFence):
+            leases.release(different, initial)
+
+    def take(current: LeaseState, at: datetime) -> tuple[LeaseState, Lease]:
+        return leases.acquire(
+            current,
+            initial.slot,
+            holder=initial.holder,
+            turn_id=initial.turn_id,
+            now=at,
+            ttl=TTL,
+        )
+
+    behind = state.model_copy(update={"last_fence": initial.fence + 1})
+    with raises(StaleFence):
+        take(behind, NOW)
+    with raises(StaleFence):
+        take(behind, initial.expires_at - timedelta(microseconds=1))
+    recovered, fresh = take(behind, initial.expires_at)
+    assert fresh.fence == behind.last_fence + 1
+    assert fresh.acquired_at == initial.expires_at and fresh.took_over
+    assert recovered.last_fence == fresh.fence and recovered.active == fresh
+    with raises(StaleFence):
+        leases.release(recovered, initial)
+    with raises(StaleFence):
+        take(state.model_copy(update={"last_fence": 0}), initial.expires_at)
+    with raises(StaleFence):
+        take(state.model_copy(update={"slot": SHARED}), initial.expires_at)
+
+    channel = ChannelRef(tenant_id="tenant", platform="custom", channel_id="")
+    opaque = Slot(thread=ThreadRef(channel=channel, thread_id=""), account_id=None)
+    ordinary = initial.model_copy(update={"slot": opaque})
+    assert leases.acquisition_key(ordinary)[0] == opaque
+
+    expiry = await _check_renewal_source(store, initial, renewed_at)
+    supplied_future = initial.model_copy(update={"expires_at": expiry + TTL})
+    with raises(StaleFence):
+        await store.renew_lease(supplied_future, now=expiry, ttl=TTL)
+    successor = await store.acquire_lease(
+        PRIVATE_A, holder="w2", turn_id=initial.turn_id, now=expiry, ttl=TTL
+    )
+    assert successor.took_over and successor.fence == initial.fence + 1
+    with raises(StaleFence):
+        await store.renew_lease(supplied_future, now=expiry, ttl=TTL)
+    await _check_renewal_source(store, successor, expiry + timedelta(seconds=1))
+
+
+async def _check_renewal_source(store: StateStore, stored: Lease, now: datetime) -> datetime:
+    supplied = stored.model_copy(
+        update={
+            "acquired_at": stored.acquired_at.astimezone(timezone(timedelta(hours=2))),
+            "took_over": not stored.took_over,
+        }
+    )
+    renewed = await store.renew_lease(supplied, now=now, ttl=TTL)
+    assert renewed.acquired_at.isoformat() == stored.acquired_at.isoformat()
+    assert renewed.took_over is stored.took_over
+    assert (renewed.slot, renewed.holder, renewed.turn_id, renewed.fence) == (
+        stored.slot,
+        stored.holder,
+        stored.turn_id,
+        stored.fence,
+    )
+    assert renewed.expires_at == now + TTL
+    return renewed.expires_at
 
 
 async def check_a_session_journal_takes_only_its_slot_lease(make: StoreMaker) -> None:

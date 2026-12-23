@@ -112,7 +112,11 @@ def privacy_panel_v2() -> Any:
 
     def build() -> dict[str, Any]:
         view = PrivacyPanelView(
-            runtime=runtime, account_id=uuid.uuid4(), allowed_user_id=1, user_name="alice"
+            runtime=runtime,
+            tenant_id=uuid.UUID(int=101),
+            account_id=uuid.uuid4(),
+            allowed_user_id=1,
+            user_name="example",
         )
         return _layout_body(view)
 

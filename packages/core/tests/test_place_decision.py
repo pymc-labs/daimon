@@ -313,8 +313,7 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
             {
                 "tenant": world.tenant_id,
                 "now": NOW,
-                "facts": '{"v":2,"categories":{"10":"20"},"category_nsfw":{"20":false},'
-                '"room_nsfw":{"10":true},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}',
+                "facts": '{"v":3,"categories":{"10":"20"},"preview_features":["DISCOVERABLE"]}',
             },
         )
     with statements(engine) as restricted_sql:
@@ -1020,6 +1019,7 @@ async def _receiver_place(
     case: str,
     *,
     attached: tuple[str, ...] | Mapping[str, object] = ("tools",),
+    at: datetime = NOW,
 ) -> CallPlace:
     team, other = "710000000000000001", "710000000000000004"
     thread_id = "720000000000000004"
@@ -1066,10 +1066,10 @@ async def _receiver_place(
             s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
         )
         generation = await audience_facts.publish_facts(
-            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+            s, tenant_id=world.tenant_id, rooms={}, now=at, fresh_until=at + timedelta(minutes=3)
         )
         await raw_facts.replace_raw_facts(
-            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=at
         )
     in_thread = case != "ordinary_room"
     return dataclasses.replace(
@@ -1147,8 +1147,16 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
         assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
 
 
-def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: bool = False):
+def _receiver_settings(
+    *,
+    second: bool = False,
+    scoped: bool = False,
+    personal: bool = False,
+    writes: tuple[str, ...] = (),
+):
     from daimon.core.config import Settings
+
+    from .test_door_selection import REVISE
 
     def declaration(name: str) -> dict[str, object]:
         return {
@@ -1161,6 +1169,7 @@ def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: 
             "channel_scoped": scoped,
             "door": {
                 "personal_claims": personal,
+                "cards": {tool: REVISE for tool in writes},
                 "tools": [
                     ["summary", "read"],
                     ["totals", "read"],
@@ -1169,6 +1178,7 @@ def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: 
                     ["item-a", "read"],
                     ["item-b", "read"],
                     ["item-c", "read"],
+                    *([name, "write"] for name in writes),
                 ],
             },
         }
@@ -1304,6 +1314,95 @@ async def test_receiver_selection_keeps_only_permitted_declared_reads(
     assert tuple(choice.reads for choice in found) == (
         (("summary",),) if wildcard is None else ()
     ), "declared reads still obey explicit operator effects and Space restrictions"
+
+
+_BOTH = (("summary",), ("revise",))
+_READ_ONLY = (("summary",), ())
+
+
+@pytest.mark.parametrize(
+    ("exact", "wildcard", "denied", "expected"),
+    [
+        (None, None, (), _BOTH),
+        ("allow", "allow", (), _BOTH),
+        ("ask", "allow", (), _BOTH),
+        ("deny", "allow", (), _READ_ONLY),
+        ("allow", "allow", ("reports/revise",), _READ_ONLY),
+        # With no permitted read the session stays ordinary, whatever the write's own rule.
+        ("allow", "ask", (), None),
+        ("ask", "deny", (), None),
+        ("deny", "ask", (), None),
+        ("allow", "allow", ("reports",), None),
+        ("ask", "allow", ("reports/summary",), None),
+    ],
+)
+async def test_write_selection_requires_human_authority(
+    world: World,
+    committing_sessionmaker: Sessions,
+    exact: str | None,
+    wildcard: str | None,
+    denied: tuple[str, ...],
+    expected: tuple[tuple[str, ...], tuple[str, ...]] | None,
+) -> None:
+    from daimon.core.door_selection import DoorChoice, DoorRequest, door_pair, placed_doors
+
+    from .test_door_selection import REVISE, _settings
+
+    writes = [["revise", "write"], ["send_mail", "needs_a_person"], ["submit", "write"]]
+    held = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    assert held.held == GENERAL
+    caller = dataclasses.replace(held, held=None)
+    policy = ToolSafetyPolicy(
+        enabled=False,
+        denied=denied,
+        effects={"reports/revise": "read"},
+        unattended_writes=("*",),
+    )
+
+    async def place(caller: CallPlace, tools: list[list[str]]) -> tuple[DoorChoice, ...]:
+        settings = _settings(
+            reports={
+                "workspaces": [f"discord:{FACTS.guild_id}"],
+                "door": {"tools": tools, "cards": {"revise": REVISE}},
+            }
+        )
+        return await placed_doors(
+            committing_sessionmaker,
+            DoorRequest(settings, eligible_door_registrations(settings), caller),
+            agent=ma_agent(id=AGENT, name="reader"),
+            policy=policy,
+            clock=_clock(),
+        )
+
+    space = named_space_id(world.tenant_id, "north")
+    url = "https://host.example/mcp-identity/reports"
+    async with committing_sessionmaker.begin() as writer:
+        for tool, rule in (("revise", exact), ("*", wildcard)):
+            if rule is not None:
+                writer.add(_rule(world.tenant_id, space, f"reports/{tool}", rule, url=url))
+
+    assert await place(caller, writes) == (), "a receiver that declares no read is not installed"
+    mixed = [["summary", "read"], *writes]
+    found = await place(caller, mixed)
+    in_room = await place(held, mixed)
+    if expected is None:
+        assert found == in_room == ()
+        return
+    (choice,) = found
+    assert (choice.reads, choice.writes) == expected
+    (kept,) = in_room
+    assert (kept.reads, kept.writes) == _READ_ONLY, "a session held to a room gets no write"
+    server, toolset = door_pair(choice)
+    assert server.url == url
+    assert toolset.model_dump(exclude_unset=True) == {
+        "type": "mcp_toolset",
+        "mcp_server_name": "reports",
+        "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+        "configs": [
+            {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
+            for name in (*expected[0], *expected[1])
+        ],
+    }
 
 
 @pytest_asyncio.fixture

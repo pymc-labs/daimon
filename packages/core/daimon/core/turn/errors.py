@@ -24,6 +24,7 @@ AdmissionDenialReason = Literal[
     # The person's own spend allowance is used up (or a visitor has none).
     "allowance_exhausted",
     "invoker_not_allowed",
+    "membership_unavailable",
     "writers_none",
     "runs_elsewhere",
     "own_agents_only",
@@ -122,6 +123,8 @@ class AdmissionDenied(DaimonError):
         self.reason: AdmissionDenialReason = reason
         self.cause: BackendRefusalCause | None = cause
         self.provider: str | None = provider
+        # Set by the turn driver or its boundary once the prompt may have reached the agent.
+        self.send_attempted: bool = False
         self.site: str | None = raise_site() if reason == "backend_unsupported" else None
 
 

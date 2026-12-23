@@ -644,7 +644,11 @@ class DiscordTurnLifecycle(OutputGate):
         self._cancel_view = cancel_view
         self._on_first_post = on_first_post
         self._on_replacement = on_replacement
-        self._first_post_attempted: bool = False
+        self._first_post_attempted = (
+            adopt_pending_progress.first_post_attempted
+            if adopt_pending_progress is not None
+            else False
+        )
         self._persisted_sealed_indices: set[int] = set()
         self._sealed_lock = asyncio.Lock()
         self._sealed_message_count = 0
@@ -1495,6 +1499,17 @@ class DiscordTurnLifecycle(OutputGate):
             self._cancel_view.stop()
         self._mark_ended()
 
+    async def discard_for_retry(self) -> str | None:
+        """Close a wake's progress and return the ID of the pending card removed."""
+        if self.ended:
+            return None
+        await self._settle_progress()
+        if self.ended:
+            return None
+        await self.on_output_refused()
+        message = await self._discard_card()
+        return None if message is None else str(message.id)
+
     async def on_terminal_success(self, state: TurnState) -> None:
         self._discord_mark = None  # only the terminal sends and edits close the window
         try:
@@ -1956,12 +1971,15 @@ class DiscordTurnLifecycle(OutputGate):
             self._progress_resumes_at = self._clock() + _DEBOUNCE_S
             log.info("turn.progress_deferred", reason="audience_unconfirmed")
 
-    async def _discard_card(self) -> None:
-        """Delete the card this turn posted, if any, and forget it. Best effort."""
-        if self._message_ref is None or self._delete is None or self._thread_stopped():
-            return
+    async def _discard_card(self) -> discord.Message | None:
+        """Delete the card this turn posted, if any, and forget it. Best effort.
+
+        Return the message once it is confirmed gone."""
+        message = self._message_ref
+        if message is None or self._delete is None or self._thread_stopped():
+            return None
         try:
-            await self._delete(self._message_ref)
+            await self._delete(message)
         except discord.NotFound as err:
             # 10008 means the message is gone. 10015 means the webhook is gone,
             # while its message and pending button may still be visible.
@@ -1974,6 +1992,7 @@ class DiscordTurnLifecycle(OutputGate):
             self._card_discard_failed = True
             log.info("turn.embed_discard_failed", exc_info=True)
         self._message_ref = None
+        return None if self._card_discard_failed else message
 
     async def _delete_card(self) -> None:
         """Delete the finished card once the answer is posted below it. Best effort."""

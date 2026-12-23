@@ -13,14 +13,14 @@ from dataclasses import dataclass
 
 import httpx
 import structlog
-from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
-from daimon.core.authz import Action, AgentRef, Place, Surface, authorize, build_subject
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Action, AgentRef, Decision, Place, Surface, authorize, build_subject
 from daimon.core.authz import Subject as Invoker
 from daimon.core.bot_access import BOT_ACCESS_UNAVAILABLE, bot_access_blocked, bot_access_wait_on
 from daimon.core.config import Settings
-from daimon.core.fire.subject import Subject
+from daimon.core.fire.subject import RoutineFacts, Subject
 from daimon.core.membership import MembershipResolver
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.permissions import any_agent_rules, any_own_readers
 from daimon.core.routine_delivery import (
@@ -261,16 +261,8 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
         error: str | None = (
             None
             if allowed and (not membership_required or invoker.verified_membership is True)
-            else "invoker_not_allowed"
+            else membership_refusal(invoker, principal_platform=platform)
         )
-        if (
-            error is not None
-            and membership_required
-            and invoker.verified_membership is None
-            and agent_invoker_roles(policy, (facts.agent_name,))
-        ):
-            # The platform could not say: retry next fire, tell nobody.
-            error = "membership_unavailable"
         if facts.destination_kind == "dm" and keeps_routine_inside(policy, facts):
             error = RESTRICTED_SOURCE_ERROR
         # A pinned agent runs only straight into one of its pinned channels. Isolation
@@ -329,21 +321,37 @@ def checks_ran_agent(admitted: Admitted) -> bool:
     return any_agent_rules(admitted.policy) or any_own_readers(admitted.policy)
 
 
-def ran_agent_refusal(admitted: Admitted, facts: Subject, ran: AgentRef) -> Refused | None:
-    """Refused when the agent that will run, by every name a pin can be keyed by, may not
-    run at the destination; `lapsed` when the owner lost the role it needs."""
-    decision = authorize(
-        admitted.policy,
-        subject=admitted.invoker,
+def routine_agent_decision(
+    policy: TenantAccessPolicy,
+    *,
+    owner: Invoker,
+    agent: AgentRef,
+    routine: RoutineFacts,
+    channel_id: str | None,
+) -> Decision:
+    """Apply the running agent's policy at the routine's destination."""
+    return authorize(
+        policy,
+        subject=owner,
         action=Action.RUN_AGENT,
         surface=Surface.ROUTINE,
-        agent=ran,
+        agent=agent,
         # A thread sits under its saved parent channel; one saved without it can't be
         # placed and fails closed while anything is isolated.
         # A step with no place runs at its workflow's home.
-        place=routine_destination_place(
-            facts, channel_id=admitted.channel_id or facts.home_channel_id
-        ),
+        place=routine_destination_place(routine, channel_id=channel_id),
+    )
+
+
+def ran_agent_refusal(admitted: Admitted, facts: Subject, ran: AgentRef) -> Refused | None:
+    """Refused when the agent that will run, by every name a pin can be keyed by, may not
+    run at the destination; `lapsed` when the owner lost the role it needs."""
+    decision = routine_agent_decision(
+        admitted.policy,
+        owner=admitted.invoker,
+        agent=ran,
+        routine=facts,
+        channel_id=admitted.channel_id or facts.home_channel_id,
     )
     if decision.reason is None:
         return None

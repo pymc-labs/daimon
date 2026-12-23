@@ -55,18 +55,19 @@ class OutcomeRecord:
 
 
 async def record(session: AsyncSession, outcome: OutcomeRecord) -> None:
-    """Store the outcome and mark its conversation used.
+    """Store the outcome and mark its conversation used on the first insert.
 
     Every turn kind (chat, MCP, watch, continuation, routine, job) records an
     outcome, so this is where a thread mapping's `last_turn_at`, the clock
     conversation retention ages from, moves forward.
     """
-    await session.execute(
+    inserted = await session.scalar(
         insert(TurnOutcome)
         .values(**asdict(outcome))
         .on_conflict_do_nothing(index_elements=[TurnOutcome.id])
+        .returning(TurnOutcome.id)
     )
-    if outcome.tenant_id is None or outcome.session_id is None:
+    if inserted is None or outcome.tenant_id is None or outcome.session_id is None:
         return
     await session.execute(
         update(ThreadSession)

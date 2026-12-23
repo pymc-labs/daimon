@@ -64,14 +64,8 @@ def _id_prefix(spec: AgentSpec | EnvironmentSpec) -> str:
     return "sh_env_" if spec.execution == "self_hosted" else "dm_env_"
 
 
-async def list_live_agent_facts(
-    session: AsyncSession, *, tenant_id: UUID
-) -> list[BetaManagedAgentsAgent]:
-    """Local policy facts in the shape used by routing and isolation readers.
-
-    Include every live record, without a page limit. The projection is the one
-    admission reads, so tools, skills, MCP servers and provider survive.
-    """
+async def list_live_agent_records(session: AsyncSession, *, tenant_id: UUID) -> list[Agent]:
+    """All active local records, including the original connection and tool policies."""
     rows = await session.scalars(
         select(SelfHostedAgentRecord).where(
             SelfHostedAgentRecord.tenant_id == tenant_id,
@@ -85,21 +79,26 @@ async def list_live_agent_facts(
         "tenant_id": str(tenant_id),
     }
     return [
-        agent_record_facts.agent_facts(
-            Agent.model_validate(
-                {
-                    "ref": {**ref, "id": row.id},
-                    "revision": Revision(local=row.revision),
-                    "spec": row.spec,
-                    "lifecycle": "active",
-                    "created_at": row.created_at,
-                    "updated_at": row.updated_at,
-                }
-            ),
-            tenant_id=str(tenant_id),
+        Agent.model_validate(
+            {
+                "ref": {**ref, "id": row.id},
+                "revision": Revision(local=row.revision),
+                "spec": row.spec,
+                "lifecycle": "active",
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+            }
         )
         for row in rows
     ]
+
+
+async def list_live_agent_facts(
+    session: AsyncSession, *, tenant_id: UUID
+) -> list[BetaManagedAgentsAgent]:
+    """Local policy facts in the shape used by routing and isolation readers."""
+    records = await list_live_agent_records(session, tenant_id=tenant_id)
+    return [agent_record_facts.agent_facts(record, tenant_id=str(tenant_id)) for record in records]
 
 
 async def _skill_attachments(

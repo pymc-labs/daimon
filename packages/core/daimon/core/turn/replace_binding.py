@@ -636,5 +636,6 @@ async def replace_binding(
             else (),
             predecessor_session_id=old.session_id,
             files=held_files(target_artifacts),
+            has_previous_session=carried.framing.has_previous_session,
         ),
     )
