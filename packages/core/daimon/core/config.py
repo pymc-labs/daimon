@@ -2870,8 +2870,8 @@ def _identity_server_item(raw: object) -> object:
 class McpIdentitySettings(BaseModel):
     """A signed receiver can declare three choices inside its `door` object
     in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
-    requests, `personal_claims` covers reads from a person's own coding
-    tools, and `private_answers` covers comparison with what the asker
+    requests, `personal_claims` covers reads by an agent that a signed-in
+    person asks from a coding tool, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
     With `erasure` enabled, account deletion records a request for the receiver.
     Removing a linked identity, retiring a workspace or deleting it preserves

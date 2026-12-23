@@ -22,7 +22,6 @@ from daimon.core.signed_contents import is_canonical_id
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     CliPrincipalRow,
-    PersonalKeyOwner,
     PersonalKeyOwnerFailure,
     PlatformPrincipalRow,
 )
@@ -416,47 +415,6 @@ def _current_personal_identity(
     )
 
 
-async def read_personal_key_identity(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> tuple[PersonalKeyOwner | PersonalKeyOwnerFailure, Sequence[_PersonalKeyIdentity]]:
-    """Keep observable bindings available even when the owner is ineligible."""
-    identities = await _read_personal_identity_rows(
-        session, tenant_id=tenant_id, account_id=account_id
-    )
-    return _personal_key_owner_of(identities), identities
-
-
-def _personal_key_owner_of(
-    identities: Sequence[_PersonalKeyIdentity],
-) -> PersonalKeyOwner | PersonalKeyOwnerFailure:
-    if not identities:
-        return "missing_tenant"
-    identity = identities[0]
-    if identity.account_id is None or identity.person_id is None:
-        return "link"
-    if identity.status == "suspended":
-        return "suspended"
-    if failure := _personal_workspace_failure(identity):
-        return failure
-    if identity.kind != "member":
-        return "membership"
-    current = _current_personal_identity(identities, account_id=identity.account_id)
-    if not isinstance(current, PersonalIdentity):
-        return current
-    return PersonalKeyOwner(
-        tenant_id=current.tenant_id,
-        account_id=current.account_id,
-        person_id=identity.person_id,
-        principal_id=current.principal_id,
-        platform=current.platform,
-        workspace_id=current.workspace_id,
-        platform_user_id=current.platform_user_id,
-    )
-
-
 def _matches_personal_workspace(tenant_id: UUID, workspace_id: str) -> bool:
     from daimon.core.ma_identity import derive_tenant_uuid
 
@@ -466,53 +424,10 @@ def _matches_personal_workspace(tenant_id: UUID, workspace_id: str) -> bool:
     )
 
 
-def valid_personal_key_owner(owner: PersonalKeyOwner) -> bool:
-    return (
-        owner.platform == "discord"
-        and is_canonical_id(owner.platform_user_id)
-        and _matches_personal_workspace(owner.tenant_id, owner.workspace_id)
-    )
-
-
-async def personal_key_owner(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> PersonalKeyOwner | PersonalKeyOwnerFailure:
-    owner, _ = await read_personal_key_identity(session, tenant_id=tenant_id, account_id=account_id)
-    return owner
-
-
-async def lock_personal_key_person(
-    session: AsyncSession,
-    *,
-    expected: PersonalKeyOwner,
-) -> PersonalKeyOwnerFailure | None:
-    from daimon.core.stores import read_persisted_columns
-
-    statement = (
-        select(WebPerson.kind, WebPerson.status)
-        .where(
-            WebPerson.id == expected.person_id,
-            WebPerson.tenant_id == expected.tenant_id,
-            WebPerson.account_id == expected.account_id,
-        )
-        .with_for_update(read=True)
-    )
-    person = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
-    if person is None:
-        return "link"
-    kind, status = person
-    if status == "suspended":
-        return "suspended"
-    return None if kind == "member" and status == "active" else "membership"
-
-
 async def _lock_personal_membership(
     session: AsyncSession,
     *,
-    expected: PersonalIdentity | PersonalKeyOwner,
+    expected: PersonalIdentity,
 ) -> Literal["link", "membership"] | None:
     from daimon.core.stores import read_persisted_columns
 
@@ -562,23 +477,6 @@ async def lock_personal_identity(
     if isinstance(current, PersonalIdentity) and current != expected:
         return "link"
     return current
-
-
-async def lock_personal_key_owner(
-    session: AsyncSession,
-    *,
-    expected: PersonalKeyOwner,
-) -> PersonalKeyOwner | PersonalKeyOwnerFailure:
-    if failure := await _lock_personal_membership(session, expected=expected):
-        return failure
-    owner = await personal_key_owner(
-        session,
-        tenant_id=expected.tenant_id,
-        account_id=expected.account_id,
-    )
-    if isinstance(owner, PersonalKeyOwner) and owner != expected:
-        return "link"
-    return owner
 
 
 async def list_cli_principals_for_account(

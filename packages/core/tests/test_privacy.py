@@ -1704,12 +1704,7 @@ async def test_account_erasure_counts_and_removes_live_revoked_and_expired_perso
             created_at=issued,
             expires_at=issued + timedelta(days=30),
         )
-    await mcp_tokens.revoke_account_personal_key(
-        db_session,
-        tenant_id=tenant.id,
-        account_id=account.id,
-        jti=ids[1],
-    )
+    await mcp_tokens.revoke_mcp_token(db_session, jti=ids[1], now=now)
     await security_audit.append_event(
         db_session,
         tenant_id=tenant.id,

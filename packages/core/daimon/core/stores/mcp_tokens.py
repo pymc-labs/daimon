@@ -30,14 +30,12 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, cast
-from uuid import UUID
 
 from daimon.core._models import McpToken
-from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
-from daimon.core.stores import check_persisted_read, read_persisted_columns
+from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
 from sqlalchemy import (
     ColumnElement,
@@ -48,7 +46,6 @@ from sqlalchemy import (
     func,
     or_,
     select,
-    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -120,113 +117,6 @@ async def get_mcp_token(
     if orm is None:
         return None
     return McpTokenRow.model_validate(orm)
-
-
-async def personal_key_time(session: AsyncSession) -> datetime:
-    checked_at = (
-        await session.execute(select(func.date_trunc("second", func.clock_timestamp())))
-    ).scalar_one()
-    return cast("datetime", checked_at).astimezone(UTC)
-
-
-async def _read_timed_personal_key(
-    session: AsyncSession,
-    *eligibility: ColumnElement[bool],
-    jti: uuid.UUID,
-    lock: bool,
-) -> tuple[McpTokenRow, datetime] | None:
-    credentials = select(*(McpToken.__table__.c[name] for name in McpTokenRow.model_fields)).where(
-        McpToken.jti == jti,
-        McpToken.kind == "cli",
-        McpToken.revoked_at.is_(None),
-        McpToken.agent_id.is_(None),
-        func.cardinality(McpToken.scopes) == 0,
-        McpToken.platform.is_(None),
-        McpToken.channel_id.is_(None),
-        McpToken.surface.is_(None),
-        McpToken.client.is_(None),
-        McpToken.eval_item_id.is_(None),
-        McpToken.renewal_root.is_(None),
-        McpToken.max_issued_usd.is_(None),
-        McpToken.expires_at.is_not(None),
-        *eligibility,
-    )
-    credentials = check_persisted_read(session, credentials, reject_new=True)
-    if lock:
-        credentials = credentials.with_for_update(read=True)
-    registered = credentials.cte("registered").prefix_with("MATERIALIZED")
-    checked = (
-        select(*registered.c, func.clock_timestamp().label("checked_at"))
-        .cte("checked")
-        .prefix_with("MATERIALIZED")
-    )
-    statement = select(*checked.c).where(
-        checked.c.created_at <= checked.c.checked_at,
-        checked.c.checked_at < checked.c.expires_at,
-    )
-    reading = (
-        (await read_persisted_columns(session, statement, reject_new=True)).mappings().one_or_none()
-    )
-    if reading is None:
-        return None
-    return McpTokenRow.model_validate(reading), cast("datetime", reading["checked_at"]).astimezone(
-        UTC
-    )
-
-
-async def _read_personal_key(
-    session: AsyncSession,
-    *,
-    jti: uuid.UUID,
-    lock: bool,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(
-        session,
-        McpToken.purpose == "internal",
-        McpToken.label == "company-data-read",
-        McpToken.issued_usd == 0,
-        McpToken.skill_bytes_read == 0,
-        McpToken.skill_calls == 0,
-        McpToken.created_at == func.date_trunc("second", McpToken.created_at),
-        McpToken.expires_at == McpToken.created_at + text("interval '2592000 seconds'"),
-        jti=jti,
-        lock=lock,
-    )
-
-
-async def read_personal_key(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:
-    reading = await _read_personal_key(session, jti=jti, lock=False)
-    return reading[0] if reading is not None else None
-
-
-async def lock_personal_key(
-    session: AsyncSession,
-    *,
-    jti: uuid.UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_personal_key(session, jti=jti, lock=True)
-
-
-_ORDINARY_CLI_ELIGIBILITY = (
-    McpToken.purpose.is_(None),
-    McpToken.label.is_distinct_from(BILLING_PANEL_TOKEN_LABEL),
-)
-
-
-async def read_personal_cli_key(
-    session: AsyncSession,
-    *,
-    jti: UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=False)
-
-
-async def lock_personal_cli_key(
-    session: AsyncSession,
-    *,
-    jti: UUID,
-) -> tuple[McpTokenRow, datetime] | None:
-    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=True)
 
 
 async def read_locked_door_token(
@@ -507,54 +397,6 @@ async def revoke_account_coding_key(
     )
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else McpTokenRow.model_validate(orm)
-
-
-async def list_account_personal_keys(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> list[McpTokenRow]:
-    statement = (
-        select(*(McpToken.__table__.c[name] for name in McpTokenRow.model_fields))
-        .where(
-            McpToken.tenant_id == tenant_id,
-            McpToken.account_id == account_id,
-            McpToken.kind == "cli",
-            McpToken.purpose == "internal",
-            McpToken.revoked_at.is_(None),
-            McpToken.expires_at > func.clock_timestamp(),
-        )
-        .order_by(McpToken.created_at.desc(), McpToken.jti)
-    )
-    rows = (await read_persisted_columns(session, statement, reject_new=True)).mappings().all()
-    return [McpTokenRow.model_validate(row) for row in rows]
-
-
-async def revoke_account_personal_key(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    jti: uuid.UUID,
-) -> bool:
-    check_persisted_read(session, select(McpToken.jti), reject_new=True)
-    statement = (
-        update(McpToken)
-        .where(
-            McpToken.jti == jti,
-            McpToken.tenant_id == tenant_id,
-            McpToken.account_id == account_id,
-            McpToken.kind == "cli",
-            McpToken.purpose == "internal",
-            McpToken.revoked_at.is_(None),
-        )
-        .values(revoked_at=func.clock_timestamp())
-        .returning(McpToken.jti)
-        .execution_options(synchronize_session=False)
-    )
-    with session.no_autoflush:
-        return (await session.execute(statement)).scalar_one_or_none() is not None
 
 
 async def lock_mcp_token(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:

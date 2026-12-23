@@ -112,7 +112,7 @@ address from agents before deleting its entry.
 | Permission | What it covers | Effect on receiver credentials when changed |
 | --- | --- | --- |
 | `erasure` | Account deletion requests | Leaves the registration used to check credentials unchanged |
-| `personal_claims` | Reads from a person's own coding tool | Changes the registration used to check credentials |
+| `personal_claims` | Reads by an agent that a signed-in person asks from a coding tool | Changes the registration used to check credentials |
 | `private_answers` | Comparison of a shared answer with what the asker can read privately | Changes the registration used to check credentials |
 
 Account deletion saves opted-in requests in its own transaction. The scheduler
@@ -123,14 +123,9 @@ a registered agent and a tool declared as `read`. List one workspace as
 `discord:<workspace_id>`. Use its external Discord ID in decimal digits without
 a leading zero and the receiver's exact name for `server`.
 
-| Connection | Address | HTTPS root |
-| --- | --- | --- |
-| Personal key | `{application_root}/personal/discord/mcp-identity/{workspace_id}/{server}` | `DAIMON_MCP__PUBLIC_URL` without its trailing `/mcp` |
-| Workspace sign-in | `{hub_root}/discord/mcp-identity/{workspace_id}/{server}` | Requires Discord hub configuration. Use `DAIMON_HUB__PUBLIC_URL` if set, otherwise use the application root. An invalid explicit hub root leaves out this address. |
-
-Both roots keep their deployment prefixes. Conflicts exclude the receiver.
-Personal access is pending endpoint activation and requires current workspace
-membership and access through a Space that attaches the receiver.
+An agent reads as the person who asks it from a coding tool. The person must be
+signed in to the hub, be a current workspace member and belong to a Space that
+attaches the receiver.
 
 Doors are hidden from listings and the public settings dump. Keep the original
 configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always

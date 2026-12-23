@@ -18,7 +18,6 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.door_transport import DoorRequest
 from daimon.adapters.mcp.personal_decision import (
     AgentChatDriver,
-    Entrance,
     PersonalDecision,
     PersonalRefused,
 )
@@ -64,7 +63,7 @@ class _Decide(Protocol):
     async def __call__(
         self,
         *,
-        entrance: Entrance,
+        entrance: AgentChatDriver,
         token: str,
         target: PersonalRegistration,
         admitted: DoorRequest,
@@ -167,8 +166,7 @@ def register_agent_company_data_tools(
         except PersonalRefused as refused:
             if refused.reason == "driver":
                 raise ToolError(BUSY) from None
-            if refused.reason in ("invalid", "coding"):
-                # The shared words offer a personal key, which can't read here.
+            if refused.reason == "invalid":
                 raise ToolError(NOT_A_PERSON) from None
             if refused.reason == "tool" and isinstance(refused.detail, dict):
                 error = cast("dict[str, JsonValue]", refused.detail["error"])
