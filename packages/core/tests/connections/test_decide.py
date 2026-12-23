@@ -6,8 +6,10 @@ exactly the tools the gate lets run, so a listing and a call can never disagree.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
-from daimon.core.connections.decide import decide_call, decide_read
+from daimon.core.connections.decide import Rule, Via, decide_call, decide_read, decide_via
 from daimon.core.connections.model import Held, Offered, Reach, tool_permission
 from daimon.core.connections.review import (
     ASK_FIRST,
@@ -51,6 +53,40 @@ def test_a_call_runs_only_when_every_rule_lets_it(
     assert decision.code == code, decision
     assert (decision.verdict == "run") == (code == "ran"), "only a ran call runs"
     assert (decision.text == "") == (code == "ran"), "a refusal says why, a run says nothing"
+
+
+UNCHECKED = replace(READ, reviewed=False)
+GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("ask", "allowed")}
+
+
+@pytest.mark.parametrize(
+    ("reach_", "tool", "rule", "use_tool", "make_change"),
+    [
+        (reach(), READ, "allow", "ran", "needs_use_tool"),
+        (reach(), READ, "ask", "needs_make_change", "ran"),
+        (reach(), READ, "deny", "rule_denied", "rule_denied"),
+        (reach(tester=True), UNCHECKED, "allow", "needs_make_change", "ran"),
+        (reach(changes="ask"), CHANGE, "allow", "needs_make_change", "ran"),
+        (reach(changes="allowed"), CHANGE, "allow", "needs_make_change", "ran"),
+        (reach(changes="allowed"), CHANGE, "deny", "rule_denied", "rule_denied"),
+        (GIVEN["ask"], READ, "allow", "ran", "needs_use_tool"),
+        (GIVEN["ask"], CHANGE, "allow", "needs_make_change", "ran"),
+        (GIVEN["allowed"], CHANGE, "allow", "ran", "ran"),
+        (GIVEN["allowed"], CHANGE, "ask", "needs_make_change", "ran"),
+        (GIVEN["allowed"], CHANGE, "deny", "rule_denied", "rule_denied"),
+    ],
+)
+def test_use_tool_runs_what_needs_no_approval_and_make_change_the_rest(
+    reach_: Reach, tool: Offered, rule: Rule, use_tool: str, make_change: str
+) -> None:
+    def code(via: Via, *, attended: bool = True) -> str:
+        return decide_via(reach_, tool, via, rule=rule, attended=attended).code
+
+    assert (code("use_tool"), code("make_change")) == (use_tool, make_change)
+    assert code("make_change", attended=False) != "ran", "nobody is there to approve it"
+    alone = code("use_tool", attended=False)
+    assert alone == ("nobody_here" if use_tool == "needs_make_change" else use_tool)
+    assert code("direct") == ("rule_denied" if rule == "deny" else "ran"), "only by a person"
 
 
 @pytest.mark.parametrize(
@@ -139,6 +175,7 @@ def test_the_tester_is_offered_every_tool_but_one_an_admin_turned_off() -> None:
     found = offered(reach(changes="allowed", tester=True), listed, rows)
 
     assert [(t.name, t.kind) for t in found] == [("get_a", "read"), ("delete_b", "change")]
+    assert not any(t.reviewed or t.reads for t in found), "a suggested kind is no reviewed read"
 
 
 def test_a_paused_connection_offers_no_tool_and_no_skill() -> None:

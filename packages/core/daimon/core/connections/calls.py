@@ -1,10 +1,13 @@
-"""A person's use of a connection: its tools, skills and knowledge, each through the one gate.
+"""Using a connection, for a person or for an agent in its turn: its tools, skills and
+knowledge, each through the one gate.
 
 Every path runs in the same order. The reach is decided before anything leaves Daimon
 (`decide_read`), then the server's listing is read (the tools through a cache, noted for an
-admin's review on a miss), the tool or skill is looked up as `review` finds it for this person
-and decided (`decide_call`, `decide_read`), and only then is the server dialled for the call
-or the read. Each use ends in one record (`record`) with its outcome, never its arguments or
+admin's review on a miss), the tool or skill is looked up as `review` finds it for the caller
+and decided (`decide_call`, `decide_via`, `decide_read`), and only then is the server dialled
+for the call or the read. An agent's reach is `agent_use`, read afresh for each use, and what
+was given to it is used as itself, never with a person's sign-in (`GivenTo`). Each use ends in
+one record (`record`) with its outcome and the agent that made it, never its arguments or
 its result. A record that cannot be written is logged and does not fail the call, as the
 security audit is kept everywhere else (`security_audit.write_failed`): the work was
 already done or already refused.
@@ -24,10 +27,27 @@ from typing import Final, Literal
 
 import httpx
 import structlog
+from daimon.core.config import Settings
 from daimon.core.connections import agents, review, sign_in
 from daimon.core.connections.access import reachable
-from daimon.core.connections.decide import Reason, decide_call, decide_read
-from daimon.core.connections.model import Actor, Deps, Offered, Person, Reach, manages
+from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
+from daimon.core.connections.decide import (
+    Reason,
+    Rule,
+    Via,
+    decide_call,
+    decide_read,
+    decide_via,
+)
+from daimon.core.connections.model import (
+    Actor,
+    Deps,
+    GivenTo,
+    Offered,
+    Person,
+    Reach,
+    manages,
+)
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
@@ -40,6 +60,7 @@ from daimon.core.connections.upstream import (
     signed_out,
 )
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
 from daimon.core.mcp_skills.manifest import (
     SkillEntry,
@@ -113,14 +134,45 @@ class CallDeps:
     `app_root_url` is where sign-in links point, None where none is set up; `changes` is what
     the rules that change a connection take, for when a listing changes what agents may use;
     `hub_address` is what a person adds to their coding tool, None where the hub is not set up;
-    `failed` remembers listings that failed. `connections.deps.build` makes one."""
+    `settings` decide what an agent may use; `failed` remembers listings that failed.
+    `connections.deps.build` makes one."""
 
     upstream: UpstreamDeps
+    settings: Settings
     tools: ToolsCache
     app_root_url: str | None
     changes: Deps
     hub_address: str | None = None
     failed: ListingFailures = field(default_factory=ListingFailures)
+
+
+type Verdict = Callable[[ConnectionRow, Offered, Mapping[str, JsonValue]], Awaitable[Rule]]
+"""What tool safety says of one call an agent makes, with the operator's, the agent's and the
+channel's rules, as for a server attached to the agent."""
+
+
+@dataclass(frozen=True, slots=True)
+class ByAgent:
+    """An agent's use in its running turn: with the access of the person who asks (`turn.person`),
+    or as itself on a connection given to it."""
+
+    turn: AgentTurn
+    verdict: Verdict
+
+
+Caller = Person | ByAgent
+"""Who uses a connection: a person from their coding tool or the web app, or an agent."""
+
+
+def _access(caller: Caller, reach: Reach) -> Person | GivenTo:
+    """Whose access the use has. An agent never signs in as anyone on what it was given."""
+    if isinstance(caller, Person):
+        return caller
+    if reach.given:
+        return GivenTo(caller.turn.place.tenant_id)
+    if caller.turn.person is None:
+        raise ValueError("nobody asks, so only a given connection can be used")
+    return caller.turn.person
 
 
 OPERATION: Final = "connection_call"
@@ -142,29 +194,37 @@ def _plain(name: str) -> str:
 
 async def record(
     sessions: async_sessionmaker[AsyncSession],
-    person: Person,
+    caller: Caller,
     *,
     connection_key: str,
     tool: str,
     reason: CallReason,
 ) -> None:
     """Append one call to the security audit, in a transaction of its own. Never takes the
-    call's arguments or result. `tool` is the tool's name, or `read_skill` or `read_knowledge`
+    call's arguments or result. An agent's call names the agent, and the person it was made
+    for where there is one. `tool` is the tool's name, or `read_skill` or `read_knowledge`
     for a read. A member chooses both names, so each is kept only as a plain name and else
     recorded as `unknown`. A database failure is raised; the uses in this module go through
     `_record`, which logs a row that cannot be written and lets the use continue. Stamped by
     the database clock, as a connection's `created_at` is, so `recent` never drops a use
     made just after the connection was added."""
     outcome = "allowed" if reason == "ran" else "error" if reason == "failed" else "denied"
+    if isinstance(caller, Person):
+        person, tenant_id, platform, agent_id = caller, caller.tenant_id, caller.platform, None
+    else:
+        turn = caller.turn
+        person, tenant_id = turn.person, turn.place.tenant_id
+        platform = turn.place.platform if person is None else person.platform
+        agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=turn.agent_id)
     async with sessions.begin() as session:
         await append_event(
             session,
             occurred_at=await session.scalar(select(func.clock_timestamp())),
-            tenant_id=person.tenant_id,
-            account_id=person.account_id,
-            agent_id=None,
-            platform=person.platform,
-            platform_user_id=person.platform_user_id,
+            tenant_id=tenant_id,
+            account_id=None if person is None else person.account_id,
+            agent_id=agent_id,
+            platform=platform,
+            platform_user_id=None if person is None else person.platform_user_id,
             tool_name=f"{_plain(connection_key)}/{_plain(tool)}",
             operation=OPERATION,
             outcome=outcome,
@@ -176,6 +236,7 @@ async def record(
 _WHY: Final[Mapping[str, str | None]] = {
     "ran": None,
     "not_shared": "Not shared with them",
+    "not_here": "Not for this agent and place",
     "paused": "Paused",
     "tool_waiting": "This tool waits for review",
     "tool_off": "An admin turned this tool off",
@@ -183,6 +244,10 @@ _WHY: Final[Mapping[str, str | None]] = {
     "no_such_tool": "No such tool or skill",
     "skill_waiting": "This skill waits for review",
     "not_set_up": "Not set up for them",
+    "needs_make_change": "Needed approval first",
+    "needs_use_tool": "Sent for approval it did not need",
+    "nobody_here": "Nobody was there to approve it",
+    "rule_denied": "A rule stops this tool for the agent",
     "sign_in_needed": "Sign-in needed",
     "failed": "The server did not answer",
 }
@@ -190,12 +255,14 @@ _WHY: Final[Mapping[str, str | None]] = {
 
 @dataclass(frozen=True, slots=True)
 class Call:
-    """One recorded use: when, who, which connection and tool, and whether it ran. `why` is
-    plain words for a use that did not run."""
+    """One recorded use: when, who, which connection and tool, and whether it ran. `agent_id`
+    is the agent that made it (its derived id), None for a person's own; `why` is plain words
+    for a use that did not run."""
 
     id: uuid.UUID
     at: datetime
     account_id: uuid.UUID | None
+    agent_id: uuid.UUID | None
     platform_user_id: str | None
     connection_key: str
     tool: str
@@ -230,7 +297,17 @@ async def recent(
         ran = row.outcome == "allowed"
         why = None if ran else _WHY.get(row.reason, "It did not run")
         found.append(
-            Call(row.id, row.occurred_at, row.account_id, row.platform_user_id, key, tool, ran, why)
+            Call(
+                row.id,
+                row.occurred_at,
+                row.account_id,
+                row.agent_id,
+                row.platform_user_id,
+                key,
+                tool,
+                ran,
+                why,
+            )
         )
     return found
 
@@ -261,6 +338,14 @@ def _unreached(outcome: NeedsSignIn | Refused) -> _Stop:
 
 def _no_answer(conn: ConnectionRow) -> _Stop:
     return _Stop("failed", f"{conn.name} did not answer. Try again in a moment.")
+
+
+def _maybe_done(conn: ConnectionRow) -> _Stop:
+    """A change that was sent and got no usable answer."""
+    return _Stop(
+        "failed",
+        f"{conn.name} did not confirm this. It may have happened. Check before you try again.",
+    )
 
 
 def _too_large(conn: ConnectionRow) -> _Stop:
@@ -357,50 +442,61 @@ async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) 
         return conn is not None and await sign_in.end(session, person, conn)
 
 
-async def _told(deps: CallDeps, person: Person, stop: _Stop) -> str:
-    if stop.sign_in is None:
-        return stop.text
-    name = stop.sign_in.name
-    link = await sign_in_link(deps, person, stop.sign_in)
+async def how_to_sign_in(deps: CallDeps, caller: Caller, conn: ConnectionRow) -> str:
+    """What the caller reads where the sign-in is missing. A link signs in whoever opens it as
+    the person it was made for, so an agent never gets one: it asks for the button instead."""
+    if isinstance(caller, ByAgent):
+        return f"Sign in to {conn.name} first: call sign_in_to_connection. Then call again."
+    link = await sign_in_link(deps, caller, conn)
     if link is None:
-        return f"{name} needs your sign-in. {SIGN_IN_NOT_SET_UP}"
-    return f"Sign in to {name} first: {link}. Then call again."
+        return f"{conn.name} needs your sign-in. {SIGN_IN_NOT_SET_UP}"
+    return f"Sign in to {conn.name} first: {link}. Then call again."
 
 
-async def _record(deps: CallDeps, person: Person, key: str, tool: str, reason: CallReason) -> None:
+async def _record(deps: CallDeps, caller: Caller, key: str, tool: str, reason: CallReason) -> None:
     """`record`, except that a row which cannot be written is logged and the use continues."""
     try:
-        await record(deps.upstream.sessions, person, connection_key=key, tool=tool, reason=reason)
+        await record(deps.upstream.sessions, caller, connection_key=key, tool=tool, reason=reason)
     except SQLAlchemyError as err:  # boundary: a lost audit row must not undo or hide the use
         log.warning(
             "security_audit.write_failed", tool_name=OPERATION, error_type=type(err).__name__
         )
 
 
-async def _reach(deps: CallDeps, person: Person, key: str) -> Reach | None:
-    reaches = await reachable(deps.upstream.sessions, person, now=deps.upstream.clock())
-    return next((r for r in reaches if r.connection.key == key), None)
+async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
+    """The connection as the caller reaches it here and now. An agent's refusal says why none
+    is, in the same words for one that is hidden here and one that does not exist."""
+    sessions, now = deps.upstream.sessions, deps.upstream.clock()
+    if isinstance(caller, Person):
+        reaches = await reachable(sessions, caller, now=now)
+        return next((r for r in reaches if r.connection.key == key), None)
+    use = await agent_use(sessions, deps.settings, caller.turn, now=now)
+    found = use.find(key) if isinstance(use, AgentUse) else use
+    if isinstance(found, Reach):
+        return found
+    raise _Stop("not_here", found.text)
 
 
 async def _used[T](
     deps: CallDeps,
-    person: Person,
+    caller: Caller,
     key: str,
     tool: str,
     work: Callable[[Reach], Awaitable[T]],
 ) -> T | Refused:
     """Decide the reach, run `work`, record how it ended. `work` raises `_Stop` to end early."""
     key = key[:_KEY_LIMIT]
-    reach = await _reach(deps, person, key)
     try:
+        reach = await _reach(deps, caller, key)
         if (gate := decide_read(reach)).verdict == "refuse":
             raise _Stop(gate.code, gate.text)
         assert reach is not None, "a missing reach was refused above"
         done = await work(reach)
     except _Stop as stop:
-        await _record(deps, person, key, tool, stop.code)
-        return Refused(await _told(deps, person, stop))
-    await _record(deps, person, key, tool, "ran")
+        await _record(deps, caller, key, tool, stop.code)
+        conn = stop.sign_in
+        return Refused(stop.text if conn is None else await how_to_sign_in(deps, caller, conn))
+    await _record(deps, caller, key, tool, "ran")
     return done
 
 
@@ -408,18 +504,20 @@ async def _used[T](
 
 
 async def _listed(
-    deps: CallDeps, person: Person, reach: Reach, *, patient: bool = False
+    deps: CallDeps, caller: Caller, reach: Reach, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
-    """The server's tools as listed for this person, with its instructions
+    """The server's tools as listed for the caller, with its instructions
     (`review.with_instructions`): from the cache, else asked and noted for review. Raises
     `_Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
-    conn = reach.connection
-    plan = await plan_upstream(deps.upstream, person, conn)
+    conn, user = reach.connection, _access(caller, reach)
+    plan = await plan_upstream(deps.upstream, user, conn)
     if isinstance(plan, NeedsSignIn | Refused):
         raise _unreached(plan)
-    requester = None if conn.sign_in in ("none", "key") else person.account_id
-    stamp = fingerprint(plan, person)
+    requester: uuid.UUID | None = None
+    if isinstance(user, Person) and conn.sign_in in ("person", "signed"):
+        requester = user.account_id
+    stamp = fingerprint(plan)
     cached = deps.tools.get(conn.tenant_id, requester, conn.url, stamp)
     if cached is not None:
         return cached
@@ -430,7 +528,7 @@ async def _listed(
     try:
         async with AsyncExitStack() as stack:
             opened = await open_upstream(
-                deps.upstream, person, conn, stack=stack, plan=plan, limits=limits
+                deps.upstream, user, conn, stack=stack, plan=plan, limits=limits
             )
             if isinstance(opened, NeedsSignIn | Refused):
                 raise _unreached(opened)
@@ -454,14 +552,14 @@ async def _tool_rows(deps: CallDeps, conn: ConnectionRow) -> list[store.Connecti
 
 
 async def list_tools(
-    deps: CallDeps, person: Person, reach: Reach
+    deps: CallDeps, caller: Caller, reach: Reach
 ) -> list[Offered] | NeedsSignIn | Refused:
-    """The tools of one connection this person may call now: what the server lists, less what
+    """The tools of one connection the caller may call now: what the server lists, less what
     an admin has not approved. Nothing is recorded; the server is asked only on a cache miss."""
     try:
         if (gate := decide_read(reach)).verdict == "refuse":
             raise _Stop(gate.code, gate.text)
-        listed = await _listed(deps, person, reach)
+        listed = await _listed(deps, caller, reach)
     except _Stop as stop:
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
@@ -469,13 +567,13 @@ async def list_tools(
     return review.offered(reach, listed, await _tool_rows(deps, reach.connection))
 
 
-async def instructions(deps: CallDeps, person: Person, reach: Reach) -> str | None:
-    """The server's instructions this person may read: approved as they are now worded, None
+async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | None:
+    """The server's instructions the caller may read: approved as they are now worded, None
     otherwise or where the server cannot be asked. Nothing is recorded."""
     if decide_read(reach).verdict == "refuse":
         return None
     try:
-        listed = await _listed(deps, person, reach)
+        listed = await _listed(deps, caller, reach)
     except _Stop:
         return None
     return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
@@ -483,31 +581,56 @@ async def instructions(deps: CallDeps, person: Person, reach: Reach) -> str | No
 
 async def call(
     deps: CallDeps,
-    person: Person,
+    caller: Caller,
     connection_key: str,
     tool: str,
     arguments: Mapping[str, JsonValue],
+    *,
+    via: Via,
 ) -> Result | Refused:
-    """Call `tool` of the connection `connection_key` as `person`. A refusal, a missing
+    """Call `tool` of the connection `connection_key` for `caller`, as `via` was called. The
+    caller has already had an agent's `make_change` approved by the person. A refusal, a missing
     sign-in and a server that does not answer all come back as `Refused` with the text for
     the person; a tool's own error is a result."""
 
+    if via == "direct" and isinstance(caller, ByAgent):
+        raise ValueError("an agent uses a connection with use_tool or make_change only")
+
     async def work(reach: Reach) -> Result:
         conn = reach.connection
-        listed = await _listed(deps, person, reach, patient=True)
+        listed = await _listed(deps, caller, reach, patient=True)
         standing = review.tool_standing(reach, listed, await _tool_rows(deps, conn), tool)
         if (decision := decide_call(reach, standing)).verdict == "refuse":
             raise _Stop(decision.code, decision.text)
+        assert isinstance(standing, Offered), "anything else was refused above"
+        rule: Rule = "allow"
+        attended = True
+        if isinstance(caller, ByAgent):
+            rule = await caller.verdict(conn, standing, arguments)
+            attended = caller.turn.person is not None
+        decision = decide_via(reach, standing, via, rule=rule, attended=attended)
+        if decision.verdict == "refuse":
+            raise _Stop(decision.code, decision.text)
+        sent = False
         try:
             async with AsyncExitStack() as stack:
-                opened = await open_upstream(deps.upstream, person, conn, stack=stack)
+                opened = await open_upstream(
+                    deps.upstream, _access(caller, reach), conn, stack=stack
+                )
                 if not isinstance(opened, McpToolSession):
                     raise _unreached(opened)
+                sent = True
                 return await opened.call_tool_result(tool, arguments)
         except McpCallError as err:
+            if (
+                sent
+                and not standing.reads
+                and (err.kind != "refused" or (err.status or 500) >= 500)
+            ):
+                raise _maybe_done(conn) from err
             raise _failure(conn, err) from err
 
-    return await _used(deps, person, connection_key, tool, work)
+    return await _used(deps, caller, connection_key, tool, work)
 
 
 # --- skills and knowledge ---------------------------------------------------------
@@ -524,10 +647,9 @@ async def _shown[T](reach: Reach, work: Callable[[], Awaitable[T]]) -> T | Needs
         return NeedsSignIn(stop.sign_in) if stop.sign_in is not None else Refused(stop.text)
 
 
-async def _channel(
-    deps: CallDeps, person: Person, conn: ConnectionRow, stack: AsyncExitStack
-) -> Channel:
-    opened = await open_channel(deps.upstream, person, conn, stack=stack)
+async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
+    conn = reach.connection
+    opened = await open_channel(deps.upstream, _access(caller, reach), conn, stack=stack)
     if isinstance(opened, Channel):
         return opened
     raise _unreached(opened)
@@ -578,7 +700,7 @@ def _skill_directories(raw: Sequence[JsonValue]) -> tuple[str, ...]:
 
 
 async def _visible(deps: CallDeps, reach: Reach, entries: Sequence[SkillEntry]) -> list[SkillEntry]:
-    """Note the listing for review, then the skills this person may read."""
+    """Note the listing for review, then the skills the caller may read."""
     conn = reach.connection
     async with deps.upstream.sessions.begin() as session:
         await review.note_skills(session, conn, entries)
@@ -588,13 +710,13 @@ async def _visible(deps: CallDeps, reach: Reach, entries: Sequence[SkillEntry]) 
 
 
 async def list_skills(
-    deps: CallDeps, person: Person, reach: Reach
+    deps: CallDeps, caller: Caller, reach: Reach
 ) -> list[SkillEntry] | NeedsSignIn | Refused:
-    """The skills of one connection this person may read now."""
+    """The skills of one connection the caller may read now."""
 
     async def work() -> list[SkillEntry]:
         async with AsyncExitStack() as stack:
-            channel = await _channel(deps, person, reach.connection, stack)
+            channel = await _channel(deps, caller, reach, stack)
             raw = await _skills_raw(channel, reach.connection)
         return await _visible(deps, reach, _entries(raw))
 
@@ -602,14 +724,14 @@ async def list_skills(
 
 
 async def read_skill(
-    deps: CallDeps, person: Person, connection_key: str, skill: str, path: str | None = None
+    deps: CallDeps, caller: Caller, connection_key: str, skill: str, path: str | None = None
 ) -> str | Refused:
     """One file of a skill (`SKILL.md` unless `path`), by the skill's name or address."""
 
     async def work(reach: Reach) -> str:
         conn = reach.connection
         async with AsyncExitStack() as stack:
-            channel = await _channel(deps, person, conn, stack)
+            channel = await _channel(deps, caller, reach, stack)
             entries = _entries(await _skills_raw(channel, conn))
             found = [e for e in entries if skill in (e.uri, e.name)]
             if len(found) != 1:
@@ -642,7 +764,7 @@ async def read_skill(
             ) from err
         return _as_text(content)
 
-    return await _used(deps, person, connection_key, READ_SKILL, work)
+    return await _used(deps, caller, connection_key, READ_SKILL, work)
 
 
 def _as_text(content: bytes) -> str:
@@ -653,14 +775,14 @@ def _as_text(content: bytes) -> str:
 
 
 async def list_knowledge(
-    deps: CallDeps, person: Person, reach: Reach
+    deps: CallDeps, caller: Caller, reach: Reach
 ) -> list[tuple[str, str]] | NeedsSignIn | Refused:
     """The knowledge of one connection, as (name, address) pairs, less its skills' files."""
 
     async def work() -> list[tuple[str, str]]:
         conn = reach.connection
         async with AsyncExitStack() as stack:
-            channel = await _channel(deps, person, conn, stack)
+            channel = await _channel(deps, caller, reach, stack)
             skills = _skill_directories(await _skills_raw(channel, conn))
             listed = await _reading(conn, fetch_resource_listing(channel.http, channel.endpoint))
         return [(name, uri) for name, uri in listed if not uri.startswith(skills)]
@@ -669,14 +791,14 @@ async def list_knowledge(
 
 
 async def read_knowledge(
-    deps: CallDeps, person: Person, connection_key: str, uri: str
+    deps: CallDeps, caller: Caller, connection_key: str, uri: str
 ) -> str | Refused:
     """The text of one piece of a connection's knowledge, by its address."""
 
     async def work(reach: Reach) -> str:
         conn = reach.connection
         async with AsyncExitStack() as stack:
-            channel = await _channel(deps, person, conn, stack)
+            channel = await _channel(deps, caller, reach, stack)
             skills = _skill_directories(await _skills_raw(channel, conn))
             if uri.startswith(skills):
                 raise _Stop("skill_waiting", "That is a skill. Read it with read_skill.")
@@ -686,7 +808,7 @@ async def read_knowledge(
             )
         return _as_text(content)
 
-    return await _used(deps, person, connection_key, READ_KNOWLEDGE, work)
+    return await _used(deps, caller, connection_key, READ_KNOWLEDGE, work)
 
 
 __all__ = [
@@ -700,11 +822,15 @@ __all__ = [
     "SIGN_IN_NOT_SET_UP",
     "Call",
     "CallDeps",
+    "ByAgent",
     "CallReason",
+    "Caller",
     "ListingFailures",
     "Result",
+    "Verdict",
     "call",
     "end_sign_in",
+    "how_to_sign_in",
     "instructions",
     "list_knowledge",
     "list_skills",

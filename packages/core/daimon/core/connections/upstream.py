@@ -1,4 +1,5 @@
-"""Open a session to a connection's server for one person, by the connection's sign-in kind.
+"""Open a session to a connection's server for one person, or for an agent it was given to, by
+the connection's sign-in kind.
 
 This only dials, as a tool session (`open_upstream`) or as a plain http client for skills and
 knowledge (`open_channel`); both apply the same rules (`plan_upstream`). Whether the person
@@ -14,7 +15,8 @@ it again, except that a connection of another workspace is never dialled.
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
-connection and address together, and nothing falls back to another holder's.
+connection and address together, and nothing falls back to another holder's. An agent has no
+sign-in of its own, so what it was given is used with the connection's key or with none.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from typing import assert_never
 import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import GivenTo, Person
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
@@ -95,10 +97,11 @@ class _Public:
 @dataclass(frozen=True, slots=True)
 class _Signed:
     server: SignedIdentityServer
+    person: Person
 
 
 Plan = _Public | _Signed
-"""How one person reaches one connection, once the sign-in rules have been applied."""
+"""How one person or agent reaches one connection, once the sign-in rules have been applied."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,11 +114,11 @@ class Channel:
 
 
 async def plan_upstream(
-    deps: UpstreamDeps, person: Person, conn: ConnectionRow
+    deps: UpstreamDeps, user: Person | GivenTo, conn: ConnectionRow
 ) -> Plan | NeedsSignIn | Refused:
-    """Apply the sign-in rules of `conn` for `person`; nothing is dialled yet. The one place
-    that decides which address and which credential a person's call uses."""
-    if conn.tenant_id != person.tenant_id:
+    """Apply the sign-in rules of `conn` for `user`; nothing is dialled yet. The one place
+    that decides which address and which credential a call uses."""
+    if conn.tenant_id != user.tenant_id:
         return Refused(f"{conn.name} is not available here.")
     try:
         match conn.sign_in:
@@ -125,29 +128,30 @@ async def plan_upstream(
                 if conn.key_ciphertext is None:
                     return Refused(
                         f"{conn.name} has no key yet. Save its key first."
-                        if conn.added_by == person.account_id
+                        if isinstance(user, Person) and conn.added_by == user.account_id
                         else f"{conn.name} has no key yet. Ask whoever added it."
                     )
                 return _Public(decrypt_token(deps.fernet, conn.key_ciphertext))
-            case "person":
-                token = await _person_token(deps, person, conn)
+            case "person" | "signed":
+                if isinstance(user, GivenTo):
+                    return Refused(f"{conn.name} needs a person's own sign-in. Ask an admin.")
+                if conn.sign_in == "signed":
+                    return _Signed(_operator_server(deps.identity, conn), user)
+                token = await _person_token(deps, user, conn)
                 return _Public(token) if isinstance(token, str) else token
-            case "signed":
-                server = _operator_server(deps.identity, conn)
-                return _Signed(server)
             case _ as unreachable:
                 assert_never(unreachable)
     except DirectCallRefused as refusal:
         return Refused(str(refusal))
 
 
-def fingerprint(plan: Plan, person: Person) -> str:
+def fingerprint(plan: Plan) -> str:
     """What stands for the credential of `plan`, to key what is cached for it: the token, or
     for a signed server, the server and person its tokens are made for."""
     match plan:
         case _Public(token):
             return token or ""
-        case _Signed(server):
+        case _Signed(server, person):
             return f"{server.name}:{person.account_id}"
         case _ as unreachable:
             assert_never(unreachable)
@@ -168,7 +172,7 @@ def signed_out(conn: ConnectionRow, status: int | None) -> NeedsSignIn | Refused
 
 async def open_upstream(
     deps: UpstreamDeps,
-    person: Person,
+    user: Person | GivenTo,
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
@@ -181,7 +185,7 @@ async def open_upstream(
     A network failure raises `McpCallError`, as a call on the session would.
     """
     if plan is None:
-        planned = await plan_upstream(deps, person, conn)
+        planned = await plan_upstream(deps, user, conn)
         if isinstance(planned, NeedsSignIn | Refused):
             return planned
         plan = planned
@@ -195,7 +199,7 @@ async def open_upstream(
                     transport=deps.wire,
                     limits=limits,
                 )
-            case _Signed(server):
+            case _Signed(server, person):
                 opened = signed_session(
                     deps.identity,
                     server,
@@ -216,7 +220,7 @@ async def open_upstream(
 
 async def open_channel(
     deps: UpstreamDeps,
-    person: Person,
+    user: Person | GivenTo,
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
@@ -225,7 +229,7 @@ async def open_channel(
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
     address, pinning, credential and signing, but no tool session is opened."""
     if plan is None:
-        planned = await plan_upstream(deps, person, conn)
+        planned = await plan_upstream(deps, user, conn)
         if isinstance(planned, NeedsSignIn | Refused):
             return planned
         plan = planned
@@ -241,7 +245,7 @@ async def open_channel(
                     )
                 )
                 return Channel(http, Endpoint(conn.url, token))
-            case _Signed(server):
+            case _Signed(server, person):
                 http = await stack.enter_async_context(
                     signed_client(
                         deps.identity,

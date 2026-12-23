@@ -25,6 +25,7 @@ from daimon.core.stores.identity import find_platform_principal
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import settings as make_settings
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -78,6 +79,7 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
             clock=lambda: NOW,
             wire=httpx.MockTransport(lambda _request: httpx.Response(500)),
         ),
+        settings=make_settings(),
         tools=ToolsCache(),
         app_root_url=None,
         changes=changes,

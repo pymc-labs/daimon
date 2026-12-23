@@ -1,8 +1,9 @@
-"""The one gate: whether a person's call to a connection runs.
+"""The one gate: whether a call to a connection runs.
 
-Every direct path (a tool call, `use_tool`, a skill or knowledge read, what an agent is
-given) decides here before anything leaves Daimon, so a guessed name, a paused connection
-or a tool nobody approved is refused the same way on each. Pure.
+Every path (a tool call, a skill or knowledge read, by a person or an agent) decides here
+before anything leaves Daimon, so a guessed name, a paused connection or a tool nobody
+approved is refused the same way on each. `decide_call` says whether the tool may run at all,
+`decide_via` whether it may run by the tool it was called with. Pure.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from daimon.core.connections.model import Held, Offered, Reach, tool_permission
 
 Code = Literal[
     "not_shared",
+    "not_here",
     "paused",
     "tool_waiting",
     "tool_off",
@@ -21,12 +23,23 @@ Code = Literal[
     "no_such_tool",
     "skill_waiting",
     "not_set_up",
+    "needs_make_change",
+    "needs_use_tool",
+    "nobody_here",
+    "rule_denied",
     "sign_in_needed",
 ]
-"""Why a call is refused. The last two come from dialing the server (no key yet, no
-sign-in yet), not from this gate; they share the vocabulary the call record uses."""
+"""Why a call is refused. `not_here` comes from `agent_use`, `not_set_up` and `sign_in_needed`
+from dialing the server (no key yet, no sign-in yet), not from this gate; they share the
+vocabulary the call record uses."""
 
 Reason = Literal["ran"] | Code
+
+Via = Literal["use_tool", "make_change", "direct"]
+"""How a tool was called: with `use_tool`, which only reads; with `make_change`, which a person
+approves first; or by its own name, which only a coding tool can."""
+Rule = Literal["allow", "ask", "deny"]
+"""What tool safety says of one call an agent makes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +106,41 @@ def decide_call(reach: Reach | None, tool: Offered | Held | None) -> Decision:
             return RUN
 
 
+def decide_via(
+    reach: Reach, tool: Offered, via: Via, *, rule: Rule = "allow", attended: bool = True
+) -> Decision:
+    """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A read
+    an admin reviewed needs no approval, nor does a change on a connection given to the agent
+    that allows changes; `rule` can only tighten that. `attended` is False where nobody is
+    there to approve. Every change with a person's own access is approved."""
+    if rule == "deny":
+        return _refuse("rule_denied", f"A rule stops this tool here. {_HELP}")
+    if via == "direct":
+        return RUN
+    reads = tool.reads and rule == "allow"
+    free = reads or (rule == "allow" and reach.given and reach.connection.changes == "allowed")
+    if via == "use_tool" and free:
+        return RUN
+    if reads or (free and not attended):
+        return _refuse(
+            "needs_use_tool", "This needs no approval. Call use_tool with the same values."
+        )
+    if not attended:
+        return _refuse(
+            "nobody_here", f"This needs a person's approval and nobody is here to give it. {_HELP}"
+        )
+    if via == "make_change":
+        return RUN
+    why = (
+        "A rule asks for approval first."
+        if tool.reads
+        else "This changes something."
+        if tool.kind == "change"
+        else "No admin has checked yet that this only reads."
+    )
+    return _refuse("needs_make_change", f"{why} Call make_change with the same values.")
+
+
 def decide_read(reach: Reach | None, *, skill_approved: bool = True) -> Decision:
     """The same gate for a skill or knowledge read: `skill_approved` is False for a skill
     `review.skills_visible` held back."""
@@ -108,4 +156,14 @@ def decide_read(reach: Reach | None, *, skill_approved: bool = True) -> Decision
     return RUN
 
 
-__all__ = ["RUN", "Code", "Decision", "Reason", "decide_call", "decide_read"]
+__all__ = [
+    "RUN",
+    "Code",
+    "Decision",
+    "Reason",
+    "Rule",
+    "Via",
+    "decide_call",
+    "decide_read",
+    "decide_via",
+]

@@ -59,6 +59,14 @@ class Person:
 
 
 @dataclass(frozen=True, slots=True)
+class GivenTo:
+    """An agent using a connection given to it, as itself: it has no account, so no person's
+    sign-in or key can stand in for it."""
+
+    tenant_id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
 class Actor:
     """Who changes a connection. `admin` is worked out fresh by the caller for this call
     only; the rules trust it for this call and keep nothing."""
@@ -156,13 +164,20 @@ class Reach:
 @dataclass(frozen=True, slots=True)
 class Offered:
     """A tool a person may be given: what the server lists, and whether it changes anything.
-    `digest` names the wording it was offered as."""
+    `digest` names the wording it was offered as. `reviewed` is False where no admin typed it
+    and `kind` is only what the server suggests, so it never counts as a read."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
     digest: str = ""
+    reviewed: bool = True
+
+    @property
+    def reads(self) -> bool:
+        """An admin reviewed it as a read."""
+        return self.reviewed and self.kind == "read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +205,7 @@ __all__ = [
     "Decided",
     "Deps",
     "Done",
+    "GivenTo",
     "Held",
     "NOT_YOURS",
     "Offered",

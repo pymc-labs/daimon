@@ -12,13 +12,16 @@ from typing import get_args
 
 import httpx
 import pytest
+from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import agents, calls, review
 from daimon.core.connections.access import reachable
+from daimon.core.connections.agent_use import NOBODY, UNKNOWN, AgentTurn
 from daimon.core.connections.calls import (
     KNOWLEDGE_MAX_BYTES,
     NO_OWN_SIGN_IN,
     OPERATION,
+    ByAgent,
     CallDeps,
     CallReason,
     call,
@@ -32,18 +35,25 @@ from daimon.core.connections.calls import (
     sign_in_refusal,
     start_sign_in,
 )
-from daimon.core.connections.model import Actor, Deps, Person
+from daimon.core.connections.decide import Rule
+from daimon.core.connections.model import Actor, Deps, Offered, Person
 from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.github_credentials import encrypt_token
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 URL = "https://docs.example.com/mcp"
+AGENT = "agent_01Helper"
 SKILL_MD = b"---\nname: notes\ndescription: Take notes\n---\nWrite things down.\n"
 SKILL_URI = "skill://notes/SKILL.md"
 TOOLS = [
@@ -63,6 +73,7 @@ class Server:
 
     def __init__(self) -> None:
         self.methods: list[str] = []
+        self.keys: list[str | None] = []
         self.arguments: list[object] = []
         self.tools = TOOLS
         self.files = {SKILL_URI: SKILL_MD}
@@ -75,6 +86,7 @@ class Server:
         message = json.loads(request.content)
         method = message["method"]
         self.methods.append(method)
+        self.keys.append(request.headers.get("authorization"))
         if method == "notifications/initialized":
             return httpx.Response(202)
         if method in self.answers:
@@ -144,6 +156,7 @@ class Scene:
                 resolve=_public,
                 wire=httpx.MockTransport(server),
             ),
+            settings=make_settings(),
             tools=ToolsCache(),
             app_root_url="https://daimon.example.com",
             changes=Deps(
@@ -200,6 +213,42 @@ class Scene:
                 now=NOW,
             )
 
+    async def for_agent(self) -> None:
+        """Connections on for the workspace, and On for the agent."""
+        async with self.sessions.begin() as session:
+            for key, target in (
+                ("connections", FeatureTarget("workspace")),
+                ("agent_connections", FeatureTarget("agent", agent_id=AGENT)),
+            ):
+                await set_feature_value(
+                    session, tenant_id=self.conn.tenant_id, target=target, key=key, value="on",
+                    set_by=None, surface="cli",
+                )  # fmt: skip
+
+    async def give(self, *, changes: store.Changes) -> None:
+        """Give the connection to the agent, reached with the connection's own key."""
+        ids = {"tenant_id": self.conn.tenant_id, "connection_id": self.conn.id}
+        key = encrypt_token(self.deps.upstream.fernet, "shared-key")
+        async with self.sessions.begin() as session:
+            await store.set_key(session, **ids, ciphertext=key)
+            await store.set_changes(session, **ids, changes=changes)
+            await store.give_agent(session, **ids, agent_id=AGENT, given_by=None)
+
+    def agent(self, person: Person | None, rule: Rule = "allow") -> ByAgent:
+        """The agent in a private chat with `person`, or in a routine with nobody there."""
+        tenant_id = self.conn.tenant_id
+        dm = CallPlace(tenant_id, "turn", "discord", "dm", None, "u-1", None, attended=True)
+        place = (
+            replace(dm, entry="routine", kind="channel", room_id="100", attended=False)
+            if person is None
+            else replace(dm, person=person.account_id)
+        )
+
+        async def verdict(*_: object) -> Rule:
+            return rule
+
+        return ByAgent(AgentTurn(place, AGENT, person, "" if person is None else "t"), verdict)
+
     async def reach(self, person: Person):
         (found,) = await reachable(self.sessions, person, now=NOW)
         return found
@@ -250,8 +299,10 @@ async def test_a_call_runs_through_the_gate_and_is_recorded_without_its_argument
 ) -> None:
     await scene.build()
 
-    ran = await call(scene.deps, scene.adder, "docs", "search", {"query": "secret plans"})
-    changed = await call(scene.deps, scene.adder, "docs", "delete", {"page": "home"})
+    ran = await call(
+        scene.deps, scene.adder, "docs", "search", {"query": "secret plans"}, via="direct"
+    )
+    changed = await call(scene.deps, scene.adder, "docs", "delete", {"page": "home"}, via="direct")
 
     assert isinstance(ran, dict) and ran["content"] == [{"type": "text", "text": "found it"}], (
         f"the server's result passes through, got {ran!r}"
@@ -273,14 +324,14 @@ async def test_a_call_that_the_gate_refuses_never_reaches_the_server_and_is_reco
     await scene.share_with_everyone()
     stranger = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u-9", "g-1")
 
-    waiting = await call(scene.deps, scene.colleague, "docs", "search", {})
-    guessed = await call(scene.deps, scene.colleague, "docs", "nothing", {})
-    outsider = await call(scene.deps, stranger, "docs", "search", {})
+    waiting = await call(scene.deps, scene.colleague, "docs", "search", {}, via="direct")
+    guessed = await call(scene.deps, scene.colleague, "docs", "nothing", {}, via="direct")
+    outsider = await call(scene.deps, stranger, "docs", "search", {}, via="direct")
     async with scene.sessions.begin() as session:
         await store.set_paused(
             session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
         )
-    paused = await call(scene.deps, scene.colleague, "docs", "search", {})
+    paused = await call(scene.deps, scene.colleague, "docs", "search", {}, via="direct")
 
     assert [type(r) for r in (waiting, guessed, outsider, paused)] == [Refused] * 4
     assert "waiting for an admin" in waiting.text and "is paused" in paused.text  # type: ignore[union-attr]
@@ -299,7 +350,7 @@ async def test_every_way_to_use_a_connection_meets_the_gate_before_the_server(
     async def use() -> object:
         match path:
             case "call":
-                return await call(scene.deps, scene.colleague, "docs", "search", {})
+                return await call(scene.deps, scene.colleague, "docs", "search", {}, via="direct")
             case "read_skill":
                 return await read_skill(scene.deps, scene.colleague, "docs", "notes")
             case _:
@@ -369,12 +420,131 @@ async def test_a_listing_is_cached_for_the_person_and_offers_only_approved_tools
 async def test_a_person_connection_without_a_sign_in_says_where_to_sign_in(scene: Scene) -> None:
     await scene.build(sign_in="person")
 
-    refused = await call(scene.deps, scene.adder, "docs", "search", {})
+    refused = await call(scene.deps, scene.adder, "docs", "search", {}, via="direct")
 
     assert isinstance(refused, Refused)
     assert refused.text.startswith("Sign in to Docs first: https://daimon.example.com/")
     assert refused.text.endswith(". Then call again.")
     assert await scene.records() == [("docs/search", "sign_in_needed")]
+
+
+async def test_a_routine_uses_what_the_agent_was_given_with_the_connection_s_own_key(
+    scene: Scene,
+) -> None:
+    await scene.build(sign_in="key")
+    await scene.for_agent()
+    routine = scene.agent(None)
+    refused = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
+    assert refused == Refused(NOBODY) and scene.server.methods == [], "never as who added it"
+
+    await scene.give(changes="allowed")
+    await scene.approve("search", "read")
+    await scene.approve("delete", "change")
+    scene.server.keys.clear()
+    read = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
+    changed = await call(scene.deps, routine, "docs", "delete", {}, via="use_tool")
+
+    assert isinstance(read, dict) and isinstance(changed, dict), (read, changed)
+    assert set(scene.server.keys) == {"Bearer shared-key"}, "the connection's key, nobody's own"
+    calls_ = await recent(scene.sessions, scene.conn.tenant_id)
+    agent_id = derive_agent_uuid(tenant_id=scene.conn.tenant_id, ma_agent_id=AGENT)
+    assert {(c.agent_id, c.account_id, c.platform_user_id) for c in calls_} == {
+        (agent_id, None, None)
+    }, "the record names the agent, and no person"
+    assert [(c.tool, c.ran, c.why) for c in calls_] == [
+        ("delete", True, None),
+        ("search", True, None),
+        ("search", False, "Not for this agent and place"),
+    ]
+
+
+async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scene) -> None:
+    await scene.build()
+    await scene.for_agent()
+    await scene.approve("search", "read")
+
+    ran = await call(scene.deps, scene.agent(scene.adder), "docs", "search", {}, via="use_tool")
+
+    assert isinstance(ran, dict), ran
+    (made,) = await recent(scene.sessions, scene.conn.tenant_id)
+    agent_id = derive_agent_uuid(tenant_id=scene.conn.tenant_id, ma_agent_id=AGENT)
+    assert (made.agent_id, made.account_id) == (agent_id, scene.adder.account_id)
+
+
+async def test_a_rule_can_hold_or_stop_a_read_and_nothing_leaves(scene: Scene) -> None:
+    await scene.build()
+    await scene.for_agent()
+    await scene.approve("search", "read")
+    seen: list[tuple[str, str, object]] = []
+
+    async def asks(conn: store.ConnectionRow, tool: Offered, arguments: object) -> Rule:
+        seen.append((conn.key, tool.name, arguments))
+        return "ask"
+
+    agent, stopped = scene.agent(scene.adder), scene.agent(scene.adder, "deny")
+    asked = await call(
+        scene.deps, replace(agent, verdict=asks), "docs", "search", {"q": 1}, via="use_tool"
+    )
+    denied = [
+        await call(scene.deps, stopped, "docs", "search", {}, via=via)
+        for via in ("use_tool", "make_change")
+    ]
+
+    assert seen == [("docs", "search", {"q": 1})], "the rule sees this call's own values"
+    assert isinstance(asked, Refused) and "Call make_change" in asked.text, asked
+    assert denied == [Refused("A rule stops this tool here. Ask an admin.")] * 2
+    assert "tools/call" not in scene.server.methods, "nothing was run"
+    approved = await call(
+        scene.deps, scene.agent(scene.adder, "ask"), "docs", "search", {}, via="make_change"
+    )
+    assert isinstance(approved, dict), "the read a rule asks on runs once approved"
+
+
+async def test_an_agent_is_never_handed_a_sign_in_link(scene: Scene) -> None:
+    await scene.build(sign_in="person")
+    await scene.for_agent()
+
+    refused = await call(scene.deps, scene.agent(scene.adder), "docs", "search", {}, via="use_tool")
+
+    assert refused == Refused("Sign in to Docs first: call sign_in_to_connection. Then call again.")
+
+
+async def test_a_hidden_connection_and_a_made_up_one_read_the_same(scene: Scene) -> None:
+    await scene.build()
+    await scene.for_agent()
+    agent = scene.agent(scene.colleague)
+
+    answers = [
+        await call(scene.deps, agent, key, "search", {}, via="use_tool") for key in ("docs", "nope")
+    ]
+
+    assert answers == [Refused(UNKNOWN)] * 2, "a name tells nothing about what others have"
+    assert scene.server.methods == []
+
+
+async def test_an_agent_has_only_the_two_tools_to_call_with(scene: Scene) -> None:
+    await scene.build()
+    with pytest.raises(ValueError, match="use_tool or make_change"):
+        await call(scene.deps, scene.agent(scene.adder), "docs", "search", {}, via="direct")
+
+
+async def test_a_change_that_got_no_answer_says_it_may_have_happened(scene: Scene) -> None:
+    await scene.build()
+    async with scene.sessions.begin() as session:
+        await store.set_changes(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, changes="ask"
+        )
+    await scene.approve("delete", "change")
+    scene.server.answers["tools/call"] = httpx.Response(503)
+
+    unsure = await call(scene.deps, scene.adder, "docs", "delete", {}, via="make_change")
+    scene.server.answers["tools/call"] = httpx.Response(403)
+    refused = await call(scene.deps, scene.adder, "docs", "delete", {}, via="make_change")
+
+    assert unsure == Refused(
+        "Docs did not confirm this. It may have happened. Check before you try again."
+    )
+    assert refused == Refused("Docs did not let you in. Ask whoever added it."), "nothing was done"
 
 
 async def test_skills_and_knowledge_follow_review_and_never_open_a_held_skill(
@@ -490,7 +660,7 @@ async def test_a_failed_use_says_what_happened_and_what_helps(
     scene.server.answers[method] = answer
 
     if method == "tools/call":
-        refused = await call(scene.deps, scene.adder, "docs", "search", {})
+        refused = await call(scene.deps, scene.adder, "docs", "search", {}, via="direct")
     else:
         refused = await read_knowledge(scene.deps, scene.adder, "docs", "docs://faq")
 
@@ -543,7 +713,7 @@ async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked
     assert scene.server.methods.count("tools/list") == 1, "the second listing did not ask"
     assert limits == [10.0], "a listing waits about ten seconds"
 
-    called = await call(scene.deps, scene.adder, "docs", "search", {})
+    called = await call(scene.deps, scene.adder, "docs", "search", {}, via="direct")
     assert called == first and scene.server.methods.count("tools/list") == 2
     assert limits[-1] == 60.0, "a call asks whatever a listing found, and waits as a call may"
 

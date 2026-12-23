@@ -46,6 +46,7 @@ def build(
             identity=settings.mcp_identity,
             clock=clock,
         ),
+        settings=settings,
         tools=ToolsCache(),
         app_root_url=mcp.app_root_url,
         changes=Deps(

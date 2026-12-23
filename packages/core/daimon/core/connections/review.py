@@ -152,20 +152,21 @@ def _standing(reach: Reach, tool: Listed, rows: Sequence[ConnectionToolRow]) -> 
     description = tool.get("description")
     worded = digest(tool)
 
-    def of_kind(kind: ToolKind) -> Offered:
+    def of_kind(kind: ToolKind, *, reviewed: bool = True) -> Offered:
         return Offered(
             name,
             description if isinstance(description, str) else "",
             schema if isinstance(schema, dict) else {"type": "object", "properties": {}},
             kind,
             worded,
+            reviewed,
         )
 
     row = next((row for row in mine if row.digest == worded), None)
     if row is not None and row.state == "approved" and row.kind:
         return of_kind(row.kind)
     if reach.tester:
-        return of_kind(suggested_kind(tool))
+        return of_kind(suggested_kind(tool), reviewed=False)
     return Held(name, "waiting")
 
 

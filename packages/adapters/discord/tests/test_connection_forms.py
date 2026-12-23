@@ -33,6 +33,7 @@ from daimon.core.stores.credential_requests import (
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -68,6 +69,7 @@ def _runtime(sessionmaker: async_sessionmaker[AsyncSession], fernet: Any) -> Dis
             clock=lambda: datetime.now(UTC),
             wire=httpx.MockTransport(lambda _request: httpx.Response(500)),
         ),
+        settings=make_settings(),
         tools=ToolsCache(),
         app_root_url=_ROOT,
         changes=changes,
