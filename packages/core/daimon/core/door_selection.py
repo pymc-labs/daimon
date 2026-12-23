@@ -19,7 +19,7 @@ from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManag
 from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.call_place import CallPlace
-from daimon.core.config import DoorServer, Settings
+from daimon.core.config import DoorCard, DoorServer, DoorSettings, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
@@ -121,6 +121,14 @@ def routine_read_receivers(
     )
 
 
+def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | None:
+    """The words a card for this write may show here. A personal Google write is never a room's,
+    whatever the server's entry says."""
+    if tool in PERSONAL_GOOGLE_TOOLS and not private:
+        return None
+    return door.card_in(tool, private=private)
+
+
 def declared_door_choice(
     registration: DoorRegistration, declaration: DoorServer, *, private: bool = False
 ) -> DoorChoice:
@@ -136,7 +144,7 @@ def declared_door_choice(
             if (
                 kind == "write"
                 if name == PRIVATE_DRAFT
-                else kind != "read" and door.card_in(name, private=private)
+                else kind != "read" and _card_shown(door, name, private=private)
             )
         ),
     )
@@ -159,7 +167,7 @@ def write_may_be_asked(
     decision = decide(
         reserved=True,
         verified=declaration.channel_scoped is False,
-        declared=(dict(door.tools).get(tool) if door.card_in(tool, private=private) else None),
+        declared=(dict(door.tools).get(tool) if _card_shown(door, tool, private=private) else None),
         denied=rule == "deny"
         or operator_denied_key(policy, server_name=server, tool_name=tool) is not None,
         read_only=caller.held is not None,
@@ -566,7 +574,22 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
         "google_calendar_events",
         "google_calendar_event",
         "google_calendar_free_busy",
+        "google_calendar_create",
+        "google_calendar_create_with_guests",
+        "google_calendar_change",
+        "google_calendar_change_with_guests",
         "google_tasks_read",
+        "google_tasks_add",
+        "google_tasks_change",
+        "google_doc_outline",
+        "google_doc_edit",
+        "google_file_facts",
+        "google_file_create",
+        "google_file_copy",
+        "google_sheet_read",
+        "google_sheet_edit",
+        "google_slides_outline",
+        "google_slides_edit",
     }
 )
 

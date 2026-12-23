@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 import structlog
@@ -15,7 +15,12 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import of_turn
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON, CallerProof, CallerRefused
+from daimon.core.caller_proof import (
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
+    REFUSE_WRITE_NEEDS_PERSON,
+    CallerProof,
+    CallerRefused,
+)
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -49,6 +54,7 @@ from daimon.core.door_execution import (
 from daimon.core.door_private import (
     PrivateReadScope,
     confirm_private_scope,
+    has_verified_company_email,
     live_private_access_refusal,
     private_document_person,
     private_read_document,
@@ -58,6 +64,7 @@ from daimon.core.door_private import (
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_routine import live_private_proof
 from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_TOOLS,
     PRIVATE_DRAFT,
     declared_door_choice,
     door_connections,
@@ -144,6 +151,14 @@ PRIVATE_WRITES_OPEN: bool = False
 type WriteDocument = Callable[[CardWrite], Document]
 
 
+NO_COMPANY_EMAIL: Final = "unverified_company_email"
+_SAID: Final = {
+    "unavailable": REFUSE_WRITE_RETRY,
+    NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+}
+"""What the person reads for a reason with words of its own."""
+
+
 class WriteAuthorityRefused(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
@@ -153,7 +168,7 @@ class WriteAuthorityRefused(Exception):
 def _refuse(reason: str, message: str | None = None) -> Refusal:
     log.info("door.approval_refused", reason=reason)
     if message is None:
-        message = REFUSE_WRITE_RETRY if reason == "unavailable" else REFUSE_WRITE_NEEDS_PERSON
+        message = _SAID.get(reason, REFUSE_WRITE_NEEDS_PERSON)
     return Refusal(message, "")
 
 
@@ -781,6 +796,8 @@ async def _private_write_comparison(
         if isinstance(scope, CallerRefused):
             passing = scope.code == "discord_access_unavailable"
             raise WriteAuthorityRefused("unavailable" if passing else scope.code)
+        if tool in PERSONAL_GOOGLE_TOOLS and not has_verified_company_email(scope.person):
+            raise WriteAuthorityRefused(NO_COMPANY_EMAIL)
         connections = await door_connections(
             db, tenant_id=p.tenant_id, agent_id=p.agent_id, account_id=p.account_id
         )

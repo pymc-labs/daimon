@@ -11,6 +11,7 @@ from anthropic import AsyncAnthropic
 from daimon.core import door_issue
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.config import DoorServer, Settings
@@ -192,9 +193,10 @@ async def claim_write(
         ):
             return refuse_write(
                 error.reason,
-                REFUSE_DISCORD_ACCESS_UNAVAILABLE
-                if error.reason == "unavailable"
-                else _CONFIRM_IN_CHAT,
+                {
+                    "unavailable": REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+                    door_issue.NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+                }.get(error.reason, _CONFIRM_IN_CHAT),
             )
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)
