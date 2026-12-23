@@ -1,97 +1,64 @@
-"""A person's connections on the hub: their tools, skills and knowledge, for the coding tool.
-
-A connection is an outside server people reach through Daimon; it carries tools, skills and
-knowledge. Every use goes through `core.connections.calls`, whose one gate decides first, so
-nothing here decides anything: this module only names, lists and forwards.
+"""A person's connections on the hub: who is asking, in which workspaces, for the shared tools
+(`connection_tools`), and each connection's own tools by name.
 
 The hub keeps nothing between requests. Each request rebuilds the person's connections from
 their login (`HubIdentity`) and the workspaces that turned the feature on, so a listing and a
 later call agree because they read the same state.
 
-Tools are named `<handle>__<tool>`. The handle is the connection's key, or `<key>-<workspace>`
-where the person reaches the same key in two workspaces. `find_tools` and `use_tool` are always
-listed; above `SEARCH_AFTER` tools they are the only tools listed. Every name resolves whatever
-the count, so a coding tool that listed a name keeps it, and a tool that appears later runs with
-`use_tool`.
+A connection's own tools are named `<handle>__<tool>`. The handle is the connection's key, or
+`<key>-<workspace>` where the person reaches the same key in two workspaces. Above `SEARCH_AFTER`
+tools only the shared tools are listed. Every name resolves whatever the count, so a coding tool
+that listed a name keeps it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, cast
+from typing import Any, Final
 
+from daimon.adapters.mcp.connection_tools import (
+    CHANGES,
+    CONNECTION_TOOLS,
+    HUB_NOTE,
+    READS,
+    Connection,
+    Found,
+    register_connection_tools,
+    run,
+)
 from daimon.adapters.mcp.hub.identity import (
     HUB_AUTH_STATE_KEY,
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.connections import calls
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Offered, Person, Reach
-from daimon.core.connections.review import INSTRUCTIONS
-from daimon.core.connections.upstream import NeedsSignIn, Refused
+from daimon.core.connections.model import Offered, Person
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.stores.connections import ConnectionRow
 from fastmcp import Context, FastMCP
-from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.providers import Provider
 from fastmcp.server.tasks.config import TaskConfig
-from fastmcp.server.transforms.search.bm25 import _BM25Index  # pyright: ignore[reportPrivateUsage]
 from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.versions import VersionSpec
-from pydantic import Field, JsonValue, PrivateAttr, ValidationError
+from pydantic import PrivateAttr
 
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
-
-#: Above this many offered tools only `find_tools` and `use_tool` are listed by name.
+#: Above this many offered tools a connection's own are not listed by name.
 SEARCH_AFTER: Final = 40
 #: A coding tool adds its own prefix and many cap the whole name at 64.
 NAME_LIMIT: Final = 40
-FIND_TOOLS: Final = "find_tools"
-USE_TOOL: Final = "use_tool"
-_FOUND_AT_MOST: Final = 10
 _SEPARATOR: Final = "__"
-_INSTRUCTION: Final = (
-    "If you have connections, what_can_i_use shows them; "
-    "a connection's tool you do not see listed runs with use_tool."
-)
-#: The hub's own tools for a person's connections. Kept apart from the chat server's
-#: capability tools: a name here can also be a chat tool that connections must not gate.
-CONNECTION_TOOLS: Final = frozenset(
-    {"what_can_i_use", "list_skills", "read_skill", "read_knowledge", FIND_TOOLS, USE_TOOL}
-)
-
-_NOT_SHOWN: Final = (
-    "A tool your coding tool does not show yet runs with use_tool, by the name given here. "
-    "find_tools searches them by what they do."
-)
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
-
-
-@dataclass(frozen=True, slots=True)
-class _Scope:
-    """One connection the person reaches, in one workspace, under one handle."""
-
-    person: Person
-    reach: Reach
-    workspace: str
-    handle: str
-
-    @property
-    def conn(self) -> ConnectionRow:
-        return self.reach.connection
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,21 +66,8 @@ class _Entry:
     """A tool the person is offered, under the name the coding tool sees."""
 
     name: str
-    scope: _Scope
+    connection: Connection
     tool: Offered
-
-
-class _Verbatim(ToolResult):
-    """A connection's own answer, sent on exactly as it came."""
-
-    _raw: CallToolResult = PrivateAttr()
-
-    def __init__(self, raw: CallToolResult) -> None:
-        super().__init__(content=[TextContent(type="text", text="")])
-        self._raw = raw
-
-    def to_mcp_result(self) -> CallToolResult:  # pyright: ignore[reportIncompatibleMethodOverride]
-        return self._raw
 
 
 class _Tool(Tool):
@@ -122,18 +76,8 @@ class _Tool(Tool):
     task_config: TaskConfig = TaskConfig(mode="forbidden")
     _work: _Work = PrivateAttr()
 
-    def __init__(
-        self,
-        work: _Work,
-        *,
-        name: str,
-        description: str,
-        parameters: dict[str, Any],
-        annotations: ToolAnnotations | None = None,
-    ) -> None:
-        super().__init__(
-            name=name, description=description, parameters=parameters, annotations=annotations
-        )
+    def __init__(self, work: _Work, **fields: Any) -> None:  # noqa: ANN401 - Tool's own fields
+        super().__init__(**fields)
         self._work = work
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
@@ -179,22 +123,12 @@ def _points_at(handle: str, name: str) -> bool:
     )
 
 
-def _kind(tool: Offered) -> str:
-    return "changes things" if tool.kind == "change" else "reads"
-
-
-def _annotations(tool: Offered) -> ToolAnnotations:
-    return ToolAnnotations(readOnlyHint=tool.kind == "read", destructiveHint=False)
-
-
 class ConnectionsHub:
     """What the hub offers of connections, rebuilt from the login on every request."""
 
     def __init__(self, runtime: McpRuntime, deps: CallDeps) -> None:
         self._runtime = runtime
-        self.deps = deps
-
-    # --- who and what -------------------------------------------------------------
+        self._deps = deps
 
     async def _on(self, identity: HubIdentity) -> list[HubTenant]:
         """The person's workspaces that turned connections on."""
@@ -216,10 +150,10 @@ class ConnectionsHub:
     async def any_on(self, identity: HubIdentity) -> bool:
         return bool(await self._on(identity))
 
-    async def scopes(self, identity: HubIdentity) -> list[_Scope]:
+    async def connections(self, identity: HubIdentity) -> list[Connection]:
         """Every connection the person reaches, in every workspace with the feature on."""
         tenants = await self._on(identity)
-        now = self.deps.upstream.clock()
+        now = self._deps.upstream.clock()
         people = [
             Person(
                 t.tenant_id,
@@ -231,7 +165,7 @@ class ConnectionsHub:
             for t in tenants
         ]
         reaches = await asyncio.gather(
-            *(reachable(self.deps.upstream.sessions, p, now=now) for p in people)
+            *(reachable(self._deps.upstream.sessions, p, now=now) for p in people)
         )
         found = [
             (tenant, person, reach)
@@ -240,235 +174,55 @@ class ConnectionsHub:
         ]
         handles = _handles([(tenant, reach.connection) for tenant, _, reach in found])
         return [
-            _Scope(person, reach, tenant.workspace_name, handle)
+            Connection(self._deps, person, reach, handle, tenant.workspace_name)
             for (tenant, person, reach), handle in zip(found, handles, strict=True)
         ]
 
-    async def _offered(self, scope: _Scope) -> list[Offered]:
-        listed = await calls.list_tools(self.deps, scope.person, scope.reach)
-        if isinstance(listed, NeedsSignIn | Refused):
-            return []
-        return sorted(listed, key=lambda t: t.name)
+    async def look(self, ctx: Context) -> Found:
+        """Who is asking, for the shared tools."""
+        return Found(await self.connections(await _hub_auth(ctx)), notes=(HUB_NOTE,))
 
-    def _entries(self, scope: _Scope, offered: Sequence[Offered]) -> list[_Entry]:
-        return [_Entry(_tool_name(scope.handle, t.name), scope, t) for t in offered]
+    # --- each connection's own tools ----------------------------------------------
 
-    async def catalogue(self, scopes: Sequence[_Scope]) -> list[_Entry]:
-        """Every tool offered across `scopes`, with the names the coding tool sees."""
-        groups = await asyncio.gather(*(self._offered(s) for s in scopes))
-        return [e for s, g in zip(scopes, groups, strict=True) for e in self._entries(s, g)]
-
-    async def find(
-        self, identity: HubIdentity, name: str
-    ) -> tuple[_Scope, str, Offered | None] | None:
-        """The connection a tool name points at and the tool's own name. A name that points
-        at a connection but at no offered tool still resolves, to the tool as spelled, so the
-        gate refuses and records it; only a name of no connection of theirs is None."""
-        scopes = [s for s in await self.scopes(identity) if _points_at(s.handle, name)]
-        for scope in scopes:
-            for entry in self._entries(scope, await self._offered(scope)):
-                if entry.name == name:
-                    return scope, entry.tool.name, entry.tool
-        spelled = next((s for s in scopes if name.startswith(f"{s.handle}{_SEPARATOR}")), None)
-        if spelled is None:
-            return None
-        return spelled, name[len(spelled.handle) + len(_SEPARATOR) :], None
-
-    # --- tools --------------------------------------------------------------------
-
-    async def _use(self, scope: _Scope, tool: str, arguments: dict[str, Any]) -> ToolResult:
-        done = await calls.call(self.deps, scope.person, scope.conn.key, tool, arguments)
-        if isinstance(done, Refused):
-            raise ToolError(done.text)
-        try:
-            return _Verbatim(CallToolResult.model_validate(done))
-        except ValidationError as err:
-            raise ToolError(f"{scope.conn.name} sent an answer that cannot be shown here.") from err
-
-    def _connection_tool(
-        self, scope: _Scope, name: str, tool: str, offered: Offered | None
-    ) -> Tool:
-        async def work(arguments: dict[str, Any]) -> ToolResult:
-            return await self._use(scope, tool, arguments)
-
-        return _Tool(
-            work,
-            name=name,
-            description=offered.description if offered else "",
-            parameters=offered.schema if offered else {"type": "object"},
-            annotations=_annotations(offered) if offered else None,
-        )
-
-    def _search_tools(self, identity: HubIdentity) -> list[Tool]:
-        async def find_tools(arguments: dict[str, Any]) -> ToolResult:
-            query = str(arguments.get("query", ""))
-            entries = await self.catalogue(await self.scopes(identity))
-            index = _BM25Index()
-            index.build([f"{e.name} {e.tool.description}" for e in entries])
-            hits = [entries[i] for i in index.query(query, _FOUND_AT_MOST)]
-            if not hits:
-                return ToolResult(content="No tool matches. Try other words.")
-            return ToolResult(content="\n\n".join(_described(e) for e in hits))
-
-        async def use_tool(arguments: dict[str, Any]) -> ToolResult:
-            found = await self.find(identity, str(arguments.get("name", "")))
-            if found is None:
-                raise ToolError("No such tool. Call find_tools to look for one.")
-            given: object = arguments.get("arguments")
-            taken = cast("dict[str, Any]", given) if isinstance(given, dict) else {}
-            return await self._use(found[0], found[1], taken)
-
-        return [
-            _Tool(
-                find_tools,
-                name=FIND_TOOLS,
-                description=(
-                    "Search the tools of your connections by what you want to do. "
-                    "Each match shows its name and what it takes; run it with use_tool."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "What you want to do"}
-                    },
-                    "required": ["query"],
-                },
-                annotations=ToolAnnotations(readOnlyHint=True),
-            ),
-            _Tool(
-                use_tool,
-                name=USE_TOOL,
-                description=(
-                    "Run a tool of your connections by its name, as what_can_i_use or "
-                    "find_tools shows it. Use it for a tool you do not see listed."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "The tool's name"},
-                        "arguments": {"type": "object", "description": "What the tool takes"},
-                    },
-                    "required": ["name"],
-                },
-            ),
-        ]
+    async def _entries(self, connection: Connection) -> list[_Entry]:
+        offered = await connection.tools()
+        return [_Entry(_tool_name(connection.handle, t.name), connection, t) for t in offered]
 
     async def tools(self, identity: HubIdentity) -> list[Tool]:
-        """What the coding tool is listed: the two search tools, and each offered tool unless
-        there are more than `SEARCH_AFTER`."""
-        search = self._search_tools(identity)
-        entries = await self.catalogue(await self.scopes(identity))
+        """Each offered tool, unless there are more than `SEARCH_AFTER`."""
+        groups = await asyncio.gather(*(self._entries(c) for c in await self.connections(identity)))
+        entries = [entry for group in groups for entry in group]
         if len(entries) > SEARCH_AFTER:
-            return search
-        return [
-            *search,
-            *(self._connection_tool(e.scope, e.name, e.tool.name, e.tool) for e in entries),
-        ]
+            return []
+        return [_direct(e.connection, e.name, e.tool.name, e.tool) for e in entries]
 
     async def tool(self, identity: HubIdentity, name: str) -> Tool | None:
-        """A tool by name, whatever the count. A direct name reads its own connection only."""
-        if name in (FIND_TOOLS, USE_TOOL):
-            return next(t for t in self._search_tools(identity) if t.name == name)
-        found = await self.find(identity, name)
-        if found is None:
+        """The tool a name points at, whatever the count, reading its own connection only. A
+        name that points at a connection but at no offered tool still resolves, to the tool as
+        spelled, so the gate refuses and records it; only a name of no connection of theirs is
+        None."""
+        near = [c for c in await self.connections(identity) if _points_at(c.handle, name)]
+        for connection in near:
+            for entry in await self._entries(connection):
+                if entry.name == name:
+                    return _direct(connection, name, entry.tool.name, entry.tool)
+        spelled = next((c for c in near if name.startswith(f"{c.handle}{_SEPARATOR}")), None)
+        if spelled is None:
             return None
-        scope, tool, offered = found
-        return self._connection_tool(scope, name, tool, offered)
-
-    # --- the overview, skills and knowledge ---------------------------------------
-
-    async def _overview(self, scope: _Scope) -> str:
-        conn, deps = scope.conn, self.deps
-        head = f"- {conn.name} ({scope.handle})"
-        if conn.paused:
-            return f"{head}: paused, so nothing can be used for now."
-        tools, skills, knowledge = await asyncio.gather(
-            calls.list_tools(deps, scope.person, scope.reach),
-            calls.list_skills(deps, scope.person, scope.reach),
-            calls.list_knowledge(deps, scope.person, scope.reach),
-        )
-        for outcome in (tools, skills, knowledge):
-            if isinstance(outcome, NeedsSignIn):
-                link = await calls.sign_in_link(deps, scope.person, conn)
-                how = (
-                    f"open {link}, then ask again"
-                    if link
-                    else "whoever runs Daimon has to finish setting up sign-in"
-                )
-                return (
-                    f"{head}: sign in first; {how}. "
-                    "After that, run its tools with use_tool if your coding tool lacks them."
-                )
-            if isinstance(outcome, Refused):
-                return f"{head}: {outcome.text}"
-        assert not isinstance(tools, NeedsSignIn | Refused)
-        assert not isinstance(skills, NeedsSignIn | Refused)
-        assert not isinstance(knowledge, NeedsSignIn | Refused)
-        lines = [head]
-        entries = self._entries(scope, sorted(tools, key=lambda t: t.name))
-        if entries:
-            shown = ", ".join(f"{e.name} ({_kind(e.tool)})" for e in entries)
-            lines.append(f"  Tools: {shown}")
-        if skills:
-            lines.append(
-                "  Skills: " + ", ".join(_skill_line(s.name, s.frontmatter) for s in skills)
-            )
-        if knowledge:
-            lines.append("  Knowledge: " + ", ".join(f"{name} ({uri})" for name, uri in knowledge))
-        if said := await calls.instructions(deps, scope.person, scope.reach):
-            lines.append(f"  {INSTRUCTIONS}: {said}")
-        if len(lines) == 1:
-            lines[0] += ": nothing to use yet."
-        return "\n".join(lines)
-
-    async def what_can_i_use(self, identity: HubIdentity) -> str:
-        scopes = await self.scopes(identity)
-        if not scopes:
-            return (
-                "No connections are available to you. Ask an admin to share one, "
-                "or ask Daimon in chat to add one. "
-                "Daimons you can talk to are listed by list_daimons."
-            )
-        parts: list[str] = []
-        for workspace in dict.fromkeys(s.workspace for s in scopes):
-            mine = [s for s in scopes if s.workspace == workspace]
-            blocks = await asyncio.gather(*(self._overview(s) for s in mine))
-            parts.append("\n".join([workspace, *blocks]))
-        parts.append(_NOT_SHOWN)
-        parts.append("Daimons you can talk to are listed by list_daimons.")
-        return "\n\n".join(parts)
-
-    async def list_skills(self, identity: HubIdentity) -> str:
-        scopes = await self.scopes(identity)
-        found = await asyncio.gather(
-            *(calls.list_skills(self.deps, s.person, s.reach) for s in scopes)
-        )
-        lines = [
-            f"{s.handle}: {_skill_line(skill.name, skill.frontmatter)}"
-            for s, skills in zip(scopes, found, strict=True)
-            if not isinstance(skills, NeedsSignIn | Refused)
-            for skill in skills
-        ]
-        return "\n".join(lines) or "No skills are available. Call what_can_i_use to see why."
-
-    async def scope_of(self, identity: HubIdentity, handle: str) -> _Scope:
-        scopes = await self.scopes(identity)
-        found = next((s for s in scopes if s.handle == handle), None)
-        if found is None:
-            raise ToolError("You have no such connection. Call what_can_i_use to see yours.")
-        return found
+        return _direct(spelled, name, name[len(spelled.handle) + len(_SEPARATOR) :], None)
 
 
-def _described(entry: _Entry) -> str:
-    schema = entry.tool.schema
-    return (
-        f"{entry.name} ({_kind(entry.tool)})\n{entry.tool.description}\nTakes: {json.dumps(schema)}"
-    ).strip()
+def _direct(connection: Connection, name: str, tool: str, offered: Offered | None) -> Tool:
+    async def work(arguments: dict[str, Any]) -> ToolResult:
+        return await run(connection, tool, arguments, "direct")
 
-
-def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
-    description = frontmatter.get("description")
-    return f"{name} ({description})" if isinstance(description, str) and description else name
+    return _Tool(
+        work,
+        name=name,
+        description=offered.description if offered else "",
+        parameters=offered.schema if offered else {"type": "object"},
+        annotations=READS if offered and offered.reads else CHANGES,
+    )
 
 
 class ConnectionsProvider(Provider):
@@ -509,62 +263,18 @@ class ConnectionsListMiddleware(Middleware):
         return tools
 
 
-def register_connection_tools(mcp: FastMCP, hub: ConnectionsHub) -> None:
-    """The fixed tools, the provider and the instruction sentence."""
+def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
+    """The shared tools for whoever logged in, and each connection's own."""
+    register_connection_tools(mcp, hub.look)
     mcp.add_provider(ConnectionsProvider(hub))
     mcp.add_middleware(ConnectionsListMiddleware(hub))
 
-    @mcp.tool
-    async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
-        """Show the connections you can use, workspace by workspace: their tools (and which
-        change things), skills, knowledge and server instructions, and where you must sign in
-        first."""
-        return await hub.what_can_i_use(await _hub_auth(ctx))
-
-    @mcp.tool
-    async def list_skills(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
-        """List the skills of your connections. Read one with read_skill."""
-        return await hub.list_skills(await _hub_auth(ctx))
-
-    @mcp.tool
-    async def read_skill(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        connection: Annotated[str, Field(description="The connection, as what_can_i_use shows it")],
-        skill: Annotated[str, Field(description="The skill's name")],
-        path: Annotated[
-            str | None, Field(description="A file of the skill; its main file if empty")
-        ] = None,
-    ) -> str:
-        """Read a skill of a connection: its main file, or another file by its path."""
-        scope = await hub.scope_of(await _hub_auth(ctx), connection)
-        done = await calls.read_skill(hub.deps, scope.person, scope.conn.key, skill, path)
-        if isinstance(done, Refused):
-            raise ToolError(done.text)
-        return done
-
-    @mcp.tool
-    async def read_knowledge(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        connection: Annotated[str, Field(description="The connection, as what_can_i_use shows it")],
-        uri: Annotated[str, Field(description="The address of the knowledge, as listed")],
-    ) -> str:
-        """Read a piece of a connection's knowledge by its address."""
-        scope = await hub.scope_of(await _hub_auth(ctx), connection)
-        done = await calls.read_knowledge(hub.deps, scope.person, scope.conn.key, uri)
-        if isinstance(done, Refused):
-            raise ToolError(done.text)
-        return done
-
-
-INSTRUCTION: Final = _INSTRUCTION
 
 __all__ = [
-    "CONNECTION_TOOLS",
-    "INSTRUCTION",
     "NAME_LIMIT",
     "SEARCH_AFTER",
     "ConnectionsHub",
     "ConnectionsListMiddleware",
     "ConnectionsProvider",
-    "register_connection_tools",
+    "register_hub_connections",
 ]

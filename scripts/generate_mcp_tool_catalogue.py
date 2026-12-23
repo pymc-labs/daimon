@@ -127,10 +127,10 @@ HUB_NOTE = (
 CONNECTIONS_NOTE = (
     "The person's connections, on the Discord mount only and only for someone with a "
     "workspace that turned connections on. They take no `daimon_id`: they cover every "
-    "connection the person reaches. `find_tools`, `use_tool` and each connection's own tools "
-    "are listed beside these at run time and are not part of this page."
+    "connection the person reaches. Each connection's own tools are listed beside these at run "
+    "time and are not part of this page."
 )
-CONNECTIONS_MODULE = "daimon.adapters.mcp.hub.connections"
+CONNECTIONS_MODULE = "daimon.adapters.mcp.connection_tools"
 
 # Sentence-final periods that are not sentence ends.
 ABBREVIATIONS = ("e.g.", "i.e.", "etc.", "vs.", "cf.")

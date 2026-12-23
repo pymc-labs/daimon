@@ -1,0 +1,29 @@
+{
+  "description": [
+    "Run a tool of a connection that changes something, or that no admin has checked yet.",
+    "The person approves it first. One that only reads runs with use_tool."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "arguments": {
+        "additionalProperties": true,
+        "description": "What the tool takes",
+        "type": "object"
+      },
+      "connection": {
+        "description": "The connection, as what_can_i_use shows it",
+        "type": "string"
+      },
+      "tool": {
+        "description": "The tool's name, as what_can_i_use shows it",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection",
+      "tool"
+    ],
+    "type": "object"
+  }
+}

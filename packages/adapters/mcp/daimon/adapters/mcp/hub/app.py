@@ -20,10 +20,8 @@ from typing import Any
 import httpx
 import structlog
 from cryptography.fernet import MultiFernet
-from daimon.adapters.mcp.hub.connections import (
-    INSTRUCTION as CONNECTIONS_INSTRUCTION,
-)
-from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_connection_tools
+from daimon.adapters.mcp.connection_tools import HUB_INSTRUCTION
+from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_hub_connections
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
 from daimon.adapters.mcp.hub.personal import (
@@ -105,14 +103,14 @@ def build_hub_app(
         "Call list_daimons first; the tools that talk to a daimon take a daimon_id from that list."
     )
     if connections is not None:
-        instructions += f" {CONNECTIONS_INSTRUCTION}"
+        instructions += f" {HUB_INSTRUCTION}"
     mcp = FastMCP(name=f"daimon-{platform}", auth=auth, instructions=instructions)
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
     register_hub_tools(mcp, runtime, billing_config=billing_config)
     if connections is not None:
-        register_connection_tools(mcp, ConnectionsHub(runtime, connections))
+        register_hub_connections(mcp, ConnectionsHub(runtime, connections))
     return mcp
 
 

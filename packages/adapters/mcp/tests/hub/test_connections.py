@@ -12,9 +12,10 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HUB_NOTE
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
-from daimon.adapters.mcp.hub.connections import CONNECTION_TOOLS, NAME_LIMIT, SEARCH_AFTER
+from daimon.adapters.mcp.hub.connections import NAME_LIMIT, SEARCH_AFTER
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.config import (
     AnthropicSettings,
@@ -52,6 +53,8 @@ class Server:
 
     def __init__(self, names: list[str]) -> None:
         self.names = names
+        self.skills: list[str] = []
+        self.lists_tools = True
         self.instructions: str | None = None
         self.listed = 0
         self.listed_paths: list[str] = []
@@ -62,9 +65,19 @@ class Server:
         method = message["method"]
         if method == "notifications/initialized":
             return httpx.Response(202)
-        if method in ("server/discover", "resources/list"):  # no skills, no knowledge
+        if method == "resources/list" or (method == "server/discover" and not self.skills):
             return httpx.Response(404)
+        if method == "tools/list" and not self.lists_tools:
+            return httpx.Response(503)
         result: dict[str, object] = {}
+        if method == "server/discover":
+            extensions = {"io.modelcontextprotocol/skills": {}}
+            result = {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"resources": {}, "extensions": extensions},
+            }
+        if method == "skills/list":
+            result = {"skills": [_skill(name) for name in self.skills]}
         if method == "initialize" and self.instructions is not None:
             result = {"instructions": self.instructions}
         if method == "tools/list":
@@ -86,6 +99,15 @@ class Server:
             text = f"ran {message['params']['name']}"
             result = {"content": [{"type": "text", "text": text}], "isError": False}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+
+def _skill(name: str) -> dict[str, object]:
+    uri = f"skill://{name}/SKILL.md"
+    return {
+        "uri": uri,
+        "frontmatter": {"name": name, "description": f"How to {name}"},
+        "resources": [{"uri": uri, "digest": f"sha256:{'0' * 64}", "size": 1}],
+    }
 
 
 async def _public(_host: str, _port: int) -> str:
@@ -136,13 +158,15 @@ async def _connect(
     *,
     sign_in: store.SignIn = "none",
     url: str = URL,
+    key: str = "docs",
+    name: str = "Docs",
 ) -> store.ConnectionRow:
     async with sm.begin() as session:
         return await store.create_connection(
             session,
             tenant_id=who.tenant_id,
-            key="docs",
-            name="Docs",
+            key=key,
+            name=name,
             url=url,
             sign_in=sign_in,
             signed_server=None,
@@ -162,6 +186,24 @@ async def _share(
             state="approved",
             requested_by=by.account_id,
         )
+
+
+async def _approve(
+    sm: async_sessionmaker[AsyncSession],
+    conn: store.ConnectionRow,
+    kind: store.ToolKind,
+    *names: str,
+    changes: store.Changes = "reads",
+) -> None:
+    """An admin approves tools a listing has recorded, and sets what the connection may do."""
+    ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
+    async with sm.begin() as session:
+        await store.set_changes(session, **ids, changes=changes)
+        for name in names:
+            await store.set_tool(
+                session, **ids, name=name, state="approved", kind=kind, by=None,
+                now=datetime.now(UTC),
+            )  # fmt: skip
 
 
 class Hub:
@@ -201,6 +243,7 @@ class Hub:
                 resolve=_public,
                 wire=httpx.MockTransport(self.server),
             ),
+            settings=runtime.settings,
             tools=ToolsCache(clock=lambda: self.now),
             app_root_url="https://daimon.example.com",
             changes=Deps(
@@ -239,9 +282,12 @@ class Hub:
         assert response.status_code == 200, response.text
         return response.json()
 
-    async def names(self, user: str) -> set[str]:
+    async def tools(self, user: str) -> dict[str, dict[str, Any]]:
         listed = await self.rpc(user, "tools/list", {})
-        return {t["name"] for t in listed["result"]["tools"]}
+        return {t["name"]: t for t in listed["result"]["tools"]}
+
+    async def names(self, user: str) -> set[str]:
+        return set(await self.tools(user))
 
     async def call(
         self, user: str, name: str, arguments: dict[str, Any] | None = None
@@ -318,23 +364,13 @@ async def test_a_listing_cached_for_one_person_is_never_given_to_another(
 
     async with hub.serving():
         await hub.names("ana")  # the first listing is recorded, so an admin can approve
-        async with sessionmaker.begin() as session:
-            await store.set_tool(
-                session,
-                tenant_id=conn.tenant_id,
-                connection_id=conn.id,
-                name="search",
-                state="approved",
-                kind="read",
-                by=ana.account_id,
-                now=datetime.now(UTC),
-            )
+        await _approve(sessionmaker, conn, "read", "search")
         hers = _direct(await hub.names("ana"))
         his = _direct(await hub.names("ben"))
         overview, _ = await hub.call("ben", "what_can_i_use")
 
     assert hers == {"docs__search"} and his == set(), f"ana {hers}, ben {his}"
-    assert "sign in first; open https://" in overview, overview
+    assert "Sign in to Docs first: https://" in overview, overview
 
 
 @pytest.mark.parametrize("count", [SEARCH_AFTER, SEARCH_AFTER + 1])
@@ -343,18 +379,22 @@ async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
 ) -> None:
     hub.server.names = [f"tool{i}" for i in range(count)]
     (ana,) = await _workspace(sessionmaker, "Acme")
-    await _connect(sessionmaker, ana)
+    conn = await _connect(sessionmaker, ana)
     hub.people["ana"] = [ana]
 
     async with hub.serving():
         names = await hub.names("ana")
+        await _approve(sessionmaker, conn, "read", "tool7")
         found, _ = await hub.call("ana", "find_tools", {"query": "tool7"})
-        used, used_failed = await hub.call("ana", "use_tool", {"name": "docs__tool7"})
+        used, used_failed = await hub.call(
+            "ana", "use_tool", {"connection": "docs", "tool": "tool7"}
+        )
         direct, direct_failed = await hub.call("ana", "docs__tool8")
 
     assert {"find_tools", "use_tool"} <= names, f"got {sorted(names)}"
     assert len(_direct(names)) == (count if count <= SEARCH_AFTER else 0)
-    assert "docs__tool7" in found and 'Takes: {"type": "object"}' in found, found
+    assert "tool7 on Docs (docs): reads" in found and 'Takes: {"type": "object"}' in found, found
+    assert found.endswith(HUB_NOTE), "a search ends with the same line as the list"
     assert (used, used_failed) == ("ran tool7", False)
     assert (direct, direct_failed) == ("ran tool8", False), "a name listed earlier still runs"
 
@@ -459,3 +499,103 @@ async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
     assert [r.snapshot["description"] for r in await waiting()] == ["Write before you search."], (
         "the changed text waits for review"
     )
+
+
+async def test_what_an_admin_reviewed_decides_the_tool_to_call_with_not_the_server_s_word(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    """The fake server says each of its tools only reads."""
+    hub.server.names = ["search", "remove", "fresh"]
+    (ana,) = await _workspace(sessionmaker, "Acme")
+    conn = await _connect(sessionmaker, ana)
+    hub.people["ana"] = [ana]
+
+    async def run(via: str, tool: str) -> tuple[str, bool]:
+        return await hub.call("ana", via, {"connection": "docs", "tool": tool, "arguments": {}})
+
+    async with hub.serving():
+        await hub.names("ana")
+        await _approve(sessionmaker, conn, "read", "search")
+        await _approve(sessionmaker, conn, "change", "remove", changes="ask")
+        tools = await hub.tools("ana")
+        overview, _ = await hub.call("ana", "what_can_i_use")
+        refused = [await run("use_tool", "remove"), await run("use_tool", "fresh")]
+        refused.append(await run("make_change", "search"))
+        assert hub.server.called == [], "a refused call never left"
+        ran = [await run("use_tool", "search")]
+        ran += [await run("make_change", "remove"), await run("make_change", "fresh")]
+
+    assert refused == [
+        ("This changes something. Call make_change with the same values.", True),
+        (
+            "No admin has checked yet that this only reads. Call make_change with the same values.",
+            True,
+        ),
+        ("This needs no approval. Call use_tool with the same values.", True),
+    ]
+    assert ran == [("ran search", False), ("ran remove", False), ("ran fresh", False)]
+    shown = "Tools: fresh (not checked yet), remove (changes things), search (reads)"
+    assert shown in overview, overview
+
+    hints = {
+        name: (t["annotations"].get("readOnlyHint"), t["annotations"].get("destructiveHint"))
+        for name, t in tools.items()
+        if name in CONNECTION_TOOLS or "__" in name
+    }
+    changes = {"make_change", "docs__remove", "docs__fresh"}
+    assert {n for n, hint in hints.items() if hint == (False, True)} == changes, (
+        f"a coding tool asks before each of these, got {hints}"
+    )
+    assert all(hint == (True, None) for n, hint in hints.items() if n not in changes), hints
+
+
+async def test_a_name_that_is_not_one_connection_s_own_is_refused_with_the_names_that_are(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    acme, beta = await _workspace(sessionmaker, "Acme"), await _workspace(sessionmaker, "Beta")
+    await _connect(sessionmaker, acme[0])
+    await _connect(sessionmaker, beta[0], url=f"{URL}/beta")
+    await _connect(sessionmaker, beta[0], url=f"{URL}/notes", key="notes", name="Notes")
+    hidden, _ = await _workspace(sessionmaker, "Gamma", members=2)
+    await _connect(sessionmaker, hidden, key="secret", name="Secret")
+    hub.people["ana"] = [acme[0], beta[0]]
+
+    async def change(connection: str) -> tuple[str, bool]:
+        return await hub.call("ana", "make_change", {"connection": connection, "tool": "search"})
+
+    async with hub.serving():
+        two = [await change("docs"), await change("Docs")]
+        assert hub.server.called == [], "neither was guessed"
+        one = [await change("docs-beta"), await change("notes"), await change("NOTES")]
+        none = [await change("secret"), await change("made-up")]
+        overview, _ = await hub.call("ana", "what_can_i_use")
+
+    text = "More than one connection has that name. Use one of: docs-acme, docs-beta."
+    assert two == [(text, True)] * 2
+    assert one == [("ran search", False)] * 3, "a handle, a key and a name each find it"
+    assert none[0] == none[1] and none[0][1], f"one of others reads as a made-up one: {none}"
+    assert await hub.records(acme[0].tenant_id) == [], "nothing ran in the other workspace"
+    acme_part, beta_part = overview.split("\n\n")[:2]
+    assert acme_part.startswith("Acme\n- Docs (docs-acme)"), overview
+    assert beta_part.startswith("Beta\n") and "- Docs (docs-beta)" in beta_part, overview
+
+
+async def test_the_overview_shows_every_skill_also_where_the_tools_cannot_be_listed(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    """`what_can_i_use` is the only list of skills."""
+    hub.server.skills = ["plan", "review"]
+    hub.server.lists_tools = False
+    (ana,) = await _workspace(sessionmaker, "Acme")
+    conn = await _connect(sessionmaker, ana)
+    async with sessionmaker.begin() as session:
+        await store.set_skills_mode(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, skills="free"
+        )
+    hub.people["ana"] = [ana]
+
+    async with hub.serving():
+        overview, _ = await hub.call("ana", "what_can_i_use")
+
+    assert "Skills: plan (How to plan), review (How to review)" in overview, overview
+    assert "Docs did not answer. Try again in a moment." in overview, "and why no tools show"
