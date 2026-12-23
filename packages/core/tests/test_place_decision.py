@@ -669,7 +669,9 @@ async def test_an_agent_s_own_rule_no_space_holds_yet_narrows_everywhere(
                 agent_name="researcher",
             )
             held = room_set_id(world.tenant_id, "researcher")
-            s.add(_rule(world.tenant_id, held, "tools/archive", "deny"))
+            claimed = _rule(world.tenant_id, None, "tools/archive", "deny")
+            claimed.space_id = held
+            s.add(claimed)
         space = named_space_id(world.tenant_id, "north")
     await _on(
         committing_sessionmaker, world,

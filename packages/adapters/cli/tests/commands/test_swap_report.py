@@ -1180,6 +1180,10 @@ MISSING_OWNER = "The saved rule owner is not an active workspace agent."
 EXCLUDED_OWNER = "The receiver does not list the saved rule owner."
 ROOM = "1300000000000000031"
 ROOM_WITHOUT_AGENT = "1300000000000000032"
+UNSERVED_PINS = {
+    str(1300000000000000100 + i): ("agent-two", "missing", "duplicate-agent")[i % 3]
+    for i in range(20)
+}
 ROLE = "1300000000000000021"
 CANARY = "sk-live-4eC39HqLyjWDarjtT1zdp7dc"
 
@@ -1265,8 +1269,13 @@ PREVIEWS = {
     "cleanup": (1, FAILED),
     "missing-workspace": (1, "The workspace Space row is missing."),
     "retained": (1, "Space south retained outside the stored policy"),
-    "room-set": (1, "Space rooms pinned agent needs review"),
-    "claim": (1, "Space workspace agent claim needs review"),
+    "room-set": (0, "Space rooms pinned agent needs review"),
+    "claim": (0, "Space rooms agent claim needs review"),
+    "claim-old-rule": (1, "Space rooms agent claim needs review"),
+    "claim-other-rule": (0, "Space rooms agent claim needs review"),
+    "unserved-pins": (0, TOTAL_ONE),
+    "unserved-pin-rule": (1, "destination placement needs review"),
+    "unserved-pin-workspace-rule": (0, "effective saved ask/chat in workspace for agent-one"),
     "different": (0, "Space north claimed by agent-two"),
     "unknown-space": (1, f"Room {ROOM} has an unknown Space"),
     "outside": (1, f"Room {ROOM} is outside the stored Space policy"),
@@ -1333,6 +1342,9 @@ PREVIEWS = {
     "stale": (1, "Space north has no stored row"),
     "room": (0, f"Room {ROOM} agent agent-two"),
     "alias": (1, "Space north old servers alias"),
+    "pinned-alias": (1, "Space north settings retained for room-alias"),
+    "role-space-alias": (1, "Space north settings retained for room-alias"),
+    "unlisted-alias": (1, "does not list this agent"),
     "excluded": (1, "destination does not list this agent"),
     "local-clean": (1, "destination cannot serve an agent Daimon holds itself"),
     "unknown-shape": (1, FAILED),
@@ -1368,7 +1380,9 @@ LOCAL = {
     "host-policy",
     "keyless",
 }
+PINNED_ALIAS_CASES = {"pinned-alias", "role-space-alias", "unlisted-alias"}
 SPACE_CASES = {
+    *PINNED_ALIAS_CASES,
     "foreign-alias",
     "unclaimed",
     "unclaimed-wide",
@@ -1379,6 +1393,11 @@ SPACE_CASES = {
     "retained",
     "room-set",
     "claim",
+    "claim-old-rule",
+    "claim-other-rule",
+    "unserved-pins",
+    "unserved-pin-rule",
+    "unserved-pin-workspace-rule",
     "different",
     "unknown-space",
     "outside",
@@ -1514,6 +1533,9 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     if case == "path":
         other["alias"] = "https://deployment.example:443/MCP-IDENTITY/%64estination?x=1"
     extra = [_preview_tool(name, "") for name in other]
+    if case in PINNED_ALIAS_CASES:
+        other["room-alias"] = SOURCE
+        extra.append(_preview_tool("room-alias", ""))
     if case == "foreign-alias":
         other["alias"] = "https://unrelated.example/mcp"
         extra.append(_preview_tool("alias", "ask"))
@@ -1530,6 +1552,19 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
         tools=extra,
     )
+    if case == "unserved-pins":
+        return [
+            first,
+            second,
+            *(
+                ma_agent(
+                    id=agent_id,
+                    name="duplicate-agent",
+                    metadata=tenant_metadata(tenant.id, "duplicate-agent"),
+                )
+                for agent_id in ("duplicate-one", "duplicate-two")
+            ),
+        ]
     if case == "registered-twice":
         duplicate = ma_agent(
             id="agent-three",
@@ -1646,6 +1681,8 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         servers = {}
     if case == "alias":
         servers["alias"] = {}
+    if case in PINNED_ALIAS_CASES:
+        servers["room-alias"] = {"scope": "test"}
     pin = {
         "pin": "missing",
         "unlisted": "agent-two",
@@ -1657,6 +1694,8 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
     if case == "foreign-alias":
         servers["alias"] = {}
     pinned = {
+        "pinned-alias",
+        "unlisted-alias",
         "room",
         "default-pin",
         "prepared-pin",
@@ -1708,12 +1747,16 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
             default_agent_name="agent-two",
             now=datetime.now(UTC),
         )
-    if rooms:
+    if rooms or case == "role-space-alias":
         await set_fields(
             session,
             tenant_id=tenant.id,
             scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=ROOM),
-            agent_name="agent-two" if case in {"room", "prepared-pin"} else "agent-one",
+            agent_name=(
+                "agent-two"
+                if case in {"room", "prepared-pin"} | PINNED_ALIAS_CASES
+                else "agent-one"
+            ),
         )
     if case == "bad-policy":
         await session.execute(
@@ -1758,28 +1801,48 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         )
     if case == "retained":
         await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [], "south": []})
-    if case == "room-set":
+    if case in {"unserved-pin-rule", "unserved-pin-workspace-rule", "unserved-pins"}:
+        pins = UNSERVED_PINS if case == "unserved-pins" else {ROOM: "agent-two"}
+        for room, agent in pins.items():
+            await set_fields(
+                session,
+                tenant_id=tenant.id,
+                scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=room),
+                agent_name=agent,
+            )
+    if case in {"room-set", "claim", "claim-old-rule", "claim-other-rule"}:
+        held = uuid.uuid4()
         await session.execute(
             text(
                 "INSERT INTO spaces (id, tenant_id, kind, label, pinned_agent_name) "
-                "VALUES (:id, :tenant, 'room_set', 'rooms', 'missing')"
+                "VALUES (:id, :tenant, 'room_set', 'rooms', 'removed')"
             ),
-            {"id": uuid.uuid4(), "tenant": tenant.id},
+            {"id": held, "tenant": tenant.id},
         )
-    if case in {"claim", "different"}:
-        owner = "removed" if case == "claim" else "agent-two"
+        if case != "room-set":
+            await session.execute(
+                text(
+                    "INSERT INTO space_agents "
+                    "(tenant_id, agent_uuid, ma_agent_id, agent_name, space_id) "
+                    "VALUES (:tenant, :uuid, 'removed', 'removed', :space)"
+                ),
+                {"tenant": tenant.id, "uuid": uuid.uuid4(), "space": held},
+            )
+            await session.execute(
+                text(
+                    "UPDATE agent_tool_rules SET space_id = :space "
+                    "WHERE tenant_id = :tenant AND agent_id = 'removed'"
+                ),
+                {"tenant": tenant.id, "space": held},
+            )
+    if case == "different":
         await session.execute(
             text(
                 "INSERT INTO space_agents "
                 "(tenant_id, agent_uuid, ma_agent_id, agent_name, space_id) "
-                "VALUES (:tenant, :uuid, :owner, :owner, :space)"
+                "VALUES (:tenant, :uuid, 'agent-two', 'agent-two', :space)"
             ),
-            {
-                "tenant": tenant.id,
-                "uuid": uuid.uuid4(),
-                "owner": owner,
-                "space": workspace if case == "claim" else north,
-            },
+            {"tenant": tenant.id, "uuid": uuid.uuid4(), "space": north},
         )
     if case == "outside":
         await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [ROOM]})
@@ -1819,6 +1882,14 @@ async def _attach(session: AsyncSession, tenant: TenantRow) -> None:
 
 
 def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case == "unserved-pin-rule":
+        return (replace(SEND_ASK, room=ROOM),)
+    if case == "unserved-pin-workspace-rule":
+        return (replace(SEND_ASK, agent="space"),)
+    if case == "claim-old-rule":
+        return (replace(SEND_ASK, agent="removed"),)
+    if case == "claim-other-rule":
+        return (Saved("unrelated/read", "ask", "https://unrelated.example/mcp", agent="removed"),)
     if case.startswith("deny-elsewhere"):
         return (SEND_DENY,)
     if case in {"no-reads", "one-read"}:
@@ -2028,7 +2099,15 @@ async def test_swap_preview(
     allowed = ["agent-one"]
     if case in LOCAL - {"archived-owner"} or case in {"web", "registered-missing"}:
         allowed.append("local")
-    if case in {"room", "prepared-pin", "changed-default", "foreign-alias", "different"}:
+    if case in {
+        "room",
+        "prepared-pin",
+        "changed-default",
+        "foreign-alias",
+        "different",
+        "pinned-alias",
+        "role-space-alias",
+    }:
         allowed.append("agent-two")
     if case == "keyless":
         allowed = ["local"]
@@ -2156,7 +2235,7 @@ async def test_swap_preview(
     assert any("FROM spaces" in sql for sql in sent)
     if case != "missing-workspace":
         assert "Space workspace" in result.stdout
-    if case not in {"output", "keyless"}:
+    if case not in {"output", "keyless"} | PINNED_ALIAS_CASES:
         assert "Agent agent-two (agent-two) v1 no old connection" in result.stdout
     last = result.stdout.splitlines()[-1]
     if case in {"workspace", "other-archived"}:
@@ -2361,6 +2440,20 @@ async def test_swap_preview(
     if case in {"ready", "pin", "unlisted", "different", "room"}:
         assert "Space north agent " not in result.stdout
         assert "Space north row " in result.stdout
+    if case == "unserved-pins":
+        notices = [line for line in result.stdout.splitlines() if "is not served by" in line]
+        assert notices == [
+            f"Room {room} agent {agent} is not served by destination"
+            for room, agent in UNSERVED_PINS.items()
+        ]
+    if case == "unserved-pin-workspace-rule":
+        rule_line = next(line for line in result.stdout.splitlines() if line.startswith("Rule "))
+        assert f"room {ROOM}" not in rule_line
+    if case == "unlisted-alias":
+        assert result.stdout.count("blocked. destination does not list this agent") == 1
+        assert f"Room {ROOM} agent agent-two is not served by destination" in result.stdout
+        assert "Space north old servers room-alias" not in result.stdout
+        assert "Space north settings retained for room-alias" not in result.stdout
     if case == "space-only":
         assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
 

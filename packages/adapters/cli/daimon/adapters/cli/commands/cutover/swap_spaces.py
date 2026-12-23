@@ -80,7 +80,13 @@ async def plan_spaces(
         for agent_id, name in agents.items()
         if names[name] == 1 and name in door.agents
     }
+    served = set(active.values())
     default_caller = active.get(default_agent) if default_agent is not None else None
+    pinned_callers = {room: active.get(agent) for room, agent in pins.items()}
+    named_ids = set(ids.named.values())
+    rooms_outside_named = tuple(room for room in pins if ids.pinned.get(room) not in named_ids)
+    # Outcomes include every saved rule on the old servers. saved_rules also holds unrelated rules.
+    affected_spaces = {outcome.source.space_id for outcome in report.outcomes}
     callers: dict[uuid.UUID, str | None] = {}
     planned: list[PlannedSpace] = []
     if not enabled:
@@ -108,13 +114,13 @@ async def plan_spaces(
             lines.append(f"{prefix} pinned agent {pin}")
             if names[pin] != 1 or pin not in door.agents:
                 lines.append(f"{prefix} pinned agent needs review")
-                review = True
+                review |= binding.id in affected_spaces
         if binding.agent_id is not None:
             owner = agents.get(binding.agent_id)
             lines.append(f"{prefix} claimed by {binding.agent_id}")
             if owner is None or owner != binding.agent_name or owner not in door.agents:
                 lines.append(f"{prefix} agent claim needs review")
-                review = True
+                review |= binding.id in affected_spaces
 
     for name, spec in sorted(specs.items()):
         prefix = f"Space {name}"
@@ -134,6 +140,9 @@ async def plan_spaces(
         sources = set(requested)
         if owner is not None:
             sources.update(aliases.get(owner, ()))
+        for room in spec.rooms or rooms_outside_named:
+            if (caller := pinned_callers.get(room)) is not None:
+                sources.update(aliases.get(caller, ()))
         if space_id is not None:
             sources.update(
                 outcome.source.tool_key.partition("/")[0]
@@ -189,10 +198,10 @@ async def plan_spaces(
                 review = True
 
     for room, agent in sorted(pins.items()):
-        lines.append(f"Room {room} agent {agent}")
-        if names[agent] != 1 or agent not in door.agents:
-            lines.append(f"Room {room} agent needs review")
-            review = True
+        line = f"Room {room} agent {agent}"
+        if pinned_callers[room] is None:
+            line += f" is not served by {door.name}"
+        lines.append(line)
 
     for outcome in report.outcomes:
         row = outcome.source
@@ -205,21 +214,23 @@ async def plan_spaces(
     for name, space_id in sorted(routing.named.items()):
         placements.append(RulePlace(None, name, callers.get(space_id)))
 
-    # Writer targets keep the source room. Include agent pins even without a saved room rule.
+    # A room rule still needs a served placement in its source room. Broad rules are
+    # projected only at rooms the receiver serves.
     rooms = set(routing.pinned) | set(pins)
     rooms.update(row.channel_id for row in report.saved_rules if row.channel_id is not None)
     for room in sorted(rooms):
         space_id = routing.pinned.get(room)
         fallback = callers.get(space_id) if space_id is not None else workspace_agent
-        pin = pins.get(room)
-        caller = active.get(pin) if pin is not None else fallback
-        placements.append(RulePlace(room, None, caller))
+        caller = pinned_callers.get(room, fallback)
+        if caller in served:
+            placements.append(RulePlace(room, None, caller))
         if space_id is not None:
             continue
         for name, space_id in sorted(routing.named.items()):
             if not specs[name].rooms:
-                caller = active.get(pin) if pin is not None else callers.get(space_id)
-                placements.append(RulePlace(room, name, caller))
+                caller = pinned_callers.get(room, callers.get(space_id))
+                if caller in served:
+                    placements.append(RulePlace(room, name, caller))
 
     return SpacePlan(
         base=base,
