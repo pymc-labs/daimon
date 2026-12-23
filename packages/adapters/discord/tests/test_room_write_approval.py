@@ -123,6 +123,29 @@ class DiscordTransport:
         )
 
 
+class PrivateTransport(DiscordTransport, discord.DMChannel):
+    """A real DMChannel as the gateway builds it: no server and no known recipient."""
+
+    guild = None
+
+    def __init__(self):
+        super().__init__()
+        self.guild = None
+        self.id = 33
+        self.recipients = []
+
+    def click(self, button, *, user=55, guild=None, channel=33, message=None):
+        return SimpleNamespace(
+            type=discord.InteractionType.component,
+            guild_id=guild,
+            channel_id=channel,
+            message=self.message if message is None else SimpleNamespace(id=message),
+            user=SimpleNamespace(id=user),
+            data={"custom_id": button.custom_id, "component_type": 2},
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        )
+
+
 @pytest.fixture
 async def card_case(db_committing_engine, db_clean, request):
     mode = getattr(request, "param", None)
@@ -202,7 +225,8 @@ async def card_case(db_committing_engine, db_clean, request):
 class RunningCard:
     def __init__(self, card_case):
         self.case, self.issued, self.server = card_case
-        self.transport = DiscordTransport()
+        private = self.issued.row.evidence.source.private
+        self.transport = PrivateTransport() if private else DiscordTransport()
         self.cards = RoomWriteApprovals(timeout_at=self.timeout_at)
         self.timer = None
         self.invalidate_on = None
@@ -1167,8 +1191,85 @@ async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement
     assert "Change saved" in _text(card.transport.edits[-1])
 
 
-@pytest.mark.parametrize("card_case", ["private"], indirect=True)
-async def test_a_private_card_is_not_posted_in_a_thread(card_case):
+@pytest.mark.parametrize(
+    ("card_case", "transport"),
+    [("private", DiscordTransport), (None, PrivateTransport)],
+    indirect=["card_case"],
+)
+async def test_card_is_not_posted_in_the_other_kind_of_place(card_case, transport):
     card = RunningCard(card_case)
+    card.transport = transport()
     assert not (await card.run()).allow
     assert not card.transport.sent and (await card.stored()).status == "pending"
+
+
+@pytest.mark.parametrize("card_case", ["private"], indirect=True)
+@pytest.mark.parametrize(("answer_index", "state"), [(0, "approved"), (1, "denied")])
+async def test_private_card_is_answered_from_its_own_channel(card_case, answer_index, state):
+    card = RunningCard(card_case)
+    ended = "This request has ended. Ask again."
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        result = tasks.create_task(card.run())
+        await card.ack.wait()
+        enabled = _buttons(card.transport.edits[0])
+        for route, expected in [
+            ({"user": 56}, "Only the person who asked can answer this."),
+            ({"channel": 34}, ended),
+            ({"message": 45}, ended),
+            # A server id, even the authorizing one, does not belong on a private press.
+            ({"guild": 11}, ended),
+        ]:
+            click = await card.press(enabled[0], **route)
+            refusal = click.response.send_message.await_args.kwargs
+            assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            assert (await card.stored()).status == "pending"
+        click = await card.press(enabled[answer_index])
+        click.response.defer.assert_awaited_once()
+
+    assert (await card.stored()).status == state
+    assert result.result().allow is (state == "approved")
+    press = card.events[-1]
+    assert (press.guild, press.thread) == (None, "33")
+    assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("card_case", ["private"], indirect=True)
+async def test_startup_closes_an_open_private_card(card_case):
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+    active = _view(
+        "Request", notice=approval.card.decision, card=approval.card, proof=row.id, enabled=True
+    )
+    message = SimpleNamespace(
+        id=44,
+        author=SimpleNamespace(id=12),
+        components=[discord.Container(active.to_components()[0], None)],
+        edit=AsyncMock(),
+    )
+    places = []
+
+    def place(channel_id, *, guild_id):
+        places.append((channel_id, guild_id))
+        return SimpleNamespace(fetch_message=AsyncMock(return_value=message))
+
+    restarted = RoomWriteApprovals()
+    await restarted.reconcile_startup(
+        [await card.stored()],
+        client=SimpleNamespace(user=message.author, get_partial_messageable=place),
+        servers=(card.server,),
+        may_edit=lambda: True,
+        sessions=card.case.factory,
+        db_clock=card.db_clock,
+    )
+    assert places == [(33, None)]
+    message.edit.assert_awaited_once()
+    view = message.edit.await_args.kwargs["view"]
+    assert "This request has ended." in _text(view) and not _buttons(view)
+    click = card.transport.click(_buttons(active)[0])
+    assert await restarted.handle_press(click)
+    assert "This request has ended. Ask again." in _text(
+        click.response.send_message.await_args.kwargs["view"]
+    )
+    assert (await card.stored()).status == "pending"
