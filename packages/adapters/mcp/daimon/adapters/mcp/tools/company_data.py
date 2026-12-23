@@ -76,7 +76,7 @@ class _Decide(Protocol):
     ) -> PersonalDecision: ...
 
 
-class _HubLogin:
+class HubLogin:
     """The platform hub's verified login, read again for one of its own workspaces."""
 
     def __init__(self, sessions: Sessions, identity: HubIdentity, expires_at: int) -> None:
@@ -102,7 +102,7 @@ class _HubLogin:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Caller:
-    entrance: PersonalAccountVerifier | _HubLogin
+    entrance: PersonalAccountVerifier | HubLogin
     token: str
     workspaces: frozenset[str | None]
 
@@ -164,7 +164,7 @@ def register_company_data_tools(
         if access.expires_at is None:
             raise _refused("invalid")
         hub = await _hub_auth(ctx)
-        login = _HubLogin(runtime.session_factory, hub, access.expires_at)
+        login = HubLogin(runtime.session_factory, hub, access.expires_at)
         return _Caller(login, access.token, frozenset(t.workspace_id for t in hub.tenants))
 
     async def _discover(
@@ -179,7 +179,7 @@ def register_company_data_tools(
             tenant_id = decision.binding.identity.tenant_id
             async with runtime.session_factory() as session:
                 names = await list_synced(session, tenant_ids=(tenant_id,))
-            hub = isinstance(caller.entrance, _HubLogin)
+            hub = isinstance(caller.entrance, HubLogin)
             address = target.hub_url if hub else target.key_url
             assert address is not None
             return decision, CompanyConnection(
