@@ -1,1 +1,2 @@
-- **Receiver session credentials.** Add separate credentials and vault slots for signed receivers. Receiver routes remain closed while session mounting is prepared.
+- **Credentials for signed data servers.** Each credential works only for the
+  data server it was issued for.

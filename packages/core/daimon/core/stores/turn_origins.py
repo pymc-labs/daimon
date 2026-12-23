@@ -558,11 +558,11 @@ async def revoke_origin_read_stamp(
         )
         .values(
             direct_mention_message_id=None,
-            # Keep the stamped holder as evidence that Stop withdrew a hosted DM stamp.
+            # Keep the holder and clear the fence to record a withdrawn hosted stamp.
             lease_holder=TurnOrigin.lease_holder
             if hosted
             else case((private, None), else_=TurnOrigin.lease_holder),
-            lease_fence=case((private, None), else_=TurnOrigin.lease_fence),
+            lease_fence=None if hosted else case((private, None), else_=TurnOrigin.lease_fence),
         )
     )
 
@@ -694,13 +694,11 @@ async def bind_origin_session(
                     TurnOrigin.lease_holder == expected_holder,
                     TurnOrigin.lease_fence == expected_fence,
                 ),
-                # Stop may have already withdrawn this private binding's stamp.
+                # Stop can withdraw a hosted or private stamp before turn cleanup.
+                and_(TurnOrigin.lease_holder == expected_holder, TurnOrigin.lease_fence.is_(None)),
                 and_(
                     TurnOrigin.thread_id.startswith("dm:"),
-                    or_(
-                        TurnOrigin.lease_holder.is_(None),
-                        TurnOrigin.lease_holder == expected_holder,
-                    ),
+                    TurnOrigin.lease_holder.is_(None),
                     TurnOrigin.lease_fence.is_(None),
                 ),
             ),

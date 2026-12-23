@@ -45,6 +45,7 @@ from daimon.core.confirmation import (
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import is_private_routine_stamp
 from daimon.core.door_approval import (
+    REFUSE_ROOM_MENTION,
     REFUSE_WRITE_NEEDS_PERSON,
     REFUSE_WRITE_RETRY,
     WRITE_ALREADY_DONE,
@@ -641,7 +642,7 @@ def door_pause(
     if direct_mention_message_id is None or not direct_mention_message_id.strip():
         return ToolConfirmationResult(
             allow=False,
-            deny_message="Please mention me once more in this thread so I can check the data.",
+            deny_message=REFUSE_ROOM_MENTION,
         )
     if choice is None:
         return access

@@ -10,6 +10,7 @@ from daimon_door import ToolKind
 
 WRITE_CHECK_FIRST = "The change may already have been made. Check before asking again."
 WRITE_ALREADY_DONE = "This change was already made."
+REFUSE_ROOM_MENTION = "Please mention me once more in this thread so I can check the data."
 REFUSE_WRITE_NEEDS_PERSON = "Nothing changed. A person needs to request and confirm this in chat."
 REFUSE_WRITE_RETRY = "Nothing changed. I couldn’t check access just now. Please try again shortly."
 

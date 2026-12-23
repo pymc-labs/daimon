@@ -20,22 +20,15 @@ from daimon.core.stores.domain import TurnOriginRow
 
 REFUSE_PERSONAL_GOOGLE_IN_ROOM = "Ask me in your private chat to use your Gmail, Calendar or Tasks."
 REFUSE_NO_ELIGIBLE_SPACE = "I can’t use this data server here."
-REFUSE_NO_GOOGLE_ATTACHMENT = "Google isn’t available in your Spaces."
 REFUSE_UNVERIFIED_COMPANY_EMAIL = (
     "I couldn’t verify your company Google account. Ask the person who runs Daimon "
     "to check your company email."
 )
-REFUSE_RESTRICTED_STAGING_SUBJECT = "Daimon cannot act as that Google account here."
 REFUSE_UNVERIFIED_PRIVATE_CHAT = "I couldn’t verify your private chat. Please try again."
 REFUSE_UNVERIFIED_ROUTINE_DESTINATION = (
     "I couldn’t verify where this routine reports, so I couldn’t read company data."
 )
 REFUSE_DISCORD_ACCESS_UNAVAILABLE = "I couldn’t check access just now. Please try again shortly."
-REFUSE_UNCONFIRMED_OWNER_DEFINITION = (
-    "This routine’s instructions changed. Review and confirm them here in private before it "
-    "can use your Google account again."
-)
-REFUSE_FOREIGN_RUN_PERSONAL_GOOGLE = "This run can’t use your personal Google account."
 REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE = "I can’t use personal Google data in this run."
 
 
