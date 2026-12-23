@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -37,7 +39,18 @@ def test_the_header_model_follows_the_provider_the_chat_is_on() -> None:
     """Claude shows the agent's own model; another provider shows what the agent last
     picked there, else that provider's default."""
     agent = ma_agent(model="claude-sonnet-4-6")
-    picked = AgentBackendRevision.model_construct(backend="openai", model="gpt-6-astra")
+    picked = AgentBackendRevision(
+        tenant_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        local=1,
+        backend="openai",
+        model="gpt-6-astra",
+        agent_name=agent.name,
+        preview_digest="p",
+        digest="d",
+        previous_local=None,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
     assert model_on(agent, "anthropic", picked) == "claude-sonnet-4-6", "Claude is the record"
     assert model_on(agent, "openai", picked) == "gpt-6-astra", "the model picked on that provider"
     assert model_on(agent, "openai", None) != "claude-sonnet-4-6", "never a Claude id elsewhere"

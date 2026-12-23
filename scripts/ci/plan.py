@@ -42,6 +42,7 @@ FILES: dict[str, str] = {
     "AGENTS.md": "repo",
     "CONTRIBUTING.md": "repo",
     "scripts/setup-test-db.sh": "repo",
+    "scripts/lint_anti_patterns.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
