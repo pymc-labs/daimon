@@ -153,6 +153,27 @@ copy of a rule that was left behind. Before you change a behaviour:
    its reason. A comment alone is not enough. Example:
    `tests/parity/test_teams_deliberate_gaps.py`.
 
+## Where a change starts
+
+Start where the row says and finish its last step before opening the PR.
+
+| You want to | Start at | Then, in the same PR |
+| --- | --- | --- |
+| Change who may read, write or approve | the one rule in `packages/core/daimon/core/` ("One rule, every path") | every path that applies it, and a test with real rows for allowed, refused and unknown |
+| Change what we send to a model provider or chat platform, or how we read its answer | a real call, then `packages/mux/mux/drivers/` or the adapter's client | the shared stand-in (`mux.testing`, `daimon.testing`), and the PR's `Probe:` line |
+| Change a card, a button or what a person reads | `packages/adapters/<platform>/`; for the web app `web/src/` and `packages/adapters/web/` | check the same thing on the other platforms and record any deliberate difference in `tests/parity/`. Check the wording in the `tests/parity/test_plain_words.py` test family |
+| Add or change one of Daimon's own tools | `packages/adapters/mcp/daimon/adapters/mcp/tools/` | the docstring the model reads, the tool's recorded schema (`test_tool_schema_snapshot.py --snapshot-update`), a new module's registration in `server.py`, the approval if it changes anything, a changelog fragment |
+| Add something a person can switch on or off | `daimon.core.features.registry` ("Features") | its docs page and a changelog fragment |
+| Add a setting for operators | `packages/core/daimon/core/config.py`, with a `description=` | regenerate `.env.example` with `scripts/generate_env_example.py` and update `docker-compose.yml` if the stack needs it |
+| Add or change a table, column or index | `packages/core/daimon/core/_models.py` ("Migrations") | the migration in `packages/core/alembic/versions/`, the store and erasure if it holds a person's data. Run `scripts/rechain_migrations.py` at the end, and again after merging or rebasing main |
+| Add a model or change a price | `packages/core/daimon/core/pricing.py` | a new model's name in `MODEL_DISPLAY_NAMES` (`packages/core/daimon/core/constants.py`). Check `packages/mux/mux/profiles/` and `packages/core/daimon/core/thread_models.py` for model choices. Update the provider's page in `docs/` if behavior changed and check tariff expiry with `scripts/check_price_expiry.py` |
+| Change a seeded agent, environment or skill | `defaults/` and `defaults/README.md` | a test for each thing the prompt says works; what an existing install gets on upgrade |
+| Change the contract with a company data server | `packages/door/` and its examples in `packages/testing/daimon/testing/door_fixtures/` | `SHA256SUMS` beside the examples, the relay in `packages/adapters/mcp/` and `packages/core/daimon/core/door_*.py`; old and new must both work, since the two sides deploy apart |
+
+To move or rename an id (a workspace, an agent, a domain), first list every system
+that stores it. Test keys and sessions issued before the move: they still carry
+the old one.
+
 ## Live platform probes
 
 Daimon glues together fast-moving external platforms rather than a closed
