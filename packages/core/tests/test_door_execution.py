@@ -27,7 +27,6 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_release import DoorRelease, ReleasedReceiver
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts, mint_door_mcp_token
 from daimon.core.mcp_identity import RelayBinding
@@ -2708,14 +2707,16 @@ def test_execution_pin_owns_only_execution_checks(execution_api) -> None:
         "locked_read",
     }
     source = Path(execution_api.__file__)
-    decision = root / "packages/core/daimon/core/door_decision.py"
+    core = root / "packages/core/daimon/core"
+    # A read is decided and an approval is issued for the same identified turn.
+    readers = {core / "door_decision.py", core / "door_issue.py"}
     read_names = {"ReadPin", "identify_read", "locked_read"}
 
     for package in (root / "packages").glob("**/daimon"):
         for path in package.rglob("*.py"):
             if path == source:
                 continue
-            forbidden_names = names - read_names if path == decision else names
+            forbidden_names = names - read_names if path in readers else names
             body = path.read_text()
             if "door_execution" not in body and not any(name in body for name in forbidden_names):
                 continue
@@ -2764,24 +2765,7 @@ async def test_stop_revocation_refuses_with_live_execution(
         revision, evidence, withheld = None, None, None
         if populated:
             revision, withheld = 7, True
-            evidence = DoorRelease(
-                v=1,
-                thread_type=11,
-                category_id="10",
-                viewer_ids=("7",),
-                policy_digest="0123456789abcdef" * 4,
-                receivers=(
-                    ReleasedReceiver(
-                        name="receiver-a",
-                        registration_digest=run.authority.registration.digest,
-                        space_name="example",
-                        operation_agent="agent-a",
-                        tool_key="receiver-a/summary",
-                        rooms=("discord:1:11",),
-                        open_threads=("discord:1:12",),
-                    ),
-                ),
-            ).model_dump(mode="json")
+            evidence = _WITHHELD_RELEASE_EVIDENCE
             await run.set_origin(
                 door_release_revision=revision,
                 door_release_evidence=evidence,

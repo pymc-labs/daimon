@@ -605,6 +605,7 @@ async def delete_shared_agent_copies(
                 NeutralAgentRevision.account_id.not_in(people),
             )
             .returning(NeutralAgentRevision.account_id)
+            .execution_options(synchronize_session=False)  # As in `retention._delete_batch`.
         )
     )
     for owner in set(owners):

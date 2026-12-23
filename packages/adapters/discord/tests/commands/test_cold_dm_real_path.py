@@ -15,6 +15,7 @@ import pytest
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.config import TurnSettings
+from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
@@ -39,7 +40,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
-from .test_cold_direct_messages import interaction, message, offered, selector
+from .test_cold_direct_messages import interaction, message, offered, selector, sent_text
 
 
 class _Provider:
@@ -313,7 +314,415 @@ async def test_active_route_unavailable_authority_is_silent_no_model_no_rediscov
     assert len(real_dm.provider.state.sessions) == 1
 
 
-async def test_moved_source_sealed_during_turn_is_quarantined_without_private_delivery(real_dm):
+@pytest.mark.parametrize(
+    "outcome",
+    ["selected", "unconfirmed", "refused", "interrupted", "expired", "stopped", "cancelled"],
+)
+async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypatch, outcome):
+    opened = message(101)
+    await real_dm.cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    current = await active(real_dm)
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    await switch.children[0].callback(interaction(channel=opened.channel))
+    view = selector(opened)
+    one, two = _typed("first for the new server", 102), _typed("second for the new server", 103)
+    waiting = asyncio.Event()
+    release_mark = asyncio.Event()
+
+    async def mark(_emoji):
+        waiting.set()
+        if outcome in ("stopped", "cancelled"):
+            await release_mark.wait()
+
+    one.add_reaction.side_effect = mark
+
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(real_dm.cog.on_message(one))
+            await clock.finish(waiting.wait())
+            await clock.finish(real_dm.cog.on_message(two))
+            click = interaction()
+            if outcome == "expired":
+                await view.on_timeout()
+                view.stop()
+                assert "`/dm-settings`" in view.message.edit.await_args.kwargs["content"]
+            else:
+                if outcome in ("unconfirmed", "stopped", "cancelled"):
+                    real_dm.fetch.return_value = Membership()
+                elif outcome == "refused":
+                    real_dm.fetch.return_value = Membership(is_member=False)
+                elif outcome == "interrupted":
+                    click.edit_original_response.side_effect = RuntimeError("interrupted pick")
+                if outcome == "interrupted":
+                    with pytest.raises(RuntimeError, match="interrupted pick"):
+                        await view.choose(click, str(target.id))
+                else:
+                    await view.choose(click, str(target.id))
+            if outcome == "stopped":
+                await real_dm.cog.on_drain()
+                release_mark.set()
+            if outcome == "cancelled":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await clock.finish(first)
+            else:
+                await clock.finish(first)
+
+    after = await active(real_dm)
+    if outcome == "selected":
+        assert after.tenant_id == target.id and after.scope_id != current.scope_id
+        assert model_prompts(real_dm.provider)[-1].endswith(f"{one.content}\n\n{two.content}")
+        assert len(real_dm.provider.submissions) == 2
+    else:
+        assert after.scope_id == current.scope_id
+        assert len(real_dm.provider.submissions) == 1
+        one.channel.send.assert_awaited_once()
+        notice = sent_text(one.channel.send.await_args)
+        drop_notice = (
+            "Your message wasn't sent. Open the private conversation you want in "
+            "`/dm-settings`, then send it again."
+        )
+        if outcome in ("unconfirmed", "stopped", "cancelled"):
+            assert "Try again in a minute." in notice
+            assert notice.endswith(drop_notice)
+        else:
+            assert notice == drop_notice
+    two.channel.send.assert_not_awaited()
+
+
+async def test_a_picker_opened_during_workflow_lookup_takes_both_first_messages(
+    real_dm, monkeypatch
+):
+    cog = real_dm.cog
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+    first, second = _typed("first message", 101), _typed("second message", 102)
+    checking, release, held = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first.add_reaction.side_effect = lambda _: held.set()
+    claim = module.claim_message
+
+    async def claim_after_picker(runtime, msg, tenants):
+        if msg is second:
+            checking.set()
+            await release.wait()
+        return await claim(runtime, msg, tenants)
+
+    monkeypatch.setattr(module, "claim_message", claim_after_picker)
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            following = tasks.create_task(cog.on_message(second))
+            await clock.finish(checking.wait())
+            waiting = tasks.create_task(cog.on_message(first))
+            await clock.finish(held.wait())
+            release.set()
+            await clock.finish(following)
+            await selector(first).choose(interaction(), str(real_dm.tenants[1].id))
+            await clock.finish(waiting)
+
+    (prompt,) = model_prompts(real_dm.provider)
+    assert prompt.endswith("first message\n\nsecond message")
+
+
+async def _switch_from(opened):
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    await switch.children[0].callback(interaction(channel=opened.channel))
+    return selector(opened)
+
+
+async def test_a_followup_joins_the_running_burst_after_a_pick(real_dm, monkeypatch):
+    cog = real_dm.cog
+    opened = message(100)
+    await cog.on_message(opened)
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+    view = await _switch_from(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(side_effect=[1.0, 0.0]))
+    first, second = _typed("first question", 101), _typed("a detail for the same turn", 102)
+    held, streaming, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first.add_reaction.side_effect = lambda _: held.set()
+    joined = asyncio.get_running_loop().create_future()
+    join = cog._bursts.join
+
+    def observe_join(key, msg):
+        burst = join(key, msg)
+        if msg is second:
+            joined.set_result(burst is not None)
+        return burst
+
+    async def pause_answer():
+        streaming.set()
+        await finish.wait()
+
+    monkeypatch.setattr(cog._bursts, "join", observe_join)
+    real_dm.provider.on_stream = pause_answer
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(cog.on_message(first))
+            await clock.finish(held.wait())
+            await view.choose(interaction(), str(real_dm.tenants[1].id))
+            await clock.finish(streaming.wait())
+            followup = tasks.create_task(cog.on_message(second))
+            joined_live = await clock.finish(joined)
+            if joined_live:
+                await clock.finish(followup)
+            seen_before_answer = second.add_reaction.await_count
+            finish.set()
+            await clock.advance(1.0)
+            await clock.finish(waiting)
+            await clock.finish(followup)
+
+    assert joined_live, "the follow-up joins while the provider is running"
+    assert seen_before_answer == 1
+    # The fake Managed Agents stream queues live follow-ups for its next turn.
+    _, picked_session, followup_session = real_dm.provider.streams
+    assert picked_session == followup_session
+    assert model_prompts(real_dm.provider)[-1].endswith(second.content)
+
+
+async def test_an_expired_switch_reports_the_drop_outside_the_route_lock(real_dm, monkeypatch):
+    cog = real_dm.cog
+    opened = message(101)
+    await cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    view = await _switch_from(opened)
+    held, streaming, finish_answer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sending_notice, finish_notice = asyncio.Event(), asyncio.Event()
+    dropped, later = _typed("for the expired picker", 102), _typed("ordinary follow-up", 103)
+    dropped.add_reaction.side_effect = lambda _: held.set()
+    first_drop_action = asyncio.get_running_loop().create_future()
+    route_lock = cog._lock
+    waiting = None
+
+    def observe_lock(key):
+        if asyncio.current_task() is waiting and not first_drop_action.done():
+            first_drop_action.set_result("lock")
+        return route_lock(key)
+
+    async def pause_answer():
+        streaming.set()
+        await finish_answer.wait()
+
+    async def pause_notice(**_kwargs):
+        if not first_drop_action.done():
+            first_drop_action.set_result("notice")
+        sending_notice.set()
+        await finish_notice.wait()
+
+    real_dm.provider.on_stream = pause_answer
+    dropped.channel.send.side_effect = pause_notice
+    monkeypatch.setattr(cog, "_lock", observe_lock)
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(cog.on_message(dropped))
+            await clock.finish(held.wait())
+            cog._pending[(999, 555)].expires_at = 0
+            replying = tasks.create_task(cog.on_message(later))
+            await clock.finish(streaming.wait())
+            await view.on_timeout()
+            view.stop()
+
+            drop_action = await clock.finish(first_drop_action)
+            finish_answer.set()
+            await clock.finish(replying)
+            await clock.finish(sending_notice.wait())
+            notice_holds_lock = route_lock((999, 555)).locked()
+            finish_notice.set()
+            await clock.finish(waiting)
+
+    assert drop_action == "notice", "the expired picker reports while the reply is running"
+    assert not notice_holds_lock, "the notice does not own the route lock"
+    dropped.remove_reaction.assert_awaited_once()
+    assert "Your message wasn't sent." in sent_text(dropped.channel.send.await_args)
+
+
+async def test_second_picker_owns_messages_while_the_expired_burst_is_still_open(
+    real_dm, monkeypatch
+):
+    cog = real_dm.cog
+    opened = message(101)
+    await cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    click = interaction(channel=opened.channel)
+    await switch.children[0].callback(click)
+    first_view = selector(opened)
+    earlier, later = _typed("for the expired picker", 102), _typed("for the second picker", 103)
+    earlier_held, later_held = asyncio.Event(), asyncio.Event()
+    earlier.add_reaction.side_effect = lambda _: earlier_held.set()
+    later.add_reaction.side_effect = lambda _: later_held.set()
+    read_conversation = cog._conversation
+
+    async def read_under_route_lock(msg):
+        if msg is later:
+            assert cog._lock((999, 555)).locked()
+        return await read_conversation(msg)
+
+    monkeypatch.setattr(cog, "_conversation", read_under_route_lock)
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(cog.on_message(earlier))
+            await clock.finish(earlier_held.wait())
+            cog._pending[(999, 555)].expires_at = 0
+            opened.channel.send.reset_mock()
+            await switch.children[0].callback(click)
+            second_view = selector(opened)
+            second = tasks.create_task(cog.on_message(later))
+            await clock.finish(later_held.wait())
+            await second_view.choose(interaction(), str(target.id))
+            await first_view.on_timeout()
+            first_view.stop()
+            await clock.finish(first)
+            await clock.finish(second)
+
+    assert (await active(real_dm)).tenant_id == target.id
+    initial, answer = model_prompts(real_dm.provider)
+    assert answer.endswith(later.content)
+    assert earlier.content not in initial + answer
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["refused", "cancelled"])
+async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkeypatch, cancelled):
+    opened = message(101)
+    await real_dm.cog.on_message(opened)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0))
+    before = await active(real_dm)
+    target = real_dm.tenants[1]
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+    switch = next(
+        call.kwargs["view"]
+        for call in opened.channel.send.await_args_list
+        if isinstance(call.kwargs.get("view"), module.ServerSwitch)
+    )
+    await switch.children[0].callback(interaction(channel=opened.channel))
+    view = selector(opened)
+    picking, release, arrived = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    queued = _typed("question for the new server", 102)
+    marked = asyncio.Event()
+    queued.add_reaction.side_effect = lambda _: marked.set()
+    opened.channel.send.reset_mock()
+
+    async def close_selector(**_kwargs):
+        picking.set()
+        await release.wait()
+
+    claim = module.claim_message
+
+    async def seen(*args):
+        result = await claim(*args)
+        arrived.set()
+        return result
+
+    monkeypatch.setattr(module, "claim_message", seen)
+    click = interaction()
+    click.edit_original_response.side_effect = close_selector
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            picked = tasks.create_task(view.choose(click, str(target.id)))
+            await clock.finish(picking.wait())
+            waiting = tasks.create_task(real_dm.cog.on_message(queued))
+            await clock.finish(arrived.wait())
+            if cancelled:
+                await clock.finish(marked.wait())
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await clock.finish(waiting)
+                real_dm.fetch.return_value = Membership()
+            else:
+                real_dm.fetch.side_effect = lambda _tenant, workspace, _user: (
+                    Membership(is_member=False)
+                    if workspace == target.external_id
+                    else Membership(is_member=True, role_ids=("123",))
+                )
+            release.set()
+            await clock.finish(picked)
+            if not cancelled:
+                await clock.finish(waiting)
+
+    assert (await active(real_dm)).scope_id == before.scope_id
+    assert len(real_dm.provider.submissions) == 1
+    queued.channel.send.assert_awaited_once()
+    assert "Your message wasn't sent." in sent_text(queued.channel.send.await_args)
+    assert real_dm.fetch.await_args.args[1] == target.external_id
+    if cancelled:
+        opened.channel.send.assert_awaited_once()
+        assert "Try again in a minute." in sent_text(opened.channel.send.await_args)
+    else:
+        opened.channel.send.assert_not_awaited()
+
+
+async def test_expired_first_selector_cannot_send_into_a_moved_chat(real_dm):
+    from daimon.core.direct_messages import start_dm
+    from daimon.core.stores.domain import Role
+
+    tenant = real_dm.tenants[0]
+    deps = real_dm.cog.bot.runtime.turn_deps
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+
+    msg = _typed("question for a server I haven't picked", 101)
+    waiting = asyncio.Event()
+    msg.add_reaction.side_effect = lambda _: waiting.set()
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            held = tasks.create_task(real_dm.cog.on_message(msg))
+            await clock.finish(waiting.wait())
+            view = selector(msg)
+            admission = await admit_chat(
+                deps,
+                tenant,
+                external_user_id="999",
+                channel_id="123",
+                now=datetime.now(UTC),
+                role=Role.USER,
+                verified_membership=True,
+                is_dm=True,
+                dm_source_channel_id="123",
+            )
+            moved = await start_dm(
+                deps,
+                admission,
+                tenant_id=tenant.id,
+                platform="discord",
+                workspace_id=tenant.external_id,
+                route_key="555",
+                channel_id="555",
+                external_user_id="999",
+                source_url="https://discord.com/source",
+                source_channel_id="123",
+                source_thread_id=None,
+                context=[],
+            )
+            await view.on_timeout()
+            view.stop()
+            await clock.finish(held)
+
+    assert (await active(real_dm)).scope_id == moved.scope_id
+    assert not real_dm.provider.submissions
+    msg.channel.send.assert_awaited_once()  # The expired selector edit is the only notice.
+
+
+@pytest.mark.parametrize("seal_during_turn", [False, True], ids=["turn-start", "delivery"])
+async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_during_turn):
     from daimon.core.direct_messages import start_dm
     from daimon.core.handoff_context import TranscriptTurn
     from daimon.core.stores.domain import Role
@@ -354,11 +763,14 @@ async def test_moved_source_sealed_during_turn_is_quarantined_without_private_de
                 policy=TenantAccessPolicy(channel_rules={"123": ChannelRule(readers="inside")}),
             )
 
-    real_dm.provider.on_stream = seal_source
+    if seal_during_turn:
+        real_dm.provider.on_stream = seal_source
+    else:
+        await seal_source()
     msg = message()
     await real_dm.cog.on_message(msg)
-    msg.channel.send.assert_not_awaited()
-    assert len(real_dm.provider.submissions) == 1
+    assert [sent_text(call) for call in msg.channel.send.await_args_list] == [SEALED_SINCE_MESSAGE]
+    assert len(real_dm.provider.submissions) == int(seal_during_turn)
     assert await active(real_dm) is None
     assert all(
         session.archived_at is not None for session in real_dm.provider.state.sessions.values()

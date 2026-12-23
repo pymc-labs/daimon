@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import structlog
 from daimon.core import caller, spaces
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import AgentRef, Place, Surface
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
@@ -20,24 +22,45 @@ from daimon.core.caller_proof import (
 from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_document import document_person, member_space
+from daimon.core.door_room import current_read_policy
 from daimon.core.mcp_auth import SessionCredential
-from daimon.core.mcp_identity import RelayBinding
+from daimon.core.membership_subject import live_member_subject
 from daimon.core.personal_access import private_history
-from daimon.core.place_decision import calculate_place_in, room_maps
+from daimon.core.place_decision import PlaceCalculation, calculate_place_in, room_maps
 from daimon.core.signed_contents import is_canonical_id
 from daimon.core.signed_evidence import (
     EvidenceRefused,
+    certified_platform_admin,
     evidence_base_in,
     evidence_publication_in,
     evidence_window_live,
 )
-from daimon.core.stores.access_policy import AccessPolicyUnreadable
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+)
+from daimon.core.stores.direct_messages import DirectMessageRow, get_conversation_by_scope
+from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.external_ids import PersonalEmailUnreadable
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.spaces import named_space_id
-from daimon_door import Document, History, LiveCaller, Person, Placed, Read, Space, UnattendedCaller
+from daimon.core.turn.admission import AdmissionGrant, require_run_agent
+from daimon.core.turn.errors import AdmissionDenied
+from daimon_door import (
+    Document,
+    GateOff,
+    History,
+    LiveCaller,
+    Person,
+    Placed,
+    Read,
+    Space,
+    UnattendedCaller,
+)
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.door_hosted import HostedCredential
 
 log = structlog.get_logger(__name__)
 
@@ -54,43 +77,112 @@ class PrivateReadScope:
     spaces: tuple[Space, ...]
     history: History
     live: LiveGuild
+    asker_platform_admin: bool = False
+    calculation: PlaceCalculation | None = field(default=None, repr=False)
 
 
-async def gather_live_private_evidence(
-    sessions: async_sessionmaker[AsyncSession],
+async def live_turn_evidence(
+    session: AsyncSession,
     *,
-    credential: SessionCredential,
-    agent_name: str,
-    session_key: UUID,
-    now: datetime,
+    credential: SessionCredential | HostedCredential,
+    turn: caller.SessionTurn,
 ) -> TurnEvidence:
-    """Gather turn facts for a verified session credential with no routine claim."""
-    turn = await caller.session_turn(
-        sessions,
-        RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
-        tenant_id=credential.tenant_id,
-        account_id=credential.account_id,
-        agent_id=credential.agent_id,
-        platform="discord",
-        now=now,
-    )
+    """Check current ownership for the Discord author of the bound turn."""
     asker = credential.asker_user_id
+    hold = credential.hold if isinstance(credential, SessionCredential) else None
     principal = None
     if asker and asker.strip():
-        async with sessions() as session:
-            with suppress(MultipleResultsFound):
-                principal = await find_platform_principal(
-                    session, tenant_id=credential.tenant_id, platform="discord", external_id=asker
-                )
+        with suppress(MultipleResultsFound):
+            principal = await find_platform_principal(
+                session, tenant_id=credential.tenant_id, platform="discord", external_id=asker
+            )
     return TurnEvidence(
         turn=turn,
         person=credential.account_id,
         asker_user_id=asker,
-        held=credential.hold.channel_id if credential.hold else None,
+        held=hold.channel_id if hold else None,
         foreign_home=(
             principal is None
             or principal.account_id != credential.account_id
             or principal.foreign_home_id is not None
+        ),
+    )
+
+
+async def live_private_conversation(
+    session: AsyncSession, *, origin: TurnOriginRow, guild_id: str, asker: str | None
+) -> DirectMessageRow | None:
+    conversation = await get_conversation_by_scope(
+        session,
+        tenant_id=origin.tenant_id,
+        account_id=origin.account_id,
+        scope_id=origin.thread_id,
+    )
+    if (
+        conversation is None
+        or conversation.platform != "discord"
+        or conversation.external_user_id != asker
+        or conversation.workspace_id != guild_id
+        or conversation.channel_id != origin.parent_channel_id
+        or conversation.claimed_at is None
+        or origin.platform_message_id not in conversation.recent_message_ids
+    ):
+        return None
+    return conversation
+
+
+async def confirm_private_scope(
+    session: AsyncSession, *, scope: PrivateReadScope, deadline: float
+) -> TenantAccessPolicy | None:
+    tenant_id = scope.proof.call_place.tenant_id
+    policy = await current_read_policy(session, tenant_id=tenant_id, revision=scope.policy_rev)
+    if (
+        policy is None
+        or not await scope.live.confirm_in(session, tenant_id, deadline=deadline)
+        or not evidence_window_live(deadline)
+    ):
+        return None
+    return policy
+
+
+def require_private_reader(
+    policy: TenantAccessPolicy,
+    *,
+    scope: PrivateReadScope,
+    origin: TurnOriginRow,
+    agent: AgentRef,
+    cold_dm: bool,
+) -> None:
+    live = scope.proof.caller_kind == "live"
+    subject = live_member_subject(scope.live.snapshot.members, scope.proof.call_place.asker_user_id)
+    if subject is None:
+        raise AdmissionDenied(reason="invoker_not_allowed")
+    subject = replace(
+        subject,
+        is_admin=(
+            live
+            and origin.role is Role.ADMIN
+            and scope.asker_platform_admin
+            and not origin.sender_foreign
+            and not origin.shared_channel
+        ),
+    )
+    require_run_agent(
+        policy,
+        AdmissionGrant(
+            tenant_id=origin.tenant_id,
+            subject=subject,
+            surface=Surface.DM,
+            turn_place=Place(),
+            agent=agent,
+            run_place=Place(),
+            channel_id=origin.parent_channel_id,
+            thread_id=origin.thread_id,
+            is_dm=True,
+            cold_dm=cold_dm,
+            act_for_creator=not live,
+            human_invocation=live,
+            platform="discord",
         ),
     )
 
@@ -103,6 +195,7 @@ async def private_read_scope(
     guild_id: str,
     server: str,
     ready_by: float,
+    check_draft_rules: bool = False,
 ) -> PrivateReadScope | CallerRefused:
     """Resolve the member Spaces and history of a classified private caller."""
     place = proof.call_place
@@ -121,7 +214,7 @@ async def private_read_scope(
             base = await evidence_base_in(session, tenant_id=place.tenant_id, live=live)
             if isinstance(base, EvidenceRefused):
                 return _NO_SPACE if base.reason == "space_denied" else _UNAVAILABLE
-            checked_at = base.snapshot.checked_at
+            checked_at = base.checked_at
             publication = await evidence_publication_in(session, base=base)
             if isinstance(publication, EvidenceRefused):
                 return _UNAVAILABLE
@@ -139,6 +232,9 @@ async def private_read_scope(
             if bot is None or bot.is_bot is not True:
                 return _UNAVAILABLE
 
+            asker_platform_admin = proof.caller_kind == "live" and certified_platform_admin(
+                asker, raw=publication.raw.facts
+            )
             room_facts, public_threads = room_maps(publication.rows)
             try:
                 calculation = await calculate_place_in(
@@ -174,20 +270,13 @@ async def private_read_scope(
             except (AccessPolicyUnreadable, LookupError, ValueError):
                 return _UNAVAILABLE
 
-            try:
-                person = await document_person(
-                    session,
-                    tenant_id=place.tenant_id,
-                    account_id=proof.person,
-                    platform_user_id=asker.id,
-                )
-            except PersonalEmailUnreadable:
-                log.warning(
-                    "door.address_contradictory",
-                    workspace_id=base.guild_id,
-                    account_id=str(proof.person),
-                )
-                person = Person(str(proof.person))
+            person = await private_document_person(
+                session,
+                tenant_id=place.tenant_id,
+                account_id=proof.person,
+                asker_user_id=asker.id,
+                guild_id=base.guild_id,
+            )
     except TimeoutError:
         if not timeout.expired():
             raise
@@ -195,10 +284,39 @@ async def private_read_scope(
 
     if not evidence_window_live(live.ready_by):
         return _UNAVAILABLE
-    return PrivateReadScope(proof, server, person, base.base.rev, attached, history[0], live)
+    return PrivateReadScope(
+        proof,
+        server,
+        person,
+        base.base.rev,
+        attached,
+        history[0],
+        live,
+        asker_platform_admin=asker_platform_admin,
+        calculation=calculation if check_draft_rules else None,
+    )
 
 
-def private_read_document(scope: PrivateReadScope) -> Document:
+async def private_document_person(
+    session: AsyncSession, *, tenant_id: UUID, account_id: UUID, asker_user_id: str, guild_id: str
+) -> Person:
+    try:
+        return await document_person(
+            session, tenant_id=tenant_id, account_id=account_id, platform_user_id=asker_user_id
+        )
+    except PersonalEmailUnreadable:
+        log.warning("door.address_contradictory", workspace_id=guild_id, account_id=str(account_id))
+        return Person(str(account_id))
+
+
+def has_verified_company_email(person: Person) -> bool:
+    return person.email is not None and person.email_how == "imported"
+
+
+_READ = Read()
+
+
+def private_read_document(scope: PrivateReadScope, operation: Read | GateOff = _READ) -> Document:
     """Describe a private caller's read to the attached data server."""
     caller = (
         UnattendedCaller("routine", scope.person)
@@ -208,7 +326,7 @@ def private_read_document(scope: PrivateReadScope) -> Document:
     return Document(
         scope.server,
         caller,
-        Read(),
+        operation,
         Placed(
             "private",
             None,
@@ -217,27 +335,6 @@ def private_read_document(scope: PrivateReadScope) -> Document:
             scope.spaces,
             scope.history,
             all_readers_internal=False,
-            private_coverage="checked",
+            private_coverage="checked" if isinstance(operation, Read) else None,
         ),
     )
-
-
-async def live_private_read_document(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    discord: DiscordAdmission,
-    proof: CallerProof | CallerRefused,
-    guild_id: str,
-    server: str,
-    ready_by: float,
-) -> Document | CallerRefused:
-    """Build the audience document for a live private read from fresh Discord facts."""
-    if isinstance(proof, CallerRefused):
-        return proof
-    if proof.caller_kind != "live" or proof.place != "private":
-        return _NO_SPACE
-
-    scope = await private_read_scope(
-        sessions, discord=discord, proof=proof, guild_id=guild_id, server=server, ready_by=ready_by
-    )
-    return scope if isinstance(scope, CallerRefused) else private_read_document(scope)

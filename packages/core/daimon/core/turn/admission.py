@@ -233,7 +233,7 @@ from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
-from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -732,12 +732,45 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
         and admission.shared_owner is None
         and not admission.shared_channel
         and not (admission.hold and admission.hold.client)
-        and admission.config.thread_binding_kind is None
+        and admission.config.thread_binding_kind in (None, "handoff")
         and (
             admission.backend_revision is None
             or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
+            or admission.backend_revision.backend in DAIMON_RECORD_PROVIDERS
         )
     )
+
+
+def complete_opened_thread_admission(admission: Admission, *, thread_id: str) -> Admission | None:
+    """Give an admitted channel mention the public thread opened for its answer."""
+    grant, request = admission.grant, admission.request
+    if (
+        grant is None
+        or request is None
+        or admission.origin_thread_id is not None
+        or not thread_id
+        or thread_id == grant.channel_id
+    ):
+        return None
+    place = build_turn_place(
+        channel_id=grant.channel_id,
+        thread_id=thread_id,
+        category_id=request.category_id,
+        category_unresolved=request.category_unresolved,
+    )
+    completed = replace(
+        admission,
+        origin_thread_id=thread_id,
+        request=replace(request, thread_id=thread_id, public_thread=True),
+        grant=replace(
+            grant,
+            thread_id=thread_id,
+            public_thread=True,
+            turn_place=place,
+            run_place=replace(place, setup_thread=admission.config.thread_binding_kind == "setup"),
+        ),
+    )
+    return completed if is_direct_mention_admission(completed, thread_id=thread_id) else None
 
 
 async def counterpart_pin(
@@ -2752,16 +2785,24 @@ async def _helper_reach(
     return here, owned
 
 
+def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Subject:
+    """Cold chats and unattended turns check agent access with member privileges."""
+    return replace(subject, is_admin=False) if cold_dm or unattended else subject
+
+
 def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
     """The agent pin, then channel isolation; any denial refuses the turn."""
+    unattended = grant.act_for_creator or not grant.human_invocation
     if (
-        (grant.act_for_creator or not grant.human_invocation)
+        unattended
         and agent_invoker_roles(policy, grant.agent.names)
         and not holds_agent_roles(policy, grant.agent.names, grant.subject)
     ):
         # Unattended: only a freshly verified owner holding every required role.
         raise AdmissionDenied(reason="invoker_not_allowed")
-    subject = replace(grant.subject, is_admin=False) if grant.cold_dm else grant.subject
+    subject = grant.subject
+    if grant.is_dm:
+        subject = dm_agent_subject(subject, cold_dm=grant.cold_dm, unattended=unattended)
     if grant.cold_dm and not authorize(
         policy,
         subject=subject,

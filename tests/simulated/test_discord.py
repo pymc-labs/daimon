@@ -1360,7 +1360,8 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             ("shared-channel", "5029", {}, [("5029", None)]),
             ("foreign-requester", "5030", {}, [("5030", None)]),
             ("setup", "5031", {}, [("5031", None)]),
-            ("handoff", "5032", {}, [("5032", None)]),
+            # A typed mention in a switched public thread can release a signed read.
+            ("handoff", "5032", {}, [("5032", "5032")]),
             ("helper", "5033", {}, [("5033", None)]),
             ("unattended", "5034", {}, [("5034", None)]),
             ("no-grant", "5035", {}, [("5035", None)]),

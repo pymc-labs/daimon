@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from daimon.core import door_private
@@ -31,11 +31,10 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_session_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_platform_principal, make_routine
@@ -72,23 +71,6 @@ from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
 
-async def test_live_document_preserves_caller_refusal() -> None:
-    refusal = CallerRefused("unverified_private_chat", REFUSE_UNVERIFIED_PRIVATE_CHAT)
-    discord = AsyncMock(spec=DiscordAdmission)
-    assert (
-        await door_private.live_private_read_document(
-            AsyncMock(),
-            discord=discord,
-            proof=refusal,
-            guild_id=GUILD,
-            server="tools",
-            ready_by=0,
-        )
-        is refusal
-    )
-    discord.read.assert_not_awaited()
-
-
 def test_routine_private_document_keeps_its_wire_bytes(certified_room: CertifiedRoom) -> None:
     proof = classify_caller(ROUTINE_DM, tool_name="summary", now=NOW)
     assert isinstance(proof, CallerProof)
@@ -114,7 +96,7 @@ def test_routine_private_document_keeps_its_wire_bytes(certified_room: Certified
 
 async def _live_credential(
     room: CertifiedRoom, *, now: datetime, principal_state: str
-) -> tuple[SessionCredential, str, UUID]:
+) -> tuple[SessionCredential, TurnOriginRow]:
     account_id = room.caller.person
     assert account_id is not None
     agent_name, ma_agent_id = "example", "agent_example"
@@ -148,16 +130,6 @@ async def _live_credential(
                 tenant=tenant,
                 account=principal_account,
             )
-        mapping = await create_thread_session(
-            writer,
-            tenant_id=tenant.id,
-            account_id=account_id,
-            platform="discord",
-            thread_id=thread_id,
-            channel_id=channel_id,
-            ma_session_id="session_example",
-            ma_agent_id=ma_agent_id,
-        )
         origin = await create_origin(
             writer,
             tenant_id=tenant.id,
@@ -179,9 +151,6 @@ async def _live_credential(
             platform_channel_id=channel_id,
             platform_message_id="510",
         )
-        await bind_origin_session(
-            writer, origin_id=origin.id, chat_session_id=grant, human_invocation=True
-        )
     credential = SessionCredential(
         room.tenant_id,
         account_id,
@@ -193,45 +162,35 @@ async def _live_credential(
         ASKER,
         "private",
     )
-    return credential, agent_name, mapping.id
+    return credential, origin.model_copy(update={"human_invocation": True})
 
 
 @pytest.mark.parametrize(
     "state",
-    ["valid", "missing", "different account", "foreign home", "ambiguous", "wrong grant", "held"],
+    ["valid", "missing", "different account", "foreign home", "ambiguous", "held"],
 )
-async def test_gather_live_private_evidence(
+async def test_live_turn_evidence(
     certified_room: CertifiedRoom, state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = NOW
-    credential, agent_name, session_key = await _live_credential(
-        certified_room, now=now, principal_state=state
-    )
+    credential, origin = await _live_credential(certified_room, now=now, principal_state=state)
     if state == "ambiguous":
         # The schema enforces uniqueness. Exercise the lookup's failure path directly.
         monkeypatch.setattr(
             door_private, "find_platform_principal", AsyncMock(side_effect=MultipleResultsFound)
         )
-    if state == "wrong grant":
-        credential = replace(credential, grant=str(uuid4()))
     if state == "held":
         credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
 
-    evidence = await door_private.gather_live_private_evidence(
-        certified_room.sessions,
-        credential=credential,
-        agent_name=agent_name,
-        session_key=session_key,
-        now=now,
-    )
+    async with certified_room.sessions() as db:
+        evidence = await door_private.live_turn_evidence(
+            db, credential=credential, turn=SessionTurn(origin, granted=True)
+        )
     assert evidence.person == credential.account_id and evidence.asker_user_id == ASKER
     assert evidence.held == (GENERAL if state == "held" else None)
     assert evidence.foreign_home is (
         state in ("missing", "different account", "foreign home", "ambiguous")
     )
-    if state == "wrong grant":
-        assert evidence.turn == SessionTurn(pending=True)
-        return
     assert evidence.turn.granted and evidence.turn.origin is not None
     proof = classify_caller(evidence, tool_name="summary", now=now)
     if state == "valid":
@@ -251,16 +210,11 @@ async def test_gather_live_private_evidence(
 async def test_live_private_document(certified_room: CertifiedRoom, state: str) -> None:
     room = certified_room
     now = NOW
-    credential, agent_name, session_key = await _live_credential(
-        room, now=now, principal_state="valid"
-    )
-    evidence = await door_private.gather_live_private_evidence(
-        room.sessions,
-        credential=credential,
-        agent_name=agent_name,
-        session_key=session_key,
-        now=now,
-    )
+    credential, origin = await _live_credential(room, now=now, principal_state="valid")
+    async with room.sessions() as db:
+        evidence = await door_private.live_turn_evidence(
+            db, credential=credential, turn=SessionTurn(origin, granted=True)
+        )
     proof = classify_caller(evidence, tool_name="summary", now=now)
     assert isinstance(proof, CallerProof)
     policy = {
@@ -284,7 +238,7 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
         if state == "unavailable"
         else _guild(room, 0 if state == "expired" else ready_by, state)
     )
-    result = await door_private.live_private_read_document(
+    scope = await door_private.private_read_scope(
         room.sessions,
         discord=discord,
         proof=proof,
@@ -293,14 +247,14 @@ async def test_live_private_document(certified_room: CertifiedRoom, state: str) 
         ready_by=ready_by,
     )
     if state in ("expired", "unavailable"):
-        assert result == CallerRefused(
+        assert scope == CallerRefused(
             "discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
         )
     elif state == "guest":
-        assert result == CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
+        assert scope == CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
     else:
-        assert not isinstance(result, CallerRefused)
-        wire = document_text(result)
+        assert not isinstance(scope, CallerRefused)
+        wire = document_text(door_private.private_read_document(scope))
         document = read_document(wire)
         assert document.server == "tools" and document.operation == Read()
         assert document.caller == LiveCaller(
@@ -424,7 +378,9 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
         evidence.routine.id == routine_id and evidence.owner == evidence.run_account == account_id
     )
     assert evidence.execution_active is (state not in ("other routine", "expired execution"))
-    assert evidence.unedited is (state in ("valid", "attended", "expired turn"))
+    assert evidence.unedited is (
+        None if state == "unknown revision" else state in ("valid", "attended", "expired turn")
+    )
     assert (evidence.origin is None) is (state == "expired turn")
     return classify_caller(evidence, tool_name="summary", now=now)
 
@@ -433,7 +389,6 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
     "state",
     [
         "paused",
-        "unknown revision",
         "edited",
         "other routine",
         "expired execution",
@@ -444,6 +399,12 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
 async def test_invalid_routine_evidence(certified_room: CertifiedRoom, state: str) -> None:
     assert await _evidence(certified_room, state) == CallerRefused(
         "unverified_routine_destination", REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+    )
+
+
+async def test_unknown_routine_revision_is_temporary(certified_room: CertifiedRoom) -> None:
+    assert await _evidence(certified_room, "unknown revision") == CallerRefused(
+        "routine_revision_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
     )
 
 

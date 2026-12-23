@@ -77,6 +77,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.door_hosted import HostedCredential
     from daimon.core.door_registration import DoorRegistration
 
 
@@ -532,7 +533,12 @@ async def check_door_authority(
         raise _InvalidDoorCredential("receiver account does not match registration")
 
 
-def _live_agent_row(row: McpTokenRow, *, authority: DoorAuthority, jti: uuid.UUID) -> bool:
+def _live_agent_row(
+    row: McpTokenRow,
+    *,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
+    jti: uuid.UUID,
+) -> bool:
     """What the registry must say about either credential.
 
     Split from `_door_token_facts`, whose other checks fit only the receiver's own token.
@@ -550,6 +556,21 @@ def _live_agent_row(row: McpTokenRow, *, authority: DoorAuthority, jti: uuid.UUI
         and row.eval_item_id is None
         and (row.platform, row.channel_id)
         == ((None, None) if hold is None else (hold.platform, hold.channel_id))
+    )
+
+
+def live_session_token_row(
+    row: McpTokenRow,
+    *,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
+    jti: uuid.UUID,
+    expires_at: dt.datetime,
+) -> bool:
+    return (
+        _live_agent_row(row, authority=authority, jti=jti)
+        and row.renewal_root is None
+        and row.expires_at is not None
+        and expires_at <= row.expires_at
     )
 
 
@@ -641,10 +662,8 @@ async def confirm_door_token_in(
             sampled_at = _monotonic()
             checked_at = await mux_state.database_clock(session)
             if facts.by_session:
-                live = (
-                    _live_agent_row(row, authority=facts.authority, jti=facts.jti)
-                    and row.expires_at is not None
-                    and facts.expires_at <= row.expires_at
+                live = live_session_token_row(
+                    row, authority=facts.authority, jti=facts.jti, expires_at=facts.expires_at
                 )
             else:
                 live = facts == _door_token_facts(

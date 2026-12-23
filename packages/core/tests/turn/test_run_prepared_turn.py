@@ -4549,10 +4549,13 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "shared-owner",
         "setup",
         "handoff",
+        "owner",
+        "web",
+        "helper-binding",
         "no-grant",
     ],
 )
-def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(case: str) -> None:
+def test_direct_mention_admission_requires_a_personal_human_turn(case: str) -> None:
     from daimon.core.turn.admission import is_direct_mention_admission
     from daimon.core.turn_hold import TurnHold
     from mux.contracts.config import ConfigRevision
@@ -4619,14 +4622,17 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
             admission = dataclasses.replace(admission, shared_channel=True)
         case "shared-owner":
             admission = dataclasses.replace(admission, shared_owner=uuid.uuid4())
-        case "setup" | "handoff":
+        case "setup" | "handoff" | "owner" | "web" | "helper-binding":
             admission = dataclasses.replace(
-                admission, config=admission.config.model_copy(update={"thread_binding_kind": case})
+                admission,
+                config=admission.config.model_copy(
+                    update={"thread_binding_kind": case.removesuffix("-binding")}
+                ),
             )
         case "no-grant":
             admission = dataclasses.replace(admission, grant=None)
     assert is_direct_mention_admission(admission, thread_id="thread-1") is (
-        case in ("personal", "managed-profile", "non-client-hold")
+        case in ("personal", "managed-profile", "native-profile", "non-client-hold", "handoff")
     )
 
 
@@ -5454,14 +5460,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         return stamped
 
     async def revoke(
-        db: AsyncSession, *, origin_id: uuid.UUID, expected_binding: tuple[str, str, int]
+        db: AsyncSession,
+        *,
+        origin_id: uuid.UUID,
+        expected_binding: tuple[str, str, int],
+        hosted: bool,
     ) -> None:
+        assert not hosted
         read_revocations.append(expected_binding)
         if kind == "stop-clear-failed":
             raise TimeoutError("database deadline")
         if overlap and asyncio.current_task() is early_database_task:
             await hold_clear(delay_unwind=True)
-        await original_revoke(db, origin_id=origin_id, expected_binding=expected_binding)
+        await original_revoke(
+            db, origin_id=origin_id, expected_binding=expected_binding, hosted=hosted
+        )
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
     monkeypatch.setattr(run_module, "revoke_origin_read_stamp", revoke)
@@ -7468,7 +7481,13 @@ async def test_turn_uses_executing_door(
     if case == "batch":
         expected.append(("tu_totals", "allow", None))
     if signed_write:
-        expected.append(("tu_signed", "deny", access))
+        expected.append(
+            (
+                "tu_signed",
+                "deny",
+                "Nothing changed. A person needs to request and confirm this in chat.",
+            )
+        )
     if mixed:
         expected.append(("tu_write", "allow", None))
     if repeat:
@@ -7481,3 +7500,291 @@ async def test_turn_uses_executing_door(
         card_ids = frozenset({"tu_read_0"})
     assert len(cards) == len(card_ids)
     assert approved == [card_ids] * (2 if repeat else 1)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "routine",
+        "chat",
+        "write",
+        "unlisted",
+        "operator-denied",
+        "wrong-server",
+        "changed",
+        "stop",
+        "outside-own-chat",
+        "draft",
+        "draft-routine",
+        "draft-operator-denied",
+        "draft-operator-ask",
+        "draft-space-ask",
+        "draft-space-deny",
+    ],
+)
+async def test_private_receiver_provider_pause(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core._models import Space
+    from daimon.core.authz import Surface
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import declared_door_choice, door_declaration, door_pair
+    from daimon.core.mcp_identity import DmRoutineRelay
+    from daimon.core.session_snapshot import DeclaredReceiver, snapshot_from_created_session
+    from daimon.core.stores.domain import Role, SessionPlace
+    from daimon.core.stores.spaces import named_space_id, workspace_space_id
+    from daimon.core.stores.thread_sessions import create_thread_session
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.core.turn.posture import ToolConfirmationResult
+    from daimon.core.turn_origin import turn_origin
+    from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+
+    from .. import test_place_decision as places
+    from .conftest import make_mcp_tool_use, make_requires_action
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    routine = case in ("routine", "draft-routine")
+    author = places.ASKER
+    thread = f"dm:{author}"
+    session_id = "sess_private"
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=places.FACTS.guild_id)
+        account = await make_account(db, tenant=tenant)
+        await make_platform_principal(
+            db, tenant=tenant, account=account, platform="discord", external_id=author
+        )
+        await places._switch(db, tenant.id, "on")
+        settings = places._receiver_settings(writes=("revise", "google_mail_draft"))
+        (registration,) = eligible_door_registrations(settings)
+        if case in ("draft", "draft-space-ask", "draft-space-deny"):
+            db.add(
+                Space(
+                    id=workspace_space_id(tenant.id),
+                    tenant_id=tenant.id,
+                    kind="workspace",
+                    label="workspace",
+                )
+            )
+            await places._name_spaces(db, tenant.id)
+            await places._facts(db, tenant.id, at=datetime.now(UTC))
+        if case.startswith("draft-space"):
+            db.add(
+                places._rule(
+                    tenant.id,
+                    named_space_id(tenant.id, "north"),
+                    "reports/google_mail_draft",
+                    case.rsplit("-", 1)[-1],
+                    url=registration.local_url,
+                )
+            )
+        registration = registration.for_session(str(settings.mcp.public_url))
+        declaration = door_declaration(settings, registration)
+        assert declaration is not None
+        slot = DeclaredReceiver(
+            name=registration.name,
+            digest="obsolete" if case == "changed" else registration.digest,
+            local_url=registration.local_url,
+            channel_scoped=False,
+        )
+        tool = {"write": "revise", "unlisted": "totals"}.get(case, "summary")
+        if case.startswith("draft"):
+            tool = "google_mail_draft"
+        selected = frozenset({"summary", tool}) if case != "unlisted" else frozenset({"summary"})
+        server, toolset = door_pair(
+            declared_door_choice(registration, declaration).subset(selected)
+        )
+        if case == "wrong-server":
+            server = server.model_copy(update={"url": "https://other.example/mcp"})
+        agent = ma_agent(id=places.AGENT, name="reader", tenant_id=tenant.id)
+        actual = ma_session(
+            id=session_id,
+            vault_ids=["ordinary", "receiver"],
+            agent=ma_session_agent(
+                id=agent.id,
+                name=agent.name,
+                model=agent.model,
+                mcp_servers=[server],
+                tools=[toolset],
+            ),
+            metadata={
+                "daimon_tenant": str(tenant.id),
+                "daimon_account": str(account.id),
+                "daimon_chat_session_id": str(uuid.uuid4()),
+                "daimon_channel": thread,
+                "daimon_thread": thread,
+            },
+        )
+        snapshot = snapshot_from_created_session(
+            actual,
+            env_sha256=None,
+            env_file_id=None,
+            repo_token_issued_at=None,
+            vault_id="ordinary",
+            sent_skills=(),
+        ).model_copy(
+            update={
+                "declared_receivers": (slot,),
+                "has_declared_receiver": True,
+                "receiver_vault_id": "receiver",
+            }
+        )
+        row = await create_thread_session(
+            db,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            channel_id=thread,
+            thread_id=thread,
+            ma_session_id=session_id,
+            ma_agent_id=agent.id,
+            effective_config=snapshot,
+            seal_ids=frozenset(),
+            place=SessionPlace("discord", thread, thread, False),
+        )
+
+    admission = with_invocation(
+        _admission(account_id=account.id, agent=agent, env=ma_environment()),
+        tenant.id,
+        human=not routine,
+        external_user_id=author,
+        channel_id=thread,
+        thread_id=thread,
+    )
+    assert admission.grant is not None
+    admission = dataclasses.replace(
+        admission,
+        grant=dataclasses.replace(
+            admission.grant,
+            surface=Surface.DM,
+            is_dm=True,
+            public_thread=False,
+            act_for_creator=routine,
+            helper_here=case == "outside-own-chat",
+        ),
+        config=admission.config.model_copy(update={"responder_ma_agent_id": agent.id}),
+        origin_channel_id=thread,
+        origin_thread_id=thread,
+        private_dm_id=thread,
+        dm_routine_relay=DmRoutineRelay(uuid.uuid4(), author, uuid.uuid4(), None, "555")
+        if routine
+        else None,
+    )
+
+    events = [
+        make_mcp_tool_use(event_id="tu_read", name=tool, mcp_server_name=slot.name),
+        make_status_idle(event_id="pause", stop_reason=make_requires_action(event_ids=["tu_read"])),
+        make_status_idle(event_id="end"),
+    ]
+    cancel = asyncio.Event()
+    observed: list[ToolConfirmationResult] = []
+    sent_batches: list[tuple[str, list[dict[str, object]]]] = []
+    router = _router(session_bodies=[], dead_session_ids=set(), sent_batches=sent_batches)
+
+    if case == "stop":
+        door_posture = run_module.door_posture
+
+        def observe_decision(posture, *, receivers, decide):
+            async def record(call, receiver):
+                result = await decide(call, receiver)
+                observed.append(result)
+                return result
+
+            return door_posture(posture, receivers=receivers, decide=record)
+
+        monkeypatch.setattr(run_module, "door_posture", observe_decision)
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/events/stream"):
+            return sse_response([event.model_dump(mode="json") for event in events])
+        if request.method == "GET" and path == f"/v1/sessions/{session_id}":
+            if case == "stop" and sent_batches:
+                cancel.set()
+            return httpx.Response(200, json=actual.model_dump(mode="json"))
+        if request.method == "POST" and path == f"/v1/sessions/{session_id}/interrupt":
+            return httpx.Response(200, json=actual.model_dump(mode="json"))
+        return router.dispatch(request)
+
+    async with anthropic.AsyncAnthropic(
+        api_key="test",
+        base_url="https://provider.invalid",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    ) as client:
+        deps = plain_turn_deps(
+            client,
+            sessions,
+            settings=settings,
+            public_url=str(settings.mcp.public_url),
+            tool_safety=ToolSafetyPolicy(
+                denied=(f"reports/{tool}",) if case.endswith("operator-denied") else (),
+                effects={f"reports/{tool}": "write"} if case == "draft-operator-ask" else {},
+            ),
+        )
+        prepared = dataclasses.replace(
+            _prepared_turn(
+                deps=deps,
+                admission=admission,
+                tenant_id=tenant.id,
+                external_user_id=author,
+                ma_session_id=session_id,
+                mapping_id=row.id,
+                session_account_id=account.id,
+            ),
+            snapshot=snapshot,
+        )
+        async with turn_origin(
+            sessions,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            parent_channel_id=thread,
+            thread_id=thread,
+            responder_ma_agent_id=agent.id,
+            responder_name=agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            platform_channel_id=thread,
+            platform_message_id=None if routine else "740000000000000001",
+            own_dm_reach=True,
+            attended=not routine,
+        ):
+            result = await run_prepared(
+                deps,
+                prepared,
+                tenant_id=tenant.id,
+                thread_id=thread,
+                external_user_id=author,
+                attended=not routine,
+                origin="routine" if routine else "chat",
+                cancel=cancel,
+            )
+
+    decisions = [
+        (event["tool_use_id"], event["result"], event.get("deny_message"))
+        for _, batch in sent_batches
+        for event in batch
+        if event["type"] == "user.tool_confirmation"
+    ]
+    assert result.state.error is None, result.state.error
+    refusal = "You can't use this tool here."
+    if case == "stop":
+        assert cancel.is_set()
+        assert [(item.allow, item.deny_message) for item in observed] == [(False, refusal)]
+        assert all(verdict == "deny" for _, verdict, _ in decisions)
+    elif case == "write":
+        assert decisions == [
+            (
+                "tu_read",
+                "deny",
+                "Nothing changed. A person needs to request and confirm this in chat.",
+            )
+        ]
+    elif case in ("routine", "chat", "draft"):
+        assert decisions == [("tu_read", "allow", None)]
+    else:
+        assert decisions == [("tu_read", "deny", refusal)]

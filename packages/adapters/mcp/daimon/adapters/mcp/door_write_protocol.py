@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Literal, Never, cast
 
 from daimon.adapters.mcp.door_transport import (
+    REFUSED_BEFORE_RUNNING,
     BufferedDoorReply,
     DoorRequest,
     public_door_answer,
@@ -21,7 +22,7 @@ from daimon_door import UNCONFIRMED, JsonValue, strict_json
 _INVALID = "invalid write request"
 _SPACE = " \t\r\n"
 _ENVELOPE = frozenset({"jsonrpc", "id", "method", "params"})
-_PARAMS = frozenset({"name", "arguments"})
+_PARAMS = frozenset({"name", "arguments", "_meta"})
 _MAX_JSON_DEPTH = 10
 _MAX_INTEGER_DIGITS = 640
 _INTEGER_LIMIT = 10**_MAX_INTEGER_DIGITS
@@ -42,7 +43,8 @@ class WriteRequestTooLarge(ValueError):
 
 type WriteAnswer = (
     tuple[Success, dict[str, JsonValue]]
-    | tuple[Literal[WriteResolution.REFUSED, WriteResolution.LOST], None]
+    | tuple[Literal[WriteResolution.REFUSED], str | None]
+    | tuple[Literal[WriteResolution.LOST], None]
 )
 
 
@@ -148,6 +150,8 @@ def _request(server: str, text: str) -> WriteRequest:
     params = _members(envelope["params"], decoder)
     if "name" not in params or params.keys() - _PARAMS:
         raise ValueError(_INVALID)
+    # The span reader validates caller metadata along with the other JSON members.
+    # Only the approved arguments and server-generated metadata go to the receiver.
     if strict_json(envelope["jsonrpc"]) != "2.0" or strict_json(envelope["method"]) != "tools/call":
         raise ValueError(_INVALID)
     request_id = strict_json(envelope["id"])
@@ -238,7 +242,7 @@ def _answer_object(body: bytes, content_type: str) -> dict[str, JsonValue]:
     return answer
 
 
-def _success(result: dict[str, JsonValue]) -> WriteAnswer:
+def _visible_content(result: dict[str, JsonValue]) -> str | None:
     content = result.get("content")
     if not isinstance(content, list):
         raise ValueError("invalid receiver response")
@@ -258,7 +262,7 @@ def _success(result: dict[str, JsonValue]) -> WriteAnswer:
         blocks.append(block)
     receipt = ProofReceipt(text="\n".join(texts)) if texts else ProofReceipt()
     result["content"] = blocks
-    return Success(receipt.text), result
+    return receipt.text
 
 
 def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswer:
@@ -277,16 +281,20 @@ def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswe
     public = public_door_answer(admitted, BufferedDoorReply(200, answer))
     if public is None:
         raise ValueError("invalid receiver response")
-    if "error" in public:
-        return WriteResolution.REFUSED, None
+    if isinstance(error := public.get("error"), dict):
+        if error.get("code") not in REFUSED_BEFORE_RUNNING:
+            return WriteResolution.LOST, None
+        message = error.get("message")
+        assert isinstance(message, str)
+        return WriteResolution.REFUSED, ProofReceipt(text=message).text
     result = public.get("result")
     if not isinstance(result, dict):
         raise ValueError("invalid receiver response")
     if result.get("isError") is True:
         if uncertain:
             return WriteResolution.LOST, None
-        return WriteResolution.REFUSED, None
-    return _success(result)
+        return WriteResolution.REFUSED, _visible_content(result)
+    return Success(_visible_content(result)), result
 
 
 def classify_write_response(

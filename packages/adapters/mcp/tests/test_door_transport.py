@@ -453,6 +453,65 @@ async def test_receiver_transport_requires_a_document_exactly_for_tool_calls(
 
 
 @pytest.mark.parametrize(
+    ("tool", "write", "signed", "email_how", "by", "status"),
+    [
+        ("google_mail_draft", True, None, "imported", "rule", 403),
+        ("google_mail_draft", False, None, "imported", "rule", 403),
+        ("rewrite", True, "{}", "imported", "rule", 403),
+        ("google_mail_draft", True, '{"subject":"changed"}', "imported", "rule", 503),
+        ("google_mail_draft", True, "{}", None, "rule", 503),
+        ("google_mail_draft", True, "{}", "imported", "operator", 403),
+    ],
+)
+async def test_receiver_transport_refuses_unauthorized_writes(
+    tool, write, signed, email_how, by, status
+):
+    server = REGISTRATION.model_copy(
+        update={
+            "door": REGISTRATION.door.model_copy(
+                update={"tools": (*REGISTRATION.door.tools, ("google_mail_draft", "write"))}
+            )
+        }
+    )
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({server.name}), doors=(server,)
+    )
+    document = replace(
+        DOCUMENT,
+        place=Placed(
+            "private",
+            None,
+            None,
+            17,
+            (Space("records", "member"),),
+            History(()),
+            private_coverage=None if write else "checked",
+        ),
+        caller=LiveCaller(
+            Person(
+                "360fdee0-9f31-4db4-bacc-4e2466ba728d",
+                "reader@example.test" if email_how else None,
+                email_how,
+            )
+        ),
+        operation=GateOff(by, _sha256(f"records\n{tool}\n{{}}")) if write else Read(),
+    )
+    body = json.loads(CALL)
+    body["params"]["name"] = tool
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        server,
+        signer,
+        "discord:19",
+        NOW,
+        document,
+        transport=httpx.MockTransport(lambda _: pytest.fail("the receiver was contacted")),
+        signed_arguments=signed,
+    )
+    assert reply == BufferedDoorReply(status)
+
+
+@pytest.mark.parametrize(
     "document",
     [
         replace(DOCUMENT, operation=GateOff("rule", _sha256("rewrite"))),
@@ -1653,3 +1712,18 @@ async def test_invalid_embedded_resource_refuses_complete_answer(payload):
 def test_invalid_content_block_refuses_complete_answer(block):
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         _direct_answer("tools/call", _result({"content": [PUBLIC_BLOCKS[0], block]}))
+
+
+def test_receiver_signs_only_card_writes_on_the_approved_write_path() -> None:
+    from daimon_door import CardWrite, document_text
+
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
+    )
+    document = replace(DOCUMENT, operation=CardWrite("proof", _sha256("rewrite")))
+    with pytest.raises(ReservedAudience):
+        signer.door_token(REGISTRATION, "discord:19", NOW, document)
+    token, audience, _ = signer.approved_write_token(REGISTRATION, "discord:19", NOW, document)
+    assert token and audience == document_text(document)
+    with pytest.raises(ReservedAudience):
+        signer.approved_write_token(REGISTRATION, "discord:19", NOW, DOCUMENT)

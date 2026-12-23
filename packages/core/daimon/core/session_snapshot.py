@@ -152,6 +152,7 @@ class DeclaredReceiver(BaseModel):
     digest: _DoorText
     local_url: _DoorText
     channel_scoped: StrictBool
+    writes: tuple[_DoorText, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class DoorSlot(DeclaredReceiver):
@@ -213,6 +214,7 @@ class SessionSnapshot(BaseModel):
             "receiver_vault_id",
             "receiver_only",
             "uses_receiver_session_credentials",
+            "receiver_offered",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -293,6 +295,8 @@ class SessionSnapshot(BaseModel):
     receiver_vault_id: _DoorText | None = None
     receiver_only: StrictBool = False
     uses_receiver_session_credentials: StrictBool = False
+    # Attempt history keyed by name, declaration digest and the agent's declared servers.
+    receiver_offered: tuple[tuple[str, str, str], ...] = ()
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held

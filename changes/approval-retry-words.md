@@ -1,0 +1,1 @@
+- **A failed access check no longer reads as a missing approval.** When Daimon cannot check access before it asks for or sends a Discord room change, it says so and asks the person to try again shortly.

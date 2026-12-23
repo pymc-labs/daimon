@@ -14,6 +14,11 @@ nothing.
 Daimon always asks for its own confirmed actions and permission changes.
 [Publishing](permissions.md#publishing) requires confirmation in restricted sessions. For ordinary third-party writes, enable [Tool safety](https://pymc-labs.github.io/daimon/features/) at the deployment level. Reads usually run without a card. An [explicit ask rule](permissions.md#agent-tool-rules) can require a card even for a read.
 
+When you mention a Claude agent in an eligible public Discord thread, it can
+ask you to approve a change to connected data. The card shows the proposed
+change and updates with the result. These changes always need a card. Direct
+messages, Slack, and Teams have no cards for these changes.
+
 ## Ask or allow writes
 
 The **Approvals** feature has two values. **Ask** is the default and posts the card

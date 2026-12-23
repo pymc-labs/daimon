@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.host_calls import gate_path
+from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.openai_deployment import OpenAIDeployment
 from daimon.core.turn.runtime_manifest import (
@@ -387,3 +388,41 @@ def test_a_self_hosted_agent_asks_before_a_gated_call_whatever_the_switch_says(
     request = cast(Any, SimpleNamespace(answers_on=None, platform="slack"))
 
     assert asks_before_gated_calls(provider, settings, request) is asks
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "changes", "eligible"),
+    [
+        ("room", {"hold": object()}, False),
+        ("room", {"shared_owner": uuid.UUID(int=1)}, False),
+        ("room", {"shared_channel": True}, False),
+        ("room", {"source_shared": True}, False),
+        ("room", {"source_sealed": True}, False),
+        ("room", {"origin_seal_ids": {"sealed"}}, False),
+        ("room", {"relay_scoped": True}, False),
+        (routine_scope_thread(uuid.UUID(int=1)), {}, False),
+        ("dm:owner", {}, True),
+        ("dm:owner", {"dm_routine_relay": object()}, True),
+    ],
+)
+def test_hosted_receiver_places_keep_a_stable_list(thread_id, changes, eligible):
+    from types import SimpleNamespace
+
+    from daimon.core.turn.runtime_manifest import _hosted_receiver_place
+
+    admission = SimpleNamespace(
+        **(
+            {
+                "hold": None,
+                "shared_owner": None,
+                "shared_channel": False,
+                "source_shared": False,
+                "source_sealed": False,
+                "origin_seal_ids": frozenset(),
+                "relay_scoped": False,
+            }
+            | changes
+        )
+    )
+    request = SimpleNamespace(platform="discord", thread_id=thread_id, admission=admission)
+    assert _hosted_receiver_place(request) is eligible

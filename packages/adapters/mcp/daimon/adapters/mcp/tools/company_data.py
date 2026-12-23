@@ -35,7 +35,6 @@ from daimon.adapters.mcp.personal_decision import (
     Entrance,
     PersonalDecision,
     PersonalRefused,
-    PersonalRelease,
     Reason,
 )
 from daimon.adapters.mcp.personal_relay import exchange_personal, refusal_answer
@@ -74,7 +73,7 @@ class _Decide(Protocol):
         token: str,
         target: PersonalRegistration,
         admitted: DoorRequest,
-    ) -> PersonalDecision | PersonalRelease: ...
+    ) -> PersonalDecision: ...
 
 
 class _HubLogin:
@@ -175,7 +174,6 @@ def register_company_data_tools(
             decision = await decide(
                 entrance=caller.entrance, token=caller.token, target=target, admitted=_LIST
             )
-            assert isinstance(decision, PersonalDecision)
             if not decision.reads:
                 raise PersonalRefused("connection")
             tenant_id = decision.binding.identity.tenant_id

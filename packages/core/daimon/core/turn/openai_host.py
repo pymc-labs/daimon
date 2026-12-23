@@ -134,6 +134,7 @@ class OpenAIHostRuntime(TurnRuntime):
     authorization: Authorization
     controls: SessionControls
     mcp_secrets: MCPSecretResolver | None = field(default=None, kw_only=True)
+    origin_bound_mcp: bool = field(default=False, kw_only=True)
     price: ProviderPrice | None = None
     infrastructure: Callable[[UsageObservation], Awaitable[Decimal | None]] = unknown_infrastructure
     #: Enforces the row's spend limit host-side; set when the profile has no native cap.
@@ -828,6 +829,8 @@ async def _prepare_with_runtime(
             )
         return settled
 
+    from daimon.core.turn.runtime_manifest import has_hosted_receiver
+
     return PreparedTurn(
         admission=request.admission,
         ma_session_id=ref.id,
@@ -838,7 +841,11 @@ async def _prepare_with_runtime(
         _record=record,
         backend=backend,
         session_ref=ref,
-        native_chat_session_id=binding.native_refs.get("daimon_chat_session_id"),
+        native_chat_session_id=(
+            None
+            if runtime.origin_bound_mcp and has_hosted_receiver(request.deps.settings, request)
+            else binding.native_refs.get("daimon_chat_session_id")
+        ),
         continuity=continuity,
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,

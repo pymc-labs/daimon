@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -93,6 +93,7 @@ from daimon.adapters.discord.provider_actions import (
     provider_action_options,
 )
 from daimon.adapters.discord.reactions import QUEUED, WORKING
+from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.startup_replay import completed_orphan_text
@@ -164,8 +165,10 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.discord_card import card_message_body
 from daimon.core.discord_rest import classify_discord_member_404, reader_from_settings
+from daimon.core.door_selection import eligible_agent_doors
 from daimon.core.errors import DaimonError, TurnError, UserFacingError
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
@@ -190,7 +193,9 @@ from daimon.core.platform_words import words_for
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
 from daimon.core.selfhosted_models import open_side_calls
+from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
+from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -213,6 +218,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
+from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
@@ -257,10 +263,13 @@ from daimon.core.turn.admission import (
     StandingRequest,
     admit,
     backend_facts,
+    complete_opened_thread_admission,
     is_direct_mention_admission,
 )
+from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.bookkeeping import orphan_scope, release_turn_markers
 from daimon.core.turn.ceiling import turn_deadline
+from daimon.core.turn.driver import cancel_and_drain
 from daimon.core.turn.errors import (
     AdmissionDenialReason,
     BackendRefusalCause,
@@ -301,7 +310,7 @@ from daimon.core.workflows import chat_cards
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
-from mux.profiles import get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, get_profile
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -832,6 +841,9 @@ class DaimonBot(commands.Bot):
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
+        self._room_write_cards = RoomWriteApprovals()
+        self._room_write_recovery_started = False
+        self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
@@ -1317,6 +1329,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
+        self._room_write_cards.stop_startup_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
         # Pending auto batches are unasked-for turns that have not started;
@@ -1383,6 +1396,7 @@ class DaimonBot(commands.Bot):
     async def setup_hook(self) -> None:
         """Arm orphan recovery and load command Cogs before on_ready syncs the tree."""
         self.start_orphan_recovery()
+        await self._start_room_write_card_recovery()
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
@@ -1937,6 +1951,44 @@ class DaimonBot(commands.Bot):
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
 
+    async def _start_room_write_card_recovery(self) -> None:
+        lease = self.runtime.gateway_lease
+
+        def may_edit() -> bool:
+            return (
+                lease is not None
+                and lease.held
+                and not self.runtime.ownership_lost.is_set()
+                and not self.draining
+                and not self.is_closed()
+            )
+
+        if self._room_write_recovery_started or not may_edit():
+            return
+        self._room_write_recovery_started = True
+        # Snapshot the card locators before the gateway accepts a turn.
+        try:
+            async with asyncio.timeout(2), self.runtime.sessionmaker() as session:
+                rows = await write_proofs.recent_posted_cards(session)
+        except Exception as error:
+            log.warning("door.approval_startup_read_failed", error_type=type(error).__name__)
+            return
+        if rows:
+            self._spawn(
+                self._room_write_cards.reconcile_startup(
+                    [
+                        row
+                        for row in rows
+                        if row.evidence.source.guild_id.isdecimal()
+                        and self._allows_guild(int(row.evidence.source.guild_id))
+                    ],
+                    client=self,
+                    servers=self.runtime.settings.mcp_identity.doors,
+                    may_edit=may_edit,
+                    sessions=self.runtime.sessionmaker,
+                )
+            )
+
     def start_orphan_recovery(self) -> None:
         """Start the boot sweep before the gateway can deliver a turn.
 
@@ -2467,9 +2519,7 @@ class DaimonBot(commands.Bot):
             self._unedited.clear()
             self._gateway_live = False
         elif event == "raw_message_edit" and args:
-            self._unedited.pop(args[0].message_id, None)
-        elif event == "message_edit" and args:
-            self._unedited.pop(args[0].id, None)
+            self._forget_if_edited(args[0])
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
         if event == "message" and args and isinstance(args[0], discord.Message):
@@ -3312,7 +3362,10 @@ class DaimonBot(commands.Bot):
         )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Remember the clicker's name for /billing; the command tree handles the rest."""
+        """Remember the clicker's name for /billing and take a press on a write approval card.
+
+        The command tree handles the rest.
+        """
         if not self._allows_guild(interaction.guild_id):
             return
         remember_guild_user(
@@ -3321,6 +3374,27 @@ class DaimonBot(commands.Bot):
         remember_guild_channels(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, channels=[interaction.channel]
         )
+        await self._room_write_cards.handle_press(interaction)
+
+    def _forget_if_edited(self, payload: discord.RawMessageUpdateEvent) -> None:
+        """Stop treating a message as original, unless this update proves nobody edited it.
+
+        Discord also sends a full update when a thread opens on the message or a link
+        preview arrives. It repeats the text and the files and has a null edit time.
+        """
+        message = self._unedited.get(payload.message_id)
+        data = payload.data
+        files = cast("list[dict[str, object]] | None", data.get("attachments"))
+        if (
+            message is not None
+            and data.get("edited_timestamp", "") is None
+            and data.get("content") == message.content
+            and files is not None
+            and [str(file.get("id")) for file in files]
+            == [str(file.id) for file in message.attachments]
+        ):
+            return
+        self._unedited.pop(payload.message_id, None)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         """An edit that adds a mention of the bot answers like a fresh mention.
@@ -3330,7 +3404,7 @@ class DaimonBot(commands.Bot):
         alone, since the ledger can no longer tell whether it was answered. One
         that already has a thread is answered in that thread.
         """
-        self._unedited.pop(payload.message_id, None)
+        self._forget_if_edited(payload)
         if self.user is None or payload.guild_id is None:
             return
         data = payload.data
@@ -3738,12 +3812,22 @@ class DaimonBot(commands.Bot):
                 # overlapping turns on the same session must not interleave. After the
                 # in-flight thread turn completes, the queue drains once into a single
                 # composite follow-up turn.
+                direct = claimed is MessageClaim.NEW and live_typed_mention and not ticket.waited
                 if not isinstance(message.channel, discord.Thread):
                     created_thread_ids: list[int] = []
                     try:
-                        await self._handle_mention(
-                            message, guild_id, tenant_id, created_thread_ids=created_thread_ids
-                        )
+                        if direct and self.runtime.settings.mcp_identity.doors:
+                            await self._handle_mention(
+                                message,
+                                guild_id,
+                                tenant_id,
+                                created_thread_ids=created_thread_ids,
+                                live_typed_mention=True,
+                            )
+                        else:
+                            await self._handle_mention(
+                                message, guild_id, tenant_id, created_thread_ids=created_thread_ids
+                            )
                         # Drain-always: _handle_mention never raises after its own
                         # boundary, so this runs on both success and turn failure —
                         # a follow-up queued behind a failing originating turn still
@@ -3776,7 +3860,7 @@ class DaimonBot(commands.Bot):
                 self._thread_stops.claim(thread_id)
                 self._track_processing_task(thread_id)
                 try:
-                    if claimed is MessageClaim.NEW and live_typed_mention and not ticket.waited:
+                    if direct:
                         await self._handle_mention(
                             message, guild_id, tenant_id, live_typed_mention=True
                         )
@@ -5935,6 +6019,52 @@ class DaimonBot(commands.Bot):
                 failure_surface=failure_surface,
             )
 
+    async def _opened_thread_facts(
+        self,
+        thread: discord.Thread,
+        admission: Admission,
+        *,
+        tenant_id: uuid.UUID,
+        cancel: asyncio.Event,
+    ) -> bool:
+        if cancel.is_set():
+            return False
+        try:
+            async with self.runtime.sessionmaker() as session:
+                rows = await list_channel_facts(session, tenant_id=tenant_id)
+        except SQLAlchemyError as exc:
+            log.warning("discord.opened_thread_facts_failed", error_type=type(exc).__name__)
+            return False
+        if any(
+            row.channel_id == str(thread.id)
+            and row.parent_id == str(thread.parent_id)
+            and row.public_thread
+            for row in rows
+        ):
+            return True
+
+        # A create response can arrive before the gateway event. reconcile()
+        # observes the publisher with asyncio.wait, so cancelling this waiter
+        # leaves the shared publisher and its other waiters running.
+        budget = admission.facts_wait
+        remaining = FACTS_WAIT_S - budget.waited_s
+        if remaining <= 0 or cancel.is_set():
+            return False
+        started = monotonic()
+        refresh = asyncio.create_task(self._audience_sync.reconcile(thread.guild))
+        stop = asyncio.create_task(cancel.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {refresh, stop}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            return refresh in done and not cancel.is_set() and refresh.result()
+        except Exception as exc:
+            log.warning("discord.opened_thread_refresh_failed", error_type=type(exc).__name__)
+            return False
+        finally:
+            await cancel_and_drain(refresh, stop)
+            budget.waited_s += monotonic() - started
+
     async def _orchestrate_observed_guarded(
         self,
         message: discord.Message,
@@ -6188,6 +6318,7 @@ class DaimonBot(commands.Bot):
             requester_id=message.author.id,
         )
         is_thread_mention = thread is not None
+        created_thread: discord.Thread | None = None
         if thread is None:
 
             def _answer_in(opened: discord.Thread) -> discord.Thread:
@@ -6200,6 +6331,8 @@ class DaimonBot(commands.Bot):
                 return opened
 
             async def _open_thread() -> discord.Thread:
+                nonlocal created_thread
+
                 # An edit added the mention to a message someone had already threaded.
                 started = message.thread
                 if started is not None and started.parent_id == message.channel.id:
@@ -6310,6 +6443,7 @@ class DaimonBot(commands.Bot):
                 if created_thread_ids is not None:
                     created_thread_ids.append(opened.id)
                 await recorder.opened_thread(opened)
+                created_thread = opened
                 return opened
 
             discord_settings = self.runtime.settings.discord
@@ -6562,6 +6696,71 @@ class DaimonBot(commands.Bot):
             mention_ids=tuple(str(u.id) for u in message.mentions if not getattr(u, "bot", True)),
             attachments=tuple(message.attachments),
         )
+
+        def still_original() -> bool:
+            mentions = tuple(str(u.id) for u in message.mentions if not getattr(u, "bot", True))
+            return (
+                self._unedited.get(request.message_id) is message
+                and message.edited_at is None
+                and message.content == request.text
+                and message.author.id == request.author_id
+                and tuple(message.attachments) == request.attachments
+                and request.mention_ids == mentions
+            )
+
+        def typed_mention(bot_user: discord.ClientUser | None) -> bool:
+            return (
+                live_typed_mention
+                and bot_user is not None
+                and is_public_thread(thread)
+                and content_override is None
+                and request.message_id != request.channel_id
+                and not request.edited
+                and has_explicit_mention(request.text, bot_user.id)
+                and message.edited_at is None
+                and not is_eval_tenant(tenant_id)
+            )
+
+        def is_opening_mention(
+            destination: discord.Thread, bot_user: discord.ClientUser | None
+        ) -> bool:
+            return (
+                destination is created_thread
+                and destination.id == request.message_id
+                and destination.parent_id == request.channel_id
+                and str(destination.guild.id) == guild_id
+                and bot_user is not None
+                and destination.owner_id == bot_user.id
+                and typed_mention(bot_user)
+            )
+
+        async def open_receiver_place(current: Admission) -> Admission:
+            if not is_opening_mention(thread, self.user) or not still_original():
+                return current
+            completed = complete_opened_thread_admission(current, thread_id=str(thread.id))
+            if (
+                completed is not None
+                and await self._opened_thread_facts(
+                    thread, current, tenant_id=tenant_id, cancel=cancel
+                )
+                and still_original()
+                and not cancel.is_set()
+            ):
+                return completed
+            return current
+
+        receiver_settings = self.runtime.turn_deps.settings
+        revision = admission.backend_revision
+        hosted_receiver_backend = (
+            revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
+        )
+        if (
+            not hosted_receiver_backend
+            and is_opening_mention(thread, self.user)
+            and receiver_settings is not None
+            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+        ):
+            admission = await open_receiver_place(admission)
 
         # --- Stage two: bind_session (find-or-create, mapping write,
         # recorder binding) -- bind_session(). ---
@@ -6956,30 +7155,13 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
-        def still_original() -> bool:
-            mentions = tuple(str(u.id) for u in message.mentions if not getattr(u, "bot", True))
-            return (
-                self._unedited.get(request.message_id) is message
-                and message.edited_at is None
-                and message.content == request.text
-                and message.author.id == request.author_id
-                and tuple(message.attachments) == request.attachments
-                and request.mention_ids == mentions
-            )
+        if prepared.hosted_receiver_mounted:
+            prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
 
         direct_mention_message_id = (
             str(request.message_id)
-            if live_typed_mention
-            and is_thread_mention
-            and is_public_thread(thread)
-            and content_override is None
-            and request.message_id != request.channel_id
-            and not request.edited
-            # The session can end during the awaits above.
-            and self.user is not None  # pyright: ignore[reportUnnecessaryComparison]
-            and has_explicit_mention(request.text, self.user.id)
-            and message.edited_at is None
-            and not is_eval_tenant(tenant_id)
+            if (not hosted_receiver_backend or prepared.hosted_receiver_mounted)
+            and typed_mention(self.user)
             and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
             else None
         )
@@ -7011,6 +7193,23 @@ class DaimonBot(commands.Bot):
             ),
             mention_check=still_original,
         )
+
+        from daimon.core.config import DoorServer
+        from daimon.core.door_issue import IssuedApproval
+        from daimon.core.turn.posture import ToolConfirmationResult
+
+        async def wait_for_room_write(
+            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
+        ) -> ToolConfirmationResult:
+            assert issued.apply_live is not None
+            return await self._room_write_cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=thread,
+                sessions=self.runtime.sessionmaker,
+                apply_live=issued.apply_live,
+                stopped=stopped,
+            )
 
         outcome: RunOutcome | None = None
         archive_after = False
@@ -7066,6 +7265,15 @@ class DaimonBot(commands.Bot):
                         client=self,
                     ),
                     active_turn_message_id=marked_message_id,
+                    room_write=(
+                        RoomWriteHost(
+                            self._room_write_admission,
+                            KnownName(message.author.display_name, message.author.name),
+                            wait_for_room_write,
+                        )
+                        if direct_mention_message_id is not None
+                        else None
+                    ),
                     direct_mention_message_id=origin.direct_mention_message_id,
                     mention_check=still_original,
                     **provider_action_options(

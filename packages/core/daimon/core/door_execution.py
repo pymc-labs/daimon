@@ -19,6 +19,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core.call_place import CallPlace, of_turn
+from daimon.core.caller_proof import REFUSE_UNVERIFIED_PRIVATE_CHAT
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -27,6 +28,7 @@ from daimon.core.mcp_auth import (
     PersonalKeyFacts,
     SessionCredential,
     confirm_personal_key_status,
+    live_session_token_row,
 )
 from daimon.core.mcp_identity import parse_door_binding
 from daimon.core.mux_backend import resource_scope
@@ -48,6 +50,7 @@ from daimon.core.stores.domain import (
     Role,
     ThreadSessionRow,
     TurnOriginRow,
+    WriteProofRow,
 )
 from daimon.core.stores.external_ids import personal_email
 from daimon.core.stores.identity import (
@@ -57,7 +60,7 @@ from daimon.core.stores.identity import (
     lock_platform_principal,
     valid_personal_key_owner,
 )
-from daimon.core.stores.mcp_tokens import lock_personal_cli_key
+from daimon.core.stores.mcp_tokens import lock_personal_cli_key, read_locked_door_token
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
@@ -65,6 +68,7 @@ from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
+from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
@@ -83,6 +87,7 @@ from sqlalchemy.util import greenlet_spawn
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.door_hosted import HostedCredential
     from daimon.core.personal_access import (
         ConfirmedPersonalScope,
         PersonalEvidenceRefusal,
@@ -133,6 +138,7 @@ class PrivateReadPin:
     origin_id: UUID
     grant: str
     lease: Lease
+    message_id: str | None = None
 
 
 async def read_private_stamp(
@@ -150,6 +156,7 @@ async def read_private_stamp(
     origin = await read_execution_origin(
         session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
     )
+    confirming = locked_lease is not None
     if locked_lease is None:
         active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
         if isinstance(active, str):
@@ -160,9 +167,24 @@ async def read_private_stamp(
         or origin.id != pin.origin_id
         or origin.thread_id != slot.thread.thread_id
         or not origin.own_dm_reach
-        or (origin.lease_holder, origin.lease_fence) != (locked_lease.holder, locked_lease.fence)
     ):
         raise ExecutionRefused("changed")
+    if pin.message_id is not None and (
+        origin.platform_message_id != pin.message_id
+        or origin.platform_channel_id != origin.parent_channel_id
+        or origin.direct_mention_message_id is not None
+        or origin.helper_key is not None
+    ):
+        raise ExecutionRefused("changed")
+    stamp = origin.lease_holder, origin.lease_fence
+    if stamp != (locked_lease.holder, locked_lease.fence):
+        # The same locked execution already had a live stamp. Stop can
+        # withdraw it before the turn loop records the cancellation.
+        raise ExecutionRefused(
+            "cancelled"
+            if confirming and pin.message_id is not None and stamp == (None, None)
+            else "changed"
+        )
     return origin
 
 
@@ -179,8 +201,9 @@ class ExecutionFacts:
 class ExecutionRefused(Exception):
     reason: RefusalReason
 
-    def __init__(self, reason: RefusalReason) -> None:
+    def __init__(self, reason: RefusalReason, message: str | None = None) -> None:
         self.reason = reason
+        self.message = message
         super().__init__(reason)
 
 
@@ -316,7 +339,12 @@ async def identify_private_read(
         _, lease = await _read_acquisition(
             session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
         )
-        pin = PrivateReadPin(origin.id, credential.grant, lease)
+        message_id = None
+        if credential.routine_execution is None:
+            message_id = origin.platform_message_id
+            if not message_id or not message_id.strip():
+                raise ExecutionRefused("invocation")
+        pin = PrivateReadPin(origin.id, credential.grant, lease, message_id)
         return pin, await read_private_stamp(session, pin=pin), mapping
 
 
@@ -345,6 +373,155 @@ async def lock_private_read(
         if current != mapping:
             raise ExecutionRefused("changed")
         return lease
+
+
+@dataclass(frozen=True, slots=True)
+class HostedReadPin:
+    origin: TurnOriginRow
+    binding: ProviderBinding
+    lease: Lease
+
+
+async def identify_hosted_read(
+    session: AsyncSession, *, credential: HostedCredential
+) -> HostedReadPin:
+    """Locate the account's lease by the origin stamp, even if its slot uses another channel."""
+    with _execution_errors():
+        origin = await _hosted_origin(session, credential)
+        _hosted_invocation(origin)
+        channel = await mux_state.held_lease_channel(session, origin=origin)
+        if channel is None:
+            raise ExecutionRefused("changed")
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(origin.tenant_id), platform="discord", channel_id=channel
+                ),
+                thread_id=origin.thread_id,
+            ),
+            account_id=str(origin.account_id),
+        )
+        binding = await mux_state.read_execution_binding(session, slot, lock=False)
+        active = await mux_state.current_lease(session, slot, lock=False)
+        if isinstance(binding, str) or binding.provider not in DAIMON_RECORD_PROVIDERS:
+            raise ExecutionRefused("changed")
+        if isinstance(active, str):
+            raise ExecutionRefused("changed")
+        lease, _ = active
+        await _check_hosted_stamp(session, credential, origin, lease)
+        return HostedReadPin(origin, binding, lease)
+
+
+async def _hosted_origin(session: AsyncSession, credential: HostedCredential) -> TurnOriginRow:
+    origin = await read_execution_origin(
+        session,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        grant=credential.grant,
+        lock="none",
+    )
+    if (
+        isinstance(origin, str)
+        or str(origin.id) != credential.grant
+        or derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != credential.agent_id
+        or not origin.attended
+        or origin.human_invocation is not True
+        or origin.shared_channel
+    ):
+        raise ExecutionRefused("changed")
+    return origin
+
+
+def _hosted_invocation(origin: TurnOriginRow) -> None:
+    private = origin.thread_id.startswith("dm:")
+    if origin.lease_holder is not None and (
+        origin.lease_fence is None or not private and origin.direct_mention_message_id is None
+    ):
+        raise ExecutionRefused("cancelled")
+    if not origin.platform_message_id or origin.lease_holder is None:
+        raise ExecutionRefused("invocation", REFUSE_UNVERIFIED_PRIVATE_CHAT if private else None)
+
+
+def _origin_read_identity(origin: TurnOriginRow) -> tuple[object, ...]:
+    return (
+        origin.id,
+        origin.platform_message_id,
+        origin.parent_channel_id,
+        origin.thread_id,
+        origin.tenant_id,
+        origin.account_id,
+        origin.chat_session_id,
+        origin.responder_name,
+        origin.responder_ma_agent_id,
+        origin.memory_read_only,
+    )
+
+
+async def _check_hosted_stamp(
+    session: AsyncSession, credential: HostedCredential, origin: TurnOriginRow, lease: Lease
+) -> None:
+    await _require_not_cancelled(session, pin=lease)
+    _hosted_invocation(origin)
+    if (origin.lease_holder, origin.lease_fence) != (lease.holder, lease.fence):
+        raise ExecutionRefused("changed")
+    if origin.thread_id.startswith("dm:"):
+        if not origin.platform_message_id:
+            raise ExecutionRefused("invocation")
+        await read_private_stamp(
+            session,
+            pin=PrivateReadPin(origin.id, credential.grant, lease, origin.platform_message_id),
+            locked_lease=lease,
+        )
+    else:
+        stamp = await read_stamp_in(
+            session, origin_id=origin.id, grant=credential.grant, lease=lease
+        )
+        if stamp is None or stamp.author_id != credential.asker_user_id:
+            raise ExecutionRefused("invocation")
+
+
+async def lock_hosted_read(
+    session: AsyncSession, *, credential: HostedCredential, pin: HostedReadPin
+) -> float:
+    """Revalidate the bound turn and registry row and return its signing deadline."""
+    with _execution_errors():
+        slot = pin.lease.slot
+        binding = await mux_state.read_execution_binding(session, slot, lock=True)
+        active = await mux_state.current_lease(session, slot, lock=True, expected=pin.lease)
+        if (
+            isinstance(binding, str)
+            or (binding.id, binding.generation, binding.provider, binding.profile)
+            != (pin.binding.id, pin.binding.generation, pin.binding.provider, pin.binding.profile)
+            or isinstance(active, str)
+        ):
+            raise ExecutionRefused("changed")
+        lease, _ = active
+        await lock_origin_grant(session, grant=credential.grant)
+        await _require_not_cancelled(session, pin=lease)
+        origin = await _hosted_origin(session, credential)
+        await _check_hosted_stamp(session, credential, origin, lease)
+        if _origin_read_identity(origin) != _origin_read_identity(pin.origin):
+            raise ExecutionRefused("changed")
+        row = await read_locked_door_token(session, jti=credential.jti)
+        if (
+            row is None
+            or row.surface != "provider_turn"
+            or not live_session_token_row(
+                row, authority=credential, jti=credential.jti, expires_at=credential.expires_at
+            )
+        ):
+            raise ExecutionRefused("changed")
+        sampled_at = _credential_now()
+        now = await mux_state.database_clock(session)
+        expires_at = min(
+            credential.expires_at,
+            origin.expires_at,
+            lease.expires_at - LEASE_MARGIN,
+        )
+        if expires_at <= now:
+            raise ExecutionRefused("expired")
+        return sampled_at + (expires_at - now).total_seconds()
 
 
 async def _compare_execution(
@@ -603,6 +780,25 @@ async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin | L
         if record == "invalid" or record.operation.key != key or record.slot != pin.slot:
             raise ExecutionRefused("invalid")
         raise ExecutionRefused("cancelled")
+
+
+async def require_write_dispatch(session: AsyncSession, *, pin: ExecutionPin) -> None:
+    """Check both forms of Stop on the first-send guard's transaction."""
+    origin = await read_execution_origin(
+        session,
+        tenant_id=pin.tenant_id,
+        account_id=pin.account_id,
+        grant=pin.grant,
+        lock="none",
+    )
+    if isinstance(origin, str) or (
+        origin.id,
+        origin.direct_mention_message_id,
+        origin.lease_holder,
+        origin.lease_fence,
+    ) != (pin.origin_id, pin.message_id, pin.holder, pin.fence):
+        raise ExecutionRefused("changed")
+    await _require_not_cancelled(session, pin=pin)
 
 
 @dataclass(frozen=True)
@@ -1658,12 +1854,14 @@ async def run_proof_transaction[T](
     build: Callable[[write_proofs.CompareAuthority], write_proofs.AuthorityEvent],
     observe: Callable[[AsyncSession, ExecutionFacts], Awaitable[T]],
     confirm: ProofComparison[T],
+    claim_committed: Callable[[WriteProofRow], None] | None = None,
 ) -> write_proofs.Result:
     """Compare live proof authority in the store's transaction.
 
     Build once from pinned inputs. Callbacks perform local database work only.
     Confirm the original credential, candidate and subjects on A, returning
-    authority and its absolute monotonic cutoff. A result conveys no permit.
+    authority and its absolute monotonic cutoff. Record an acknowledged claim before
+    cleanup so its caller can settle it even if cleanup exceeds the deadline.
     """
     p = pin.execution
     _acquisition(p)
@@ -1800,6 +1998,12 @@ async def run_proof_transaction[T](
                 approval_expiry = row.expires_at
             await check(tx.original.db, approval_expiry=approval_expiry)
             await tx.commit()
+            if (
+                claim_committed is not None
+                and row is not None
+                and result.outcome is write_proofs.Outcome.CLAIMED
+            ):
+                claim_committed(row)
     check_time()
     return result
 

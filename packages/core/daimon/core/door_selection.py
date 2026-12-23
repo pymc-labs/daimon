@@ -26,6 +26,7 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_auth import SessionCredential
+from daimon.core.mcp_identity import PRIVATE_DRAFT as PRIVATE_DRAFT
 from daimon.core.mcp_identity import identity_relay_urls, session_kind_for_thread
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
@@ -36,6 +37,7 @@ from daimon.core.place_decision import (
     Placed,
     PlaceDecision,
     Restriction,
+    Unplaced,
     decide_operation,
     is_receiver_tool_restricted,
     receiver_restriction,
@@ -43,7 +45,9 @@ from daimon.core.place_decision import (
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
+from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
+from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
 from pydantic import BaseModel, TypeAdapter
@@ -60,6 +64,8 @@ class DoorRequest:
     settings: Settings = field(repr=False)
     candidates: tuple[DoorRegistration, ...]
     caller: CallPlace
+    run_account: uuid.UUID | None = None
+    room_writes: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +123,12 @@ def declared_door_choice(registration: DoorRegistration, declaration: DoorServer
     tools, public_card = declaration.door.tools, declaration.door.public_card
     return DoorChoice(
         registration,
-        tuple(name for name, kind in tools if kind == "read"),
-        tuple(name for name, kind in tools if kind != "read" and public_card(name)),
+        tuple(name for name, kind in tools if kind == "read" and name != PRIVATE_DRAFT),
+        tuple(
+            name
+            for name, kind in tools
+            if (kind == "write" if name == PRIVATE_DRAFT else kind != "read" and public_card(name))
+        ),
     )
 
 
@@ -131,6 +141,8 @@ def write_may_be_asked(
     restrictions: tuple[Restriction, ...],
 ) -> bool:
     """Whether a person may be asked to approve this write. Nothing makes it automatic."""
+    if tool == PRIVATE_DRAFT:
+        return False
     server, door = declaration.name, declaration.door
     rule = receiver_restriction(restrictions, server=server, tool=tool)
     decision = decide(
@@ -313,6 +325,8 @@ def door_conflicts(
     connections: DoorConnections,
     hidden: frozenset[str] = frozenset(),
     vault_urls: Collection[str] = (),
+    normalize_name: Callable[[str], str] = str,
+    other_receiver_urls: Collection[str] = (),
     on_name_conflict: Callable[[str], None] | None = None,
 ) -> bool:
     try:
@@ -329,14 +343,14 @@ def door_conflicts(
         for tool in (*saved_tools, *effective_tools)
         if isinstance(tool, BetaManagedAgentsMCPToolset)
     )
-    if registration.name in names:
+    if normalize_name(registration.name) in {normalize_name(name) for name in names}:
         if on_name_conflict is not None:
             on_name_conflict(registration.name)
         return True
     urls = connections.urls.union(vault_urls, (server.url for server in ordinary_servers))
     return any(
         same_receiver_endpoint(address, url) is not False
-        for address in (registration.local_url, registration.upstream_url)
+        for address in (registration.local_url, registration.upstream_url, *other_receiver_urls)
         for url in urls
     )
 
@@ -352,10 +366,26 @@ def report_receiver_name_conflict(
     )
 
 
-def _agent_doors(
-    settings: Settings, candidates: Collection[DoorRegistration], agent: BetaManagedAgentsAgent
+def _receiver_declared_for(
+    declaration: DoorServer, *, agent_name: str, workspace: str | None = None
+) -> bool:
+    """Whether a declared receiver offers reads to this agent in the given workspace."""
+    return (
+        declaration.channel_scoped is False
+        and any(kind == "read" for _, kind in declaration.door.tools)
+        and agent_name in declaration.agents
+        and (workspace is None or declaration.workspaces == frozenset({workspace}))
+    )
+
+
+def eligible_agent_doors(
+    settings: Settings,
+    agent: BetaManagedAgentsAgent,
+    *,
+    candidates: Collection[DoorRegistration] | None = None,
+    workspace: str | None = None,
 ) -> list[tuple[DoorRegistration, DoorServer]]:
-    """The candidates this agent may ever read, before any question of place."""
+    """The eligible registrations this agent may read, before checking the room."""
     eligible = eligible_door_registrations(settings)
     declarations = {door.name: door for door in settings.mcp_identity.doors}
     public_url = settings.mcp.public_url
@@ -377,11 +407,35 @@ def _agent_doors(
     return [
         (registration, declaration)
         for registration in eligible
-        if registration in candidates
-        and (declaration := declarations[registration.name]).channel_scoped is False
-        and any(kind == "read" for _, kind in declaration.door.tools)
-        and agent.name in declaration.agents
+        if (candidates is None or registration in candidates)
+        and _receiver_declared_for(
+            declaration := declarations[registration.name],
+            agent_name=agent.name,
+            workspace=workspace,
+        )
     ]
+
+
+def is_room_routine(caller: CallPlace) -> bool:
+    return (
+        caller.path in (("routine", "discord", "channel"), ("routine", "discord", "thread"))
+        and caller.routine_id is not None
+        and caller.person is None
+        and caller.held is None
+        and not caller.attended
+        and not caller.reach
+        and _nonblank(caller.asker_user_id)
+        and _nonblank(caller.room_id)
+    )
+
+
+def room_routine_request(
+    settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
+) -> DoorRequest | None:
+    candidates = eligible_door_registrations(settings)
+    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
+        return DoorRequest(settings, candidates, caller, run_account=account_id)
+    return None
 
 
 async def placed_doors(
@@ -393,9 +447,12 @@ async def placed_doors(
     clock: Callable[[], dt.datetime],
 ) -> tuple[DoorChoice, ...]:
     private_listing = _private_catalogue_caller(request.caller)
-    if not request.candidates or not (_personal_caller(request.caller) or private_listing):
+    room_routine = is_room_routine(request.caller)
+    if not request.candidates or not (
+        _personal_caller(request.caller) or private_listing or room_routine
+    ):
         return ()
-    requested = _agent_doors(request.settings, request.candidates, agent)
+    requested = eligible_agent_doors(request.settings, agent, candidates=request.candidates)
     if private_listing and requested:
         from daimon.core.stores.tenants import get_tenant
 
@@ -411,10 +468,15 @@ async def placed_doors(
         ]
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
-        if private_listing:
-            reads = declared_door_choice(registration, declaration).reads
-            if reads:
-                choices.append(DoorChoice(registration, reads))
+        if private_listing or room_routine:
+            declared = declared_door_choice(registration, declaration)
+            writes = (
+                (PRIVATE_DRAFT,)
+                if private_listing and request.caller.attended and PRIVATE_DRAFT in declared.writes
+                else ()
+            )
+            if declared.reads or writes:
+                choices.append(DoorChoice(registration, declared.reads, writes))
             continue
         name = registration.name
         decision = await decide_operation(
@@ -429,25 +491,36 @@ async def placed_doors(
         reads = tuple(
             tool for tool in declared.reads if _read_permitted(decision, policy, name, tool)
         )
-        writes = tuple(
-            tool
-            for tool in declared.writes
-            if write_may_be_asked(
-                declaration,
-                caller=request.caller,
-                tool=tool,
-                policy=policy,
-                restrictions=decision.restrictions,
-            )
+        writes = (
+            _room_writes(request.caller, declared, declaration, policy, decision.restrictions)
+            if request.room_writes
+            else ()
         )
-        # The relay serves no write yet, so a write alone would install a dead connection.
+        # A receiver must already be available for reads before offering approvals.
         if reads:
             choices.append(DoorChoice(registration, reads, writes))
     return tuple(choices)
 
 
+def _room_writes(
+    caller: CallPlace,
+    choice: DoorChoice,
+    declaration: DoorServer,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+) -> tuple[str, ...]:
+    return tuple(
+        tool
+        for tool in choice.writes
+        if write_may_be_asked(
+            declaration, caller=caller, tool=tool, policy=policy, restrictions=restrictions
+        )
+    )
+
+
 PERSONAL_GOOGLE_TOOLS: Final = frozenset(
     {
+        PRIVATE_DRAFT,
         "google_mail_find",
         "google_mail_labels",
         "google_mail_settings",
@@ -459,14 +532,18 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
 )
 
 
-async def listed_reads(
+async def listed_session_tools(
     sessions: async_sessionmaker[AsyncSession],
     *,
     declaration: DoorServer,
     credential: SessionCredential,
+    registration: DoorRegistration,
     policy: ToolSafetyPolicy,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
+    room: ThreadSessionRow | str | None = None
+    origin: TurnOriginRow | str = "missing"
     async with read_only_snapshot(sessions) as db:
         thread_id = await thread_id_for_chat_grant(
             db,
@@ -474,16 +551,153 @@ async def listed_reads(
             account_id=credential.account_id,
             grant=credential.grant,
         )
+        if (
+            credential.session_kind == "room"
+            and credential.hold is None
+            and credential.routine_execution is None
+            and thread_id is not None
+        ):
+            room = await read_execution_mapping(
+                db,
+                tenant_id=credential.tenant_id,
+                account_id=credential.account_id,
+                thread_id=thread_id,
+                lock=False,
+            )
+            if isinstance(room, ThreadSessionRow):
+                origin = await read_execution_origin(
+                    db,
+                    tenant_id=credential.tenant_id,
+                    account_id=credential.account_id,
+                    grant=credential.grant,
+                    lock="none",
+                )
     kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
-    return tuple(
+    private = kind == "private" and credential.routine_execution is None
+    reads = tuple(
         name
         for name, tool_kind in declaration.door.tools
         if tool_kind == "read"
-        and (
-            (kind == "private" and credential.routine_execution is None)
-            or name not in PERSONAL_GOOGLE_TOOLS
-        )
+        and name != PRIVATE_DRAFT
+        and (private or name not in PERSONAL_GOOGLE_TOOLS)
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
+    )
+
+    if (
+        private
+        and credential.hold is None
+        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
+        and private_draft_permitted(policy, server=declaration.name)
+    ):
+        caller = CallPlace(
+            credential.tenant_id,
+            "turn",
+            "discord",
+            "dm",
+            credential.account_id,
+            credential.asker_user_id,
+            None,
+            thread_id,
+            attended=True,
+        )
+        # Before creation the grant has a derived agent ID. Space rules already apply,
+        # and the provider pause and call check rules for the executing agent too.
+        if await private_draft_place_permits(sessions, caller, registration, agent_id=""):
+            return (*reads, PRIVATE_DRAFT)
+    if (
+        reads
+        and isinstance(room, ThreadSessionRow)
+        and (
+            origin == "missing"
+            or isinstance(origin, TurnOriginRow)
+            and origin.direct_mention_message_id is not None
+            and origin.thread_id == room.thread_id
+            and origin.public_thread
+            and origin.attended
+            and origin.human_invocation
+            and origin.helper_of is None
+            and not origin.shared_channel
+            and not origin.sender_foreign
+        )
+        and room.place is not None
+        and room.place.public_thread
+        and room.ma_agent_id is not None
+        and credential.agent_id
+        == derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=room.ma_agent_id)
+        and (snapshot := room.effective_config) is not None
+        and snapshot.agent_name in declaration.agents
+        and snapshot.chat_session_id == credential.grant
+        and snapshot.mcp_hold is None
+        and snapshot.memory_scope is None
+        and (
+            slot := next(
+                (
+                    slot
+                    for slot in snapshot.declared_receivers
+                    if (slot.name, slot.digest) == (registration.name, registration.digest)
+                ),
+                None,
+            )
+        )
+        is not None
+        and slot.writes
+    ):
+        caller = CallPlace(
+            room.tenant_id,
+            "turn",
+            "discord",
+            "channel",
+            credential.account_id,
+            credential.asker_user_id,
+            room.place.channel_id,
+            room.thread_id,
+            public_thread=True,
+            attended=True,
+        )
+        placement = await decide_operation(
+            sessions,
+            caller,
+            Operation(room.ma_agent_id, registration.name, registration.local_url, listing=True),
+            clock=clock,
+        )
+        if door_space_allows(placement, registration.name):
+            return reads + _room_writes(
+                caller,
+                declared_door_choice(registration, declaration).subset(slot.writes),
+                declaration,
+                policy,
+                placement.restrictions,
+            )
+    return reads
+
+
+def private_draft_permitted(
+    policy: ToolSafetyPolicy,
+    *,
+    server: str,
+    restrictions: tuple[Restriction, ...] = (),
+) -> bool:
+    # An explicit write pin requires review, even for the built-in draft permission.
+    return operator_permits_door_read(
+        policy, server=server, tool=PRIVATE_DRAFT, arguments=None
+    ) and not is_receiver_tool_restricted(restrictions, server=server, tool=PRIVATE_DRAFT)
+
+
+async def private_draft_place_permits(
+    sessions: async_sessionmaker[AsyncSession],
+    caller: CallPlace,
+    registration: DoorRegistration,
+    *,
+    agent_id: str,
+) -> bool:
+    decision = await decide_operation(
+        sessions,
+        caller,
+        Operation(agent_id, registration.name, registration.local_url, tool=PRIVATE_DRAFT),
+        clock=lambda: dt.datetime.now(dt.UTC),
+    )
+    return isinstance(decision, (Placed, Unplaced)) and not is_receiver_tool_restricted(
+        decision.restrictions, server=registration.name, tool=PRIVATE_DRAFT
     )
 
 
@@ -746,11 +960,14 @@ async def select_door_mount(
 
     public_url = request.settings.mcp.public_url
     caller = request.caller
-    tenant_id, account_id = caller.tenant_id, caller.person
+    room_routine = use_session_credential and is_room_routine(caller)
+    tenant_id = caller.tenant_id
+    account_id = request.run_account if room_routine else caller.person
     if (
         public_url is None
         or not (
             _personal_caller(caller)
+            or room_routine
             or (use_session_credential and _private_catalogue_caller(caller))
         )
         or not isinstance(cast(object, tenant_id), uuid.UUID)
@@ -809,7 +1026,7 @@ async def select_door_mount(
                 choice.registration != registration
                 or not choice.reads
                 or choice != declared.subset(choice.names)
-                or (choice.writes and caller.held is not None)
+                or (choice.writes and (room_routine or caller.held is not None))
             ):
                 continue
             if selected.setdefault(registration.name, choice) != choice:
@@ -839,9 +1056,11 @@ async def select_door_mount(
         or not _nonblank(identity.external_id)
     ):
         return ()
-    workspace = frozenset({f"{identity.platform}:{identity.external_id}"})
+    workspace = f"{identity.platform}:{identity.external_id}"
     applicable = tuple(
-        choice for name, choice in selected.items() if declarations[name].workspaces == workspace
+        choice
+        for name, choice in selected.items()
+        if _receiver_declared_for(declarations[name], agent_name=agent.name, workspace=workspace)
     )
     if not applicable:
         return ()

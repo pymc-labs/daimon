@@ -313,7 +313,17 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
         attended=routine_id is None,
         routine_id=routine_id,
     )
-    settings = _settings()
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["google_mail_draft", "write"],
+                    ["rewrite", "write"],
+                ]
+            }
+        }
+    )
     choices = await placed_doors(
         committing_sessionmaker,
         DoorRequest(settings, eligible_door_registrations(settings), caller),
@@ -324,6 +334,11 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
     assert tuple(choice.registration.name for choice in choices) == (
         ("reports",) if guild == "400" else ()
     )
+
+    if choices:
+        (choice,) = choices
+        assert choice.reads == ("summary",)
+        assert choice.writes == (("google_mail_draft",) if routine_id is None else ())
 
 
 @pytest.mark.parametrize(

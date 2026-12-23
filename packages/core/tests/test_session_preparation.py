@@ -75,6 +75,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import (
+    clear_active_turn,
     create_thread_session,
     get_live_thread_session,
     get_thread_session_by_id,
@@ -93,6 +94,7 @@ from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
     PreparedTurn,
+    ReceiverOffer,
     bind_recorder,
     create_fresh_session,
 )
@@ -480,6 +482,7 @@ async def _prepare(
     thread_id: str = "thread-1",
     transfer: Any = None,
     now: datetime = _NOW,
+    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     return await prepare_session_for_turn(
         deps,
@@ -493,6 +496,7 @@ async def _prepare(
         reuse_existing=True,
         transfer=transfer,
         now=lambda: now,
+        receiver_offer=receiver_offer,
     )
 
 
@@ -1444,9 +1448,11 @@ async def test_an_in_place_change_is_deferred_while_a_turn_is_running(
     assert transport.calls[before:] == [], "a deferred change touches MA not at all"
 
 
+@pytest.mark.parametrize("reason", ["model", "mcp_servers"])
 async def test_a_replacement_is_deferred_while_a_turn_is_running(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1461,22 +1467,43 @@ async def test_a_replacement_is_deferred_while_a_turn_is_running(
     async with db_session_factory() as session, session.begin():
         await mark_turn_active(session, id=row.id, active_turn_message_id="msg-in-flight", now=_NOW)
 
-    moved = _agent(model_id="claude-opus-5")
+    moved = _agent(model_id="claude-opus-5") if reason == "model" else _agent()
     _register(transport.state, moved)
+    offer = (
+        AsyncMock(return_value=(("tools", "digest", "servers"),))
+        if reason == "mcp_servers"
+        else None
+    )
     deferred = await _prepare(
-        deps, _admission(account=account, agent=moved), tenant=tenant, account=account
+        deps,
+        _admission(account=account, agent=moved),
+        tenant=tenant,
+        account=account,
+        receiver_offer=offer,
     )
 
     assert isinstance(deferred, PreparationDeferred), (
         "a replacement must never interrupt work already in flight"
     )
-    assert deferred.pending_reasons == ("model",)
+    assert deferred.pending_reasons == (reason,)
     assert deferred.prepared.ma_session_id == first.ma_session_id, (
         "a change that keeps the same responder still runs on the caller's own session"
     )
     assert transport.creates == 1, "no successor may be created while the old turn runs"
     still_live = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert still_live is not None and still_live.id == row.id
+
+    async with db_session_factory() as session, session.begin():
+        await clear_active_turn(session, id=row.id)
+    successor = await _prepare(
+        deps,
+        _admission(account=account, agent=moved),
+        tenant=tenant,
+        account=account,
+        receiver_offer=offer,
+    )
+    assert isinstance(successor, PreparedTurn)
+    assert not successor.reused and successor.continuity.applied == (reason,)
 
 
 async def test_a_model_change_replaces_the_session_and_bills_the_new_model(
@@ -1953,9 +1980,11 @@ async def test_a_crash_after_the_successor_exists_finishes_the_supersede_on_the_
         await engine.dispose()
 
 
+@pytest.mark.parametrize("reason", ["model", "mcp_servers"])
 async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1968,16 +1997,25 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
 
-    moved = _agent(model_id="claude-opus-5")
+    moved = _agent(model_id="claude-opus-5") if reason == "model" else _agent()
     _register(transport.state, moved)
     transport.fail_session_create = True
+    offer = (
+        AsyncMock(return_value=(("tools", "digest", "servers"),))
+        if reason == "mcp_servers"
+        else None
+    )
 
     failed = await _prepare(
-        deps, _admission(account=account, agent=moved), tenant=tenant, account=account
+        deps,
+        _admission(account=account, agent=moved),
+        tenant=tenant,
+        account=account,
+        receiver_offer=offer,
     )
     assert isinstance(failed, PreparationFailure), "a failed create must not run the turn"
     assert failed.stage == "create"
-    assert failed.reasons == ("model",)
+    assert failed.reasons == (reason,)
     assert failed.preserved is True, "nothing was torn down, so nothing was lost"
 
     still_live = await _live_row(db_session_factory, tenant=tenant, account=account)
@@ -1987,7 +2025,11 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
 
     creates_after_failure = transport.creates
     again = await _prepare(
-        deps, _admission(account=account, agent=moved), tenant=tenant, account=account
+        deps,
+        _admission(account=account, agent=moved),
+        tenant=tenant,
+        account=account,
+        receiver_offer=offer,
     )
     assert isinstance(again, PreparationFailure), "the retry is refused until the backoff expires"
     assert again.retry_after > _NOW, "and says when it may be tried again"
@@ -2001,6 +2043,7 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
         tenant=tenant,
         account=account,
         now=_NOW + timedelta(hours=2),
+        receiver_offer=offer,
     )
     assert isinstance(later, PreparationFailure)
     assert transport.creates == creates_after_failure + 1, (
@@ -5765,6 +5808,8 @@ async def _receiver_creation_world(
     request_observer=None,
     before_request=None,
     account_id=None,
+    legacy=True,
+    writes=(),
 ):
     from daimon.core import sessions
     from daimon.core._models import FeatureValue
@@ -5783,12 +5828,15 @@ async def _receiver_creation_world(
     from daimon.core.turn.admission import AdmissionGrant
     from daimon.testing.factories import make_platform_principal, make_thread_session
 
+    from .test_door_selection import REVISE
+
     create_legacy_session = prepare.create_session
 
     async def legacy_create(*args, **kwargs):
         return await create_legacy_session(*args, **(kwargs | {"session_kind": None}))
 
-    monkeypatch.setattr(prepare, "create_session", legacy_create)
+    if legacy:
+        monkeypatch.setattr(prepare, "create_session", legacy_create)
 
     monkeypatch.setattr(sessions, "_door_now", lambda: _NOW, raising=False)
     settings = Settings.model_validate(
@@ -5805,7 +5853,10 @@ async def _receiver_creation_world(
                         "agents": ["reader"],
                         "workspaces": [f"discord:{_RECEIVER_GUILD}"],
                         "channel_scoped": False,
-                        "door": {"tools": [["summary", "read"]]},
+                        "door": {
+                            "tools": [["summary", "read"], *[[tool, "write"] for tool in writes]],
+                            "cards": {tool: REVISE for tool in writes},
+                        },
                     }
                     for label in ("reports", "totals")
                 ]
@@ -5984,6 +6035,96 @@ async def _receiver_creation_world(
         door_candidates=candidates,
     )
     return deps, create, transport, vaults, watch_id
+
+
+async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
+    from daimon.core.stores.thread_sessions import record_snapshot
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, legacy=False, writes=("revise",)
+    )
+    admission = create.args[1]
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    try:
+        # Seed the durable state left by a read offer that installed no receiver.
+        ordinary = await create_fresh_session(
+            deps,
+            admission,
+            **{
+                key: create.keywords[key]
+                for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+            },
+        )
+        history = tuple(
+            (item.name, item.digest, hash_mcp_servers(admission.agent.mcp_servers))
+            for item in create.keywords["door_candidates"]
+        )
+        snapshot = ordinary.snapshot.model_copy(update={"receiver_offered": history})
+        async with deps.sessionmaker.begin() as db:
+            await record_snapshot(
+                db,
+                id=ordinary.mapping_id,
+                snapshot=snapshot,
+                identity_fingerprint=fingerprint_identity(snapshot),
+                mutable_fingerprint=fingerprint_mutable(snapshot),
+            )
+
+        reused = await bind_session(deps, admission, **kwargs)
+        assert reused.ma_session_id == ordinary.ma_session_id
+        assert reused.snapshot is not None and not reused.snapshot.receiver_bindings
+        assert transport.creates == 1
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_a_read_only_receiver_is_replaced_once_to_offer_public_writes(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, legacy=False, writes=("revise",)
+    )
+    settings = deps.settings
+    assert settings is not None
+    blocked = replace(
+        deps,
+        settings=settings.model_copy(
+            update={
+                "tool_safety": ToolSafetyPolicy(denied=("reports/revise", "totals/revise")),
+            }
+        ),
+    )
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    try:
+        read_only = await bind_session(blocked, create.args[1], **kwargs)
+        assert read_only.snapshot is not None
+        assert [slot.writes for slot in read_only.snapshot.declared_receivers] == [(), ()]
+
+        replaced = await bind_session(deps, create.args[1], **kwargs)
+        assert replaced.ma_session_id != read_only.ma_session_id
+        assert replaced.snapshot is not None
+        assert [slot.writes for slot in replaced.snapshot.declared_receivers] == [
+            ("revise",),
+            ("revise",),
+        ]
+        reused = await bind_session(deps, create.args[1], **kwargs)
+        assert reused.ma_session_id == replaced.ma_session_id
+        assert transport.creates == 2
+    finally:
+        await deps.anthropic.close()
 
 
 async def test_fresh_personal_creation_records_verified_mount(committing_sessionmaker, monkeypatch):

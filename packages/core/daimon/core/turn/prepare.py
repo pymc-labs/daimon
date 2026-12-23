@@ -89,6 +89,7 @@ from daimon.core.session_snapshot import (
     TokenScope,
     fingerprint_identity,
     fingerprint_mutable,
+    hash_mcp_servers,
     private_chat_shared_memory_read_only,
     session_skills,
     skill_versions,
@@ -275,6 +276,7 @@ class PreparedTurn:
     session_ref: ResourceRef | None = None
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
+    hosted_receiver_mounted: bool = field(default=False, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -374,6 +376,11 @@ class FreshSession:
     admission: Admission | None = None
     # Told with this session's first send (`CreatedSession.skill_notice`).
     skill_notice: str | None = None
+
+
+type ReceiverOffer = Callable[
+    [Admission, SessionSnapshot | None, str | None], Awaitable[tuple[tuple[str, str, str], ...]]
+]
 
 
 __all__ = [
@@ -483,7 +490,7 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
     )
 
 
-def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
+def private_receiver_listing(admission: Admission, thread_id: str) -> bool:
     grant = admission.grant
     return (
         grant is not None
@@ -494,7 +501,6 @@ def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
             private_routine_receiver(admission, thread_id)
             or (
                 grant.human_invocation
-                and grant.dm_source is None
                 and not grant.act_for_creator
                 and admission.dm_routine_relay is None
                 and thread_id == grant.thread_id == admission.origin_thread_id
@@ -560,7 +566,7 @@ def _door_request(
         and grant.tenant_id == tenant_id
         and private_thread
         and grant.subject.platform_user_id
-        and _private_receiver_listing(admission, private_thread)
+        and private_receiver_listing(admission, private_thread)
     ):
         if relay is not None:
             from daimon.core.door_selection import routine_read_receivers
@@ -613,7 +619,7 @@ def _door_request(
         or admission.source_shared
         or admission.relay_scoped
         or admission.routine_sandbox_tools
-        or admission.config.thread_binding_kind is not None
+        or admission.config.thread_binding_kind not in (None, "handoff")
         or admission.config.responder_ma_agent_id != admission.agent.id
         or admission.agent.id.startswith(DAIMON_ID_PREFIXES)
         or not isinstance(cast(object, admission.account_id), uuid.UUID)
@@ -1348,6 +1354,7 @@ async def create_fresh_session(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     door_candidates: tuple[DoorRegistration, ...] = (),
+    receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
     """Create a brand-new MA session and commit its `thread_sessions` row.
 
@@ -1360,6 +1367,7 @@ async def create_fresh_session(
     records about where that work came from. A first session for a thread
     passes none of them.
     """
+    offered = await receiver_offer(admission, None, None) if receiver_offer is not None else ()
     grant = admission.grant
     forwarded = (
         door_candidates
@@ -1400,6 +1408,9 @@ async def create_fresh_session(
             predecessor_session_id=predecessor_session_id,
             platform=platform,
         )
+        if offered:
+            snapshot = created.snapshot.model_copy(update={"receiver_offered": offered})
+            created = replace(created, snapshot=snapshot)
         mount = created.snapshot.door_mount
         if not created.snapshot.receiver_bindings:
             check_forward(guarded)
@@ -1965,7 +1976,16 @@ async def bind_session_impl(
                 from daimon.core.turn.unattended import without_builtins
 
                 native_spec = without_builtins(native_spec)
-            result = replace(result, _native_spec=native_spec)
+            from daimon.core.turn.runtime_manifest import has_hosted_receiver
+
+            result = replace(
+                result,
+                _native_spec=native_spec,
+                hosted_receiver_mounted=(
+                    result.native_chat_session_id is None
+                    and has_hosted_receiver(deps.settings, selected)
+                ),
+            )
             ref = result.session_ref
             backend = result.backend
             # A shared thread's session may belong to the thread's owner or carry
@@ -2081,16 +2101,142 @@ async def bind_session_impl(
 
             return seed
 
-        # A person's own room mention or private chat can discover a declared receiver.
+        settings = deps.settings
         candidates = (
-            eligible_door_registrations(deps.settings)
-            if deps.settings is not None
-            and (
-                is_direct_mention_admission(current, thread_id=thread_id)
-                or _private_receiver_listing(current, thread_id)
-            )
+            eligible_door_registrations(settings)
+            if settings is not None and platform == "discord"
             else ()
         )
+
+        async def receiver_offer(
+            admission: Admission, recorded: SessionSnapshot | None, session_id: str | None
+        ) -> tuple[tuple[str, str, str], ...]:
+            from daimon.core.door_comparison import (
+                installed_write_present,
+                recorded_door_registration,
+            )
+            from daimon.core.door_selection import (
+                PRIVATE_DRAFT,
+                declared_door_choice,
+                door_declaration,
+                placed_doors,
+            )
+            from daimon.core.session_ports_compat import retrieve_session_record, session_scope
+            from daimon_door import digest
+
+            receiver_settings = settings
+            if (
+                receiver_settings is None
+                or admission.account_id != session_account_id
+                or admission.origin_thread_id != thread_id
+            ):
+                return ()
+            own_servers = {server.name for server in admission.agent.mcp_servers}
+            servers_hash = hash_mcp_servers(admission.agent.mcp_servers)
+            # A matching registration could already have been offered with reads alone.
+            draft_hash = digest(f"{servers_hash}\n{PRIVATE_DRAFT}")
+            write_hash = f"writes:{servers_hash}"
+            history = recorded.receiver_offered if recorded is not None else ()
+            installed = {
+                item.name: recorded_door_registration(receiver_settings, recorded, item)
+                for item in candidates
+                if recorded is not None
+            }
+            recorded_writes: set[tuple[str, str]] = (
+                {
+                    (slot.name, slot.digest)
+                    for slot in recorded.declared_receivers
+                    if any(tool != PRIVATE_DRAFT for tool in slot.writes)
+                }
+                if recorded is not None
+                else set()
+            )
+            private = private_receiver_listing(admission, thread_id)
+
+            def untried(item: DoorRegistration) -> bool:
+                key = (item.name, item.digest)
+                if installed.get(item.name) is None:
+                    return all(
+                        (*key, marker) not in history for marker in (servers_hash, draft_hash)
+                    )
+                if session_id is None:
+                    return False
+                declaration = door_declaration(receiver_settings, item)
+                if declaration is None:
+                    return False
+                if private:
+                    return (
+                        admission.dm_routine_relay is None
+                        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
+                        and (*key, draft_hash) not in history
+                    )
+                return (
+                    admission.hold is None
+                    and (*key, write_hash) not in history
+                    and key not in recorded_writes
+                    and any(
+                        tool != PRIVATE_DRAFT
+                        for tool in declared_door_choice(item, declaration).writes
+                    )
+                )
+
+            request = _door_request(
+                deps,
+                admission,
+                tenant_id=tenant_id,
+                platform=platform,
+                candidates=tuple(
+                    item for item in candidates if item.name not in own_servers and untried(item)
+                ),
+            )
+            if request is None:
+                return ()
+            choices = await placed_doors(
+                deps.sessionmaker,
+                request,
+                agent=admission.agent,
+                policy=receiver_settings.tool_safety,
+                clock=now,
+            )
+            offers: list[tuple[str, str, str]] = []
+            native = None
+            for choice in choices:
+                item = choice.registration
+                bound = installed.get(item.name)
+                draft = private and PRIVATE_DRAFT in choice.writes
+                writes = tuple(tool for tool in choice.writes if tool != PRIVATE_DRAFT)
+                if bound is not None:
+                    tools = (PRIVATE_DRAFT,) if draft else writes
+                    if not tools:
+                        continue
+                    assert session_id is not None
+                    declaration = door_declaration(receiver_settings, item)
+                    assert declaration is not None
+                    if native is None:
+                        try:
+                            native = await retrieve_session_record(
+                                deps.anthropic.with_options(max_retries=0),
+                                session_id,
+                                scope=session_scope(
+                                    tenant_id=tenant_id,
+                                    account_id=session_account_id,
+                                    call_site="receiver_offer",
+                                ),
+                            )
+                        except (anthropic_pkg.AnthropicError, TimeoutError):
+                            # Missing inspection evidence cannot justify replacing a working chat.
+                            return ()
+                    if any(
+                        installed_write_present(native, declaration, bound, tool) for tool in tools
+                    ):
+                        continue
+                key = (item.name, item.digest)
+                if bound is None or draft:
+                    offers.append((*key, draft_hash if draft else servers_hash))
+                if request.caller.kind == "channel" and writes:
+                    offers.append((*key, write_hash))
+            return tuple(offers)
+
         # `SessionOps` is built here rather than at import time so that
         # `create_session` and the store helpers resolve from this module's
         # globals when the bind runs, which is what keeps them patchable.
@@ -2100,7 +2246,11 @@ async def bind_session_impl(
             ops=SessionOps(
                 read_live_row=get_live_thread_session,
                 create_fresh=(
-                    functools.partial(create_fresh_session, door_candidates=candidates)
+                    functools.partial(
+                        create_fresh_session,
+                        door_candidates=candidates,
+                        receiver_offer=receiver_offer,
+                    )
                     if candidates
                     else create_fresh_session
                 ),
@@ -2117,6 +2267,7 @@ async def bind_session_impl(
             deadline=effective_deadline,
             now=now,
             find_carry_over=find_carry_over,
+            receiver_offer=receiver_offer if candidates else None,
         )
         if isinstance(outcome, PreparationDeferred):
             prepared_turn = await _decide_reuse_again(deps, outcome.prepared, now=now)

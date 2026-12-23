@@ -45,8 +45,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 
 _UNUSED = ("pending", "approved")
-_ABANDON_AFTER = timedelta(seconds=30)
+CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
+_RECENT_CARD_AGE = timedelta(hours=1)
+_RECENT_CARD_LIMIT = 50
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -220,6 +222,8 @@ class Outcome(StrEnum):
     PROOF_UNVERIFIED = "proof_unverified"
     CLAIMED = "claimed"
     WAIT = "wait"
+    UNCONFIRMED = "unconfirmed"
+    ALREADY_DONE = "already_done"
     EXPIRED = "expired"
     RETIRED = "retired"
     SETTLED = "settled"
@@ -648,13 +652,17 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
     # Blocked repeat retires all matching unused work before refusing.
     if any(row.unconfirmed_at is not None for row in group):
         await _retire_unused(session, group, facts.now)
-        return Result(Outcome.REFUSED)
+        return Result(Outcome.UNCONFIRMED)
     # Prior denial prevents a fresh ask, while existing siblings keep their answers.
     if any(row.status == "denied" for row in group):
         return Result(Outcome.REFUSED)
     # Automatic grants, incomplete paths, disallowed policy and unsupported approval kinds.
     if event.policy != Decision.ASK:
         return Result(Outcome.REFUSED)
+
+    # A provider retry after a completed send needs no second card.
+    if (done := next((row for row in group if row.status == "done"), None)) is not None:
+        return Result(Outcome.ALREADY_DONE, done)
 
     for row in facts.rows:
         await _refresh_unused(session, facts, row, Unavailable.UNKNOWN)
@@ -864,9 +872,13 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
     if not isinstance(authority, Live):
         return Result(Outcome.REFUSED)
     # Claim against a blocked key, including pending and different-attempt siblings.
-    if any(row.unconfirmed_at is not None for row in group):
+    done = any(row.status == "done" and _subject(row) == subject for row in group)
+    uncertain = [row for row in group if row.unconfirmed_at is not None]
+    if uncertain:
         await _retire_unused(session, group, facts.now)
-        return Result(Outcome.REFUSED)
+        if any(row.status == "unconfirmed" or _subject(row) != subject for row in uncertain):
+            return Result(Outcome.UNCONFIRMED)
+        return Result(Outcome.ALREADY_DONE if done else Outcome.REFUSED)
     # Identical claim outstanding. The caller waits outside locks within its budget.
     if any(row.status == "claimed" for row in group):
         return Result(Outcome.WAIT)
@@ -879,6 +891,8 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
                 session, chosen, status="claimed", claimed_at=_transition_time(facts.now, chosen)
             ),
         )
+    if done:
+        return Result(Outcome.ALREADY_DONE)
     return Result(Outcome.PROOF_UNVERIFIED if proof_unverified else Outcome.UNCHANGED)
 
 
@@ -912,7 +926,7 @@ async def _settle(
                 # Lost write answer or abandonment, with atomic repeat prohibition.
                 if (
                     resolution == WriteResolution.ABANDONED
-                    and facts.now < event.claimed_at + _ABANDON_AFTER
+                    and facts.now < event.claimed_at + CLAIM_ABANDON_AFTER
                 ):
                     return Result(Outcome.UNCHANGED)
                 finish = _transition_time(facts.now, row)
@@ -982,6 +996,44 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
     return await _expire(session, facts, row)
 
 
+async def read_card_proof(
+    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID, clock: Clock = database_clock
+) -> tuple[WriteProofRow, datetime] | None:
+    """Read the proof and its observation time in the same polling query."""
+    observed = (
+        await session.execute(
+            select(WriteProof, func.clock_timestamp()).where(
+                WriteProof.tenant_id == tenant,
+                WriteProof.run_id == run,
+                WriteProof.id == proof,
+            )
+        )
+    ).one_or_none()
+    if observed is None:
+        return None
+    row, now = observed
+    return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
+        session
+    )
+
+
+async def recent_posted_cards(
+    session: AsyncSession, *, clock: Clock = database_clock
+) -> list[WriteProofRow]:
+    """Snapshot recent approval locators before a new Discord gateway accepts turns."""
+    now = await clock(session)
+    rows = await session.scalars(
+        select(WriteProof)
+        .where(
+            WriteProof.created_at.between(now - _RECENT_CARD_AGE, now),
+            WriteProof.card["message_ids"][0].astext.is_not(None),
+        )
+        .order_by(WriteProof.created_at.desc(), WriteProof.id)
+        .limit(_RECENT_CARD_LIMIT)
+    )
+    return [WriteProofRow.model_validate(row) for row in rows]
+
+
 async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
     """Expire unused approvals and settle abandoned claims. Return skips."""
     from daimon.core.turn.errors import SessionBusyError
@@ -1000,7 +1052,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
                             or_(
                                 WriteProof.status.in_(_UNUSED) & (WriteProof.expires_at <= now),
                                 (WriteProof.status == "claimed")
-                                & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
+                                & (WriteProof.claimed_at <= now - CLAIM_ABANDON_AFTER),
                             )
                         )
                         .order_by(WriteProof.id)

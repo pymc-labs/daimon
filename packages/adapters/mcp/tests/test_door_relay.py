@@ -9,7 +9,7 @@ import json
 import ssl
 import traceback
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -25,6 +25,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay, door_transport
+from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -33,18 +35,25 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_auth import (
     DoorAuthority,
     SessionCredential,
+    bind_execution_session,
+    mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_door_mcp_token,
 )
 from daimon.core.mcp_identity import IdentitySigner, RelayBinding, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
+from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_origin import current_execution_origin_id
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
+from mux.profiles.gemini import INLINE_REUSE
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
@@ -64,7 +73,6 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
-    _expected_storage,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
@@ -264,8 +272,10 @@ class Entry:
 
             async def relayed(request):
                 served = door_relay.served_receiver(self.settings, "tools")
-                message = await request.json()
-                return await handler(door_relay.SessionRequest(credential, *served, message))
+                raw = await request.body()
+                return await handler(
+                    door_relay.SessionRequest(credential, *served, json.loads(raw), raw)
+                )
 
             inner = Starlette(routes=[Route(path, relayed, methods=["POST"])])
         mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
@@ -433,7 +443,11 @@ async def wire(tmp_path):
                 observed.signatures.append(args[3])
                 return sign(*args)
 
-            return SimpleNamespace(door_names=signer.door_names, door_token=observe_sign)
+            return SimpleNamespace(
+                door_names=signer.door_names,
+                door_token=observe_sign,
+                approved_write_token=signer.approved_write_token,
+            )
 
         observed.signer_for = signer_for
         yield observed
@@ -848,7 +862,7 @@ async def test_discovery_works_before_the_session_exists(discovery, wire):
     assert not any(
         name in query.lower()
         for query in sql
-        for name in ("turn_origins", "thread_sessions", "thread_leases", "door_release")
+        for name in ("turn_origins", "thread_sessions", "thread_leases")
     )
     assert [request.path for request in discovery.script.requests] == [
         "/v1/agents",
@@ -1072,65 +1086,6 @@ async def test_a_malformed_session_call_reaches_nobody(
         )
         assert response.status_code == 200
         assert response.json()["result"]["isError"] is True
-
-
-@pytest.mark.parametrize("proof", ["receiver-token", "session"])
-async def test_an_answer_recorded_during_the_read_stops_it(signed_call, read_setup, wire, proof):
-    """A second read of one message: the turn's row records the first while this one is decided."""
-    setup, options = read_setup, {}
-    authority = setup.issued.facts.authority
-    if proof == "session":
-        async with setup.sessions.begin() as db:
-            _, jti, expires_at = await mint_chat_mcp_token(
-                db,
-                account_id=authority.account_id,
-                agent_id=authority.agent_id,
-                secret=SECRET.encode(),
-                now=_at(1),
-                chat_session_id=authority.relay.grant,
-            )
-        credential = SessionCredential(
-            tenant_id=authority.tenant_id,
-            account_id=authority.account_id,
-            agent_id=authority.agent_id,
-            grant=authority.relay.grant,
-            hold=None,
-            jti=jti,
-            expires_at=expires_at,
-            asker_user_id=ASKER,
-        )
-        options = {"path": RELAY, "credential": credential}
-    revision, evidence = await _expected_storage(setup)
-
-    async def record(request):
-        if request.url.path == SESSION_PATH:
-            await setup.change_origin(
-                door_release_revision=revision, door_release_evidence=evidence
-            )
-
-    setup.interleave = record
-    setup.queue()
-    response = await signed_call.request(CALL, **options)
-    assert response.status_code == 200
-    if proof == "session":
-        assert response.json() == {
-            "jsonrpc": "2.0",
-            "id": CALL["id"],
-            "result": {
-                "isError": True,
-                "content": [{"type": "text", "text": json.loads(MENTION)["error"]["message"]}],
-            },
-        }
-    else:
-        assert response.content == MENTION
-    assert not wire.posts and not wire.signatures
-
-    setup.interleave = None
-    await setup.change_origin(door_release_revision=None, door_release_evidence=None)
-    setup.queue()
-    wire.replies.append(_json_reply(RESULT))
-    response = await signed_call.request(CALL, **options)
-    assert (response.status_code, response.content) == (200, RESULT)
 
 
 def _validation_error():
@@ -1569,6 +1524,289 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     assert len(wire.calls) == 1, "the read beside it still works"
 
 
+@pytest.mark.parametrize("profile", [PERSISTENT_WORKSPACE, INLINE_REUSE])
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "room",
+        "private",
+        "stopped",
+        "shared",
+        "held",
+        "sealed",
+        "routine",
+        "source-unavailable",
+        "own-url",
+        "withdrawn-room",
+        "withdrawn-private",
+        "parallel",
+    ],
+)
+async def test_hosted_company_reads_through_the_connector_relay(
+    signed_call, read_setup, wire, profile, case
+):
+    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
+    from mux.contracts.ids import ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.state.lease import Slot
+
+    setup = read_setup
+    slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
+    settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    agent_id = setup.issued.facts.authority.agent_id
+    now = datetime.now(UTC)
+    private = case in ("private", "withdrawn-private")
+    async with setup.sessions.begin() as db:
+        if private:
+            dm = f"dm:{uuid4()}"
+            slot = Slot(
+                thread=ThreadRef(channel=slot.thread.channel, thread_id=dm),
+                account_id=slot.account_id,
+            )
+            lease = await mux_state.acquire_lease(
+                db,
+                slot,
+                holder="private-worker",
+                turn_id="private-turn",
+                clock=setup.clock.read,
+                ttl=timedelta(seconds=90),
+            )
+            origin = await create_origin(
+                db,
+                tenant_id=origin.tenant_id,
+                account_id=origin.account_id,
+                platform="discord",
+                parent_channel_id="510",
+                thread_id=dm,
+                responder_ma_agent_id=AGENT,
+                responder_name="reader",
+                configuration_target_ma_agent_id=None,
+                configuration_target_name=None,
+                role=Role.USER,
+                now=_at(1),
+                expires_at=_at(90),
+                sender_foreign=False,
+                shared_channel=False,
+                own_dm_reach=True,
+                platform_channel_id="510",
+                platform_message_id="511",
+            )
+            await start_conversation(
+                db,
+                conversation=DirectMessageRow(
+                    platform="discord",
+                    route_key="510",
+                    external_user_id=ASKER,
+                    tenant_id=origin.tenant_id,
+                    account_id=origin.account_id,
+                    workspace_id=setup.room.raw.guild_id,
+                    channel_id="510",
+                    scope_id=dm,
+                    source_url="https://discord.example",
+                    context="",
+                    memory_read_only=False,
+                    history=[],
+                    recent_message_ids=["511"],
+                    claimed_at=_at(1),
+                ),
+            )
+        old = await mux_state.read_execution_binding(db, slot, lock=False)
+        generation = 0 if isinstance(old, str) else old.generation
+        await mux_state.put_binding(
+            db,
+            ProviderBinding(
+                id="hosted-private" if isinstance(old, str) else old.id,
+                generation=generation + 1,
+                thread=slot.thread,
+                provider=profile.provider,
+                profile=profile.profile_id,
+                legacy_account_id=slot.account_id,
+                config_revision=1,
+                native_refs={"session": "hosted", "agent": "hosted-agent"},
+            ),
+            expected_generation=generation,
+        )
+        routine = case == "routine"
+        stamp = await bind_origin_session(
+            db,
+            origin_id=origin.id,
+            chat_session_id=str(origin.id),
+            human_invocation=not routine,
+            attended=not routine,
+            lease=lease,
+            direct_mention_message_id=None if private else origin.platform_message_id,
+            direct_mention_user_id=None if private else ASKER,
+            mention_check=lambda: True,
+            private_user_id=ASKER if private else None,
+        )
+        if not routine:
+            assert stamp == (str(origin.id), lease.holder, lease.fence)
+        if case.startswith("withdrawn"):
+            assert stamp is not None
+            await revoke_origin_read_stamp(
+                db, origin_id=origin.id, expected_binding=stamp, hosted=True
+            )
+        token = await mint_agent_mcp_token(
+            db,
+            account_id=origin.account_id,
+            tenant_id=origin.tenant_id,
+            agent_id=agent_id,
+            label="offline provider turn",
+            secret=SECRET.encode(),
+            now=now,
+            ttl_days=0.005,
+            chat_execution=True,
+            surface="provider_turn",
+            hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
+            seal_ids=(GENERAL,) if case == "sealed" else (),
+        )
+    scope = resource_scope(
+        tenant_id=slot.tenant_id, account_id=slot.account_id, authorization_id="admitted-turn"
+    )
+    with current_execution_origin_id.set(origin.id):
+        token = await bind_execution_session(
+            setup.sessions,
+            token=token,
+            secret=SECRET.encode(),
+            scope=scope,
+            agent_id=agent_id,
+            now=_at(3),
+            requester_account_id=origin.account_id if case == "shared" else None,
+        )
+
+    async def connectors(_turn, _origin):
+        return {}
+
+    loads = 0
+
+    async def load_agent(_turn, _origin):
+        from anthropic.types.beta import BetaManagedAgentsAgent
+
+        nonlocal loads
+        loads += 1
+        if case == "source-unavailable":
+            return None
+        saved = setup.saved
+        if case == "own-url":
+            own_url = (
+                f"{str(settings.mcp.public_url).rstrip('/')}/connectors/tools"
+                if profile == INLINE_REUSE
+                else wire.url
+            )
+            saved = saved | {"mcp_servers": [{"type": "url", "name": "own", "url": own_url}]}
+        return {}, BetaManagedAgentsAgent.model_validate(saved)
+
+    async def unexpected(*_args):
+        pytest.fail("the agent's own connector path must not run a signed read")
+
+    async def stop_after_send(_request):
+        async with setup.sessions.begin() as db:
+            await mux_state.begin_operation(
+                db,
+                scope,
+                key=f"{lease.turn_id}:cancel:0",
+                request_digest="cancel",
+                operation_id="stop",
+                now=_at(3),
+                slot=slot,
+            )
+        return _json_reply(RESULT)
+
+    async def parallel_tool(_request):
+        await setup.change_origin(reach_read=True, serves_helpers=True)
+        return _json_reply(RESULT)
+
+    verifier = DaimonJWTVerifier(secret=SECRET.encode(), sessionmaker=setup.sessions)
+    relay = ConnectorRelay(
+        auth=verifier,
+        settings=settings,
+        sessionmaker=setup.sessions,
+        public_url=str(settings.mcp.public_url),
+        load_connectors=connectors,
+        load_hosted_agent=load_agent,
+        token_for=unexpected,
+        post_card=unexpected,
+        clock=lambda: _at(3),
+        signed_door=door_relay.build_door_handler(
+            settings=settings,
+            discord=signed_call.discord,
+            signer=signed_call.signer,
+            client=signed_call.provider,
+            resolver=signed_call.resolver,
+            sessions=setup.sessions,
+        ),
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as client:
+
+        async def send(body):
+            response = await client.post(
+                "/mcp" + CONNECTOR_ROUTE.format(server_key="tools"),
+                json=body,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        eligible = case in ("room", "private", "stopped", "parallel")
+        if eligible:
+            wire.replies.extend(
+                (
+                    _json_reply(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 9,
+                                "result": {
+                                    "tools": [
+                                        {"name": name, "inputSchema": {"type": "object"}}
+                                        for name in ("read", "google_mail_draft", "revise")
+                                    ]
+                                },
+                            }
+                        )
+                    ),
+                    stop_after_send
+                    if case == "stopped"
+                    else parallel_tool
+                    if case == "parallel"
+                    else _json_reply(RESULT),
+                )
+            )
+        listed = await send(LIST)
+        assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
+        refusal = (
+            "I couldn’t use this data server. Please try again."
+            if case in ("stopped", "source-unavailable") or case.startswith("withdrawn")
+            else REFUSE_NO_ELIGIBLE_SPACE
+        )
+        # The receiver declares `revise` as a write and no draft.
+        undeclared = REFUSE_NO_ELIGIBLE_SPACE if case == "stopped" else refusal
+        declared = refusal if case == "source-unavailable" else REFUSE_WRITE_NEEDS_PERSON
+        for tool, expected in (("google_mail_draft", undeclared), ("revise", declared)):
+            refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
+            assert refused["isError"]
+            assert refused["content"][0]["text"] == expected
+        result = await send(CALL)
+        if case in ("room", "private", "parallel"):
+            assert result == json.loads(RESULT)["result"]
+        else:
+            assert result["isError"] is True
+            assert result["content"][0]["text"] == refusal
+        if case == "stopped":
+            assert await verifier.verify_token(token) is not None
+    if case == "source-unavailable":
+        assert loads == 4, "a failed source read is never cached"
+    assert len(wire.calls) == (2 if eligible else 0)
+    assert not setup.script.requests
+
+
 @pytest.mark.parametrize("lost_ack", [False, True])
 async def test_signed_read_commits_dispatch_before_one_exchange(
     signed_call,
@@ -1741,7 +1979,8 @@ async def test_the_receiver_alone_is_told_the_address_and_settings(
         assert document.caller.person.email == ADDRESS
         assert [space.settings for space in document.place.spaces] == [NORTH]
     shown = "".join(traceback.format_exception(raised.value)) if raised else ""
-    for private in (ADDRESS, "f-1", "another-only", "south-only"):
+    # Quoted: the hex of a random id can hold a bare f-1.
+    for private in (ADDRESS, "'f-1'", '"f-1"', "another-only", "south-only"):
         assert private not in repr(logs) + caplog.text + shown + content.decode()
 
 
@@ -2284,3 +2523,765 @@ async def test_discovery_deadline_includes_agent_retrieval(discovery, wire, monk
     assert (response.status_code, response.content) == (503, b"")
     assert not wire.calls and not wire.signatures
     _refusal(logs, 503, "request_expired")
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "progress_metadata",
+        "caller_audience_metadata",
+        "rpc_internal_error",
+        "stop_before_send",
+        "stamp_withdrawn",
+        "stop_after_send",
+        "lost_reply",
+        "lost_commit",
+        "commit_deadline",
+        "receiver_refused",
+        "signing_error",
+        "classification_error",
+        "cancel_after_send",
+        "private",
+        "held",
+        "invalid_number",
+    ],
+)
+async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, case, monkeypatch):
+    import socket
+
+    import jwt
+    from daimon.adapters.mcp import door_send, door_write_protocol
+    from daimon.core import door_execution
+    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.stores.turn_origins import revoke_origin_read_stamp
+    from daimon_door import CardWrite
+    from sqlalchemy.orm import Session
+
+    from packages.core.tests.test_door_issue import (
+        _rows,
+        approve_write,
+        build_issuer,
+        stop_write_turn,
+    )
+
+    context, ca = _server_tls(tmp_path)
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.setblocking(False)
+    await_tls = asyncio.Event()
+    connected = asyncio.Event()
+    received = asyncio.Event()
+    send_reply = asyncio.Event()
+    calls = []
+    signed_at = []
+    before_claim = now = datetime.now(UTC)
+    suppressed = case in {"stop_before_send", "stamp_withdrawn"}
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        connection, _ = await loop.sock_accept(listener)
+        connection.setblocking(False)
+        connected.set()
+        try:
+            await await_tls.wait()
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await loop.connect_accepted_socket(
+                lambda: protocol, connection, ssl=context
+            )
+            writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+            try:
+                first_byte = await reader.readexactly(1)
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                assert suppressed
+                return
+            assert not suppressed
+            head = first_byte + await reader.readuntil(b"\r\n\r\n")
+            headers = {
+                name.lower(): value
+                for name, value in (
+                    line.split(": ", 1) for line in head.decode().rstrip().split("\r\n")[1:]
+                )
+            }
+            envelope = json.loads(await reader.readexactly(int(headers["content-length"])))
+            identity = await receiver.token(headers["authorization"], envelope["method"])
+            signed_at.append(
+                jwt.decode(
+                    headers["authorization"].removeprefix("Bearer "),
+                    key.public_key(),
+                    algorithms=["EdDSA"],
+                    options={"verify_iat": False},
+                    audience=declaration.audience,
+                )["iat"]
+            )
+            assert set(envelope["params"]["_meta"]) == {"daimon/audience", "daimon/arguments"}
+            checked = receiver.call(identity, envelope["params"])
+            calls.append(checked)
+            received.set()
+            await send_reply.wait()
+            if case not in {"lost_reply", "cancel_after_send"}:
+                reply = RESULT
+                if case == "receiver_refused":
+                    reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "rpc_internal_error":
+                    reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    + f"Content-Length: {len(reply)}\r\n\r\n".encode()
+                    + reply
+                )
+                await writer.drain()
+        finally:
+            if "writer" in locals():
+                writer.close()
+                with suppress(ConnectionResetError):
+                    await writer.wait_closed()
+            else:
+                connection.close()
+
+    url = f"https://127.0.0.1:{listener.getsockname()[1]}/mcp"
+    server_task = handler_task = None
+    try:
+        kwargs = await build_issuer(read_setup, receiver_url=url, certificate=ca)
+        kwargs["call"].input["name"] = 1
+        read_setup.queue()
+        approval = await issue_approval(read_setup.sessions, **kwargs)
+        assert isinstance(approval, IssuedApproval)
+        await approve_write(read_setup, approval.row)
+        settings = kwargs["settings"]
+        (declaration,) = settings.mcp_identity.doors
+        (workspace,) = declaration.workspaces
+        key = generate_signing_key()
+        receiver = Door(
+            declaration.name,
+            [key.public_key()],
+            workspace=workspace,
+            issuer=declaration.issuer,
+            spent=MemorySpentIds(),
+            tools=declaration.door.tools,
+        )
+        signer = IdentitySigner(key, door_names=frozenset({declaration.name}), doors=(declaration,))
+
+        def broken_signer(*_args):
+            raise RuntimeError("signing failed")
+
+        def broken_classifier(**_kwargs):
+            raise RuntimeError("answer handling failed")
+
+        if case == "signing_error":
+            monkeypatch.setattr(signer, "approved_write_token", broken_signer)
+        if case == "classification_error":
+            assert door_send.classify_write_response is door_write_protocol.classify_write_response
+            monkeypatch.setattr(door_send, "classify_write_response", broken_classifier)
+        if case == "success":
+
+            async def advance_wall_clock(_request):
+                nonlocal now
+                now += timedelta(seconds=1)
+
+            read_setup.interleave = advance_wall_clock
+        handler = door_relay.build_door_handler(
+            settings=settings,
+            discord=kwargs["discord"],
+            signer=signer,
+            client=kwargs["client"],
+            resolver=new_resolver_cache(),
+            sessions=read_setup.sessions,
+            utc_now=lambda: now,
+        )
+        credential = kwargs["credential"]
+        if case == "private":
+            credential = replace(credential, session_kind="private")
+        if case == "held":
+            credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
+        number = b"1.00000000000000001" if case == "invalid_number" else b"1.0"
+        metadata = {
+            "progress_metadata": b',"_meta":{"progressToken":"request-progress"}',
+            "caller_audience_metadata": b',"_meta":{"daimon/audience":"caller-supplied"}',
+        }.get(case, b"")
+        raw = (
+            b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"revise","arguments":{"name":'
+            + number
+            + b"}"
+            + metadata
+            + b"}}"
+        )
+        request = door_relay.SessionRequest(
+            credential,
+            kwargs["registration"],
+            declaration,
+            json.loads(raw),
+            raw,
+        )
+        async with asyncio.timeout(4):
+            if case in {"private", "held", "invalid_number"}:
+                response = await handler(request)
+            elif case == "signing_error":
+                read_setup.queue()
+                response = await handler(request)
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
+            elif case in {"lost_commit", "commit_deadline"}:
+                read_setup.queue()
+                engine = read_setup.sessions.kw["bind"].sync_engine
+                claim_updated = False
+                claim_committed = False
+                remaining = door_execution._remaining
+
+                if case == "commit_deadline":
+                    monkeypatch.setattr(
+                        door_execution,
+                        "_remaining",
+                        lambda deadline: 0.0 if claim_committed else remaining(deadline),
+                    )
+
+                def observe_update(_conn, _cursor, statement, parameters, *_rest):
+                    nonlocal claim_updated
+                    if statement.startswith("UPDATE write_proofs SET") and "claimed" in parameters:
+                        claim_updated = True
+
+                def lose_ack(_session):
+                    nonlocal claim_committed
+                    if claim_updated:
+                        claim_committed = True
+                        if case == "lost_commit":
+                            raise asyncpg.ConnectionDoesNotExistError("lost claim acknowledgement")
+
+                event.listen(engine, "after_cursor_execute", observe_update)
+                event.listen(Session, "after_commit", lose_ack)
+                try:
+                    response = await handler(request)
+                finally:
+                    event.remove(Session, "after_commit", lose_ack)
+                    event.remove(engine, "after_cursor_execute", observe_update)
+                assert claim_updated
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
+            else:
+                read_setup.queue()
+                server_task = asyncio.create_task(serve())
+                handler_task = asyncio.create_task(handler(request))
+                await connected.wait()
+                assert (await _rows(read_setup))[0].status == "claimed"
+                if case == "success":
+                    read_setup.queue()
+                    duplicate = await handler(request)
+                    assert duplicate.status_code == 200
+                    retry = json.loads(duplicate.body)["result"]
+                    assert (
+                        retry["isError"]
+                        and "may already have been made" in retry["content"][0]["text"]
+                    )
+                    assert calls == []
+                if case == "stop_before_send":
+                    await stop_write_turn(read_setup, credential)
+                if case == "stamp_withdrawn":
+                    lease = read_setup.lease
+                    async with read_setup.sessions.begin() as writer:
+                        await revoke_origin_read_stamp(
+                            writer,
+                            origin_id=read_setup.origin.id,
+                            expected_binding=(credential.grant, lease.holder, lease.fence),
+                        )
+                await_tls.set()
+                if not suppressed:
+                    await received.wait()
+                    if case == "stop_after_send":
+                        await stop_write_turn(read_setup, credential)
+                if case == "cancel_after_send":
+                    import daimon.core.door_send as core_send
+
+                    settlement_started = asyncio.Event()
+                    release_settlement = asyncio.Event()
+                    clock = mux_state.database_clock
+
+                    async def blocked_clock(db):
+                        settlement_started.set()
+                        await release_settlement.wait()
+                        return await clock(db)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(core_send.mux_state, "database_clock", blocked_clock)
+                        handler_task.cancel()
+                        await settlement_started.wait()
+                        handler_task.cancel()
+                        await asyncio.sleep(0)
+                        release_settlement.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await handler_task
+                    send_reply.set()
+                    await server_task
+                    (row,) = await _rows(read_setup)
+                    assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                    return
+                send_reply.set()
+                response = await handler_task
+                await server_task
+        assert response.status_code == 200
+        result = json.loads(response.body)["result"]
+        (row,) = await _rows(read_setup)
+        if case in {"private", "held", "invalid_number"}:
+            assert row.status == "approved" and calls == []
+            assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+        elif case == "lost_commit":
+            assert row.status == "claimed" and calls == []
+            assert result["isError"]
+        elif suppressed or case in {"signing_error", "commit_deadline"}:
+            assert row.status == "failed" and row.receipt.reason == "not_sent" and calls == []
+            assert result["isError"] and result["content"][0]["text"].startswith("Couldn't save")
+        else:
+            (call,) = calls
+            assert call.signed_arguments == '{"name":1}'
+            assert isinstance(call.document.operation, CardWrite)
+            assert call.document.operation.id == str(row.id)
+            if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
+                assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
+            elif case == "receiver_refused":
+                assert row.status == "failed" and row.receipt.reason == "receiver_refused"
+                (summary,) = result["content"]
+                assert summary["text"] == (
+                    "The change was approved but couldn't be saved. A new approval is needed to try again.\n"
+                    "Page not found"
+                )
+            else:
+                assert row.status == "done" and result["content"][0]["text"] == "28"
+            if case == "success":
+                assert signed_at == [int((before_claim + timedelta(seconds=2)).timestamp())]
+            if case in {"success", "lost_reply"}:
+                read_setup.queue()
+                retry = json.loads((await handler(request)).body)["result"]
+                expected = "was already made" if case == "success" else "may already have been made"
+                assert retry["isError"] and expected in retry["content"][0]["text"]
+    finally:
+        listener.close()
+        for task in (handler_task, server_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("action", "own_tools"),
+    [
+        ("approve", True),
+        ("approve", False),
+        ("deny", True),
+        ("stop", True),
+        ("repeat", True),
+        ("renew", True),
+        ("batch-in-order", True),
+        ("batch-reversed", True),
+    ],
+)
+async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_tools):
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.connector_relay import ConnectorRelay
+    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_approval import WRITE_ALREADY_DONE
+    from daimon.core.ops_events import drain_ops_events
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.platform_names import KnownName
+    from daimon.core.turn import persistence, run
+    from daimon.core.turn.approvals import RoomWriteHost
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn.state import ToolUseBlock, extract_final_response
+    from daimon.core.turn_origin import current_origin_id, turn_origin
+    from daimon.testing.builders import plain_turn_deps
+    from daimon.testing.ma_models import ma_environment
+    from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
+    from mux.testing.drivers.anthropic.ma import send_events_response, sse_response
+
+    from packages.adapters.discord.tests.test_room_write_approval import (
+        DiscordTransport,
+        _buttons,
+        _text,
+    )
+    from packages.core.tests.test_door_decision import MESSAGE, SMALL, THREAD
+    from packages.core.tests.test_door_issue import _rows, build_issuer
+    from packages.core.tests.turn.conftest import (
+        make_agent_message,
+        make_mcp_tool_result,
+        make_mcp_tool_use,
+        make_requires_action,
+        make_status_idle,
+    )
+    from packages.core.tests.turn.test_run_prepared_turn import (
+        _admission,
+        _prepared_turn,
+        with_invocation,
+    )
+
+    setup = read_setup
+    options = await build_issuer(setup, receiver_url=wire.url, certificate=wire.ca)
+    settings, identity = options["settings"], options["credential"]
+    (declaration,) = settings.mcp_identity.doors
+    signer = wire.signer_for(declaration)
+    # A session with Daimon's own tools shares its ordinary token with the receiver.
+    receiver_name = None if own_tools else declaration.name
+    async with setup.sessions.begin() as db:
+        await mux_state.release_lease(db, setup.lease)
+        token, jti, expiry = await mint_chat_mcp_token(
+            db,
+            account_id=identity.account_id,
+            agent_id=identity.agent_id,
+            secret=SECRET.encode(),
+            now=datetime.now(UTC),
+            chat_session_id=identity.grant,
+            session_kind="room",
+            receiver_name=receiver_name,
+        )
+        renewed_token, _, _ = await mint_chat_mcp_token(
+            db,
+            account_id=identity.account_id,
+            agent_id=identity.agent_id,
+            secret=SECRET.encode(),
+            now=datetime.now(UTC),
+            chat_session_id=identity.grant,
+            session_kind="room",
+            receiver_name=receiver_name,
+        )
+    identity = replace(identity, jti=jti, expires_at=expiry)
+    transport = DiscordTransport()
+    (workspace,) = declaration.workspaces
+    transport.guild.id = int(workspace.removeprefix("discord:"))
+    transport.id, transport.parent_id = int(THREAD), int(GENERAL)
+    cards = RoomWriteApprovals()
+    cancel = asyncio.Event()
+    results, decisions = [], []
+    batch = action.startswith("batch-")
+    batch_allowed = asyncio.Event()
+    first_rendered = asyncio.Event()
+    first_result_id = None
+    enabled_cards = asyncio.Queue()
+
+    async def record_enabled(view):
+        enabled_cards.put_nowait(_buttons(view)[0])
+
+    transport.before_enable_ack = record_enabled
+
+    class Lifecycle(RecordingLifecycle):
+        async def on_render(self, state):
+            await super().on_render(state)
+            if any(
+                isinstance(block, ToolUseBlock)
+                and block.id == first_result_id
+                and block.status != "pending"
+                for block in state.content
+            ):
+                first_rendered.set()
+
+    raw_call = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "revise", "arguments": {"name": "First"}},
+    }
+    events = [
+        make_mcp_tool_use(
+            event_id="tu_write", name="revise", mcp_server_name="tools", input={"name": "First"}
+        ),
+        make_status_idle(
+            event_id="pause", stop_reason=make_requires_action(event_ids=["tu_write"])
+        ),
+        make_mcp_tool_result(event_id="result", mcp_tool_use_id="tu_write", text="tool result"),
+        make_agent_message(event_id="answer", text="Finished"),
+        make_status_idle(event_id="end"),
+    ]
+
+    if action == "repeat":
+        events[-2:-2] = [
+            make_mcp_tool_use(
+                event_id="tu_repeat",
+                name="revise",
+                mcp_server_name="tools",
+                input={"name": "First"},
+            ),
+            make_status_idle(
+                event_id="repeat", stop_reason=make_requires_action(event_ids=["tu_repeat"])
+            ),
+        ]
+
+    def sse(*items):
+        return sse_response([event.model_dump(mode="json") for event in items]).content
+
+    async def call_relay(auth):
+        response = await relay_client.post(
+            RELAY, json=raw_call, headers={"Authorization": f"Bearer {auth}"}
+        )
+        assert response.status_code == 200 and "result" in response.json()
+        results.append(response.json()["result"])
+
+    class BatchStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal first_result_id
+            other = events[0].model_copy(update={"id": "tu_twin"})
+            pause = make_status_idle(
+                event_id="pause", stop_reason=make_requires_action(event_ids=["tu_write", other.id])
+            )
+            yield sse(events[0], other, pause)
+            await batch_allowed.wait()
+            rows = sorted(await _rows(setup), key=lambda row: (row.created_at, row.id))
+            ids = [json.loads(row.decision_id)[2] for row in rows]
+            if action == "batch-reversed":
+                ids.reverse()
+            first_result_id, second_id = ids
+            await call_relay(token)
+            yield sse(
+                make_mcp_tool_result(
+                    event_id="first", mcp_tool_use_id=first_result_id, text="first result"
+                )
+            )
+            await first_rendered.wait()
+            await call_relay(token)
+            yield sse(
+                make_mcp_tool_result(
+                    event_id="second", mcp_tool_use_id=second_id, text="second result"
+                ),
+                *events[-2:],
+            )
+
+    async def provider(request):
+        path = request.url.path
+        if request.method == "GET":
+            if path == AGENT_PATH:
+                return httpx.Response(200, json=setup.saved)
+            if path == SESSION_PATH:
+                return httpx.Response(200, json=setup.effective)
+            if path.endswith("/credentials"):
+                return list_response(
+                    [
+                        {
+                            "id": "cred_room",
+                            "type": "credential",
+                            "vault_id": "receiver",
+                            "display_name": "Receiver",
+                            "created_at": _at(1).isoformat(),
+                            "auth": {
+                                "type": "static_bearer",
+                                "mcp_server_url": setup.snapshot.declared_receivers[0].local_url,
+                            },
+                            "metadata": {
+                                "daimon_chat_identity": str(identity.agent_id),
+                                "daimon_chat_jti": str(identity.jti),
+                                "daimon_chat_session": identity.grant,
+                                "daimon_session_kind": "room",
+                            }
+                            | ({} if own_tools else {"daimon_receiver_name": "tools"}),
+                        }
+                    ]
+                )
+            if path.endswith("/events/stream"):
+                if batch:
+                    return httpx.Response(
+                        200, headers={"content-type": "text/event-stream"}, stream=BatchStream()
+                    )
+                return sse_response([event.model_dump(mode="json") for event in events])
+            if path.endswith("/events"):
+                return list_response([])
+        if request.method == "POST" and path.endswith("/events"):
+            envelope = json.loads(request.content)
+            for item in envelope["events"]:
+                if item["type"] == "user.tool_confirmation":
+                    decisions.append(item)
+                    if item["result"] == "allow" and not batch:
+                        assert action in {"approve", "repeat", "renew"}
+                        for _ in range(2 if action == "repeat" else 1):
+                            await call_relay(renewed_token if action == "renew" else token)
+            if batch and len(decisions) == 2:
+                assert all(item["result"] == "allow" for item in decisions)
+                batch_allowed.set()
+            return send_events_response([])
+        if request.method == "POST" and path.endswith("/interrupt"):
+            return httpx.Response(200, json=setup.effective)
+        pytest.fail(f"Unexpected provider request: {request.method} {path}")
+
+    async with build_async_anthropic(
+        transport=httpx.MockTransport(provider),
+        api_key="test",
+        base_url="https://provider.example",
+        max_retries=0,
+    ) as client:
+
+        async def ordinary_connector(*_args):
+            pytest.fail("The approved change must use the declared receiver")
+
+        handler = door_relay.build_door_handler(
+            settings=settings,
+            discord=setup.discord.reader,
+            signer=signer,
+            client=client,
+            resolver=new_resolver_cache(),
+            sessions=setup.sessions,
+        )
+        relay = ConnectorRelay(
+            auth=DaimonJWTVerifier(secret=SECRET.encode(), sessionmaker=setup.sessions),
+            settings=settings,
+            sessionmaker=setup.sessions,
+            public_url=str(settings.mcp.public_url),
+            load_connectors=ordinary_connector,
+            token_for=ordinary_connector,
+            post_card=ordinary_connector,
+            signed_door=handler,
+        )
+        app = Starlette(
+            routes=[Route("/mcp/connectors/{server_key}", relay.handle, methods=["POST"])]
+        )
+        deps = plain_turn_deps(
+            client, setup.sessions, settings=settings, public_url=str(settings.mcp.public_url)
+        )
+        admission = with_invocation(
+            _admission(
+                account_id=identity.account_id,
+                agent=BetaManagedAgentsAgent.model_validate(setup.saved),
+                env=ma_environment(),
+                memory_read_only=True,
+            ),
+            identity.tenant_id,
+            human=True,
+            external_user_id=ASKER,
+            channel_id=GENERAL,
+            thread_id=THREAD,
+        )
+        admission = replace(
+            admission, origin_channel_id=GENERAL, origin_thread_id=THREAD, budget_channel_id=SMALL
+        )
+        prepared = replace(
+            _prepared_turn(
+                deps=deps,
+                admission=admission,
+                tenant_id=identity.tenant_id,
+                external_user_id=ASKER,
+                ma_session_id=setup.mapping.ma_session_id,
+                mapping_id=setup.mapping.id,
+                session_account_id=identity.account_id,
+            ),
+            snapshot=setup.snapshot,
+        )
+
+        async def show(issued, server, stopped):
+            assert issued.apply_live is not None
+            return await cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=transport,
+                sessions=setup.sessions,
+                apply_live=issued.apply_live,
+                stopped=stopped,
+                db_clock=setup.clock.read,
+            )
+
+        if action in {"approve", "repeat"} or batch:
+            wire.replies.extend(_json_reply(RESULT) for _ in range(2 if batch else 1))
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+            ) as relay_client,
+            turn_origin(
+                setup.sessions,
+                tenant_id=identity.tenant_id,
+                account_id=identity.account_id,
+                platform="discord",
+                parent_channel_id=GENERAL,
+                thread_id=THREAD,
+                public_thread=True,
+                responder_ma_agent_id=AGENT,
+                responder_name="reader",
+                role=Role.USER,
+                sender_foreign=False,
+                shared_channel=False,
+                platform_channel_id=THREAD,
+                platform_message_id=MESSAGE,
+                direct_mention_message_id=MESSAGE,
+                direct_mention_user_id=ASKER,
+                mention_check=lambda: True,
+            ) as origin,
+            asyncio.timeout(4),
+            asyncio.TaskGroup() as tasks,
+        ):
+            assert current_origin_id.get() == origin.id
+            turn = tasks.create_task(
+                run_prepared(
+                    deps,
+                    prepared,
+                    tenant_id=identity.tenant_id,
+                    thread_id=THREAD,
+                    external_user_id=ASKER,
+                    user_message="@Daimon Save this change",
+                    direct_mention_message_id=MESSAGE,
+                    mention_check=lambda: True,
+                    room_write=RoomWriteHost(setup.discord.reader, KnownName("Garden"), show),
+                    cancel=cancel,
+                    now=setup.clock.now,
+                    lifecycle=Lifecycle(),
+                )
+            )
+            if action == "stop":
+                await enabled_cards.get()
+                assert not results and not wire.posts
+                cancel.set()
+            else:
+                for _ in range(2 if batch else 1):
+                    button = await enabled_cards.get()
+                    if action == "deny":
+                        button = _buttons(transport.edits[-1])[1]
+                    proof = button.custom_id.split(":")[1]
+                    row = next(row for row in await _rows(setup) if row.id.hex == proof)
+                    assert not results and not wire.posts
+                    assert await cards.handle_press(
+                        transport.click(
+                            button, user=int(ASKER), message=int(row.card.message_ids[-1])
+                        )
+                    )
+
+    # Join bounded cleanup and turn reporting before the pool fixture checks its connections.
+    async with asyncio.timeout(2):
+        await asyncio.gather(
+            *tuple(run._PENDING_FINALIZERS),
+            *tuple(persistence._PENDING_FINALIZERS),
+            drain_outcomes(),
+            drain_ops_events(),
+        )
+
+    rows = await _rows(setup)
+    if batch:
+        assert len(wire.posts) == 2
+        assert sorted(row.status for row in rows) == ["done", "done"]
+        assert len(results) == 2 and all(result.get("isError") is not True for result in results)
+        assert extract_final_response(turn.result().state.content) == "Finished"
+        return
+    assert len(rows) == 1
+    assert (rows[0].status, len(wire.posts)) == {
+        "approve": ("done", 1),
+        "repeat": ("done", 1),
+        "renew": ("retired", 0),
+        "deny": ("denied", 0),
+        "stop": ("retired", 0),
+    }[action]
+    if action != "stop":
+        assert turn.result().state.error is None
+        assert extract_final_response(turn.result().state.content) == "Finished"
+        assert decisions[0]["result"] == ("deny" if action == "deny" else "allow")
+    notice = _text(transport.edits[-1])
+    if action in {"approve", "repeat"}:
+        assert results[0].get("isError") is not True
+        assert "Approved." not in notice and "at" in notice
+    if action == "repeat":
+        assert results[1]["isError"] and results[1]["content"][0]["text"] == WRITE_ALREADY_DONE
+        assert decisions[1]["result"] == "deny"
+        assert decisions[1]["deny_message"] == WRITE_ALREADY_DONE
+        assert len(transport.sent) == 1
+    if action == "deny":
+        assert decisions[0]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+    if action == "renew":
+        assert results[0]["isError"]
+        assert (
+            results[0]["content"][0]["text"]
+            == "A person needs to request and confirm this in chat."
+        )
+        assert "Nothing changed." in notice

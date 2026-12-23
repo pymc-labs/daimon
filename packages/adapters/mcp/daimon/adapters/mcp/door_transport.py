@@ -9,16 +9,17 @@ import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import cast
+from typing import Final, cast
 
 import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
+from daimon.core.door_selection import PRIVATE_DRAFT
 from daimon.core.mcp_identity import RELAY_PATH, IdentitySigner, ReservedAudience
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
-from daimon_door import Document, JsonValue, strict_json
+from daimon_door import Document, GateOff, JsonValue, LiveCaller, Placed, Read, strict_json
 from starlette.requests import ClientDisconnect, Request
 
 log = structlog.get_logger(__name__)
@@ -27,6 +28,8 @@ _METHODS = frozenset(
 )
 _PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 _NEWEST_PROTOCOL = max(_PROTOCOLS)
+# JSON-RPC invalid request, method not found, and invalid params.
+REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,8 +199,8 @@ def _response_envelope(
     return answer
 
 
-def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
-    """Release a single catalogue page containing only authorized reads."""
+def _catalogue(result: dict[str, JsonValue], names: frozenset[str]) -> None:
+    """Release a single catalogue page containing only authorized tools."""
     tools = result.get("tools")
     if not isinstance(tools, list) or "nextCursor" in result:
         raise ValueError("partial tool catalogue")
@@ -210,7 +213,7 @@ def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
         ):
             raise ValueError("invalid tool catalogue")
         found[name] = tool
-    result["tools"] = [tool for name, tool in found.items() if name in reads]
+    result["tools"] = [tool for name, tool in found.items() if name in names]
 
 
 def _public_object(value: object) -> dict[str, JsonValue]:
@@ -608,6 +611,9 @@ async def buffer_door_reply(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     sign_by: float | None = None,
+    listed_names: tuple[str, ...] | None = None,
+    signed_arguments: str | None = None,
+    on_write_exchange: Callable[[], None] | None = None,
 ) -> BufferedDoorReply:
     """Buffer one exchange using an authorized audience and the signing deadline."""
     try:
@@ -624,13 +630,32 @@ async def buffer_door_reply(
         assert isinstance(params, dict)
         protocol = params["protocolVersion"]
         assert isinstance(protocol, str)
-    reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
+    reads = frozenset(
+        tool for tool, kind in server.door.tools if kind == "read" and tool != PRIVATE_DRAFT
+    )
+    draft = False
     if method == "tools/call":
         params = body["params"]
         assert isinstance(params, dict)
         name = params["name"]
         assert isinstance(name, str)
-        if document is None or name not in reads:
+        draft = (
+            name == PRIVATE_DRAFT
+            and dict(server.door.tools).get(name) == "write"
+            and document is not None
+            and isinstance(document.operation, GateOff)
+            and document.operation.by == "rule"
+            and isinstance(document.caller, LiveCaller)
+            and isinstance(document.place, Placed)
+            and document.place.kind == "private"
+            and signed_arguments is not None
+        )
+        if not draft and not (
+            document is not None
+            and isinstance(document.operation, Read)
+            and name in reads
+            and signed_arguments is None
+        ):
             return BufferedDoorReply(403)
     elif document is not None:
         return BufferedDoorReply(400)
@@ -638,13 +663,19 @@ async def buffer_door_reply(
     try:
         if sign_by is not None and not (asyncio.get_running_loop().time() < sign_by):
             return BufferedDoorReply(503)
-        token, audience, call_digest = signer.door_token(server, workspace, now, document)
+        draft_kwargs = {"draft_arguments": signed_arguments} if draft else {}
+        token, audience, call_digest = signer.door_token(
+            server, workspace, now, document, **draft_kwargs
+        )
     except ReservedAudience:
         return BufferedDoorReply(503)
     if audience is not None:
         params = body["params"]
         assert isinstance(params, dict)
-        params["_meta"] = {"daimon/audience": audience}
+        metadata: dict[str, JsonValue] = {"daimon/audience": audience}
+        if draft and signed_arguments is not None:
+            metadata["daimon/arguments"] = signed_arguments
+        params["_meta"] = metadata
     outbound = encode_door_body(body)
     if len(outbound) > MAX_RESPONSE_BYTES:
         return BufferedDoorReply(413)
@@ -652,9 +683,15 @@ async def buffer_door_reply(
     if server.ca_certificate is not None:
         trust.load_verify_locations(cadata=server.ca_certificate)
     if audience is not None:
-        log.info("door.read_signed", server=server.name, call_id_digest=call_digest)
+        log.info(
+            "door.write_signed" if draft else "door.read_signed",
+            server=server.name,
+            call_id_digest=call_digest,
+        )
     catalogue = None
     try:
+        if draft and on_write_exchange is not None:
+            on_write_exchange()
         status, answer = await _exchange(
             server, trust, token, outbound, protocol, body.get("id"), transport
         )
@@ -662,7 +699,16 @@ async def buffer_door_reply(
             result = answer["result"]
             assert isinstance(result, dict)
             catalogue = _catalogue_evidence(result)
-            _catalogue(result, reads)
+            names = reads if listed_names is None else reads.intersection(listed_names)
+            if listed_names is not None:
+                names |= frozenset(
+                    name
+                    for name, kind in server.door.tools
+                    if kind != "read"
+                    and name in listed_names
+                    and (name == PRIVATE_DRAFT or server.door.public_card(name))
+                )
+            _catalogue(result, names)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
     return BufferedDoorReply(status, answer, call_digest, audience, catalogue)

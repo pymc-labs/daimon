@@ -1,25 +1,32 @@
 """Regression: recovery adopts only a session matching the current decision, and decides again before its send."""
 
+import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import handoff_context
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
 )
-from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.thread_sessions import create_thread_session, get_thread_session_by_id
 from daimon.core.turn import prepare as prep_mod
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
 from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import run_prepared
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_action_time_races import setup
@@ -134,6 +141,80 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
         session_account_id=account.id,
     )
     return tenant, db_session_factory, deps, prepared, bodies, batches
+
+
+async def test_ceiling_during_reseed_leaves_adopted_session_and_usage_to_its_holder(
+    db_session, db_committing_engine, monkeypatch
+):
+    thread_id = "thread-2"
+    tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id=thread_id, vault=False
+    )
+    now = datetime.now(UTC)
+    turn_limit = 120.0
+    timeout = asyncio.timeout
+    ceiling = timeout(None)
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id=""),
+            thread_id=thread_id,
+        ),
+        account_id=str(prepared.admission.account_id),
+    )
+
+    async def adopt_replacement(*args, **kwargs):
+        async with factory.begin() as session:
+            await mux_state.acquire_lease(
+                session,
+                slot,
+                holder="other-holder",
+                turn_id="other-turn",
+                clock=mux_state.fixed_clock(now),
+                ttl=timedelta(minutes=1),
+            )
+            mapping = await create_thread_session(
+                session,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id=thread_id,
+                account_id=prepared.admission.account_id,
+                ma_session_id="adopted",
+            )
+        return run_module._Replacement(  # pyright: ignore[reportPrivateUsage]
+            ma_session_id=mapping.ma_session_id,
+            mapping_id=mapping.id,
+            model_id="claude-opus-4-6",
+            transfer_kind="history",
+            previous_session=prepared.ma_session_id,
+            adopted=True,
+        )
+
+    async def reseed():
+        ceiling.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    settle = AsyncMock()
+    monkeypatch.setattr(run_module, "_settle", settle)
+    monkeypatch.setattr(run_module, "_replace_dead_session", adopt_replacement)
+    monkeypatch.setattr(
+        asyncio, "timeout", lambda delay: ceiling if delay == turn_limit else timeout(delay)
+    )
+    outcome = await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id=thread_id,
+        reseed_user_message=reseed,
+        deadline=now + timedelta(seconds=turn_limit),
+        now=lambda: now,
+    )
+    assert outcome.termination is TerminationReason.CEILING
+    assert outcome.recovered and outcome.ma_session_id == "adopted"
+    settle.assert_not_awaited()
+    assert outcome.mapping_id is not None
+    async with factory() as session:
+        mapping = await get_thread_session_by_id(session, id=outcome.mapping_id)
+        assert mapping is not None and mapping.status == "live"
 
 
 @pytest.mark.parametrize("change", ["none", "pin", "seal"])

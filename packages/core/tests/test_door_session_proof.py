@@ -15,7 +15,7 @@ import pytest
 from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import listed_reads
+from daimon.core.door_selection import listed_session_tools
 from daimon.core.mcp_auth import (
     DoorTokenFacts,
     IssuedDoorToken,
@@ -53,14 +53,11 @@ test_live_discord_next_request_sees_changed_permissions = (
 test_live_discord_validates_the_actual_audience = (
     receiver.test_live_discord_validates_the_actual_audience
 )
-test_read_checks_disposition_before_provider_and_under_lock = (
-    receiver.test_read_checks_disposition_before_provider_and_under_lock
-)
 test_read_compares_the_original_mapping_after_provider_retrieval = (
     receiver.test_read_compares_the_original_mapping_after_provider_retrieval
 )
-test_read_dispatch_and_release_keep_the_original_request = (
-    receiver.test_read_dispatch_and_release_keep_the_original_request
+test_read_dispatch_keeps_the_original_request = (
+    receiver.test_read_dispatch_keeps_the_original_request
 )
 test_read_rechecks_ordinary_connections_and_operator_permission = (
     receiver.test_read_rechecks_ordinary_connections_and_operator_permission
@@ -125,7 +122,7 @@ async def test_both_proofs_give_the_same_decision(api, read_setup):
     by_token = await _dispatch_with(setup, api, setup.mounted.token)
     by_session = await _dispatch(setup, api)
     assert by_session.document_bytes == by_token.document_bytes == _document_bytes(setup)
-    for field in ("pin", "operation", "arguments_json", "history", "released", "registration"):
+    for field in ("pin", "operation", "arguments_json", "history", "registration"):
         assert getattr(by_session, field) == getattr(by_token, field), field
     # One identity: person, agent, session row, grant, hold and seals.
     assert by_session.facts.authority == by_token.facts.authority
@@ -340,6 +337,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
                     "tools": (
                         ("read", "read"),
                         ("write", "write"),
+                        ("google_mail_draft", "write"),
                         *((name, "read") for name in personal),
                     )
                 }
@@ -364,24 +362,63 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
                 effective_config=setup.snapshot,
                 created_at=setup.mapping.created_at + timedelta(seconds=1),
             )
-    expected = ("read", *personal) if private else ("read",)
+    expected = ("read", *personal, "google_mail_draft") if private else ("read",)
     assert (
-        await listed_reads(
+        await listed_session_tools(
             setup.sessions,
             declaration=declaration,
             credential=credential,
+            registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
         )
         == expected
     )
     await setup.change_origin(direct_mention_message_id=None, expires_at=_at(2))
     assert (
-        await listed_reads(
+        await listed_session_tools(
             setup.sessions,
             declaration=declaration,
             credential=credential,
+            registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
         )
         == expected
     )
     assert not setup.script.requests and setup.discord.bot_reads == 0
+
+
+@pytest.mark.parametrize("receiver_setup", [True], indirect=True)
+@pytest.mark.parametrize("case", ["room", "held", "routine", "observer", "denied", "old_session"])
+async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, case):
+    from daimon.core.tool_safety import ToolSafetyPolicy
+
+    from .test_door_issue import build_issuer
+
+    issuer = await build_issuer(read_setup)
+    credential = issuer["credential"]
+    if case == "held":
+        credential = replace(credential, hold=TurnHold("discord", GENERAL, client=False))
+    elif case == "routine":
+        credential = replace(credential, routine_execution=(uuid4(), uuid4()))
+    elif case == "observer":
+        await read_setup.change_origin(direct_mention_message_id=None, human_invocation=False)
+    if case != "old_session":
+        (slot,) = read_setup.snapshot.declared_receivers
+        snapshot = read_setup.snapshot.model_copy(
+            update={"declared_receivers": (slot.model_copy(update={"writes": ("revise",)}),)}
+        )
+        await read_setup.change_mapping(effective_config=snapshot.model_dump(mode="json"))
+    settings = issuer["settings"]
+    (declaration,) = settings.mcp_identity.doors
+    policy = (
+        ToolSafetyPolicy(denied=("tools/revise",)) if case == "denied" else settings.tool_safety
+    )
+    tools = await listed_session_tools(
+        read_setup.sessions,
+        declaration=declaration,
+        credential=credential,
+        registration=issuer["registration"],
+        policy=policy,
+        clock=read_setup.clock.now,
+    )
+    assert tools == (("read", "summary", "revise") if case == "room" else ("read", "summary"))

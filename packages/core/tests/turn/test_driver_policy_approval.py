@@ -1948,6 +1948,27 @@ async def test_stamped_unsent_batch_retires_without_denial(monkeypatch, outside_
     ] == ["user.message", "user.interrupt"]
 
 
+async def test_stop_retires_a_proof_from_a_denied_decision():
+    fake = _confirmation_at_stop()
+    cancel = asyncio.Event()
+    retired = asyncio.Event()
+
+    async def retire():
+        retired.set()
+
+    async def decide(_call):
+        cancel.set()
+        return ToolConfirmationResult(allow=False, retire_unsent=retire)
+
+    async with asyncio.timeout(3):
+        final = await run_turn_on_leg(
+            fake, cancel=cancel, tool_confirmation=PolicyApproval(decide=decide)
+        )
+    assert final.termination is TerminationReason.INTERRUPTED
+    assert retired.is_set()
+    assert all(event["result"] == "deny" for event in _confirmations(fake))
+
+
 async def test_nested_execution_does_not_inherit_stamped_cleanup():
     fa = _confirmation_at_stop()
     cancel = asyncio.Event()

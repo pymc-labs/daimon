@@ -19,12 +19,15 @@ that talks to a platform, and a hook that raises counts as a refusal."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
+from anthropic import APIConnectionError, APIStatusError
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
 from daimon.core import door_approval
@@ -39,7 +42,14 @@ from daimon.core.confirmation import (
     no_confirmation_surface,
     prompt_for_tool_call,
 )
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import is_private_routine_stamp
+from daimon.core.door_approval import (
+    REFUSE_WRITE_NEEDS_PERSON,
+    REFUSE_WRITE_RETRY,
+    WRITE_ALREADY_DONE,
+    WRITE_CHECK_FIRST,
+)
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
@@ -73,14 +83,23 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from anthropic.types.beta import BetaManagedAgentsSession
-    from daimon.core.config import Settings
+    from anthropic import AsyncAnthropic
+    from anthropic.types.beta import (
+        BetaManagedAgentsMCPServerURLDefinition,
+        BetaManagedAgentsSession,
+    )
+    from daimon.core.config import DoorServer, Settings
+    from daimon.core.discord_admission import DiscordAdmission
     from daimon.core.door_execution import ExecutionPin
+    from daimon.core.door_issue import IssuedApproval
+    from daimon.core.door_registration import DoorRegistration
     from daimon.core.door_selection import DoorChoice
     from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, SessionSnapshot
+    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
+    from daimon.core.stores.platform_names import KnownName
     from daimon_door import ToolKind
+    from mux.contracts.ids import Scope
     from mux.state.lease import Lease
 
 log = structlog.get_logger(__name__)
@@ -436,6 +455,175 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
 
 
 _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+
+
+DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
+
+
+@dataclass(frozen=True)
+class RoomWriteHost:
+    discord: DiscordAdmission
+    requester: KnownName
+    wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
+
+
+def declared_write(
+    settings: Settings, server_name: str, tool: str
+) -> tuple[DoorRegistration, DoorServer] | None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import door_declaration
+
+    for registration in eligible_door_registrations(settings):
+        if registration.name == server_name:
+            declaration = door_declaration(settings, registration)
+            if declaration is not None and dict(declaration.door.tools).get(tool) in (
+                "write",
+                "needs_a_person",
+            ):
+                return registration, declaration
+    return None
+
+
+def _temporary(error: Exception) -> bool:
+    if isinstance(error, APIStatusError):
+        return error.status_code in (408, 429) or error.status_code >= 500
+    return isinstance(error, APIConnectionError) or is_database_io_failure(error)
+
+
+async def decide_room_write(
+    call: ToolCall,
+    *,
+    host: RoomWriteHost,
+    settings: Settings,
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    sessions: async_sessionmaker[AsyncSession],
+    client: AsyncAnthropic,
+    scope: Scope,
+    pin: ExecutionPin,
+    asker_user_id: str,
+    owner: Lease,
+    snapshot: SessionSnapshot,
+    stopped: asyncio.Event,
+    turn_ends_at: float,
+    clock: Callable[[], datetime],
+) -> ToolConfirmationResult:
+    from daimon.core.door_comparison import recorded_door_registration
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_selection import declared_door_choice
+    from daimon.core.mcp_vault import mounted_room_credential
+    from daimon.core.stores.audience_facts import FACTS_WAIT_S
+
+    if (
+        snapshot.receiver_vault_id is None
+        or not snapshot.declared_receivers
+        or call.tool_name not in declared_door_choice(registration, declaration).writes
+        or (installed := recorded_door_registration(settings, snapshot, registration)) is None
+    ):
+        return DOOR_WRITE_DENIED
+    try:
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(min(loop.time() + FACTS_WAIT_S, turn_ends_at)):
+                credential = await mounted_room_credential(
+                    client,
+                    vault_id=snapshot.receiver_vault_id,
+                    tenant_id=pin.tenant_id,
+                    account_id=pin.account_id,
+                    agent_id=pin.agent_id,
+                    grant=pin.grant,
+                    receiver=installed.name,
+                    url=installed.local_url,
+                    asker_user_id=asker_user_id,
+                    sessions=sessions,
+                    scope=scope,
+                    now=clock(),
+                )
+        except Exception as error:
+            if stopped.is_set() or loop.time() >= turn_ends_at or not _temporary(error):
+                raise
+            log.info("door.approval_refused", reason="unavailable")
+            return ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_RETRY)
+        if credential is None and not stopped.is_set():
+            log.info("door.approval_refused", reason="credential_missing")
+        if credential is None or stopped.is_set():
+            return DOOR_WRITE_DENIED
+        issued = await issue_approval(
+            sessions,
+            settings=settings,
+            discord=host.discord,
+            client=client,
+            policy=settings.tool_safety,
+            owner=owner,
+            credential=credential,
+            origin_id=pin.origin_id,
+            registration=registration,
+            call=call,
+            turn_ends_at=turn_ends_at,
+            requester=host.requester,
+        )
+        if not isinstance(issued, IssuedApproval):
+            return ToolConfirmationResult(allow=False, deny_message=issued.title)
+        if issued.row.status == "done":
+            return ToolConfirmationResult(allow=False, deny_message=WRITE_ALREADY_DONE)
+        if issued.row.status in ("claimed", "unconfirmed"):
+            return ToolConfirmationResult(allow=False, deny_message=WRITE_CHECK_FIRST)
+        if issued.approval is not None:
+            result = await host.wait(issued, declaration, stopped)
+            return (
+                result if result.allow else replace(result, deny_message=REFUSE_WRITE_NEEDS_PERSON)
+            )
+    except Exception as error:
+        log.warning("turn.door_approval_unavailable", error_type=type(error).__name__)
+    return DOOR_WRITE_DENIED
+
+
+def installed_read_pause(
+    call: ToolCall,
+    slot: DeclaredReceiver,
+    registration: DoorRegistration,
+    declaration: DoorServer | None,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    policy: ToolSafetyPolicy,
+    private_draft: bool = False,
+) -> ToolConfirmationResult:
+    """Filter the provider pause for a bound receiver. The relay authorizes the call."""
+    from daimon.core.door_selection import (
+        PRIVATE_DRAFT,
+        installed_door_choice,
+        operator_permits_door_read,
+        private_draft_permitted,
+    )
+
+    if (
+        declaration is None
+        or call.server_name != slot.name
+        or registration.name != slot.name
+        or registration.digest != slot.digest
+        or registration.local_url != slot.local_url
+        or slot.channel_scoped is not False
+    ):
+        return _DOOR_ACCESS
+    choice = installed_door_choice(
+        registration, declaration, servers=servers, tools=tools, tool_name=call.tool_name
+    )
+    if choice is None:
+        return _DOOR_ACCESS
+    if call.tool_name == PRIVATE_DRAFT:
+        if (
+            private_draft
+            and PRIVATE_DRAFT in choice.writes
+            and private_draft_permitted(policy, server=slot.name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if call.tool_name not in choice.reads or not operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
+    ):
+        return _DOOR_ACCESS
+    return ToolConfirmationResult(allow=True)
 
 
 def door_pause(
@@ -826,14 +1014,18 @@ def _answer_message(call: ToolCall, answer: str) -> str:
 
         log.info("reach.declined", answer=answer)
         return DECLINED
-    if answer == "expired":
+    return not_approved_message(call.key, expired=answer == "expired")
+
+
+def not_approved_message(key: str, *, expired: bool) -> str:
+    """What the agent is told when a person left or cancelled an approval card."""
+    if expired:
         return (
-            f"Nobody approved {call.key} in time, so it did not run. Do not retry it. "
+            f"Nobody approved {key} in time, so it did not run. Do not retry it. "
             "Tell the person in one line: ask again and approve the card when it appears."
         )
     return (
-        f"The user denied {call.key}; it did not run. Do not retry it. Ask them what "
-        "they want instead."
+        f"The user denied {key}; it did not run. Do not retry it. Ask them what they want instead."
     )
 
 
