@@ -76,6 +76,9 @@ ASK_FIRST: Final = "Ask first: call use_my_connections."
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who reads this room. Try again in a moment."
 ROOM_NOTE: Final = "Connections for you alone work in a private chat with me."
+ROOM_LIST: Final = (
+    "This lists only connections everyone here has. Ask me in a private chat for the rest."
+)
 OUTSIDERS: Final = (
     "People from outside read this room, so no connection works here. Ask me in a private chat."
 )
@@ -351,6 +354,24 @@ async def _read(
     return AgentUse(await _room(sessions, turn.place, now), person, allowed, reaches)
 
 
+async def shown_in(
+    sessions: Sessions, person: Person, place: CallPlace, *, now: datetime
+) -> tuple[frozenset[uuid.UUID] | None, str | None]:
+    """Which of a person's connections may be named where they ask: None for all of them, in a
+    private chat; in a room, the ones everyone there has, with the line that says so."""
+    room = await _room(sessions, place, now)
+    if room.kind == "private":
+        return None, None
+    here = frozenset(
+        reach.connection.id
+        for reach in await reachable(sessions, person, now=now)
+        if room_answer(reach, room) == "run"
+    )
+    if room.kind == "outsiders":
+        return here, OUTSIDERS
+    return here, TRY_AGAIN if room.kind == "unreadable" else ROOM_LIST
+
+
 async def _room(sessions: Sessions, place: CallPlace, now: datetime) -> Room:
     if place.held is not None or not place.hide_personal:
         return room_of(place, None, None, {})
@@ -411,5 +432,6 @@ __all__ = [
     "reasons",
     "room_answer",
     "room_of",
+    "shown_in",
     "turn_of",
 ]

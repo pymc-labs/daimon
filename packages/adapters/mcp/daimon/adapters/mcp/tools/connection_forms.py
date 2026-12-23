@@ -14,10 +14,10 @@ from typing import Annotated, Final
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.connections import (
     SIGN_IN_HELP,
+    YOUR_OWN,
     Handle,
     OriginContext,
     _asker,  # pyright: ignore[reportPrivateUsage]
@@ -35,7 +35,6 @@ from daimon.adapters.mcp.tools.setup_target import (
     require_turn_origin,
 )
 from daimon.core.connections import calls, keys
-from daimon.core.connections.agent_use import PRIVATE_ONLY
 from daimon.core.connections.model import SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
@@ -81,12 +80,12 @@ async def _post_form(
     web = await get_web_turn_origin(runtime, auth, origin_context_id)
     if web is not None:
         if not refuse_helper(web).attended:
-            raise ToolError("Ask for this in your own conversation with me.")
+            raise ToolError(YOUR_OWN)
         return await _web_step(runtime, auth, conn, _WEB_STEP[kind])
     requester = _require_requestable_platform(auth)
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     if not origin.attended:
-        raise ToolError("Ask for this in your own conversation with me.")
+        raise ToolError(YOUR_OWN)
     ma_agent = await retrieve_agent(
         runtime.client,
         origin.responder_ma_agent_id,
@@ -154,7 +153,7 @@ async def add_connection_impl(
 async def set_connection_key_impl(
     runtime: McpRuntime, auth: AuthIdentity, *, connection: str, origin_context_id: str | None
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
     if (refusal := keys.key_refusal(actor, conn)) is not None:
         raise ToolError(refusal.text)
@@ -169,14 +168,8 @@ async def sign_in_to_connection_impl(
     sign_out: bool,
     origin_context_id: str | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
-    if (asking := await live_asker(runtime, auth)) is not None:
-        # An agent asks only for the person who asks it now, and in a room it never names a
-        # connection the others there may not have.
-        if asking.turn.person is None or asking.turn.person.account_id != auth.account_id:
-            raise ToolError("Ask for this in your own conversation with me.")
-        if asking.turn.place.hide_personal:
-            raise ToolError(PRIVATE_ONLY)
+    # In a room an agent never names a connection the others there may not have.
+    deps, actor, _ = await _asker(runtime, auth, private=True)
     conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
         gone = await calls.end_sign_in(deps, actor.person, conn.id)

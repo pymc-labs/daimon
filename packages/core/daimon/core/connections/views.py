@@ -24,6 +24,7 @@ from daimon.core.connections.model import (
     Actor,
     Changes,
     Offered,
+    Person,
     manages,
     may_resume,
     tool_permission,
@@ -43,6 +44,7 @@ from daimon.core.stores.connections import (
     ConnectionToolRow,
     ShareRow,
 )
+from daimon.core.stores.connector_tokens import get_connector_token
 from daimon.core.stores.platform_names import search_account_names
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.web_people import list_people
@@ -89,9 +91,9 @@ def _entry(
     shares: list[ShareRow],
     tools: list[ConnectionToolRow],
     skills: list[ConnectionSkillRow],
+    managed: bool,
 ) -> Entry:
     own = tuple(s for s in shares if s.connection_id == conn.id)
-    managed = manages(actor, conn)
     # Whoever only reaches a connection can use it: review and waiting are not theirs to see.
     state = status(conn, shares, tools, skills)
     return Entry(
@@ -102,27 +104,31 @@ def _entry(
     )
 
 
-async def listing(sessions: Sessions, actor: Actor, *, now: datetime) -> list[Entry]:
+async def listing(
+    sessions: Sessions, actor: Actor, *, now: datetime, only: frozenset[uuid.UUID] | None = None
+) -> list[Entry]:
     """The connections the reader sees, in the workspace's order: all of them for an admin,
-    otherwise those they reach."""
+    otherwise those they reach. `only` is what a room may hear of (`agent_use.shown_in`), each
+    as anyone who only reaches it sees it."""
     person = actor.person
-    reach = (
-        None
-        if actor.admin
-        else {r.connection.id for r in await reachable(sessions, person, now=now)}
-    )
+    reach = only
+    if only is None and not actor.admin:
+        reach = {r.connection.id for r in await reachable(sessions, person, now=now)}
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
         entries: list[Entry] = []
         for conn in connections:
-            if reach is not None and conn.id not in reach:
+            if (reach is not None and conn.id not in reach) or not (
+                only is None or conn.id in only
+            ):
                 continue
             tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
             skills = await store.list_skills(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id
             )
-            entries.append(_entry(actor, conn, shares, tools, skills))
+            managed = only is None and manages(actor, conn)
+            entries.append(_entry(actor, conn, shares, tools, skills, managed))
     return entries
 
 
@@ -193,11 +199,38 @@ async def _requested_changes(
     return None
 
 
-async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Detail | None:
+async def _signed_in(deps: CallDeps, person: Person, conn: ConnectionRow, *, asked: bool) -> bool:
+    if conn.sign_in != "person":
+        return True
+    if asked:
+        return not isinstance(await plan_upstream(deps.upstream, person, conn), NeedsSignIn)
+    # A plan renews a sign-in near its end, which is a use of it.
+    async with deps.upstream.sessions() as session:
+        token = await get_connector_token(
+            session,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            agent_id=conn.id,
+            server_url=conn.url,
+        )
+    return token is not None
+
+
+async def detail(
+    deps: CallDeps,
+    actor: Actor,
+    connection_id: uuid.UUID,
+    *,
+    in_room: bool = False,
+    unasked: str | None = None,
+) -> Detail | None:
     """One connection's screen, or None when there is none or the reader neither manages nor
     reaches it. Where the reader reaches it the server is asked first, so tools, skills and
     knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
-    An admin who does not reach it sees them as last noted, and the server is not asked."""
+    An admin who does not reach it sees them as last noted, and the server is not asked.
+
+    An agent that shows it `in_room` shows what anyone there may see. `unasked` says why it may
+    not use the connection now: then the server is not asked either, and `note` says that."""
     sessions, person, now = deps.upstream.sessions, actor.person, deps.upstream.clock()
     async with sessions() as session:
         conn = await store.get_connection(
@@ -205,7 +238,7 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
         )
     if conn is None:
         return None
-    manage = manages(actor, conn)
+    manage = manages(actor, conn) and not in_room
     reach = next(
         (r for r in await reachable(sessions, person, now=now) if r.connection.id == conn.id), None
     )
@@ -215,17 +248,15 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
     offered: list[Offered] | NeedsSignIn | Refused = Refused("")
     visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
     knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
-    note = None
-    if reach is not None:
+    note = None if reach is None else unasked
+    if reach is not None and unasked is None:
         offered, visible, knowledge = await asyncio.gather(
             calls.list_tools(deps, person, reach),
             calls.list_skills(deps, person, reach),
             calls.list_knowledge(deps, person, reach),
         )
         note = _asked_note(conn, offered, visible, knowledge)
-    signed_in = conn.sign_in != "person" or not isinstance(
-        await plan_upstream(deps.upstream, person, conn), NeedsSignIn
-    )
+    signed_in = await _signed_in(deps, person, conn, asked=unasked is None)
 
     async with sessions() as session:
         tenant_id = conn.tenant_id
@@ -233,10 +264,10 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
         tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
         skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
         held = await store.list_agents(session, tenant_id=tenant_id, connection_id=conn.id)
-        requested = await _requested_changes(session, conn, now)
+        requested = None if in_room else await _requested_changes(session, conn, now)
     shared = any(s.connection_id == conn.id and s.state == "approved" for s in shares)
     return Detail(
-        entry=_entry(actor, conn, shares, tools, skills),
+        entry=_entry(actor, conn, shares, tools, skills, manage),
         requested_changes=requested,
         signed_in=signed_in,
         tools=tuple(tools if manage else _usable_tools(conn, tools, offered)),

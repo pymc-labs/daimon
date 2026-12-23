@@ -4,6 +4,7 @@ test guards."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -21,8 +22,12 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import NEEDS_CARD
-from daimon.adapters.mcp.tools.connection_forms import sign_in_to_connection_impl
+from daimon.adapters.mcp.tools.connection_forms import (
+    register_connection_form_tools,
+    sign_in_to_connection_impl,
+)
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.adapters.mcp.tools.connections import YOUR_OWN, register_connection_chat_tools
 from daimon.core import host_calls
 from daimon.core.config import (
     AnthropicSettings,
@@ -41,6 +46,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connection_consents, mux_state
 from daimon.core.stores import connections as store
+from daimon.core.stores.connection_requests import open_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.security_audit import list_events
@@ -71,6 +77,8 @@ CARDED = ["use_my_connections", "make_change"]
 _URL = "https://mcp.example.com/mcp"
 _CARD_MESSAGE = "msg-1"
 ASK_THREAD = "w1"
+USED = CONNECTION_TOOLS | {"use_my_connections"}
+ADMIN = {"is_admin": True, "is_platform_admin": True}
 
 
 async def _public(_host: str, _port: int) -> str:
@@ -168,6 +176,8 @@ class Scene:
         edge.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))
         mcp = FastMCP("test")
         register_connection_use_tools(mcp, runtime)
+        register_connection_chat_tools(mcp, runtime)
+        register_connection_form_tools(mcp, runtime)
         mcp.add_transform(AgentChatAwareBM25SearchTransform())
         mcp.add_middleware(_As(edge, identity or self.identity(), harness))
         sent = arguments or {}
@@ -176,7 +186,8 @@ class Scene:
                 name, sent = "call_tool", {"name": name, "arguments": sent}
             done = await client.call_tool(name, sent)
         text = "".join(getattr(part, "text", "") for part in done.content)
-        assert "tracker.example.com" not in text, f"claim 12, no address reaches the model: {text}"
+        if name in USED:
+            assert "tracker.example.com" not in text, f"claim 12, no address reaches it: {text}"
         return text
 
     async def change(self, **kwargs: Any) -> str:
@@ -725,6 +736,57 @@ async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) ->
             await scene.call("use_tool", READ | {"connection": connection})
         with pytest.raises(ToolError, match=rule.PRIVATE_ONLY):
             await scene.call("make_change", CHANGE | {"connection": connection})
+
+
+async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scene: Scene) -> None:
+    """Claim 6: an admin who asks in a room gets no more than anyone who reads the answer."""
+    admin = scene.identity(**ADMIN)
+    async with scene.sessions.begin() as session:
+        made = await store.create_connection(
+            session, tenant_id=scene.turns.tenant.id, key="handbook", name="Handbook",
+            sign_in="none", url="https://handbook.example.com/mcp", signed_server=None,
+            added_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=made.tenant_id, connection_id=made.id, audience="everyone",
+            state="approved", requested_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await open_request(
+            session, tenant_id=made.tenant_id, kind="changes", connection_id=made.id,
+            payload={"changes": "allowed"}, requested_by=scene.turns.ben.id,
+        )  # fmt: skip
+    origin = await scene.turns.turn(dm=False)
+    listed = json.loads(await scene.call("list_connections", identity=admin))
+    assert [line["handle"] for line in listed["connections"]] == ["handbook"]
+    assert (listed["open_requests"], listed["note"]) == ([], rule.ROOM_LIST)
+    shown = await scene.call("show_connection", {"connection": "Handbook"}, identity=admin)
+    seen = json.loads(shown)
+    assert "handbook.example.com/" not in shown and seen["address"] is None
+    assert (seen["shares"], seen["changes_asked_for"]) == ([], None)
+    for name in ("Tracker", "nothing"):
+        assert await _refusal(scene, "show_connection", {"connection": name}) == rule.PRIVATE_ONLY
+    for name, sent in (("list_connection_calls", {}), ("list_agent_shares", {"agent": "Analyst"})):
+        assert await _refusal(scene, name, sent) == rule.PRIVATE_ONLY
+    await _ended(scene, origin)
+    await scene.turns.turn()
+    listed = json.loads(await scene.call("list_connections", identity=admin))
+    assert (len(listed["connections"]), len(listed["open_requests"])) == (2, 1), "in private, all"
+
+
+async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene: Scene) -> None:
+    """Claims 1 and 3: before a yes it is shown as last noted, and with nobody asking not at all."""
+    origin = await scene.turns.turn()
+    show = {"connection": "Tracker"}
+    before = json.loads(await scene.call("show_connection", show))
+    assert (before["tools"], before["note"]) == ([], rule.ASK_FIRST)
+    assert scene.server.listed == 0, "nothing reached the server"
+    await scene.allow()
+    after = json.loads(await scene.call("show_connection", show))
+    assert [t["name"] for t in after["tools"]] == ["create_issue", "list_issues"]
+    await _ended(scene, origin)
+    await scene.turns.turn(attended=False)
+    for name, sent in (("list_connections", {}), ("show_connection", show)):
+        assert await _refusal(scene, name, sent) == YOUR_OWN
 
 
 async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(scene: Scene) -> None:

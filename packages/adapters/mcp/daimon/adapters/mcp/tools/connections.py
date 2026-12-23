@@ -19,6 +19,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools.agents import require_agent_setup_change
 from daimon.adapters.mcp.tools.setup_target import (
@@ -28,6 +29,7 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import agents, calls, inbox, requests, views, words
+from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, agent_use, shown_in
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -70,6 +72,7 @@ _NOT_A_MEMBER = (
 )
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _CHOOSE = "Choose who to share with."
+YOUR_OWN = "Ask for this in your own conversation with me."
 _CALLS_SHOWN = 30
 
 
@@ -126,6 +129,7 @@ class ConnectionList(BaseModel):
     open_requests: list[RequestLine] = []
     signed_servers: list[str] = []
     coding_tool: CodingTool | None = None
+    note: str | None = None
 
 
 class ShareLine(BaseModel):
@@ -199,25 +203,50 @@ def _discord(user_id: str | None) -> str | None:
     return None if user_id is None else f"<@{user_id}>"
 
 
-async def _asker(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Actor]:
-    """The connection deps and who asks, with their admin standing read now."""
+async def _asker(
+    runtime: McpRuntime, auth: AuthIdentity, *, private: bool = False
+) -> tuple[CallDeps, Actor, Asking | None]:
+    """The connection deps, who asks, with their admin standing read now, and the agent's turn.
+    An agent asks only for the person who asks it now: never in a routine, a watch or a helper's
+    turn, nor in another person's. `private` is for what no room may hear."""
     deps = runtime.connections
     if deps is None:
         raise ToolError(_NOT_SET_UP)
     if auth.platform != "discord" or auth.platform_user_id is None or not may_own(auth):
         raise ToolError(_NOT_HERE)
+    if (asking := await live_asker(runtime, auth)) is not None:
+        if asking.turn.person is None or asking.turn.person.account_id != auth.account_id:
+            raise ToolError(YOUR_OWN)
+        if private and asking.turn.place.hide_personal:
+            raise ToolError(PRIVATE_ONLY)
     async with runtime.session_factory() as session:
         admin = await current_admin(session, auth)
     person = Person(
         auth.tenant_id, auth.account_id, auth.platform, auth.platform_user_id, auth.external_id
     )
-    return deps, Actor(person, admin)
+    return deps, Actor(person, admin), asking
 
 
-async def _entry(deps: CallDeps, actor: Actor, name: str) -> views.Entry:
+async def _shown(
+    deps: CallDeps, actor: Actor, asking: Asking | None
+) -> tuple[frozenset[uuid.UUID] | None, str | None]:
+    """Which connections a list or a screen may name where the asker is, and the line that says
+    where the rest are (`shown_in`)."""
+    if asking is None:
+        return None, None
+    sessions, now = deps.upstream.sessions, deps.upstream.clock()
+    return await shown_in(sessions, actor.person, asking.turn.place, now=now)
+
+
+async def _entry(
+    deps: CallDeps, actor: Actor, name: str, *, only: frozenset[uuid.UUID] | None = None
+) -> views.Entry:
     """The connection the asker names: by handle, else by name when exactly one has it.
-    Only what the asker sees is searched, so nobody learns of one they do not reach."""
-    entries = await views.listing(deps.upstream.sessions, actor, now=deps.upstream.clock())
+    Only what the asker sees is searched, so nobody learns of one they do not reach. In a room
+    (`only`), a hidden one gets the same answer as one that does not exist."""
+    entries = await views.listing(
+        deps.upstream.sessions, actor, now=deps.upstream.clock(), only=only
+    )
     wanted = name.strip().casefold()
     found = [e for e in entries if e.connection.key == name.strip()] or [
         e for e in entries if e.connection.name.casefold() == wanted
@@ -225,7 +254,7 @@ async def _entry(deps: CallDeps, actor: Actor, name: str) -> views.Entry:
     if len(found) > 1:
         raise ToolError("More than one connection has that name. Use its handle.")
     if not found:
-        raise ToolError("You have no connection by that name. Check the list of connections.")
+        raise ToolError(UNKNOWN if only is None else PRIVATE_ONLY)
     return found[0]
 
 
@@ -352,8 +381,11 @@ async def _agent_to_edit(
 
 
 async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> ConnectionList:
-    deps, actor = await _asker(runtime, auth)
-    entries = await views.listing(deps.upstream.sessions, actor, now=deps.upstream.clock())
+    deps, actor, asking = await _asker(runtime, auth)
+    only, note = await _shown(deps, actor, asking)
+    entries = await views.listing(
+        deps.upstream.sessions, actor, now=deps.upstream.clock(), only=only
+    )
     lines = [
         ConnectionLine(
             name=e.connection.name,
@@ -367,8 +399,8 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         for e in entries
     ]
     coding_tool = None if deps.hub_address is None else CodingTool(address=deps.hub_address)
-    if not actor.admin:
-        return ConnectionList(connections=lines, coding_tool=coding_tool)
+    if not actor.admin or only is not None:
+        return ConnectionList(connections=lines, coding_tool=coding_tool, note=note)
     tenant_id = actor.person.tenant_id
     asked = await inbox.open_requests(deps.upstream.sessions, tenant_id)
     async with runtime.session_factory() as session:
@@ -407,17 +439,27 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
 async def show_connection_impl(
     runtime: McpRuntime, auth: AuthIdentity, connection: str
 ) -> ConnectionDetail:
-    deps, actor = await _asker(runtime, auth)
-    conn = (await _entry(deps, actor, connection)).connection
-    detail = await views.detail(deps, actor, conn.id)
+    deps, actor, asking = await _asker(runtime, auth)
+    only, _ = await _shown(deps, actor, asking)
+    conn = (await _entry(deps, actor, connection, only=only)).connection
+    unasked = None
+    if asking is not None:
+        # An agent has a server asked only where `use_tool` could reach it.
+        use = await agent_use(
+            deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
+        )
+        reach = use if isinstance(use, Refused) else use.find(conn.key)
+        unasked = reach.text if isinstance(reach, Refused) else None
+    in_room = only is not None
+    detail = await views.detail(deps, actor, conn.id, in_room=in_room, unasked=unasked)
     if detail is None:
-        raise ToolError("You have no connection by that name. Check the list of connections.")
+        raise ToolError(UNKNOWN)
     entry = detail.entry
     return ConnectionDetail(
         name=conn.name,
         handle=conn.key,
         server=shown_host(conn),
-        address=shown_address(actor, conn),
+        address=None if in_room else shown_address(actor, conn),
         status=words.STATUS[entry.status],
         sign_in=words.SIGN_IN[conn.sign_in],
         changes=words.CHANGES[conn.changes],
@@ -447,7 +489,7 @@ async def show_connection_impl(
 async def list_connection_calls_impl(
     runtime: McpRuntime, auth: AuthIdentity, connection: str | None, person: str | None
 ) -> list[CallLine]:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, private=True)
     if not actor.admin:
         raise ToolError(ADMIN_ONLY)
     conn = None if connection is None else (await _entry(deps, actor, connection)).connection
@@ -490,7 +532,7 @@ async def list_agent_shares_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> AgentShareList:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, private=True)
     target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     found = await views.agent_shares(deps.upstream.sessions, actor.person.tenant_id, target)
     return AgentShareList(
@@ -509,7 +551,7 @@ async def add_connection_impl(
     signed_server: str | None,
 ) -> tuple[str, ConnectionRow | None]:
     """Add a connection: what to tell the asker, and the connection when one was made."""
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     outcome = await requests.add(
         deps.changes, actor, name=name, url=url, sign_in=sign_in, signed_server=signed_server
     )
@@ -528,7 +570,7 @@ async def change_connection_impl(
     skills: SkillsMode | None,
     paused: bool | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     if changes is None and skills is None and paused is None:
         raise ToolError("Say what to change: changes, skills or paused.")
     conn = (await _entry(deps, actor, connection)).connection
@@ -546,7 +588,7 @@ async def change_connection_impl(
 
 
 async def remove_connection_impl(runtime: McpRuntime, auth: AuthIdentity, connection: str) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
     return _say(await requests.remove(deps.changes, actor, conn.id))
 
@@ -560,7 +602,7 @@ async def share_connection_impl(
     everyone: bool,
     space: str | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=True
@@ -592,7 +634,7 @@ async def unshare_connection_impl(
     everyone: bool,
     space: str | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     entry = await _entry(deps, actor, connection)
     targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
     done: list[tuple[str, Outcome]] = []
@@ -617,7 +659,7 @@ async def review_connection_impl(
     kind: requests.ToolChoice | None,
     skill: str | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     if (tool is None) != (kind is None) or (tool is None and skill is None):
         raise ToolError("Name a tool and whether it reads, changes or is off, or name a skill.")
     conn = (await _entry(deps, actor, connection)).connection
@@ -641,7 +683,7 @@ async def give_connection_to_agent_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     # The agent first: a private channel's own agent refuses before anything else is looked up.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     await require_agent_setup_change(
@@ -660,7 +702,7 @@ async def take_connection_from_agent_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     # The agent first, as for giving: a private channel's own agent refuses before a lookup.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     await require_agent_setup_change(
@@ -678,7 +720,7 @@ async def decide_connection_request_impl(
     approve: bool,
     skills: SkillsMode | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     try:
         request_id = uuid.UUID(request)
     except ValueError:
@@ -701,7 +743,7 @@ async def _agent_audience_impl(
     expected_ma_agent_id: str | None,
     origin_context_id: str | None,
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth)
     target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=share
