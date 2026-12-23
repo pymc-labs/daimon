@@ -44,7 +44,7 @@ from daimon.core.door_private import (
     private_document_person,
     private_read_document,
     private_read_scope,
-    require_private_reader,
+    require_live_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
@@ -288,12 +288,14 @@ async def decide_hosted_read(
                     )
                     if person != scope.person:
                         raise ReadRefused("changed")
-                    require_private_reader(
+                    await require_live_private_reader(
+                        db,
+                        settings,
                         policy,
                         scope=scope,
                         origin=origin,
                         agent=agent,
-                        cold_dm=conversation.is_cold,
+                        conversation=conversation,
                     )
                 else:
                     await _confirm_room(db, pin, scope, agent)

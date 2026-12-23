@@ -666,6 +666,8 @@ async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     bot = _make_bot(db_session_factory)
     lease = MagicMock(spec=GatewayLease, held=lease_held)
     bot.runtime = replace(bot.runtime, gateway_lease=lease)
+    bot.runtime.settings.environment.name = "test"  # pyright: ignore[reportAttributeAccessIssue]
+    bot.runtime.settings.discord.command_guild_ids = (123, 456)  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
     read_cards = AsyncMock(return_value=[])
     monkeypatch.setattr(write_proofs, "recent_posted_cards", read_cards)
     bot.add_cog = AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]  # cogs are not under test
@@ -677,6 +679,32 @@ async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     bot.start_orphan_recovery.assert_called_once_with()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
     assert read_cards.await_count == int(lease_held)
+    if lease_held:
+        assert read_cards.await_args is not None
+        assert read_cards.await_args.kwargs == {"guild_ids": ("123", "456")}
+
+
+async def test_timed_out_card_startup_read_can_be_retried(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = _make_bot(db_session_factory)
+    bot.runtime = replace(bot.runtime, gateway_lease=MagicMock(spec=GatewayLease, held=True))
+    read_cards = write_proofs.recent_posted_cards
+    fail = AsyncMock(side_effect=TimeoutError)
+    spawn = MagicMock()
+    monkeypatch.setattr(bot, "_spawn", spawn)
+    with monkeypatch.context() as first_read:
+        first_read.setattr(write_proofs, "recent_posted_cards", fail)
+        await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    fail.assert_awaited_once()
+    spawn.assert_not_called()
+
+    # Count the retry and the subsequent skip while running the real query.
+    retry = AsyncMock(wraps=read_cards)
+    monkeypatch.setattr(write_proofs, "recent_posted_cards", retry)
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    retry.assert_awaited_once()
 
 
 async def test_a_hung_interrupt_does_not_hold_the_sweep(

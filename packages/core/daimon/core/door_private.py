@@ -19,8 +19,10 @@ from daimon.core.caller_proof import (
     CallerRefused,
     TurnEvidence,
 )
+from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
+from daimon.core.dm_access import private_chat_refusal, private_turn_hold_refusal
 from daimon.core.door_document import document_person, member_space
 from daimon.core.door_room import current_read_policy
 from daimon.core.mcp_auth import SessionCredential
@@ -154,6 +156,85 @@ def require_private_reader(
     agent: AgentRef,
     cold_dm: bool,
 ) -> None:
+    require_run_agent(
+        policy, private_reader_grant(scope=scope, origin=origin, agent=agent, cold_dm=cold_dm)
+    )
+
+
+async def live_private_access_refusal(
+    db: AsyncSession,
+    settings: Settings,
+    policy: TenantAccessPolicy,
+    *,
+    conversation: DirectMessageRow,
+    grant: AdmissionGrant,
+    ma_agent_id: str,
+) -> str | None:
+    reason = await private_chat_refusal(
+        db,
+        settings,
+        policy,
+        conversation=conversation,
+        subject=grant.subject,
+        resolved_roles=grant.subject.role_ids,
+        agent=grant.agent,
+        cold_dm=grant.cold_dm,
+        unattended=grant.act_for_creator or not grant.human_invocation,
+        ma_agent_id=ma_agent_id,
+    )
+    if reason is not None:
+        return reason
+    return await private_turn_hold_refusal(
+        db,
+        tenant_id=conversation.tenant_id,
+        platform=conversation.platform,
+        user_id=conversation.external_user_id,
+        source_channel_id=None if conversation.is_cold else conversation.source_channel_id,
+        report_shadow=False,
+    )
+
+
+async def require_live_private_reader(
+    db: AsyncSession,
+    settings: Settings,
+    policy: TenantAccessPolicy,
+    *,
+    scope: PrivateReadScope,
+    origin: TurnOriginRow,
+    agent: AgentRef,
+    conversation: DirectMessageRow,
+) -> None:
+    from daimon.core.direct_messages import SEALED_SINCE_MESSAGE, private_delivery_refusal_message
+    from daimon.core.door_decision import ReadRefused
+
+    grant = private_reader_grant(
+        scope=scope, origin=origin, agent=agent, cold_dm=conversation.is_cold
+    )
+    reason = await live_private_access_refusal(
+        db,
+        settings,
+        policy,
+        conversation=conversation,
+        grant=grant,
+        ma_agent_id=origin.responder_ma_agent_id,
+    )
+    if reason is not None:
+        message = (
+            SEALED_SINCE_MESSAGE
+            if reason in ("source_sealed", "dm_source_shared")
+            else private_delivery_refusal_message(reason)
+        )
+        raise ReadRefused("access", message)
+    require_run_agent(policy, grant)
+
+
+def private_reader_grant(
+    *,
+    scope: PrivateReadScope,
+    origin: TurnOriginRow,
+    agent: AgentRef,
+    cold_dm: bool,
+) -> AdmissionGrant:
     live = scope.proof.caller_kind == "live"
     subject = live_member_subject(scope.live.snapshot.members, scope.proof.call_place.asker_user_id)
     if subject is None:
@@ -168,23 +249,20 @@ def require_private_reader(
             and not origin.shared_channel
         ),
     )
-    require_run_agent(
-        policy,
-        AdmissionGrant(
-            tenant_id=origin.tenant_id,
-            subject=subject,
-            surface=Surface.DM,
-            turn_place=Place(),
-            agent=agent,
-            run_place=Place(),
-            channel_id=origin.parent_channel_id,
-            thread_id=origin.thread_id,
-            is_dm=True,
-            cold_dm=cold_dm,
-            act_for_creator=not live,
-            human_invocation=live,
-            platform="discord",
-        ),
+    return AdmissionGrant(
+        tenant_id=origin.tenant_id,
+        subject=subject,
+        surface=Surface.DM,
+        turn_place=Place(),
+        agent=agent,
+        run_place=Place(),
+        channel_id=origin.parent_channel_id,
+        thread_id=origin.thread_id,
+        is_dm=True,
+        cold_dm=cold_dm,
+        act_for_creator=not live,
+        human_invocation=live,
+        platform="discord",
     )
 
 
