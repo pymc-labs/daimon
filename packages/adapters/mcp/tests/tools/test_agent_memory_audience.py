@@ -16,9 +16,13 @@ from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.host_memory import HostMemoryPlace, choose_store
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_scope_thread
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.factories import make_account, make_tenant
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
 
@@ -447,3 +451,125 @@ async def test_a_workflow_step_can_not_create_edit_or_delete_memory(
     ):
         with pytest.raises(host_memory.HostMemoryError, match="read-only"):
             await refused
+
+
+@pytest.mark.parametrize(
+    ("case", "personal_refusal"),
+    [
+        ("openai", "Personal memory is off here."),
+        ("gemini", "Personal memory is off here."),
+        ("selfhosted", "Personal memory is off here."),
+        ("held", "Personal memory is not used in this channel."),
+        ("shared", "A shared conversation has no personal memory."),
+        ("agent-chat", "This conversation was started without personal memory."),
+        ("personal-agent-chat", "Personal memory is off here."),
+        ("workflow", "Personal memory is off here."),
+        ("routine", "A routine that posts for others has no personal memory."),
+        ("unattended", "Memory is off when nobody is in the conversation."),
+    ],
+)
+async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    personal_refusal: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    for key in ("memory_shared", "memory_personal", "memory_channel"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="off",
+            locked=True,
+            set_by=None,
+            surface="cli",
+        )
+    await db_session.commit()
+
+    selfhosted = case == "selfhosted"
+    agent_chat = case.endswith("agent-chat")
+    thread = ROOM
+    if agent_chat:
+        thread = agent_chat_scope(uuid.uuid4())
+        chat = SimpleNamespace(account_id=account.id, personal_memory=case == "personal-agent-chat")
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+    if case == "routine":
+        thread = routine_scope_thread(uuid.uuid4())
+        routine = SimpleNamespace(
+            destination_kind="channel", destination_id="room", channel_id="room"
+        )
+        monkeypatch.setattr(tools, "get_routine", AsyncMock(return_value=routine))
+    if case == "workflow":
+        subject = SimpleNamespace(destination_kind=None, destination_id=None, channel_id=None)
+        monkeypatch.setattr(
+            tools,
+            "bound_step",
+            AsyncMock(return_value=SimpleNamespace(personal=True, subject=subject)),
+        )
+    # Both hosted providers use the same signed memory tool path and record kind.
+    record = "sh_agent_test" if selfhosted else f"dm_agent_{case}"
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=record),
+        no_confirmation_surface=not selfhosted,
+        anthropic_disabled=selfhosted,
+        host_builtins=case == "routine",
+        hold=TurnHold("discord", "channel", True) if case == "held" else None,
+        requester_account_id=uuid.uuid4() if case == "shared" else None,
+        **(
+            {"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()}
+            if case == "workflow"
+            else {}
+        ),
+    )
+    monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
+    monkeypatch.setattr(tools, "anthropic_configured", lambda _: True)
+    origin = _origin(
+        tenant.id,
+        account.id,
+        thread,
+        read_only=False,
+        record=record,
+        attended=not agent_chat and case not in {"routine", "workflow", "unattended"},
+    )
+    monkeypatch.setattr(tools, "require_turn_origin", AsyncMock(return_value=origin))
+    store = AsyncMock(side_effect=AssertionError("memory is off"))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", store)
+    runtime = cast(
+        "McpRuntime",
+        SimpleNamespace(client=object(), settings=None, session_factory=db_session_factory),
+    )
+    mcp = FastMCP()
+    tools.register_agent_memory_tools(mcp, runtime)
+    shared_refusal = {
+        "held": "Memory is off in this channel.",
+        "unattended": "Memory is off when nobody is in the conversation.",
+    }.get(case, "Memory is off here.")
+    tool_args: dict[str, dict[str, str]] = {
+        "memory_view": {},
+        "memory_create": {"content": "note"},
+        "memory_str_replace": {"old_str": "old", "new_str": "new"},
+        "memory_delete": {},
+    }
+    async with Client(mcp) as client:
+        for tool, args in tool_args.items():
+            for personal, refusal in ((False, shared_refusal), (True, personal_refusal)):
+                with pytest.raises(ToolError) as error:
+                    await client.call_tool(
+                        tool,
+                        {
+                            "origin_context_id": "origin",
+                            "personal": personal,
+                            "path": "/note",
+                            **args,
+                        },
+                    )
+                assert str(error.value) == refusal
+    store.assert_not_awaited()

@@ -80,6 +80,7 @@ from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     get_thread_session_by_id,
     mark_turn_active,
+    mark_workspace_fresh_start,
     record_session_seals,
     set_pending_unsaved_work,
     update_mutable_fingerprint,
@@ -1672,7 +1673,17 @@ async def _exhaust_receiver_offers(
     )
 
 
+@pytest.mark.parametrize(
+    ("workspace", "hold"),
+    [
+        pytest.param(False, None, id="new"),
+        pytest.param(True, None, id="workspace"),
+        pytest.param(True, TurnHold("discord", "room", client=False), id="held-workspace"),
+    ],
+)
 async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
+    workspace: bool,
+    hold: TurnHold | None,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1681,15 +1692,24 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     await db_session.commit()
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
+    admission = replace(_admission(account=account), hold=hold)
 
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    assert _mounted_stores(transport, first)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
     async with db_session_factory() as session, session.begin():
         await _exhaust_receiver_offers(session, old_row, admission.agent)
-        await request_fresh_start(session, id=old_row.id, at=_NOW)
+        if workspace:
+            assert (
+                await mark_workspace_fresh_start(
+                    session, tenant_id=tenant.id, at=_NOW, dry_run=False
+                )
+                == 1
+            )
+        else:
+            await request_fresh_start(session, id=old_row.id, at=_NOW)
 
     transfers: list[str] = []
 
@@ -1697,11 +1717,18 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
         transfers.append(old_session_id)
         raise AssertionError("a fresh start must carry nothing")
 
-    second = await _prepare(deps, admission, tenant=tenant, account=account, transfer=_transfer)
+    current = _with_features(admission, **_NO_MEMORY) if workspace else admission
+    second = await _prepare(deps, current, tenant=tenant, account=account, transfer=_transfer)
 
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "starting over means a new session"
     assert second.snapshot is not None and second.snapshot.receiver_offered == ()
+    if workspace:
+        assert not _mounted_stores(transport, second), "no store or its instructions"
+    again = await _prepare(deps, current, tenant=tenant, account=account, transfer=_transfer)
+    assert isinstance(again, PreparedTurn)
+    assert again.reused and again.ma_session_id == second.ma_session_id
+    assert transport.creates == 2
     assert transfers == [], "nothing is carried into a session the caller asked to be empty"
     retired = await get_thread_session_by_id(db_session, id=old_row.id)
     assert retired is not None
@@ -6143,6 +6170,48 @@ async def test_a_legacy_refused_receiver_can_be_retried_twice(
         reused = await prepare.bind_session(deps, admission, **kwargs)
         assert reused.ma_session_id == session_id
         assert transport.creates == 3
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_workspace_fresh_start_installs_the_receiver_on_the_only_replacement(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    admission = create.args[1]
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    try:
+        # Seed the conversation before the receiver is offered.
+        before = await bind_session(
+            deps,
+            replace(admission, grant=replace(admission.grant, human_invocation=False)),
+            **kwargs,
+        )
+        assert before.snapshot is not None and not before.snapshot.declared_receivers
+        async with deps.sessionmaker.begin() as db:
+            assert (
+                await mark_workspace_fresh_start(
+                    db, tenant_id=kwargs["tenant_id"], at=_NOW, dry_run=False
+                )
+                == 1
+            )
+
+        off = _with_features(admission, **_NO_MEMORY)
+        fresh = await bind_session(deps, off, **kwargs)
+        assert fresh.ma_session_id != before.ma_session_id
+        assert fresh.snapshot is not None and fresh.snapshot.declared_receivers
+        assert not _mounted_stores(transport, fresh)
+        again = await bind_session(deps, off, **kwargs)
+        assert again.reused and again.ma_session_id == fresh.ma_session_id
+        assert transport.creates == 2
     finally:
         await deps.anthropic.close()
 

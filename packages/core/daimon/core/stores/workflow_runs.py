@@ -29,7 +29,20 @@ from daimon.core._models import (
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Text, and_, case, cast, delete, func, literal, or_, select, true, update
+from sqlalchemy import (
+    ColumnElement,
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -781,6 +794,53 @@ async def save_files_before(
         .where(WorkflowStep.id == step_id, WorkflowStep.files_before.is_(None))
         .values(files_before=sorted(keys))
     )
+
+
+def _open_lanes_with_sessions(
+    tenant_id: uuid.UUID, run_states: tuple[str, ...]
+) -> tuple[ColumnElement[bool], ...]:
+    return (
+        WorkflowLane.tenant_id == tenant_id,
+        WorkflowLane.status == "open",
+        WorkflowLane.session_id.is_not(None),
+        WorkflowLane.run_id.in_(
+            select(WorkflowRun.id).where(
+                WorkflowRun.tenant_id == tenant_id, WorkflowRun.status.in_(run_states)
+            )
+        ),
+    )
+
+
+async def count_resumable_lanes(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """Count open lanes with saved sessions in active runs."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(WorkflowLane)
+            .where(*_open_lanes_with_sessions(tenant_id, ACTIVE_RUN_STATES))
+        )
+        or 0
+    )
+
+
+async def archive_retryable_lanes(
+    session: AsyncSession, *, tenant_id: uuid.UUID, dry_run: bool
+) -> int:
+    """Make failed or timed-out runs retry with fresh sessions. Keep usage attribution."""
+    eligible = _open_lanes_with_sessions(tenant_id, ("failed", "timed_out"))
+    if dry_run:
+        return int(
+            await session.scalar(select(func.count()).select_from(WorkflowLane).where(*eligible))
+            or 0
+        )
+    archived = (
+        update(WorkflowLane)
+        .where(*eligible)
+        .values(status="archived")
+        .returning(WorkflowLane.id)
+        .cte("archived")
+    )
+    return int(await session.scalar(select(func.count()).select_from(archived)) or 0)
 
 
 async def get_lane(session: AsyncSession, *, run_id: uuid.UUID, lane: str) -> str | None:

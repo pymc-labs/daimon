@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 from itertools import product
 
+import pytest
 from anthropic.types.beta import BetaManagedAgentsAnthropicSkill, BetaManagedAgentsCustomSkill
 from daimon.core.channel_skills import fit_skills
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.features.registry import DYNAMIC, FEATURES, SKILL_FEATURES
 from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.service import feature_refusal
 from daimon.core.features.session_identity import (
     DEFAULT_IDENTITY,
     IDENTITY_KEYS,
@@ -18,6 +21,7 @@ from daimon.core.features.session_identity import (
 )
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_one
 from daimon.core.session_snapshot import SessionSnapshot, session_skills
+from daimon.core.stores.domain import FeatureValueRow
 from daimon.testing.ma_models import ma_agent
 
 _PLATFORM = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_platform", version="1")
@@ -76,15 +80,34 @@ def test_memory_features_narrow_each_store() -> None:
     assert identity.shared_memory, "shared memory stays on"
 
 
-def test_backends_without_a_store_reach_every_memory_through_the_host() -> None:
-    """Gemini and OpenAI reach the shared, personal and channel stores through Daimon's tools."""
-    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend="gemini")
-    personal = resolve_one(FEATURES["memory_personal"], None, place, [])
-    channel = resolve_one(FEATURES["memory_channel"], None, place, [])
-    shared = resolve_one(FEATURES["memory_shared"], None, place, [])
-    assert personal.unavailable is None, "personal store reachable"
-    assert channel.unavailable is None, "channel store reachable"
-    assert (shared.value, shared.unavailable) == ("on", "backend"), "agent-wide store fixed on"
+@pytest.mark.parametrize("backend", ["openai", "gemini"])
+def test_hosted_shared_memory_can_be_disabled(backend: str) -> None:
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
+    spec = FEATURES["memory_shared"]
+    row = FeatureValueRow(
+        tenant_id=place.tenant_id,
+        tier="workspace",
+        agent_id="",
+        channel_id="",
+        thread_key="",
+        key=spec.key,
+        value="off",
+        locked=True,
+        set_by=None,
+        surface="cli",
+        set_at=datetime.now(UTC),
+        revision=1,
+    )
+    found = resolve_one(spec, None, place, [row])
+    assert (found.value, found.tier, found.locked, found.unavailable) == (
+        "off",
+        "workspace",
+        True,
+        None,
+    )
+    assert (
+        feature_refusal(spec.key, "agent", "off", locked=False, place=place, settings=None) is None
+    )
 
 
 _BUILT_IN = BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="pdf", version="1")

@@ -21,7 +21,7 @@ from daimon.core.stores.github_router_sessions import (
 )
 from daimon.core.stores.github_router_sessions import renew as renew_router_session
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import CursorResult, and_, delete, or_, select, text, update
+from sqlalchemy import CursorResult, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: A revoked row is kept this long past its `expires_at` as a short forensic
@@ -746,6 +746,29 @@ async def finish_headless_app_session(session: AsyncSession, *, session_id: str)
     return row.vault_id
 
 
+_UNMAPPED_APP_SESSION_IDLE = timedelta(minutes=46)
+
+
+async def count_live_mcp_app_sessions(
+    session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime
+) -> int:
+    """Count unexpired agent-chat handles tracked through a GitHub App vault."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(GitHubAppSessionVault)
+            .where(
+                GitHubAppSessionVault.tenant_id == tenant_id,
+                GitHubAppSessionVault.is_mcp.is_(True),
+                GitHubAppSessionVault.closed_at.is_(None),
+                GitHubAppSessionVault.finished_at.is_(None),
+                GitHubAppSessionVault.last_started_at > now - _UNMAPPED_APP_SESSION_IDLE,
+            )
+        )
+        or 0
+    )
+
+
 async def touch_unmapped_app_session(session: AsyncSession, *, session_id: str) -> bool | None:
     """Extend an open MCP vault. False means closed or past its turn ceiling.
 
@@ -760,7 +783,7 @@ async def touch_unmapped_app_session(session: AsyncSession, *, session_id: str) 
             GitHubAppSessionVault.is_unmapped.is_(True),
             GitHubAppSessionVault.closed_at.is_(None),
             GitHubAppSessionVault.finished_at.is_(None),
-            GitHubAppSessionVault.last_started_at > now - timedelta(minutes=46),
+            GitHubAppSessionVault.last_started_at > now - _UNMAPPED_APP_SESSION_IDLE,
         )
         .values(last_started_at=now)
         .returning(GitHubAppSessionVault.session_id)
@@ -916,7 +939,7 @@ async def list_live_mcp_app_sessions(
     )
     if not include_expired:
         statement = statement.where(
-            GitHubAppSessionVault.last_started_at > now - timedelta(minutes=46)
+            GitHubAppSessionVault.last_started_at > now - _UNMAPPED_APP_SESSION_IDLE
         )
     if session_id is not None:
         statement = statement.where(GitHubAppSessionVault.session_id == session_id)
@@ -959,7 +982,7 @@ async def closed_app_session_for_id(
     if row is None or row.closed_at is not None:
         return None
     if row.is_unmapped:
-        if row.finished_at is None and row.last_started_at > now - timedelta(minutes=46):
+        if row.finished_at is None and row.last_started_at > now - _UNMAPPED_APP_SESSION_IDLE:
             return None
     else:
         mapping = await session.scalar(
