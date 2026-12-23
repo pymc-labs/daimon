@@ -277,6 +277,21 @@ def restriction_for(restrictions: tuple[Restriction, ...], tool_key: str) -> Res
     return next((r for r in restrictions if r.tool_key == key), None)
 
 
+def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of a room that only its members read, for a member of it; None
+    anywhere else."""
+    if (
+        isinstance(decision, Placed)
+        and decision.classification == "space"
+        and decision.standing == "member"
+        and decision.all_readers_internal is True
+        and len(decision.spaces) == 1
+        and decision.spaces[0].name != spaces.WORKSPACE
+    ):
+        return decision.spaces[0]
+    return None
+
+
 def receiver_restriction(
     restrictions: tuple[Restriction, ...], *, server: str, tool: str
 ) -> Literal["ask", "deny"] | None:

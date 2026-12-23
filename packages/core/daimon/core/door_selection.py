@@ -16,7 +16,6 @@ from anthropic.types.beta import (
     BetaManagedAgentsMCPToolset,
 )
 from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManagedAgentsCredential
-from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
@@ -40,6 +39,7 @@ from daimon.core.place_decision import (
     Unplaced,
     decide_operation,
     is_receiver_tool_restricted,
+    one_internal_space,
     receiver_restriction,
 )
 from daimon.core.session_snapshot import MaTool
@@ -718,15 +718,8 @@ async def private_draft_place_permits(
 
 def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
     """The same positive placement is required for installation and for each call."""
-    return (
-        isinstance(decision, Placed)
-        and decision.classification == "space"
-        and decision.standing == "member"
-        and decision.all_readers_internal is True
-        and len(decision.spaces) == 1
-        and decision.spaces[0].name != spaces.WORKSPACE
-        and server in decision.spaces[0].servers
-    )
+    space = one_internal_space(decision)
+    return space is not None and server in space.servers
 
 
 def _nonblank(value: object) -> TypeGuard[str]:
