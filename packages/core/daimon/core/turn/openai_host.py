@@ -658,6 +658,20 @@ async def _prepare_with_runtime(
             reuse_existing=request.reuse_existing and request.transfer is None,
         )
     )
+    native: Session | None = None
+    backend: OpenAIDriver | None = None
+    if binding is not None and not isinstance(decision, ReplaceSession):
+        backend = driver(runtime, revision, request.scope, binding)
+        try:
+            native = await backend.sessions.retrieve(
+                request.scope, session_ref(binding, runtime.account_scope_id)
+            )
+        except ProviderError as error:
+            if error.native_code != "active_root_unavailable":
+                raise
+            decision = ReplaceSession(reasons=("provider_turn_paused",))
+        if native is not None and native.state == "requires_action":
+            decision = ReplaceSession(reasons=("provider_turn_paused",))
     if binding is not None and isinstance(decision, ReplaceSession):
         old = binding
         # A session of another provider or account scope is not read with this one's driver.
@@ -718,6 +732,9 @@ async def _prepare_with_runtime(
             agent_name=current.agent.name,
             target_artifacts=target.artifacts if revision.profile in _MOUNTING_PROFILES else None,
             clock=request.now,
+            # The delete API waits for idle. A paused root could hold up this
+            # question again while deletion waits for an answer nobody can give.
+            retire_old="provider_turn_paused" not in decision.reasons,
             abandon=lambda lost: retire_session(
                 request.scope,
                 target,
@@ -727,6 +744,7 @@ async def _prepare_with_runtime(
             ),
         )
         binding, continuity, native = replaced.binding, replaced.continuity, successors[-1]
+        reused = False
         backend = driver(runtime, revision, request.scope, binding)
     elif binding is None:
         backend = driver(runtime, revision, request.scope)
@@ -757,13 +775,9 @@ async def _prepare_with_runtime(
         await tell_skill_notices(request, split, created.native)
         binding = await store.put_binding(published, expected_generation=0)
         backend = driver(runtime, revision, request.scope, binding)
-    else:
-        backend = driver(runtime, revision, request.scope, binding)
-        native = await backend.sessions.retrieve(
-            request.scope, session_ref(binding, runtime.account_scope_id)
-        )
-        if native.state == "terminated":
-            raise ContinuityLost(binding.id, ("OpenAI session terminated",))
+    assert native is not None and backend is not None
+    if native.state == "terminated":
+        raise ContinuityLost(binding.id, ("OpenAI session terminated",))
     ref = native.ref
     # runtime_for admitted exactly one native model; usage is priced at its rate.
     model_id = revision.model or ""

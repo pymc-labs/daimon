@@ -1424,6 +1424,7 @@ class TurnOriginRow(BaseModel):
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     chat_session_id: str | None = None
+    hosted_receivers: tuple[str, ...] | None = None
     lease_holder: str | None = None
     lease_fence: int | None = None
     door_release_revision: int | None = None

@@ -3188,6 +3188,7 @@ class TurnOrigin(Base):
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[AccountFK]
     chat_session_id: Mapped[str | None]
+    hosted_receivers: Mapped[list[str] | None]
     lease_holder: Mapped[str | None]
     lease_fence: Mapped[int | None]
     door_release_revision: Mapped[int | None]

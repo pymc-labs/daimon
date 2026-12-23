@@ -16,6 +16,7 @@ from xml.sax.saxutils import escape
 from daimon.core.turn.state import McpServerFailure
 
 __all__ = [
+    "DELIVERY_UNKNOWN_NOTICE",
     "GITHUB_KEY_RESTART_NOTICE",
     "HANDED_OVER_NOTICE",
     "LOST_WORKSPACE_NOTICE",
@@ -30,6 +31,11 @@ _REASON = {
     "mcp_connection_failed_error": "could not be reached",
     "mcp_authentication_failed_error": "rejected its credentials",
 }
+
+DELIVERY_UNKNOWN_NOTICE = (
+    "Tell the person you couldn’t tell what happened to their previous request. "
+    "Continue with the question they just asked."
+)
 
 GITHUB_KEY_RESTART_NOTICE = (
     "The GitHub connection was updated, so this conversation restarted in a new workspace. "

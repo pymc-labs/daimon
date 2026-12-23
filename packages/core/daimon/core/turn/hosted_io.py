@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol, cast
 
+import structlog
 from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentMCPToolUseEvent,
     BetaManagedAgentsAgentToolUseEvent,
@@ -62,6 +63,8 @@ from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
+
+log = structlog.get_logger(__name__)
 
 _INPUTS = TypeAdapter(list[dict[str, JsonValue]])
 # The OpenAI journal keeps 100,000 events (`openai_state`); a page is the largest allowed.
@@ -816,10 +819,29 @@ class OpenAITurnIO(HostedTurnIO):
             spend_guard=spend_guard,
         )
         self._baseline_loader = baseline_loader
+        self._awaiting_action = False
         # An eval session's: its executor starts when the session asks for it, and the
         # turn answers its function calls.
         self._connect = connect
         self.host_calls = connect is not None
+
+    async def abandon_native(self, *, timeout_s: float = 5.0) -> None:
+        """Stop an unanswered root before releasing its admitted turn lease."""
+        if (
+            not self._awaiting_action
+            or self._terminal is not None
+            or self._terminated
+            or self._stop_asked
+        ):
+            return
+        try:
+            await self.interrupt(timeout_s=timeout_s)
+        except (ProviderError, TurnConnectionLost, TurnError, UnsupportedCapability) as error:
+            log.warning(
+                "turn.openai_pause_stop_unconfirmed",
+                session_id=self._session.id,
+                error_class=type(error).__name__,
+            )
 
     async def _connect_pending(self, actions: Sequence[RequiredAction]) -> bool:
         """Start the executor each environment connection asks for; whether any did."""
@@ -838,15 +860,17 @@ class OpenAITurnIO(HostedTurnIO):
         return frames
 
     def _display(self, event: Event) -> tuple[DisplayEvent, ...]:
-        payload = event.typed_payload() if self._connect is not None else None
-        if isinstance(payload, RequiresActionPayload):
-            # A connection request is the executor's to answer, not a pause to show.
-            kept = tuple(a for a in payload.actions if a.kind != "environment_connection")
-            if not kept:
-                return ()
-            event = event.model_copy(
-                update={"payload": RequiresActionPayload(actions=kept).model_dump(mode="json")}
-            )
+        if event.type == "session.requires_action":
+            if self._connect is not None:
+                payload = RequiresActionPayload.model_validate(event.payload)
+                # A connection request is the executor's to answer, not a pause to show.
+                kept = tuple(a for a in payload.actions if a.kind != "environment_connection")
+                if not kept:
+                    return ()
+                event = event.model_copy(
+                    update={"payload": RequiresActionPayload(actions=kept).model_dump(mode="json")}
+                )
+            self._awaiting_action = True
         return super()._display(event)
 
     async def status(self) -> str:

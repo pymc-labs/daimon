@@ -62,6 +62,8 @@ type ChangeReason = Literal[
     "repo_token_age",
     # A Gemini session whose last interaction the provider can no longer read.
     "history_unreadable",
+    "delivery_unknown",
+    "provider_turn_paused",
 ]
 
 

@@ -498,10 +498,13 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
                     bound.chat_session_id == str(origin.id)
                     and bound.lease_holder is not None
                     and bound.lease_fence is not None
+                    and bound.hosted_receivers == ("company-data",)
                     for bound in seen
                 )
             else:
-                assert seen and all(bound.lease_holder is None for bound in seen)
+                assert seen and all(
+                    bound.lease_holder is None and bound.hosted_receivers is None for bound in seen
+                )
 
     first = await _bind(request, reuse=False)
     assert not first.hosted_receiver_mounted

@@ -129,6 +129,7 @@ class Wire:
         self.running = False
         self.waits = 0
         self.delay_stop = False
+        self.foreign_stop = False
         self.foreign_usage = False
         self.eof = False
         self.cancelled = False
@@ -201,6 +202,8 @@ class Wire:
             return httpx.Response(200, json=known[-1]) if known else httpx.Response(404, json={})
         if path.endswith("/turns/root"):
             self.waits += 1
+            if self.foreign_stop:
+                return httpx.Response(200, json=turn("another-root", "cancelled"))
             return httpx.Response(
                 200,
                 json=turn(
@@ -356,6 +359,57 @@ async def test_journal_failure_prevents_display_delivery(host):
     with pytest.raises(RuntimeError, match="journal unavailable"):
         await source.__anext__()
     await source.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False], ids=["stopped", "unconfirmed"])
+async def test_driver_cancels_and_observes_an_unanswered_provider_action(
+    host, monkeypatch, confirmed
+):
+    from anthropic import AsyncAnthropic
+    from daimon.core.turn import driver
+    from daimon.core.turn.posture import BillingExempt, RequireApproval
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    io, _, wire, persistence = host
+    wire.foreign_stop = not confirmed
+    wire.live = [
+        wire.event("turn.in_progress", "running", turn=turn("root", "in_progress")),
+        wire.event(
+            "requires_action",
+            "paused",
+            session={
+                "id": "session",
+                "status": "requires_action",
+                "required_actions": [
+                    {
+                        "type": "computer_use_approval_request",
+                        "request_id": "approval",
+                        "turn_id": "root",
+                        "request": {
+                            "type": "browser_origin_access",
+                            "origin": "https://example.com",
+                        },
+                    }
+                ],
+            },
+        ),
+    ]
+    monkeypatch.setattr(driver, "turn_io", lambda *args, **kwargs: io)
+    async with AsyncAnthropic(api_key="offline") as client:
+        state = await driver.run_turn(
+            anthropic=client,
+            session_id="session",
+            user_message="second question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            billing=BillingExempt(reason="test"),
+            tool_confirmation=RequireApproval(),
+        )
+    assert state.error is not None and state.error.kind == "requires_action"
+    assert [kind for kind, _ in persistence.operations] == ["send", "cancel"]
+    assert wire.waits == 1
+    assert len(persistence.stops) == int(confirmed)
 
 
 @pytest.mark.asyncio

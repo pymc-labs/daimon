@@ -439,6 +439,16 @@ class ConnectorRelay:
             async with asyncio.timeout_at(ready_by if hosted_receiver else None):
                 origin = await self._origin(turn) if turn is not None else None
                 connector = None
+                if (
+                    not declared
+                    and turn is not None
+                    and turn.carded
+                    and origin is not None
+                    and key in (origin.hosted_receivers or ())
+                ):
+                    return _handshake(request_id, method, key) or _hosted_unavailable(
+                        request_id, method
+                    )
                 if origin is not None and turn is not None:
                     if hosted_receiver and self._load_hosted_agent is not None:
                         loaded = await self._load_hosted_agent(turn, origin)

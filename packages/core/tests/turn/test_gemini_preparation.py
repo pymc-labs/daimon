@@ -33,7 +33,7 @@ from daimon.core.turn.gemini import (
 )
 from daimon.core.turn.prepare import PreparedTurn, bind_session_impl
 from daimon.core.turn.provider_env import EnvFile
-from daimon.core.turn.run import run_prepared_turn_impl
+from daimon.core.turn.run import run_prepared_turn, run_prepared_turn_impl
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -907,11 +907,11 @@ async def test_a_released_gemini_slot_is_adopted_with_a_fresh_session_not_a_repl
     assert third.reused and third.session_ref == second.session_ref
 
 
-async def _turn(host: Host, prepared: PreparedTurn, key: str) -> None:
+async def _turn(host: Host, prepared: PreparedTurn, key: str, *, error: bool = False) -> None:
     async def reseed() -> str:
         raise AssertionError("Gemini host turn must never use Anthropic recovery")
 
-    outcome = await run_prepared_turn_impl(
+    outcome = await run_prepared_turn(
         host.deps,
         prepared,
         tenant_id=TENANT,
@@ -925,11 +925,46 @@ async def _turn(host: Host, prepared: PreparedTurn, key: str) -> None:
         recovery_lifecycle=lambda cancel: RecordingLifecycle(),
         operation_key=f"offline-host:{key}",
     )
-    assert outcome.state.error is None
+    assert (outcome.state.error is not None) == error
 
 
 def _gateway_timeout() -> ProviderError:
     return ProviderError("upstream", retryable=True, native_error_code="http_504")
+
+
+async def test_dropped_send_replaces_once_and_carries_only_confirmed_history(host: Host) -> None:
+    host.transport.responses.extend(
+        [
+            interaction("one", text="first answer"),
+            ProviderError("transient_network", retryable=False),
+            interaction("three", text="third answer"),
+            interaction("four", text="fourth answer"),
+        ]
+    )
+    first = await prepare(host)
+    await _turn(host, first, "1")
+    continued = await prepare(host)
+    await _turn(host, continued, "2", error=True)
+    assert len(host.transport.requests) == 2
+
+    successor = await prepare(host)
+    assert not successor.reused and successor.session_ref != first.session_ref
+    assert "question 1" in successor.continuity.user_prefix
+    assert "first answer" in successor.continuity.user_prefix
+    assert "question 2" not in successor.continuity.user_prefix
+    await _turn(host, successor, "3")
+    sent = str(host.transport.requests[-1])
+    assert "couldn’t tell what happened to their previous request" in sent
+    assert "question 2" not in sent
+    assert "previous_interaction_id" not in host.transport.requests[-1]
+
+    again = await prepare(host)
+    assert again.reused and again.session_ref == successor.session_ref
+    await _turn(host, again, "4")
+    assert "couldn’t tell what happened to their previous request" not in str(
+        host.transport.requests[-1]
+    )
+    assert host.transport.requests[-1]["previous_interaction_id"] == "three"
 
 
 async def test_an_unreadable_last_interaction_starts_a_fresh_session_not_a_failed_turn(

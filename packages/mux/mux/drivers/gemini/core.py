@@ -1303,12 +1303,14 @@ class GeminiSessions(Base):
             record.placed[path] = mark
         return content is not None
 
-    async def retrieve(self, scope: Scope, ref: ResourceRef) -> Session:
-        return await self.retrying(lambda: self._retrieve(scope, ref))
+    async def retrieve(self, scope: Scope, ref: ResourceRef, *, for_reuse: bool = False) -> Session:
+        return await self.retrying(lambda: self._retrieve(scope, ref, for_reuse=for_reuse))
 
-    async def _retrieve(self, scope: Scope, ref: ResourceRef) -> Session:
+    async def _retrieve(self, scope: Scope, ref: ResourceRef, *, for_reuse: bool) -> Session:
         async with self._storage.read(session_keys(ref.id)) as records:
             seen = self._record(records, scope, ref)
+        if for_reuse and seen.unknown_delivery:
+            refuse("unreconciled_delivery")
         if (current := seen.current) is None:
             return seen.session
         root, raw = seen.interactions[current], await self._get(seen, current)

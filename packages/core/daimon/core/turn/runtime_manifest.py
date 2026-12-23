@@ -643,8 +643,10 @@ async def _hosted_receiver_names(
     )
 
 
-def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
-    """Check the verified target, after connector collisions and the provider's size limit."""
+def hosted_receiver_names(
+    settings: Settings | None, request: ProviderPreparationRequest
+) -> tuple[str, ...]:
+    """The receiver names on the verified target after collisions and provider limits."""
     from daimon.core.connector_relay import relay_url
     from daimon.core.door_selection import eligible_agent_doors
     from mux.drivers.gemini import native_server_name
@@ -660,7 +662,7 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
         or not settings.mcp_identity.doors
         or target is None
     ):
-        return False
+        return ()
     saved = request.admission.agent
     normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
     own = {normalize(server.name) for server in saved.mcp_servers}
@@ -669,7 +671,13 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
         for _, door in eligible_agent_doors(settings, saved)
         if normalize(door.name) not in own
     }
-    return any((server.name, server.url) in declared for server in target.mcp_servers or ())
+    return tuple(
+        server.name for server in target.mcp_servers or () if (server.name, server.url) in declared
+    )
+
+
+def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
+    return bool(hosted_receiver_names(settings, request))
 
 
 async def _selfhosted_template_models(

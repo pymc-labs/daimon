@@ -548,6 +548,7 @@ async def replace_binding(
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
+    retire_old: bool = True,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
@@ -603,7 +604,7 @@ async def replace_binding(
             if abandon is not None:
                 await abandon(successor)
             raise _busy(renewed_at, "binding_changed") from error
-        terminated = await _terminate(old.scope or scope, old, key + ":terminate")
+        terminated = retire_old and await _terminate(old.scope or scope, old, key + ":terminate")
     carried = carry_framing(
         conversation=conversation,
         files=files,

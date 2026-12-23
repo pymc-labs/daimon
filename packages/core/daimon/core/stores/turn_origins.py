@@ -569,6 +569,7 @@ async def bind_origin_session(
     memory_read_only: bool | None = None,
     attended: bool | None = None,
     lease: Lease | None = None,
+    hosted_receivers: tuple[str, ...] | None = None,
     direct_mention_message_id: str | None = None,
     direct_mention_user_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
@@ -619,6 +620,8 @@ async def bind_origin_session(
             {"key": f"turn-origin-session:{chat_session_id}"},
         )
     values: dict[str, Any] = {"chat_session_id": chat_session_id}
+    if chat_session_id is None or hosted_receivers is not None:
+        values["hosted_receivers"] = list(hosted_receivers) if hosted_receivers else None
     if chat_session_id is None or memory_read_only is not None:
         values["memory_read_only"] = memory_read_only if chat_session_id is not None else None
     if attended is not None:
@@ -629,7 +632,7 @@ async def bind_origin_session(
     displaced = (
         update(TurnOrigin)
         .where(TurnOrigin.chat_session_id == chat_session_id, TurnOrigin.id != origin_id)
-        .values(chat_session_id=None, lease_holder=None, lease_fence=None)
+        .values(chat_session_id=None, lease_holder=None, lease_fence=None, hosted_receivers=None)
     )
     if lease is not None:
         if chat_session_id is not None:
