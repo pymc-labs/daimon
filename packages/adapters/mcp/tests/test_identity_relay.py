@@ -1933,8 +1933,16 @@ async def test_the_turn_holding_the_grant_is_named_until_it_lets_go(
 async def test_a_platform_the_server_does_not_understand_is_never_stamped(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
     async with db_session_factory() as db, db.begin():
         tenant = await make_tenant(db, platform="slack", workspace_id="T1")
+        for key in ("audience_hold", "spaces"):
+            await set_feature_value(
+                db, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+                key=key, value="on", set_by=None, surface="cli",
+            )  # fmt: skip
         principal = await make_platform_principal(
             db, platform="slack", external_id="U1", tenant=tenant
         )

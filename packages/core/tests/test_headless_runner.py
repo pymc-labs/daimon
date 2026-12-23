@@ -2037,14 +2037,13 @@ async def test_routine_receives_shared_repo_memory_only(
 @pytest.mark.parametrize(
     ("auth", "requester_meta"), [("bearer", True), ("bearer", False), ("signed", False)]
 )
-async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the_routine(
+async def test_routine_relay_claim_names_the_fire_for_each_identity_server(
     auth: Literal["signed", "bearer"],
     requester_meta: bool,
     run_turn: RunTurn,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older MCP image rejects the routine claim keys, so only a deployment with a server
-    that reads them sends them."""
+    """Placement is part of the credential even when the upstream gets a bearer."""
     from daimon.core.config import (
         AnthropicSettings,
         DatabaseSettings,
@@ -2099,16 +2098,10 @@ async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the
             )
     finally:
         current_intake_execution.reset(fire)
-    signed = auth == "signed"
-    named = requester_meta or signed
-    assert seen["relay_routine_id"] == (routine_id if named else None)
-    assert seen["relay_owner"] == ("42" if named else None)
-    assert seen["relay_destination"] == ("channel:9:" if signed else None), (
-        "only a signed deployment adds the destination an older image would refuse"
-    )
-    assert seen["relay_execution"] == (execution if signed else None), (
-        "the fire the run is in, beside its destination: the relay signs only while it runs"
-    )
+    assert seen["relay_routine_id"] == routine_id
+    assert seen["relay_owner"] == "42"
+    assert seen["relay_destination"] == "channel:9:"
+    assert seen["relay_execution"] == execution
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,7 @@ from daimon.adapters.mcp.door_relay import (
 )
 from daimon.adapters.mcp.door_transport import canonical_path
 from daimon.adapters.mcp.eval_mcp import answer_relayed
-from daimon.adapters.mcp.identity_relay import read_capped_body
+from daimon.adapters.mcp.identity_relay import REFUSED_TEXT, read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
 from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEEDS_PERSON
@@ -54,7 +54,12 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
-from daimon.core.mcp_identity import PRIVATE_DRAFT, SESSION_KIND_CLAIM, parse_session_kind
+from daimon.core.mcp_identity import (
+    PRIVATE_DRAFT,
+    SESSION_KIND_CLAIM,
+    identity_relay_urls,
+    parse_session_kind,
+)
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.mcp_tool_call import (
@@ -67,6 +72,7 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.outside_place import identity_servers_closed
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -77,6 +83,7 @@ from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refusal
 from daimon.core.turn.approvals import origin_rule_lookup
+from daimon.core.turn_origin import origin_place
 from daimon.core.workflows.agent_step import running_step_decider
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue
@@ -105,7 +112,6 @@ _INVALID_TOKEN_DESCRIPTION: Final = (
 )
 RECONNECT_TEXT: Final = "This connector needs signing in again: the person can press Reconnect."
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
-REFUSED_TEXT: Final = "This connector tool can't run here."
 FAILED_TEXT: Final = "The connector didn't answer. Try again later."
 HOSTED_UNAVAILABLE_TEXT: Final = "I couldn’t use this data server. Please try again."
 UNKNOWN_RESULT_TEXT: Final = "I couldn't confirm whether this finished. Check before asking again."
@@ -718,6 +724,19 @@ class ConnectorRelay:
         assert turn is not None
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
+        if origin_place(origin) == "channel" and identity_relay_urls(
+            (connector.url,), public_url=self._public_url
+        ):
+            async with self._sessionmaker() as session:
+                if await identity_servers_closed(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    platform=origin.platform,
+                    room=origin.parent_channel_id,
+                ):
+                    return _hosted_refusal(
+                        key, request_id, method, "identity_server_hidden", text=REFUSED_TEXT
+                    )
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         progress.failure_kind = "refresh"

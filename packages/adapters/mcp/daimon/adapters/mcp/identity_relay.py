@@ -22,8 +22,9 @@ import json
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import cast
 
 import httpx
@@ -32,8 +33,10 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.verifier import FOREIGN_HOME_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.tools.watches import callback_watch_terms
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.audience_gate import read_audience_mode
 from daimon.core.caller import (
+    Attributed,
     AuthenticatedSource,
     EvidenceReader,
     MissingStart,
@@ -42,6 +45,8 @@ from daimon.core.caller import (
     Refused,
     Revoked,
     SessionTurn,
+    WatchPoll,
+    WorkflowStep,
     plain_claims,
     requester,
     session_turn,
@@ -63,6 +68,7 @@ from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.mcp_identity import (
+    DM_ROUTINE_DESTINATION,
     RELAY_CLAIM,
     RELAY_PATH,
     IdentitySigner,
@@ -73,10 +79,13 @@ from daimon.core.mcp_identity import (
     parse_relay_claim,
     read_request_body,
     relay_url,
+    routine_conversation,
     stamp_parsed,
 )
+from daimon.core.mcp_tool_call import PROTOCOL_VERSION
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.outside_place import identity_servers_closed
 from daimon.core.place_decision import Operation
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -84,18 +93,24 @@ from daimon.core.stores.domain import (
     ChatPlatform,
     TurnOriginRow,
 )
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import find_agent_chat_session
+from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.turn_origin import origin_place
+from daimon.core.workflows.place import bound_step
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 log = structlog.get_logger(__name__)
 
 RELAY_ROUTE = RELAY_PATH + "/{name}"
 RELAY_METHODS = ["GET", "POST", "DELETE"]
+REFUSED_TEXT = "This connector tool can't run here."
 #: A JSON-RPC request body; anything larger is refused before it is read in full.
 MAX_BODY_BYTES = 4 * 1024 * 1024
 #: Gap allowed between bytes of a POST answer, a tool call's SSE stream included.
@@ -369,6 +384,130 @@ async def _held_in_audience_mode_on(
     return audience.contained or (hold.client and audience.team_by_mark)
 
 
+async def _credential_room(
+    session: AsyncSession, source: AuthenticatedSource, who: Attributed | Pending, *, now: datetime
+) -> str | None:
+    """The parent room, None for a private or unplaced credential, or an empty ID if unknown."""
+    binding = source.binding
+    attributed = None if isinstance(who, Pending) else who
+    if binding.agent_chat is not None or binding.chat_grant is not None:
+        return None
+    if binding.watch_id is not None:
+        assert attributed is not None and isinstance(attributed.origin, WatchPoll)
+        watch = attributed.origin.watch
+        return None if watch.delivery == "dm" else watch.parent_channel_id or ""
+    if binding.routine_id is not None:
+        destination = binding.destination
+        if destination == DM_ROUTINE_DESTINATION:
+            return None
+        kind, _, address = (destination or "").partition(":")
+        channel, _, parent = address.partition(":")
+        if kind == "channel":
+            return channel
+        if kind == "thread":
+            return parent
+        routine = await get_routine(session, binding.routine_id, tenant_id=source.tenant_id)
+        return None if routine is not None and routine.destination_kind in (None, "dm") else ""
+    if binding.workflow_run_id is not None:
+        step = (
+            attributed.origin.step
+            if attributed is not None and isinstance(attributed.origin, WorkflowStep)
+            else await bound_step(
+                session,
+                tenant_id=source.tenant_id,
+                run_id=binding.workflow_run_id,
+                execution_id=binding.execution,
+                agent_name=binding.agent_name,
+            )
+        )
+        if step is None or step.subject.created_by_user_id != binding.owner:
+            return ""
+        if step.subject.destination_kind in (None, "dm"):
+            return None
+        conversation = routine_conversation(step.subject)
+        return (
+            (conversation.get("parent_channel_id") or conversation.get("channel_id") or "")
+            if conversation is not None
+            else ""
+        )
+    if binding.session_key is None:
+        return source.held_channel()
+    row = await get_thread_session_by_id(session, id=binding.session_key)
+    if row is not None:
+        if (row.tenant_id, row.account_id, row.platform) != (
+            source.tenant_id,
+            source.account_id,
+            source.platform,
+        ):
+            return ""
+        if row.thread_id.startswith(DM_SCOPE_PREFIX):
+            return None
+        return row.origin_channel_id or row.channel_id or row.thread_id
+    origin = turn_of(attributed) if attributed is not None else None
+    if origin is None and binding.grant is not None:
+        origin = await get_session_origin(
+            session,
+            tenant_id=source.tenant_id,
+            account_id=source.account_id,
+            platform=source.platform,
+            chat_session_id=binding.grant,
+            now=now,
+        )
+    if (
+        origin is None
+        or derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != source.agent_id
+    ):
+        return ""
+    return origin.parent_channel_id if origin_place(origin) == "channel" else None
+
+
+_HANDSHAKE_METHODS = ("initialize", "notifications/initialized", "ping")
+
+
+def _is_handshake(message: object) -> bool:
+    return isinstance(message, dict) and cast("dict[str, object]", message).get("method") in (
+        _HANDSHAKE_METHODS
+    )
+
+
+def _closed_reply(method: str, parsed: object, server: str) -> Response | None:
+    """Keep handshake traffic working without forwarding requests for tools."""
+    if method != "POST":
+        return Response(status_code=405)
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    fields = [cast("dict[str, JsonValue]", item) for item in messages if isinstance(item, dict)]
+    if fields and all(_is_handshake(item) for item in fields):
+        return None
+    replies: list[dict[str, JsonValue]] = []
+    for item in fields:
+        if "id" not in item:
+            continue
+        reply: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": item["id"]}
+        match item.get("method"):
+            case "initialize":
+                reply["result"] = {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": server, "version": "0"},
+                }
+            case "tools/list":
+                reply["result"] = {"tools": []}
+            case "tools/call":
+                reply["result"] = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": REFUSED_TEXT}],
+                }
+            case "ping":
+                reply["result"] = {}
+            case _:
+                reply["error"] = {"code": -32601, "message": "Method not found"}
+        replies.append(reply)
+    if not replies:
+        return Response(status_code=202)
+    return JSONResponse(replies if isinstance(parsed, list) else replies[0])
+
+
 def _refused(
     status: int,
     reason: str,
@@ -631,23 +770,27 @@ def build_identity_relay_route(
             ),
         )
         reads = _relay_reads(source, sessionmaker, clock, turn_wait, server, public_url, parsed)
+        turn_read_cancelled = False
+
+        async def read_turn(now: datetime) -> SessionTurn:
+            nonlocal turn_read_cancelled
+            try:
+                return await reads.turn(now)
+            except asyncio.CancelledError:
+                # If a database read stalled, keep the bounded retry instead of
+                # starting another database read after the wait has expired.
+                turn_read_cancelled = True
+                raise
+
         who = await verify(
             source,
-            reads,
+            replace(reads, turn=read_turn),
             server,
             public_url=public_url,
             post=request.method == "POST",
             listing=listing,
             unreadable=unreadable,
         )
-        if isinstance(who, Pending):
-            return _refused(
-                503,
-                "turn_not_bound",
-                server=server,
-                tenant_id=tenant_id,
-                headers={"retry-after": "5"},
-            )
         if isinstance(who, Refused):
             return _refused(
                 400 if who.reason == "bad_body" else 403,
@@ -658,6 +801,24 @@ def build_identity_relay_route(
             )
         if isinstance(who, (MissingStart, Revoked, ReadFailed)):
             raise AssertionError("execution checks unavailable")
+        if platform == "discord" and not turn_read_cancelled and not _is_handshake(parsed):
+            async with sessionmaker() as session:
+                closed = await identity_servers_closed(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    room=partial(_credential_room, session, source, who, now=clock()),
+                )
+            if closed and (reply := _closed_reply(request.method, parsed, server.name)) is not None:
+                return reply
+        if isinstance(who, Pending):
+            return _refused(
+                503,
+                "turn_not_bound",
+                server=server,
+                tenant_id=tenant_id,
+                headers={"retry-after": "5"},
+            )
         origin, now, held = turn_of(who), who.now, who.held
         headers = {
             name: value

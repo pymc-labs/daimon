@@ -45,6 +45,11 @@ from a person with no internal role stays inside that room. The choice covers th
 room and its public threads. A private thread, a DM and every other room keep
 their own rules.
 
+With Spaces On, signed-identity tool servers offer no tools in rooms outside
+people can see or in rooms whose audience is unknown. A thread uses its parent
+room for this check. Staff can use the data server under the
+[Space rules](#data-servers-in-rooms).
+
 Only a text channel can be a team room, and never one with "client" in its name.
 **Stop counting everyone as team** undoes it. Operators can do the same:
 
