@@ -619,9 +619,7 @@ def create_mcp_app(
             client=effective_anthropic,
             fernet=fernet,
             settings=effective_settings,
-        )
-        if fernet is not None
-        else None,
+        ),
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 

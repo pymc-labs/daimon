@@ -32,12 +32,13 @@ def build(
     *,
     sessions: async_sessionmaker[AsyncSession],
     client: AsyncAnthropic,
-    fernet: MultiFernet,
+    fernet: MultiFernet | None,
     settings: Settings,
     clock: Callable[[], datetime] = _now,
 ) -> CallDeps:
     """Deps for one process. Make it once: its listing cache is shared by every request.
-    Sign-in links use the MCP server's own root (`app_root_url`, None where none is set)."""
+    Without a `fernet` only connections that keep no key or sign-in work. Sign-in links use the
+    MCP server's own root (`app_root_url`, None where none is set)."""
     mcp = settings.mcp
     return CallDeps(
         upstream=UpstreamDeps(

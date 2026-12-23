@@ -328,9 +328,7 @@ async def build_runtime(
                         client=anthropic,
                         fernet=turn_deps.fernet,
                         settings=settings,
-                    )
-                    if turn_deps.fernet is not None
-                    else None,
+                    ),
                 )
         finally:
             await finish_cleanup(

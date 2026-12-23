@@ -39,6 +39,8 @@ NOT_YOURS: Final = (
 )
 #: What a refusal says where only an admin may act.
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
+#: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
+KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
 
 _CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
     "reads": "disabled",
@@ -60,8 +62,8 @@ class Person:
 
 @dataclass(frozen=True, slots=True)
 class GivenTo:
-    """An agent using a connection given to it, as itself: it has no account, so no person's
-    sign-in or key can stand in for it."""
+    """An agent using a connection given to it, as itself: it has no account, so where people sign
+    in themselves it has no sign-in."""
 
     tenant_id: uuid.UUID
 
@@ -78,11 +80,12 @@ class Actor:
 @dataclass(frozen=True, slots=True)
 class Deps:
     """What the rules that change a connection use: the database, the model client that
-    holds agents, the key that seals saved keys, the operator's servers and the clock."""
+    holds agents, the key that seals saved keys (None where none is set up: `keys_missing`), the
+    operator's servers and the clock."""
 
     sessions: async_sessionmaker[AsyncSession]
     client: AsyncAnthropic
-    fernet: MultiFernet
+    fernet: MultiFernet | None
     identity: McpIdentitySettings
     public_url: str | None
     clock: Callable[[], datetime]
@@ -127,6 +130,12 @@ class Decided:
     told: str
 
 
+def keys_missing(fernet: MultiFernet | None, sign_in: SignIn) -> str | None:
+    """Why a connection with this sign-in cannot be used on a Daimon without encryption keys:
+    a saved key or a person's sign-in is only ever kept sealed."""
+    return KEYS_OFF if fernet is None and sign_in in ("key", "person") else None
+
+
 def manages(actor: Actor, conn: ConnectionRow) -> bool:
     """The person who added the connection, and admins, manage it."""
     return actor.admin or conn.added_by == actor.person.account_id
@@ -154,17 +163,24 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
     it was shared with can use it: they try it out, and every tool is offered to them.
-    `shares` are the approved shares that name the person. `given` marks one an agent holds."""
+    `shares` are the approved shares that name the person. `given` marks one an agent holds:
+    `called` is its own name for it, `outside` whether it may use it where people from outside
+    read, and `signer` the person whose own sign-in it may use, None for nobody's. The person who
+    gave it is a `tester` too."""
 
     connection: ConnectionRow
     tester: bool
     shares: tuple[ShareRow, ...] = ()
     given: bool = False
+    called: str | None = None
+    outside: bool = False
+    signer: Person | None = None
 
     @property
     def handle(self) -> str:
-        """The key, which is only its own in a workspace."""
-        return self.connection.key
+        """The one name that is only its own for whoever reaches it: the agent's name for it, or
+        the key. Tool rules and call records go by it."""
+        return self.called or self.connection.key
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -219,6 +235,7 @@ __all__ = [
     "Done",
     "GivenTo",
     "Held",
+    "KEYS_OFF",
     "NOT_YOURS",
     "Offered",
     "Outcome",
@@ -233,6 +250,7 @@ __all__ = [
     "ToolKind",
     "ToolState",
     "Waiting",
+    "keys_missing",
     "manages",
     "may_resume",
     "shown_address",
