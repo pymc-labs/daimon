@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from daimon.adapters.mcp.hub.claims import (
+    REFRESH_EXPIRY_S,
     encode_hub_claims,
     valid_platform_user_id,
     valid_workspace_id,
@@ -112,7 +113,7 @@ class SlackTokenVerifier(TokenVerifier):
 
 
 class _SlackTokenClient:
-    """Stand-in for authlib's client: only ``fetch_token`` is ever called on the exchange path."""
+    """Stand-in for authlib's client: an exchange calls only ``fetch_token`` and ``aclose``."""
 
     def __init__(self, *, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
         self._http = http
@@ -144,6 +145,9 @@ class _SlackTokenClient:
             lifted["refresh_token"] = grant.refresh_token
         return lifted
 
+    async def aclose(self) -> None:
+        """The proxy closes its client after each exchange; the provider keeps this HTTP client."""
+
 
 class SlackHubProvider(BindableHubOAuthProxy):
     def __init__(
@@ -173,6 +177,7 @@ class SlackHubProvider(BindableHubOAuthProxy):
             jwt_signing_key=jwt_signing_key,
             allowed_client_redirect_uris=allowed_client_redirect_uris,
             fallback_access_token_expiry_seconds=_FALLBACK_EXPIRY_S,
+            fallback_refresh_token_expiry_seconds=REFRESH_EXPIRY_S,
         )
         self._session_factory = session_factory
 

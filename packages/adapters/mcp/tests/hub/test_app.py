@@ -240,6 +240,9 @@ async def test_mount_hub_apps_adds_mount_and_root_well_known_routes(
     assert "/.well-known/oauth-protected-resource/discord/mcp" in paths, (
         f"resource metadata route missing: {paths!r}"
     )
+    assert "/.well-known/openid-configuration" not in paths, (
+        "the root address must not name one platform's login"
+    )
 
 
 async def test_hub_public_url_sets_the_login_issuer_apart_from_mcp_public_url(

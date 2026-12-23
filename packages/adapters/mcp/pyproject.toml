@@ -7,7 +7,7 @@ license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 dependencies = [
     "daimon-core",
-    "fastmcp>=3.2.4,<4",
+    "fastmcp>=3.4.3,<4",
     "uvicorn[standard]>=0.30",
     "anthropic>=0.96",
     "httpx>=0.27",

@@ -275,7 +275,9 @@ def mount_hub_apps(
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):
-            app.router.routes.append(route)
+            # This address names no platform, so it would answer for whichever mounted first.
+            if route.path != "/.well-known/openid-configuration":
+                app.router.routes.append(route)
         app.router.routes.append(Mount(f"/{platform}", app=sub_app))
         sub_apps.append(sub_app)
         mounted.append(platform)

@@ -748,7 +748,7 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     assert login_identity.tenant.workspace_name == expected["workspace_name"]
     assert login_identity.platform_user_id == ("71" if platform == "discord" else "U71")
     proxy = oauth[platform]._providers[url].proxy
-    from authlib.jose.errors import JoseError
+    from joserfc.errors import JoseError
 
     for use in ("access", "refresh"):
         token = tokens[f"{use}_token"]
