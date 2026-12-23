@@ -257,7 +257,7 @@ def make_pool(
         PoolConfig(
             run_root=setup_root / "run",
             checkpoint_root=setup_root / "checkpoints",
-            start_timeout_s=0.3,
+            start_timeout_s=10,
             poll_s=0.01,
             **config,
         ),
@@ -881,10 +881,13 @@ async def test_a_request_cut_during_its_upload_gives_its_slot_back(setup: Setup)
 
 
 async def test_a_container_that_never_gets_ready_is_removed(setup: Setup) -> None:
+    config = setup.pool.config
+    setup.pool.config = replace(config, start_timeout_s=0.3)
     setup.containers.broken = True
     reply = await setup.client.get(events())
     assert (reply.status_code, reply.json()["detail"]) == (503, "pool_start_failed")
     assert setup.runtime.containers == {} and setup.pool.running() == []
+    setup.pool.config = config
     setup.containers.broken = False
     assert (await setup.client.get(events())).status_code == 200, "the next request retries"
 
