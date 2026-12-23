@@ -109,7 +109,12 @@ def test_agent_name_lock_is_reserved_for_lifecycle(tmp_path: Path, lock: str) ->
 
 @pytest.mark.parametrize(
     ("claude", "rules"),
-    [("symlink", []), ("copy", ["agent-rules-copy"]), ("missing", ["agent-rules-copy"])],
+    [
+        ("symlink", []),
+        ("copy", ["agent-rules-copy"]),
+        ("missing", ["agent-rules-copy"]),
+        ("another-link", ["agent-rules-copy"]),
+    ],
 )
 def test_claude_md_is_only_ever_the_link_to_agents_md(
     tmp_path: Path, claude: str, rules: list[str]
@@ -117,6 +122,8 @@ def test_claude_md_is_only_ever_the_link_to_agents_md(
     root = _repo(tmp_path, {"AGENTS.md": "# Rules\n"})
     if claude == "symlink":
         (root / "CLAUDE.md").symlink_to("AGENTS.md")
+    elif claude == "another-link":
+        (root / "CLAUDE.md").symlink_to("README.md")
     elif claude == "copy":
         (root / "CLAUDE.md").write_text("# Rules\n")
     _git(root, "add", "-A")
