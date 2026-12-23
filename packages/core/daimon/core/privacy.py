@@ -127,6 +127,7 @@ class PurgePreview(BaseModel):
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     selfhosted_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    personal_repo_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
     mux_slots: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -151,6 +152,7 @@ class PurgePreview(BaseModel):
 #: in `NOT_LISTED`; `tests/test_privacy.py` fails on one in neither.
 HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "linked_principals": ("linked account", "linked accounts"),
+    "principal_links": ("link between your accounts", "links between your accounts"),
     "routines": ("routine", "routines"),
     "watches": ("page watch", "page watches"),
     "lead_intakes": ("lead intake", "lead intakes"),
@@ -224,12 +226,15 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "workflows": ("workflow record", "workflow records"),
     "ops_events": ("failure record", "failure records"),
     "selfhosted_memories": ("personal memory file", "personal memory files"),
+    "personal_repo_memories": (
+        "personal repository memory",
+        "personal repository memories",
+    ),
 }
 
 #: The fields `held_lines` leaves out, each with its reason.
 NOT_LISTED: Final[Mapping[str, str]] = {
     "account": "the account itself; the delete confirmation has its own line",
-    "principal_links": "joins two linked accounts; the delete confirmation has its own line",
     "retained_shared_conversations": "stays; the confirmation says so under what is kept",
     "retained_shared_operations": "stays with the shared conversation",
     "retained_accounting_records": "stays; the confirmation says usage records are kept",
