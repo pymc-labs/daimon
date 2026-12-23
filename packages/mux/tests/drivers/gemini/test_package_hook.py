@@ -1,5 +1,6 @@
 """The package install hook, run against stub package managers."""
 
+import hashlib
 import json
 import os
 import shlex
@@ -10,8 +11,10 @@ from pathlib import Path
 import pytest
 from mux.contracts.resources import EnvironmentSpec, NetworkPolicy
 from mux.drivers.gemini import compile_environment, inline_bytes, package_sources, packages
+from mux.drivers.gemini.bundles import mounted_files
 from mux.drivers.gemini.packages import HOOKS_TARGET, SCRIPT_TARGET
 from mux.errors import UnsupportedCapability
+from pydantic import JsonValue
 
 PACKAGES = {"system": ("gh",), "python": ("duckdb",), "npm": ()}
 ALLOW = {"decision": "allow"}
@@ -75,6 +78,17 @@ def test_package_sources_when_packages_set_then_hook_runs_before_every_sandbox_t
         "hooks": [{"type": "command", "command": f"sh {SCRIPT_TARGET}", "timeout": 120}],
     }, "the hook must run the script before every tool call"
     assert package_sources({"npm": ()}) == [], "no packages, no hook"
+
+
+def test_the_hook_files_in_a_snapshot_are_not_the_agents_output() -> None:
+    environment: JsonValue = {"type": "remote", "sources": [*package_sources(PACKAGES)]}
+    mounted = mounted_files(environment, {})
+    for source in package_sources(PACKAGES):
+        assert isinstance(source, dict)
+        path = str(source["target"]).removeprefix("/")  # as the API's snapshot names it
+        digest = hashlib.sha256(str(source["content"]).encode()).hexdigest()
+        assert mounted.covers(path, digest), f"{path} is Daimon's own"
+        assert not mounted.covers(path, "0" * 64), "a file the agent changed is its output"
 
 
 def test_package_sources_when_a_name_starts_with_a_dash_then_refused() -> None:

@@ -294,10 +294,13 @@ def _mounts(environment: JsonValue) -> Iterator[tuple[dict[str, JsonValue], str]
             continue
         path = target_path(target)
         if path.startswith("/"):
-            # The snapshot holds /workspace only; other absolute targets never appear in it.
-            if not path.startswith("/workspace/"):
+            # The snapshot holds /workspace, and `/.agents` as `.agents`; no other absolute target.
+            if path.startswith("/.agents/"):
+                path = path.removeprefix("/")
+            elif path.startswith("/workspace/"):
+                path = path.removeprefix("/workspace/")
+            else:
                 continue
-            path = path.removeprefix("/workspace/")
         yield source, path
 
 
