@@ -80,9 +80,11 @@ every call. Membership is re-read when a login token is issued or refreshed. A
 Slack token stops working as soon as its user leaves the workspace. Someone
 removed from a Discord server keeps that server's daimons until their Discord
 token expires.
+
 [`DAIMON_HUB__ALLOWED_CLIENT_REDIRECT_URIS`](configuration.md#daimon_hub__allowed_client_redirect_uris)
-limits which clients may complete a login. The default covers coding agents on
-loopback and claude.ai.
+limits which apps may complete a login. The default covers apps on your own
+computer, Claude, ChatGPT, Cursor in a browser and VS Code. A custom list replaces
+the default, so copy the entries you want to keep.
 
 Run the scheduler alongside the mounts. It prunes expired login state, and
 without it the table grows by a row per login attempt.

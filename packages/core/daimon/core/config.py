@@ -542,11 +542,15 @@ class HubSettings(BaseModel):
             "http://127.0.0.1:*",
             "https://claude.ai/*",
             "https://claude.com/*",
+            "https://chatgpt.com/connector/oauth/*",
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://vscode.dev/redirect",
         ],
         description=(
-            "Redirect URI patterns an MCP client may register with the hub login "
-            "mounts (wildcards allowed). Defaults cover coding agents on loopback "
-            "and claude.ai; widen only for a client you operate."
+            "Addresses a hub login may send a person back to. Wildcards are allowed. "
+            "An entry with an empty or root path allows every path on that host. "
+            "Defaults cover apps on the person's own computer, Claude, ChatGPT, Cursor in a "
+            "browser and VS Code. Setting this replaces the whole list."
         ),
     )
     jwt_signing_key: SecretStr | None = Field(

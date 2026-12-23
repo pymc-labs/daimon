@@ -5,6 +5,7 @@ import json
 from decimal import Decimal
 from itertools import product
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import pytest
@@ -860,14 +861,22 @@ def test_hub_settings_rejects_a_signing_key_of_the_wrong_length() -> None:
         HubSettings(jwt_signing_key=SecretStr(short))
 
 
-def test_hub_settings_default_redirect_allowlist_is_loopback_and_claude() -> None:
+def test_hub_settings_default_redirect_allowlist() -> None:
     hub = HubSettings()
     assert hub.allowed_client_redirect_uris == [
         "http://localhost:*",
         "http://127.0.0.1:*",
         "https://claude.ai/*",
         "https://claude.com/*",
+        "https://chatgpt.com/connector/oauth/*",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://vscode.dev/redirect",
     ], f"got {hub.allowed_client_redirect_uris!r}"
+    assert all(
+        urlsplit(pattern).path not in {"", "/"}
+        for pattern in hub.allowed_client_redirect_uris
+        if pattern.startswith("https://")
+    )
 
 
 def test_hub_settings_redirect_allowlist_read_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
