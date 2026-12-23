@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import uuid as _uuid
 from collections.abc import Collection
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
@@ -248,24 +248,6 @@ async def mark_workspace_fresh_start(
         .cte("marked")
     )
     return int(await session.scalar(select(func.count()).select_from(marked)) or 0)
-
-
-async def mark_github_key_restart(
-    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: _uuid.UUID
-) -> int:
-    """Force each open PAT session to start fresh after its key is retired."""
-    from daimon.core.stores.thread_session_lineage import request_fresh_start
-
-    live = await list_live_sessions_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    moment = datetime.now(UTC)
-    for mapped in live:
-        await request_fresh_start(session, id=mapped.id, at=moment)
-        await session.execute(
-            update(ThreadSession)
-            .where(ThreadSession.id == mapped.id)
-            .values(github_key_restart_notice=True)
-        )
-    return len(live)
 
 
 async def is_github_key_restart(session: AsyncSession, *, mapping_id: _uuid.UUID) -> bool:
