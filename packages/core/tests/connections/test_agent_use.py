@@ -67,6 +67,7 @@ EVERYONE, THIS_SPACE = _share("everyone"), _share("space", HERE)
 ROOMS: tuple[RoomKind, ...] = ("private", "space", "open", "outsiders", "unreadable")
 PRIVATE = ("run", "private", "private", "refuse", "try_again")
 GIVEN = ("run", "run", "run", "refuse", "run")
+GIVEN_OWN = ("run", "run", "run", "refuse", "try_again")
 SIGNER = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u1")
 
 
@@ -82,10 +83,13 @@ SIGNER = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u1")
         (_reach(EVERYONE, THIS_SPACE, sign_in="person"), PRIVATE),
         (_reach(EVERYONE, sign_in="signed"), PRIVATE),
         (_reach(given=True), GIVEN),
-        (_reach(sign_in="person", given=True, signer=SIGNER), GIVEN),
+        (_reach(sign_in="person", given=True, signer=SIGNER), GIVEN_OWN),
         (_reach(given=True, outside=True), ("run",) * 5),
-        (_reach(sign_in="person", given=True, outside=True, signer=SIGNER), ("run",) * 5),
-        (_reach(sign_in="person", given=True, outside=True), GIVEN),
+        (
+            _reach(sign_in="signed", given=True, outside=True, signer=SIGNER),
+            ("run", "run", "run", "run", "try_again"),
+        ),
+        (_reach(sign_in="person", given=True, outside=True), GIVEN_OWN),
     ],
     ids=[
         "only me", "named people", "that Space", "another Space", "everyone", "two shares",

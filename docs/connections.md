@@ -107,7 +107,7 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 
 In a conversation the agent looks things up with the access of the person it answers. A task another agent hands over asks that person first, also with On. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
 
-In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room, except where people from outside read. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
+In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room, except where people from outside read. With the person's own sign-in, it also waits where Daimon cannot check who reads. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
 
 Company data an operator set up for the agent is already in its conversation as tools of their own.
 

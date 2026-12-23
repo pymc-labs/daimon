@@ -60,11 +60,13 @@ Why = Literal[
     "own_sign_in",
     "given",
     "given_outside",
+    "given_own",
+    "given_own_outside",
 ]
 """Why a connection is in reach: added and not shared, shared with the person, with the
 Space of this room, with another Space or with everyone; or used as the person's own
-account, whatever its share; or given to the agent, whoever's sign-in it uses, and perhaps
-also for rooms people from outside read."""
+account, whatever its share; or given to the agent, perhaps also for rooms people from
+outside read (`_outside`), and used with a key, no sign-in or the person's own (`_own`)."""
 Answer = Literal["run", "private", "refuse", "try_again"]
 
 _COLUMNS: Final[tuple[RoomKind, ...]] = ("private", "space", "open", "outsiders", "unreadable")
@@ -83,6 +85,8 @@ ROOM_RULE: Final[Mapping[Why, Mapping[RoomKind, Answer]]] = {
     "own_sign_in": _row("run", "private", "private", "refuse", "try_again"),
     "given": _row("run", "run", "run", "refuse", "run"),
     "given_outside": _row("run", "run", "run", "run", "run"),
+    "given_own": _row("run", "run", "run", "refuse", "try_again"),
+    "given_own_outside": _row("run", "run", "run", "run", "try_again"),
 }
 
 ASK_FIRST: Final = "Ask first: call use_my_connections."
@@ -269,8 +273,10 @@ def reasons(reach: Reach, room: Room) -> frozenset[Why]:
     who let the agent."""
     own = reach.connection.sign_in in _OWN_SIGN_IN
     if reach.given:
-        outside = reach.outside and (reach.signer is not None or not own)
-        return frozenset({"given_outside" if outside else "given"})
+        if own:
+            outside = reach.outside and reach.signer is not None
+            return frozenset({"given_own_outside" if outside else "given_own"})
+        return frozenset({"given_outside" if reach.outside else "given"})
     if own:
         return frozenset({"own_sign_in"})
     whys: set[Why] = set()
