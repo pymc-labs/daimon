@@ -31,9 +31,8 @@ from daimon.core.workflows.agent_step import OWN_TOOLS
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from mcp.shared.exceptions import McpError
 
-from .harness import auth_identity
+from .harness import McpError, auth_identity
 
 _GATED = sorted(APPROVAL_TOOLS)
 _PROXIES = {"search_tools", "call_tool"}

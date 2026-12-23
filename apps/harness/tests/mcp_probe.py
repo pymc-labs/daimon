@@ -46,7 +46,9 @@ async def mcp_turn_probe(
     def echo(text: str, ctx: Context) -> str:
         executed.append(text)
         meta = ctx.request_context.meta
-        named.append(None if meta is None else (meta.model_extra or {}).get(CALL_META))
+        # A model on FastMCP 3, a plain dict on FastMCP 4.
+        extra = meta if meta is None or isinstance(meta, dict) else meta.model_extra
+        named.append((extra or {}).get(CALL_META))
         return text if interop else text + " " + secret
 
     @mcp.tool()
