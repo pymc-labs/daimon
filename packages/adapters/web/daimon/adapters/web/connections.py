@@ -697,12 +697,19 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         caller: Manager,
     ) -> Tool:
         actor = await asker(caller)
-        choice = "off" if body.state == "off" else body.kind
+        off, kind = body.state == "off", body.kind
         await settle(
             actor,
             "tool",
-            await requests.review_tool(deps().changes, actor, connection_id, name, choice)
-            if choice is not None
+            await requests.review(
+                deps().changes,
+                actor,
+                connection_id,
+                reads=(name,) if kind == "read" and not off else (),
+                changes=(name,) if kind == "change" and not off else (),
+                off=(name,) if off else (),
+            )
+            if off or kind is not None
             else Refused("Choose whether this tool reads or changes."),
         )
         async with runtime.sessionmaker() as db:
@@ -732,7 +739,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         await settle(
             actor,
             "skill",
-            await requests.approve_skill(deps().changes, actor, connection_id, uri),
+            await requests.review(deps().changes, actor, connection_id, skills=(uri,)),
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_skills(

@@ -14,7 +14,7 @@ from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
 from daimon.core.stores.domain import Role
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import CONNECTION_CARD_TOOLS, ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
 
 from .harness import auth_identity, discord_turn_origin
@@ -472,21 +472,20 @@ async def test_recorded_pre_watch_cards_preserve_non_watch_actions_only(
     ) is (modern or requested == "request_agent_backend_switch")
 
 
-_CONNECTION_CARDS = {"make_change", "use_my_connections"}
 _SERVER_SKILL_CARDS = {"add_server_skill", "approve_server_skill_update"}
 
 
 @pytest.mark.parametrize(
     ("before", "tool", "proven"),
     [
-        (_CONNECTION_CARDS, "add_skill", True),
-        (_CONNECTION_CARDS, "add_server_skill", True),
-        (_CONNECTION_CARDS, "make_change", False),
-        (_CONNECTION_CARDS, "use_my_connections", False),
-        (_CONNECTION_CARDS | _SERVER_SKILL_CARDS, "add_skill", True),
-        (_CONNECTION_CARDS | _SERVER_SKILL_CARDS, "add_server_skill", False),
-        (_CONNECTION_CARDS | _SERVER_SKILL_CARDS, "approve_server_skill_update", False),
-        (_CONNECTION_CARDS | _SERVER_SKILL_CARDS, "make_change", False),
+        (CONNECTION_CARD_TOOLS, "add_skill", True),
+        (CONNECTION_CARD_TOOLS, "add_server_skill", True),
+        (CONNECTION_CARD_TOOLS, "make_change", False),
+        (CONNECTION_CARD_TOOLS, "review_connection", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_skill", True),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "add_server_skill", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "approve_server_skill_update", False),
+        (CONNECTION_CARD_TOOLS | _SERVER_SKILL_CARDS, "make_change", False),
     ],
 )
 async def test_a_bind_from_before_new_carded_tools_proves_other_cards_never_theirs(

@@ -3,9 +3,9 @@ and what the approval card says.
 
 A connection reaches an agent through Daimon's own tools, so the session's rules see only
 `use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server attached
-to the agent under the connection's key would be judged. `connection_card` is what the two
-carded tools show: names and sign-ins come from the database, and where they cannot be read
-there is no card.
+to the agent under the connection's key would be judged. `connection_card` is what the carded
+tools show: names and sign-ins come from the database, and where they cannot be read there is
+no card.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 import structlog
+from anthropic import AsyncAnthropic
 from daimon.core.call_place import of_turn
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
@@ -23,6 +24,7 @@ from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
     ASK_FIRST,
     UNCHECKED,
+    YOUR_OWN,
     AgentTurn,
     agent_use,
     pick,
@@ -30,11 +32,18 @@ from daimon.core.connections.agent_use import (
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
-from daimon.core.connections.model import Offered, Refused
+from daimon.core.connections.manage_card import TOO_LONG, manage_card
+from daimon.core.connections.model import Actor, Offered, Refused
 from daimon.core.connections.words import USES
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.turn_origins import get_live_origin
-from daimon.core.tool_safety import ToolAnnotations, ToolCall, ToolSafetyPolicy, decide_tool_call
+from daimon.core.tool_safety import (
+    CONNECTION_MANAGE_TOOLS,
+    ToolAnnotations,
+    ToolCall,
+    ToolSafetyPolicy,
+    decide_tool_call,
+)
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
     agent_rule_lookup,
@@ -47,7 +56,6 @@ from pydantic import JsonValue
 log = structlog.get_logger(__name__)
 
 ALREADY: Final = "You can use their connections here already. Run what_can_i_use."
-TOO_LONG: Final = "This is too long to show on a card, so nothing was done. Make it shorter."
 _TOOL_WIDTH: Final = 64
 _NAME_WIDTH: Final = 80
 
@@ -95,11 +103,23 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
 
 
 async def connection_card(
-    sessions: Sessions, settings: Settings, turn: AgentTurn, agent: str, call: ToolCall
+    sessions: Sessions,
+    settings: Settings,
+    turn: AgentTurn,
+    agent: str,
+    call: ToolCall,
+    *,
+    client: AsyncAnthropic | None,
+    admin: bool,
 ) -> ConnectionCard | Refused:
-    """What the card for `use_my_connections` or `make_change` says in this turn, or why no
-    card may be shown. `agent` is the agent's name as Daimon recorded it. A connection that
-    cannot be used here is refused in the words its name alone gets, so no card names it."""
+    """What the card for one of `CONNECTION_CARD_TOOLS` says in this turn, or why no card may
+    be shown. `agent` is the agent's name as Daimon recorded it, `admin` the asker's standing
+    now. A connection that cannot be used here is refused in the words its name alone gets, so
+    no card names it."""
+    if call.tool_name in CONNECTION_MANAGE_TOOLS:
+        if turn.person is None:
+            return Refused(YOUR_OWN)
+        return await manage_card(sessions, client, Actor(turn.person, admin), call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use
@@ -124,7 +144,10 @@ async def connection_card(
     words = card_words(verb[:1].upper() + verb[1:], limit=_TOOL_WIDTH)
     action = f"{words} on {card_words(conn.name, limit=_NAME_WIDTH)}"
     return ConnectionCard(
-        title=f"{action}?", note=USES[conn.sign_in], denied=f"{action} not completed"
+        title=f"{action}?",
+        note=USES[conn.sign_in],
+        denied=f"{action} not completed",
+        values=True,
     )
 
 
@@ -136,6 +159,8 @@ def connection_card_lookup(
     tenant_id: uuid.UUID,
     platform: str,
     held: str | None,
+    client: AsyncAnthropic | None,
+    admin: bool,
 ) -> ConnectionCardFor:
     """`connection_card` for the turn a decider serves, from the turn's own record."""
 
@@ -151,7 +176,9 @@ def connection_card_lookup(
                 return UNCHECKED
             place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
             turn = await turn_of(session, origin, place, now=now)
-        card = await connection_card(sessions, settings, turn, origin.responder_name, call)
+        card = await connection_card(
+            sessions, settings, turn, origin.responder_name, call, client=client, admin=admin
+        )
         return card.text if isinstance(card, Refused) else card
 
     return lookup

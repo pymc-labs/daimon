@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
+from daimon.adapters.mcp.tools import connections
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
 from daimon.core.connections.model import NOT_YOURS, Deps
@@ -136,7 +138,8 @@ async def test_adding_a_shared_key_connection_leads_to_its_key_form_or_the_next_
         return "The form is below."
 
     monkeypatch.setattr(forms, "_post_form", post)
-    kwargs: dict[str, Any] = {"url": None, "signed_server": None, "origin_context_id": "ctx"}
+    monkeypatch.setattr(connections, "require_card_in", AsyncMock())  # each add was approved
+    kwargs: dict[str, Any] = {"url": None, "signed_server": None}
     keyed = await forms.add_connection_impl(
         scene.runtime, scene.admin, name="Docs", sign_in="key", **{**kwargs, "url": URL}
     )

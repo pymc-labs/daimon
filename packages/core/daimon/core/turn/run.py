@@ -3123,6 +3123,8 @@ async def run_prepared_turn_impl(
                     tenant_id=tenant_id,
                     platform=platform,
                     held=prepared.admission.hold and prepared.admission.hold.channel_id,
+                    client=deps.anthropic,
+                    admin=prepared.admission.is_admin,
                 ),
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),

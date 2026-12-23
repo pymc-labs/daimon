@@ -17,9 +17,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.connections import (
     SIGN_IN_HELP,
-    YOUR_OWN,
     Handle,
-    OriginContext,
     _asker,  # pyright: ignore[reportPrivateUsage]
     _entry,  # pyright: ignore[reportPrivateUsage]
 )
@@ -35,6 +33,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     require_turn_origin,
 )
 from daimon.core.connections import calls, keys
+from daimon.core.connections.agent_use import YOUR_OWN
 from daimon.core.connections.model import SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
@@ -135,17 +134,16 @@ async def add_connection_impl(
     url: str | None,
     sign_in: SignIn,
     signed_server: str | None,
-    origin_context_id: str | None,
 ) -> str:
-    """Add a connection. One with a shared key leads on to its key: the private form where
-    this conversation allows one, else the next step."""
-    text, conn = await add_impl(
+    """Add a connection. One with a shared key leads on to its key: the private form in the
+    turn that runs now, where it allows one, else the next step."""
+    text, conn, origin = await add_impl(
         runtime, auth, name=name, url=url, sign_in=sign_in, signed_server=signed_server
     )
     if conn is None or conn.sign_in != "key":
         return text
     try:
-        return f"{text} {await _key_form(runtime, auth, conn, origin_context_id)}"
+        return f"{text} {await _key_form(runtime, auth, conn, origin and str(origin.id))}"
     except ToolError:
         return f"{text} {_KEY_NEXT}"
 
@@ -204,11 +202,11 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             str | None,
             Field(description="For signed: a name from signed_servers in list_connections."),
         ] = None,
-        origin_context_id: OriginContext = None,
     ) -> str:
-        """Add a connection for your own use. Adding never shares it: share it next, which an
-        admin does at once and anyone else asks an admin for. A connection with a shared key
-        then asks for the key in a private form in this conversation."""
+        """Add a connection for the person's own use, once they confirm on a card. Adding never
+        shares it: share it next, which an admin does at once and anyone else asks an admin for.
+        A connection with a shared key then asks for the key in a private form in this
+        conversation."""
         return await add_connection_impl(
             runtime,
             await _auth(ctx),
@@ -216,7 +214,6 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             url=url,
             sign_in=sign_in,
             signed_server=signed_server,
-            origin_context_id=origin_context_id,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]

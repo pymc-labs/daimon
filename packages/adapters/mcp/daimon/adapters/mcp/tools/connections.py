@@ -18,6 +18,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
+from daimon.adapters.mcp.tools._card import require_card_in
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.adapters.mcp.tools._owner import may_own
@@ -29,8 +30,15 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import agents, calls, inbox, requests, views, words
-from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, agent_use, shown_in
+from daimon.core.connections.agent_use import (
+    PRIVATE_ONLY,
+    UNKNOWN,
+    YOUR_OWN,
+    agent_use,
+    shown_in,
+)
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.manage_card import CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -53,6 +61,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.identity import (
     find_platform_principal,
     get_or_create_platform_principal,
@@ -71,8 +80,6 @@ _NOT_A_MEMBER = (
     "Check their Discord user id, or ask them to join the server first."
 )
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
-_CHOOSE = "Choose who to share with."
-YOUR_OWN = "Ask for this in your own conversation with me."
 _CALLS_SHOWN = 30
 
 
@@ -204,11 +211,12 @@ def _discord(user_id: str | None) -> str | None:
 
 
 async def _asker(
-    runtime: McpRuntime, auth: AuthIdentity, *, private: bool = False
+    runtime: McpRuntime, auth: AuthIdentity, *, private: bool = False, card: str | None = None
 ) -> tuple[CallDeps, Actor, Asking | None]:
     """The connection deps, who asks, with their admin standing read now, and the agent's turn.
     An agent asks only for the person who asks it now: never in a routine, a watch or a helper's
-    turn, nor in another person's. `private` is for what no room may hear."""
+    turn, nor in another person's. `private` is for what no room may hear, and `card` names a
+    tool that runs only on that person's press."""
     deps = runtime.connections
     if deps is None:
         raise ToolError(_NOT_SET_UP)
@@ -219,6 +227,8 @@ async def _asker(
             raise ToolError(YOUR_OWN)
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
+    if card is not None:
+        await require_card_in(runtime, auth, asking and asking.origin, tool_name=card)
     async with runtime.session_factory() as session:
         admin = await current_admin(session, auth)
     person = Person(
@@ -241,21 +251,13 @@ async def _shown(
 async def _entry(
     deps: CallDeps, actor: Actor, name: str, *, only: frozenset[uuid.UUID] | None = None
 ) -> views.Entry:
-    """The connection the asker names: by handle, else by name when exactly one has it.
-    Only what the asker sees is searched, so nobody learns of one they do not reach. In a room
-    (`only`), a hidden one gets the same answer as one that does not exist."""
-    entries = await views.listing(
-        deps.upstream.sessions, actor, now=deps.upstream.clock(), only=only
+    """The connection the asker names (`views.named`)."""
+    found = await views.named(
+        deps.upstream.sessions, actor, name, now=deps.upstream.clock(), only=only
     )
-    wanted = name.strip().casefold()
-    found = [e for e in entries if e.connection.key == name.strip()] or [
-        e for e in entries if e.connection.name.casefold() == wanted
-    ]
-    if len(found) > 1:
-        raise ToolError("More than one connection has that name. Use its handle.")
-    if not found:
-        raise ToolError(UNKNOWN if only is None else PRIVATE_ONLY)
-    return found[0]
+    if isinstance(found, Refused):
+        raise ToolError(found.text)
+    return found
 
 
 def _say(outcome: Outcome) -> str:
@@ -317,10 +319,10 @@ async def _targets(
         if space is not None:
             named = (await space_ids(session, tenant_id=auth.tenant_id)).named
             if space not in named:
-                raise ToolError("No Space has that name. Check the name.")
+                raise ToolError(NO_SPACE)
             found.append(_Target(space, "space", space_id=named[space]))
     if not found:
-        raise ToolError(_CHOOSE)
+        raise ToolError(CHOOSE)
     return found
 
 
@@ -549,16 +551,18 @@ async def add_connection_impl(
     url: str | None,
     sign_in: SignIn,
     signed_server: str | None,
-) -> tuple[str, ConnectionRow | None]:
-    """Add a connection: what to tell the asker, and the connection when one was made."""
-    deps, actor, _ = await _asker(runtime, auth)
+) -> tuple[str, ConnectionRow | None, TurnOriginRow | None]:
+    """Add a connection: what to tell the asker, the connection when one was made, and the turn
+    it was added in."""
+    deps, actor, asking = await _asker(runtime, auth, card="add_connection")
     outcome = await requests.add(
         deps.changes, actor, name=name, url=url, sign_in=sign_in, signed_server=signed_server
     )
     text = _say(outcome)
     if isinstance(outcome, Done) and outcome.connection is not None:
-        return f"{text} Its handle is {outcome.connection.key}.", outcome.connection
-    return text, None
+        text = f"{text} Its handle is {outcome.connection.key}."
+        return text, outcome.connection, asking and asking.origin
+    return text, None, None
 
 
 async def change_connection_impl(
@@ -570,9 +574,9 @@ async def change_connection_impl(
     skills: SkillsMode | None,
     paused: bool | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="change_connection")
     if changes is None and skills is None and paused is None:
-        raise ToolError("Say what to change: changes, skills or paused.")
+        raise ToolError(NOTHING_NAMED)
     conn = (await _entry(deps, actor, connection)).connection
     done: list[tuple[str, Outcome]] = []
     if changes is not None:
@@ -588,7 +592,7 @@ async def change_connection_impl(
 
 
 async def remove_connection_impl(runtime: McpRuntime, auth: AuthIdentity, connection: str) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="remove_connection")
     conn = (await _entry(deps, actor, connection)).connection
     return _say(await requests.remove(deps.changes, actor, conn.id))
 
@@ -602,7 +606,7 @@ async def share_connection_impl(
     everyone: bool,
     space: str | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="share_connection")
     conn = (await _entry(deps, actor, connection)).connection
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=True
@@ -655,23 +659,18 @@ async def review_connection_impl(
     auth: AuthIdentity,
     *,
     connection: str,
-    tool: str | None,
-    kind: requests.ToolChoice | None,
-    skill: str | None,
+    reads: Sequence[str] = (),
+    changes: Sequence[str] = (),
+    off: Sequence[str] = (),
+    skills: Sequence[str] = (),
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
-    if (tool is None) != (kind is None) or (tool is None and skill is None):
-        raise ToolError("Name a tool and whether it reads, changes or is off, or name a skill.")
+    deps, actor, _ = await _asker(runtime, auth, card="review_connection")
     conn = (await _entry(deps, actor, connection)).connection
-    done: list[tuple[str, Outcome]] = []
-    if tool is not None and kind is not None:
-        done.append((tool, await requests.review_tool(deps.changes, actor, conn.id, tool, kind)))
-    if skill is not None:
-        async with runtime.session_factory() as session:
-            rows = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        uri = next((r.uri for r in rows if skill in (r.uri, r.name)), skill)
-        done.append((skill, await requests.approve_skill(deps.changes, actor, conn.id, uri)))
-    return _said(done)
+    return _say(
+        await requests.review(
+            deps.changes, actor, conn.id, reads=reads, changes=changes, off=off, skills=skills
+        )
+    )
 
 
 async def give_connection_to_agent_impl(
@@ -683,7 +682,7 @@ async def give_connection_to_agent_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
     # The agent first: a private channel's own agent refuses before anything else is looked up.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     await require_agent_setup_change(
@@ -716,19 +715,27 @@ async def decide_connection_request_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
     *,
-    request: str,
+    request_ids: Sequence[str],
     approve: bool,
     skills: SkillsMode | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="decide_connection_request")
     try:
-        request_id = uuid.UUID(request)
+        ids = [uuid.UUID(request_id) for request_id in dict.fromkeys(request_ids)]
     except ValueError:
         raise ToolError("That is not a request id. Use one from list_connections.") from None
-    decided = await requests.decide(deps.changes, actor, request_id, approve=approve, skills=skills)
-    if isinstance(decided, Refused):
-        raise ToolError(decided.text)
-    return "Approved." if approve else "Declined."
+    if not ids:
+        raise ToolError("Name the requests to decide, by their ids from list_connections.")
+    done: list[tuple[str, Outcome]] = []
+    for request_id in ids:
+        decided = await requests.decide(
+            deps.changes, actor, request_id, approve=approve, skills=skills
+        )
+        if isinstance(decided, Refused):
+            done.append((str(request_id), decided))
+        else:
+            done.append((decided.name, Done("Approved." if approve else "Declined.")))
+    return _said(done)
 
 
 async def _agent_audience_impl(
@@ -743,7 +750,7 @@ async def _agent_audience_impl(
     expected_ma_agent_id: str | None,
     origin_context_id: str | None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
+    deps, actor, _ = await _asker(runtime, auth, card="share_agent" if share else None)
     target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=share
@@ -831,7 +838,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             bool | None, Field(description="True stops all use; false resumes.")
         ] = None,
     ) -> str:
-        """Change what a connection may do, how its skills are handled, or pause or resume it."""
+        """Change what a connection may do, how its skills are handled, or pause or resume it.
+        The person confirms on a card."""
         return await change_connection_impl(
             runtime,
             await _auth(ctx),
@@ -844,7 +852,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def remove_connection(ctx: Context, connection: Handle) -> str:  # pyright: ignore[reportUnusedFunction]
         """Remove a connection: it is taken from its agents and people's sign-ins to it are
-        deleted."""
+        deleted. The person confirms on a card."""
         return await remove_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -855,8 +863,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         everyone: Everyone = False,
         space: SpaceName = None,
     ) -> str:
-        """Share a connection with people, everyone or a Space. An admin's share applies at
-        once; anyone else's waits for an admin."""
+        """Share a connection with people, everyone or a Space. The person confirms on a card.
+        Then an admin's share applies at once; anyone else's waits for an admin."""
         return await share_connection_impl(
             runtime,
             await _auth(ctx),
@@ -888,20 +896,25 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def review_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
-        tool: Annotated[
-            str | None,
-            Field(description="One of the connection's tools, or its Server instructions."),
-        ] = None,
-        kind: Annotated[
-            requests.ToolChoice | None,
-            Field(description="read, change or off. Goes with tool."),
-        ] = None,
-        skill: Annotated[str | None, Field(description="A skill to approve.")] = None,
+        reads: Annotated[
+            tuple[str, ...],
+            Field(description="Tools that only read, or the connection's Server instructions."),
+        ] = (),
+        changes: Annotated[tuple[str, ...], Field(description="Tools that change something.")] = (),
+        off: Annotated[tuple[str, ...], Field(description="Tools nobody may use.")] = (),
+        skills: Annotated[tuple[str, ...], Field(description="Skills that wait, to approve.")] = (),
     ) -> str:
-        """Admin only: set one tool of a connection to read, change or off, or approve one
-        skill that waits."""
+        """Admin only: approve a connection's tools as reads or as changes, turn tools off and
+        approve skills. The person confirms the whole review on one card, so put all of it in
+        one call."""
         return await review_connection_impl(
-            runtime, await _auth(ctx), connection=connection, tool=tool, kind=kind, skill=skill
+            runtime,
+            await _auth(ctx),
+            connection=connection,
+            reads=reads,
+            changes=changes,
+            off=off,
+            skills=skills,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -914,7 +927,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> str:
         """Give a connection to an agent, so the agent can use its approved tools. Only the
         person who added the connection or an admin may, and only where they may change that
-        agent."""
+        agent. They confirm on a card."""
         return await give_connection_to_agent_impl(
             runtime,
             await _auth(ctx),
@@ -945,17 +958,20 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def decide_connection_request(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
-        request: Annotated[str, Field(description="A request id from list_connections.")],
+        requests: Annotated[
+            tuple[str, ...], Field(description="Request ids from list_connections.")
+        ],
         approve: bool,
         skills: Annotated[
             SkillsMode | None,
             Field(description="With a connection's first approved share: review or free."),
         ] = None,
     ) -> str:
-        """Admin only: approve or decline a request to share a connection, loosen what it may
-        change, or share an agent."""
+        """Admin only: approve or decline requests to share a connection, loosen what it may
+        change, approve its new tools or skills, or share an agent. The person confirms on one
+        card that lists each request."""
         return await decide_connection_request_impl(
-            runtime, await _auth(ctx), request=request, approve=approve, skills=skills
+            runtime, await _auth(ctx), request_ids=requests, approve=approve, skills=skills
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -968,8 +984,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         expected_ma_agent_id: ExpectedAgent = None,
         origin_context_id: OriginContext = None,
     ) -> str:
-        """Share an agent so people can use it from their coding tool. An admin's share
-        applies at once; anyone else's waits for an admin."""
+        """Share an agent so people can use it from their coding tool. The person confirms on a
+        card. Then an admin's share applies at once; anyone else's waits for an admin."""
         return await _agent_audience_impl(
             runtime,
             await _auth(ctx),

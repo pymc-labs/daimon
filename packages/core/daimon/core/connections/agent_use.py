@@ -76,6 +76,7 @@ ASK_FIRST: Final = "Ask first: call use_my_connections."
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who reads this room. Try again in a moment."
 ROOM_NOTE: Final = "Connections for you alone work in a private chat with me."
+YOUR_OWN: Final = "Ask for this in your own conversation with me."
 ROOM_LIST: Final = (
     "This lists only connections everyone here has. Ask me in a private chat for the rest."
 )
@@ -421,6 +422,7 @@ async def owners_are_admins(sessions: Sessions, *, tenant_id: uuid.UUID, agent_i
 __all__ = [
     "ASK_FIRST",
     "ROOM_RULE",
+    "YOUR_OWN",
     "AgentTurn",
     "AgentUse",
     "Room",

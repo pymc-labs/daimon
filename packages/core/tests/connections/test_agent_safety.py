@@ -26,6 +26,7 @@ from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
     APPROVAL_SKIPPABLE_TOOLS,
+    CARDED_TOOLS,
     CONNECTION_CARD_TOOLS,
     DAIMON_SERVER_NAME,
     ToolCall,
@@ -90,7 +91,9 @@ async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> W
 
 async def _card(world: World, call: ToolCall, *, room: bool = False) -> ConnectionCard | Refused:
     turn = world.turn(ROOM) if room else world.turn()
-    return await connection_card(world.sessions, make_settings(), turn, "Analyst", call)
+    return await connection_card(
+        world.sessions, make_settings(), turn, "Analyst", call, client=None, admin=False
+    )
 
 
 # --- What the cards say -------------------------------------------------------------
@@ -168,7 +171,7 @@ async def test_a_change_too_long_to_show_is_refused(asking: World) -> None:
     assert await _card(asking, named) == Refused(agent_safety.TOO_LONG), "nor could its tool"
 
 
-CARD = ConnectionCard("Create issue on Tracker?", "Uses your own sign-in.", "Not done")
+CARD = ConnectionCard("Create issue on Tracker?", "Uses your own sign-in.", "Not done", values=True)
 
 
 @pytest.mark.parametrize(
@@ -214,9 +217,9 @@ def test_what_a_change_card_leaves_out_is_said_and_is_in_details() -> None:
 # --- No press, no call ----------------------------------------------------------------
 
 
-def test_no_setting_skips_either_card() -> None:
+def test_no_setting_skips_a_card_about_connections() -> None:
     """Claim 3: `sandbox_approval` and its kin never reach them."""
-    assert not CONNECTION_CARD_TOOLS & APPROVAL_SKIPPABLE_TOOLS, "neither can be skipped"
+    assert not CONNECTION_CARD_TOOLS & APPROVAL_SKIPPABLE_TOOLS, "none can be skipped"
 
 
 @pytest.mark.parametrize("tool", sorted(CONNECTION_CARD_TOOLS))
@@ -240,7 +243,7 @@ async def test_a_call_with_no_card_is_denied_and_nobody_is_asked(
         trusted_servers=frozenset({DAIMON_SERVER_NAME}),
         confirmed_tools=CONNECTION_CARD_TOOLS,
         connection_card_for=lookup,
-    )(_call(tool, origin_context_id="o", connection="tracker", tool="create_issue"))
+    )(_call(tool, **{CARDED_TOOLS[tool]: "x"}))
     assert not result.allow and result.deny_message, "denied, with a reason for the agent"
     assert says is None or result.deny_message == says, "the rule's own words when it has some"
     ask.assert_not_awaited()
@@ -278,7 +281,7 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
     async def card(origin_id: uuid.UUID | None, held: str | None = None) -> ConnectionCard | str:
         lookup = connection_card_lookup(
             asking.sessions, make_settings(), origin_id=origin_id, tenant_id=asking.tenant.id,
-            platform="discord", held=held,
+            platform="discord", held=held, client=None, admin=False,
         )  # fmt: skip
         return await lookup(_call(FIRST))
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -96,6 +97,12 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
     )
 
 
+@pytest.fixture(autouse=True)
+def pressed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The person approved each carded call: `test_connection_use` covers the card itself."""
+    monkeypatch.setattr(tool, "require_card_in", AsyncMock())
+
+
 async def _added_by(scene: Scene, who: AuthIdentity, name: str = "Docs") -> str:
     async with scene.runtime.session_factory.begin() as session:
         conn = await store.create_connection(
@@ -138,7 +145,7 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
     assert (asked.connection, asked.detail) == ("Wiki", "Everyone"), "the admin sees the request"
     assert await tool.list_connections_impl(scene.runtime, scene.member) is not None
     approved = await tool.decide_connection_request_impl(
-        scene.runtime, scene.admin, request=asked.id, approve=True, skills="review"
+        scene.runtime, scene.admin, request_ids=[asked.id], approve=True, skills="review"
     )
     assert approved == "Approved."
     assert (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests == []
@@ -199,7 +206,7 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
         await tool.list_connection_calls_impl(scene.runtime, scene.member, None, None)
     with pytest.raises(ToolError, match="Only an admin"):
         await tool.review_connection_impl(
-            scene.runtime, scene.member, connection=handle, tool="search", kind="read", skill=None
+            scene.runtime, scene.member, connection=handle, reads=["search"]
         )
 
 

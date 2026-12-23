@@ -19,12 +19,14 @@ from typing import get_args
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls
 from daimon.core.connections.access import reachable, shareable_agent, spaces_of
+from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
     Actor,
     Changes,
     Offered,
     Person,
+    Refused,
     manages,
     may_resume,
     tool_permission,
@@ -32,7 +34,8 @@ from daimon.core.connections.model import (
 from daimon.core.connections.requests import ConnectionStatus, status
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
-from daimon.core.connections.upstream import NeedsSignIn, Refused, plan_upstream
+from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
+from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
@@ -63,6 +66,14 @@ class Entry:
     status: ConnectionStatus
     shares: tuple[ShareRow, ...]
     mine: bool
+
+    @property
+    def handle(self) -> str:
+        return self.connection.key
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.connection.name, self.connection.key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,12 +143,28 @@ async def listing(
     return entries
 
 
+async def named(
+    sessions: Sessions,
+    actor: Actor,
+    name: str,
+    *,
+    now: datetime,
+    only: frozenset[uuid.UUID] | None = None,
+) -> Entry | Refused:
+    """The connection the reader names, by handle, else by a name only one has. Only what they
+    see is searched, so nobody learns of one they do not reach; `only` is `listing`'s, and in a
+    room a hidden one gets the same answer as one that does not exist. A card and the call it
+    approves both find it here."""
+    entries = await listing(sessions, actor, now=now, only=only)
+    return pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
+
+
 def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:
     """Why the server could not be asked, from the first answer that says so."""
     for outcome in outcomes:
         if isinstance(outcome, NeedsSignIn):
             return f"Sign in to {conn.name} first."
-        if isinstance(outcome, Refused):
+        if isinstance(outcome, Unreached):
             return outcome.text
     return None
 
@@ -145,7 +172,7 @@ def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:
 def _usable_tools(
     conn: ConnectionRow,
     rows: list[ConnectionToolRow],
-    offered: list[Offered] | NeedsSignIn | Refused,
+    offered: list[Offered] | NeedsSignIn | Unreached,
 ) -> list[ConnectionToolRow]:
     """The tool rows someone who does not manage the connection may see: the wordings offered
     to them now, or, where the server was not asked, each tool approved and not held to reads,
@@ -173,7 +200,7 @@ def _usable_tools(
 def _usable_skills(
     conn: ConnectionRow,
     rows: list[ConnectionSkillRow],
-    visible: list[SkillEntry] | NeedsSignIn | Refused,
+    visible: list[SkillEntry] | NeedsSignIn | Unreached,
 ) -> list[ConnectionSkillRow]:
     """`_usable_tools` for skills."""
     if isinstance(visible, list):
@@ -245,9 +272,9 @@ async def detail(
     if reach is None and not manage:
         return None
 
-    offered: list[Offered] | NeedsSignIn | Refused = Refused("")
-    visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
-    knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
+    offered: list[Offered] | NeedsSignIn | Unreached = Unreached("")
+    visible: list[SkillEntry] | NeedsSignIn | Unreached = Unreached("")
+    knowledge: list[tuple[str, str]] | NeedsSignIn | Unreached = Unreached("")
     note = None if reach is None else unasked
     if reach is not None and unasked is None:
         offered, visible, knowledge = await asyncio.gather(

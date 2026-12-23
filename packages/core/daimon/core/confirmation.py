@@ -253,12 +253,14 @@ def _update_lines(update: ServerSkillUpdateCard) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class ConnectionCard:
     """What a card about connections says of Daimon's own facts, read from the database and
-    never from the call: `title` asks, `note` says whose access is used, `denied` is the
-    answered card's line. The call's own values are added when the card is made."""
+    never from the call: `title` asks, `note` says all that the press sets off or whose access
+    is used, `denied` is the answered card's line. `values` is for a call whose own values
+    matter too: they are added when the card is made."""
 
     title: str
     note: str
     denied: str
+    values: bool = False
 
 
 #: The most a change's values may take on its card, as `exact_json` writes them. They fit both
@@ -865,7 +867,7 @@ def prompt_for_tool_call(
         title, denied_action = connection_card.title, connection_card.denied
         action = title.removesuffix("?")
         consequence, detail_lines = connection_card.note, (connection_card.note,)
-        if call.tool_name == "make_change":
+        if connection_card.values:
             sent = cast("Mapping[str, object]", data.get("arguments") or {})
             consequence = "\n".join((connection_card.note, *_change_lines(sent)))
             detail_lines = (

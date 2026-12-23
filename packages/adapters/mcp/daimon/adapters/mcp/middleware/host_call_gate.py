@@ -167,6 +167,7 @@ class HostCallGate:
         """Record the gated call and post its card; fail closed on anything missing.
         A call Claude's session runs without a card runs through `run` here too, and so
         does a call that only an agent tool rule sent here, where the rule allows it."""
+        from daimon.adapters.mcp.tools._admin import current_admin
         from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
@@ -230,7 +231,7 @@ class HostCallGate:
                 title = reach_title(args)
             except ValueError:
                 raise ToolError(REACH_PLAN_TEXT) from None
-        note = None
+        note, values = None, True
         policy = settings.tool_safety
         call = ToolCall(
             tool_use_id=f"host-{uuid.uuid4()}",
@@ -284,12 +285,21 @@ class HostCallGate:
             asking = await live_asker(self._runtime, identity)
             if asking is None:
                 raise _refuse("no_origin")
+            async with self._runtime.session_factory() as session:
+                admin = await current_admin(session, identity)
             card = await connection_card(
-                self._runtime.session_factory, settings, asking.turn, origin.responder_name, call
+                self._runtime.session_factory,
+                settings,
+                asking.turn,
+                origin.responder_name,
+                call,
+                client=self._runtime.client,
+                admin=admin,
             )
             if isinstance(card, Refused):
                 raise _refuse("no_connection_card", card.text)
-            title, note = host_calls.headline_words(card.title), card.note
+            title, note = map(host_calls.headline_words, (card.title, card.note))
+            values = card.values
         async with self._runtime.session_factory() as session:
             own = await own_turn(session, origin, now=now)
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
@@ -314,6 +324,7 @@ class HostCallGate:
                     "args": args,
                     "title": title,
                     "note": note,
+                    "values": values,
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     host_calls.OWN_TURN: own,

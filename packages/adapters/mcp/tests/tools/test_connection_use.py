@@ -20,7 +20,7 @@ from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_cal
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools import _conversation_calls, connection_use
+from daimon.adapters.mcp.tools import _conversation_calls, connection_forms, connection_use
 from daimon.adapters.mcp.tools._card import NEEDS_CARD
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
@@ -48,12 +48,16 @@ from daimon.core.stores import connection_consents, mux_state
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import open_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
-from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
+from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.thread_release import caller_slot
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import (
+    CONNECTION_CARD_TOOLS,
+    CONNECTION_MANAGE_TOOLS,
+    ToolSafetyPolicy,
+)
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from fastmcp import Client, FastMCP
@@ -284,7 +288,7 @@ async def _claude_session(scene: Scene, *, gated: bool) -> None:
         "type": "mcp_toolset",
         "mcp_server_name": "daimon-mcp",
         "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-        "configs": [{"name": name} | ask for name in CARDED] if gated else [],
+        "configs": [{"name": name} | ask for name in CONNECTION_CARD_TOOLS] if gated else [],
     }
     agent = ma_session_agent(id=AGENT, name="Analyst", tools=[tools])
     scene.turns.router.add_session(ma_session(id="sesn_1", agent=agent))
@@ -345,7 +349,7 @@ async def _press(scene: Scene) -> uuid.UUID:
     (card,) = await scene.cards()
 
     async def admin(_: str) -> bool:
-        return False
+        return True
 
     pressed = await host_calls.press_host_call(
         sessionmaker=scene.sessions, enabled=True, tenant_id=scene.turns.tenant.id,
@@ -362,13 +366,14 @@ async def _approved(
     name: str,
     arguments: dict[str, Any],
     between: Callable[[], Awaitable[object]] | None = None,
+    **who: Any,
 ) -> str:
     """Run `name` as `provider` runs a call its person approved, after `between` happened. Its
     session is there already (`_session`)."""
     if provider == "claude":
         if between:
             await between()
-        return await scene.call(name, arguments)
+        return await scene.call(name, arguments, identity=scene.identity(**who))
     if provider == "selfhosted":
         scene.journal = _journaled(name, arguments, press="allow")
         if between:
@@ -376,15 +381,16 @@ async def _approved(
         return await scene.call(
             name,
             arguments,
-            identity=scene.identity("selfhosted"),
+            identity=scene.identity("selfhosted", **who),
             harness=HarnessCall("call-1", name, arguments),
         )
-    asked = await scene.call(name, arguments, identity=scene.identity("hosted"))
+    asked = await scene.call(name, arguments, identity=scene.identity("hosted", **who))
     assert asked == host_calls.waiting_text("the person who asked"), f"it waits: {asked}"
     card_id = await _press(scene)
     if between:
         await between()
-    confirmed = scene.identity("hosted", confirmed_call_id=card_id, no_confirmation_surface=False)
+    pressed = {"confirmed_call_id": card_id, "no_confirmation_surface": False}
+    confirmed = scene.identity("hosted", **pressed, **who)
     return await scene.call(name, arguments, identity=confirmed)
 
 
@@ -520,6 +526,190 @@ async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
     assert change.headline == "Create issue on Tracker?"
     assert change.facts[0] == "It needs no sign-in.", "whose access, from the database"
     assert '"title": "Late"' in change.facts[1], "and the exact values"
+
+
+async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
+    """Tracker with its tools listed and a colleague's request about Wiki: one call of each
+    tool that manages connections, by name."""
+    origin = await scene.turns.turn()
+    await scene.allow()
+    await scene.call("what_can_i_use")  # a listing records its tools
+    async with scene.sessions.begin() as session:
+        await connection_consents.delete_for_account(session, account_id=scene.turns.ana.id)
+    await _ended(scene, origin)
+    tenant_id, ben = scene.turns.tenant.id, scene.turns.ben.id
+    async with scene.sessions.begin() as session:
+        wiki = await store.create_connection(
+            session, tenant_id=tenant_id, key="wiki", name="Wiki", sign_in="none",
+            url="https://wiki.example.com/mcp", signed_server=None, added_by=ben,
+        )  # fmt: skip
+        share = await store.add_share(
+            session, tenant_id=tenant_id, connection_id=wiki.id, audience="everyone",
+            state="pending", requested_by=ben,
+        )  # fmt: skip
+        asked = await open_request(
+            session, tenant_id=tenant_id, kind="share", connection_id=wiki.id, share_id=share.id,
+            requested_by=ben, requester_platform="discord", requester_platform_user_id="77",
+            payload={},
+        )  # fmt: skip
+    agent = {"agent": "Analyst", "expected_ma_agent_id": AGENT}
+    return {
+        "add_connection": {
+            "name": "Notes", "sign_in": "none", "url": "https://notes.example.com/mcp?a=1",
+        },
+        "change_connection": {"connection": "Tracker", "changes": "allowed", "skills": "free"},
+        "remove_connection": {"connection": "Tracker"},
+        "share_connection": {"connection": "Tracker", "people": ["77"], "everyone": True},
+        "review_connection": {
+            "connection": "Tracker", "reads": ["list_issues"], "changes": ["create_issue"],
+        },
+        "give_connection_to_agent": {"connection": "Tracker"} | agent,
+        "decide_connection_request": {"requests": [str(asked.id)], "approve": True},
+        "share_agent": {"everyone": True} | agent,
+    }  # fmt: skip
+
+
+async def _state(scene: Scene) -> list[object]:
+    """Everything the managing tools change, as stored."""
+    ids, state = {"tenant_id": scene.turns.tenant.id}, list[object]()
+    async with scene.sessions() as session:
+        for conn in await store.list_connections(session, **ids):
+            state.append(conn)
+            state += await store.list_tools(session, connection_id=conn.id, **ids)
+            state += await store.list_agents(session, connection_id=conn.id, **ids)
+        state += await store.list_shares(session, **ids)
+    return state
+
+
+async def _card(scene: Scene, name: str, sent: dict[str, Any]) -> str:
+    """What the card for Ana's call says, as an admin on a hosted model, then taken back."""
+    answer = await scene.call(name, sent, identity=scene.identity("hosted", **ADMIN))
+    assert answer == host_calls.waiting_text("the person who asked"), f"{name}: {answer}"
+    async with scene.sessions.begin() as session:
+        for row in await list_cards(session, tenant_id=scene.turns.tenant.id):
+            await cancel(session, tenant_id=row.tenant_id, card_id=row.id, outcome="")
+    card = cast(Any, scene.posted[-1])
+    return "\n".join((card.headline, *card.facts)).replace("\u200b", "")
+
+
+@pytest.mark.parametrize("how", ["claude_no_session", "claude_not_held", "no_answer", "hosted"])
+async def test_no_agent_manages_connections_without_a_press(scene: Scene, how: str) -> None:
+    """In an admin's own private chat, and in a session from before these tools asked."""
+    calls = await _managing(scene)
+    assert calls.keys() == CONNECTION_MANAGE_TOOLS, "every one of them is tried"
+    await scene.turns.turn()
+    if how == "claude_not_held":
+        await _claude_session(scene, gated=False)
+    elif how == "no_answer":
+        await _selfhosted_session(scene)
+    before = await _state(scene)
+    for name, sent in calls.items():
+        if how == "hosted":
+            await _card(scene, name, sent)
+            continue
+        provider: Provider = "claude" if how.startswith("claude") else "selfhosted"
+        scene.journal = _journaled(name, sent, press=None)
+        with pytest.raises(ToolError, match=NEEDS_CARD):
+            await scene.call(
+                name,
+                sent,
+                identity=scene.identity(provider, **ADMIN),
+                harness=HarnessCall("call-1", name, sent) if how == "no_answer" else None,
+            )
+    assert await _state(scene) == before, "nothing changed"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_one_press_runs_a_whole_review(scene: Scene, provider: Provider) -> None:
+    sent = (await _managing(scene))["review_connection"]
+    await scene.turns.turn()
+    await _session(scene, provider)
+    assert await _approved(scene, provider, "review_connection", sent, **ADMIN) == "Saved."
+    conn = await scene.connection()
+    async with scene.sessions() as session:
+        tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert {t.name: (t.kind, t.state) for t in tools} == {
+        "list_issues": ("read", "approved"),
+        "create_issue": ("change", "approved"),
+    }, "every tool on the card, and the change it set off, with one press"
+
+
+async def test_a_shared_key_is_asked_for_in_the_turn_the_press_began(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = await scene.turns.turn()
+    turns = [origin]
+    forms: list[object] = []
+
+    async def next_turn() -> None:
+        await _ended(scene, origin)
+        turns.append(await scene.turns.turn())
+
+    async def form(*_: object, origin: TurnOriginRow, **__: object) -> None:
+        forms.append(origin.id)
+
+    monkeypatch.setattr(connection_forms, "_mint_and_post", form)
+    sent = {"name": "Notes", "sign_in": "key", "url": "https://notes.example.com/mcp"}
+    await _approved(scene, "hosted", "add_connection", sent, next_turn)
+    assert forms == [turns[1].id], "the turn that asked is over by then"
+
+
+async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene) -> None:
+    calls = await _managing(scene)
+    await scene.turns.turn()
+    said = {name: (await _card(scene, name, sent)).split("\n") for name, sent in calls.items()}
+    asks_first = "Tracker can change things after asking."
+    nobody = "Who has it: only the person who added it."
+    assert said == {
+        "add_connection": [
+            "Add the connection Notes?",
+            "Address: https://notes.example.com/mcp?a=1",
+            "Sign-in: None",
+            "Only you can use it until it is shared, and it can only read until that is changed.",
+        ],
+        "change_connection": [
+            "Change Tracker?",
+            "Tracker can change things. Today it can change things after asking.",
+            "New skills are used without a review.",
+            nobody,
+        ],
+        "remove_connection": [
+            "Remove Tracker?",
+            "It is deleted for everyone, with people's sign-ins to it.",
+            nobody,
+        ],
+        "share_connection": [
+            "Share Tracker?",
+            "With: the person with the user id 77, everyone here.",
+            asks_first,
+            r"Tools it approves: create\_issue \(change\), list\_issues \(read\).",
+        ],
+        "review_connection": [
+            "Review Tracker?",
+            r"Tools that read: list\_issues.",
+            r"Tools that change things: create\_issue.",
+            asks_first,
+            nobody,
+        ],
+        "give_connection_to_agent": [
+            "Give Tracker to Analyst?",
+            "Everyone who can use Analyst can use it there, also after it is no longer shared.",
+            asks_first,
+            "Its tools stay off until an admin approves them.",
+        ],
+        "decide_connection_request": [
+            "Approve the request about Wiki?",
+            "Share Wiki with everyone here.",
+            "Wiki can only read.",
+            "Asked by: the person with the user id 77.",
+            nobody,
+        ],
+        "share_agent": [
+            "Share the agent Analyst?",
+            "With: everyone here.",
+            "They can use it from their coding tool.",
+        ],
+    }
 
 
 async def test_a_hosted_agent_needs_approvals_turned_on(scene: Scene) -> None:

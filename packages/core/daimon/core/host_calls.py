@@ -149,14 +149,15 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
     from daimon.core.posted_controls import CardButton, PostedCard
 
     args, note = canonical_args(row.reference.get("args", {})), row.reference.get("note")
+    # A note that says all the call does stands alone: nothing it leaves out may take effect.
+    shown = args if row.reference.get("values", True) else {}
     return PostedCard(
         kind="call",
         state="requested",
         headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        # A card whose note says it all, for a call that sends nothing, shows no empty values.
         facts=(
             *((note,) if note else ()),
-            *((json_block(exact_json(args)),) if args or not note else ()),
+            *((json_block(exact_json(shown)),) if shown or not note else ()),
         ),
         buttons=(
             CardButton(

@@ -120,9 +120,10 @@ Outcome = Done | Waiting | Refused
 
 @dataclass(frozen=True, slots=True)
 class Decided:
-    """An admin decided a request. `told` is what the requester is to be told."""
+    """An admin decided a request about `name`. `told` is what the requester is to be told."""
 
     request: ConnectionRequestRow
+    name: str
     told: str
 
 

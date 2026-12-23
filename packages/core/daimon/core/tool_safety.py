@@ -211,11 +211,36 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "approve_server_skill_update": "skill_id",
     "use_my_connections": "origin_context_id",
     "make_change": "tool",
+    "add_connection": "name",
+    "change_connection": "connection",
+    "remove_connection": "connection",
+    "share_connection": "connection",
+    "review_connection": "connection",
+    "give_connection_to_agent": "connection",
+    "decide_connection_request": "requests",
+    "share_agent": "agent",
 }
 
-#: The carded tools about a person's connections. Their cards name what the database says,
-#: so each needs `daimon.core.connections.agent_safety.connection_card`.
-CONNECTION_CARD_TOOLS: Final[frozenset[str]] = frozenset({"use_my_connections", "make_change"})
+#: The carded tools that widen who reaches a connection or what it may do, or delete one.
+CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "add_connection",
+        "change_connection",
+        "remove_connection",
+        "share_connection",
+        "review_connection",
+        "give_connection_to_agent",
+        "decide_connection_request",
+        "share_agent",
+    }
+)
+
+#: The carded tools about connections. Their cards name what the database says, so each needs
+#: `daimon.core.connections.agent_safety.connection_card`.
+CONNECTION_CARD_TOOLS: Final[frozenset[str]] = CONNECTION_MANAGE_TOOLS | {
+    "use_my_connections",
+    "make_change",
+}
 
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
 #: admin's approval at its revision (`routine_approval`): tool name to the input that names

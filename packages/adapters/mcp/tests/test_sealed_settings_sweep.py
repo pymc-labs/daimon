@@ -28,6 +28,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
+from daimon.core._models import TurnOrigin
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
@@ -39,7 +40,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.effect_recorder import database_metadata
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload, ma_environment
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -49,7 +50,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_stub_anthropic,
     list_response,
 )
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_tool_schema_snapshot import (
@@ -149,7 +150,7 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
     ),
     "share_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
     "unshare_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
-    "list_agent_shares": ({"agent": NAME, **_EXP}, SEALED_REFUSAL),
+    "list_agent_shares": ({"agent": NAME, **_EXP}, "I can only do that in a private chat"),
     "remove_agent_key": ({"agent_name": NAME, "key": "K", **_EXP}, SEALED_REFUSAL),
     "remove_skill": ({"agent_name": NAME, "skill_id": "sk", **_EXP}, SEALED_REFUSAL),
     "set_agent_builtin_tool": (
@@ -219,6 +220,7 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
 #: refusal. Each is still a refusal that changes nothing; every other swept tool must say
 #: `SEALED_REFUSAL`.
 OTHER_REFUSAL: dict[str, str] = {
+    "list_agent_shares": "no room hears who an agent is shared with, so it is refused first",
     "set_setup_target": (
         "the isolation view hides a private channel's own agent from anyone outside it, its owner "
         "included (`sees_agent` has no owner bypass): a setup target is chosen among the agents "
@@ -612,6 +614,9 @@ async def _server(
     """
     tenant = await make_tenant(db_session, platform="discord")
     account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u-admin", tenant=tenant, account=account
+    )
     await set_role(db_session, account.id, Role.ADMIN)
     await set_access_policy(
         db_session,
@@ -639,6 +644,9 @@ async def _server(
         expires_at=now + timedelta(minutes=10),
         now=now,
         chat_session_id=SESSION,
+    )
+    await db_session.execute(
+        update(TurnOrigin).where(TurnOrigin.id == origin.id).values(human_invocation=True)
     )
     # The admin owns the private channel's agent, so isolation does not hide it: only the seal can refuse.
     await agent_owners.record_creator(

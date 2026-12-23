@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -70,8 +71,14 @@ ConnectionStatus = Literal["ready", "waiting", "review", "paused"]
 ToolChoice = Literal["read", "change", "off"]
 
 _ASK_ADMIN: Final = "Ask an admin."
-_DECIDED: Final = "Someone already decided this. Nothing changed."
+REQUEST_GONE: Final = "This request is gone. Nothing changed."
+DECIDED: Final = "Someone already decided this. Nothing changed."
 _LOOSENESS: Final[dict[Changes, int]] = {"reads": 0, "ask": 1, "allowed": 2}
+
+
+def loosens(conn: ConnectionRow, changes: Changes) -> bool:
+    """Whether `changes` lets the connection do more than now, which only an admin may decide."""
+    return _LOOSENESS[changes] > _LOOSENESS[conn.changes]
 
 
 def status(
@@ -428,7 +435,7 @@ async def set_changes(
             return Refused(NOT_YOURS)
         if changes == conn.changes:
             return Done("Nothing to change.", connection=conn)
-        if _LOOSENESS[changes] > _LOOSENESS[conn.changes] and not actor.admin:
+        if loosens(conn, changes) and not actor.admin:
             return await _ask(
                 session,
                 actor,
@@ -468,43 +475,92 @@ async def set_skills_mode(
     return Done("Saved.")
 
 
-async def review_tool(
-    deps: Deps, actor: Actor, connection_id: uuid.UUID, name: str, choice: ToolChoice
-) -> Outcome:
-    """An admin sets one tool, every wording of it, to read, change or off."""
-    if not actor.admin:
-        return Refused(ADMIN_ONLY)
-    async with deps.sessions.begin() as session:
-        conn = await _connection(session, actor, connection_id)
-        if conn is None:
-            return Refused(agents.GONE)
-        found = await store.set_tool(
-            session,
-            tenant_id=conn.tenant_id,
-            connection_id=conn.id,
-            name=name,
-            state="off" if choice == "off" else "approved",
-            kind=None if choice == "off" else choice,
-            by=actor.person.account_id,
-            now=deps.clock(),
-        )
+@dataclass(frozen=True, slots=True)
+class Review:
+    """What one review decides, found among what the connection lists."""
+
+    tools: tuple[ConnectionToolRow, ...]
+    choices: Mapping[str, ToolChoice]
+    skills: tuple[ConnectionSkillRow, ...]
+
+    def named(self, choice: ToolChoice) -> list[str]:
+        return [name for name, chosen in self.choices.items() if chosen == choice]
+
+
+async def reviewed(
+    session: AsyncSession,
+    conn: ConnectionRow,
+    *,
+    reads: Sequence[str] = (),
+    changes: Sequence[str] = (),
+    off: Sequence[str] = (),
+    skills: Sequence[str] = (),
+) -> Review | Refused:
+    """The tools, every wording of each, and the skills (by name or address) a review names.
+    The card for a review and the review itself both find them here."""
+    choices: dict[str, ToolChoice] = {}
+    kinds: dict[ToolChoice, Sequence[str]] = {"read": reads, "change": changes, "off": off}
+    for choice, names in kinds.items():
+        for name in names:
+            if choices.setdefault(name, choice) != choice:
+                return Refused(f"Name {name} once: as a read, as a change or as off.")
+    if not choices and not skills:
+        return Refused("Name the tools that read, change or are off, or the skills to approve.")
+    ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
+    tools = [t for t in await store.list_tools(session, **ids) if t.name in choices]
+    if choices.keys() - {t.name for t in tools}:
+        return Refused("This connection does not list that tool. Check its tools again.")
+    listed = await store.list_skills(session, **ids)
+    approved: dict[str, ConnectionSkillRow] = {}
+    for wanted in skills:
+        found = [s for s in listed if s.uri == wanted] or [s for s in listed if s.name == wanted]
         if not found:
-            return Refused("This connection does not list that tool. Check its tools again.")
-    return Done("Saved.")
+            return Refused("This connection does not list that skill.")
+        approved |= {s.uri: s for s in found}
+    return Review(tuple(tools), choices, tuple(approved.values()))
 
 
-async def approve_skill(deps: Deps, actor: Actor, connection_id: uuid.UUID, uri: str) -> Outcome:
-    """An admin approves one skill that waits."""
+async def review(
+    deps: Deps,
+    actor: Actor,
+    connection_id: uuid.UUID,
+    *,
+    reads: Sequence[str] = (),
+    changes: Sequence[str] = (),
+    off: Sequence[str] = (),
+    skills: Sequence[str] = (),
+) -> Outcome:
+    """An admin sets tools, every wording of each, to read, change or off, and approves skills:
+    all of them, or nothing where one is not listed."""
     if not actor.admin:
         return Refused(ADMIN_ONLY)
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(agents.GONE)
-        found = await store.set_skill(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, uri=uri, state="approved"
-        )
-    return Done("Approved.") if found else Refused("This connection does not list that skill.")
+        found = await reviewed(session, conn, reads=reads, changes=changes, off=off, skills=skills)
+        if isinstance(found, Refused):
+            return found
+        for name, choice in found.choices.items():
+            await store.set_tool(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                name=name,
+                state="off" if choice == "off" else "approved",
+                kind=None if choice == "off" else choice,
+                by=actor.person.account_id,
+                now=deps.clock(),
+            )
+        for skill in found.skills:
+            await store.set_skill(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                uri=skill.uri,
+                state="approved",
+            )
+    return Done("Saved." if found.choices else "Approved.")
 
 
 async def pause(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
@@ -655,9 +711,9 @@ async def decide(
             session, tenant_id=tenant_id, request_id=request_id, lock=True
         )
         if req is None:
-            return Refused("This request is gone. Nothing changed.")
+            return Refused(REQUEST_GONE)
         if req.state != "open":
-            return Refused(_DECIDED)
+            return Refused(DECIDED)
         decided = await queue.decide_request(
             session,
             tenant_id=tenant_id,
@@ -667,14 +723,15 @@ async def decide(
             now=now,
         )
         if decided is None:
-            return Refused(_DECIDED)
+            return Refused(DECIDED)
         conn = (
             await _connection(session, actor, req.connection_id)
             if req.connection_id is not None
             else None
         )
         await _carry_out(session, req, conn, approve=approve, skills=skills, by=me, now=now)
-    return Decided(decided, inbox.told(decided, inbox.name_of(decided, conn)))
+    name = inbox.name_of(decided, conn)
+    return Decided(decided, name, inbox.told(decided, name))
 
 
 async def _agent_share_refusal(
