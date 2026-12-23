@@ -86,9 +86,9 @@ RULES = {
         'CONTRIBUTING.md "Repo tour"',
     ),
     "agent-creation-lock": Rule(
-        "An agent create or copy takes its own name lock.",
-        "a caller can bypass the shared transaction or leave an unfinished provider agent.",
-        "use agent_lifecycle.agent_creation and the records bound to its transaction.",
+        "Product code calls agent_name_lock outside an approved function.",
+        "direct callers can bypass the shared transaction and creation cleanup.",
+        "use agent_lifecycle.agent_creation for create and copy or reuse a lifecycle operation.",
         'CLAUDE.md "One rule, every path"',
     ),
     "migration-edit": Rule(
@@ -226,82 +226,53 @@ def check_diff(root: Path, args: list[str] | None) -> list[Violation]:
 
 
 _CORE = "packages/core/daimon/core/"
-_AGENT_CREATES = {
-    "copy_agent",
-    "create_agent",
-    "create_blank_agent",
-    "create_owned_agent",
-    "create_owned_record",
-    "create_user_agent",
-    "fork_agent",
-    "fork_host_agent",
-    "reconcile_agent",
+_AGENT_NAME_LOCK_EXCEPTIONS = {
+    ("agent_convert.py", "convert_agent_to_daimon"),  # Resumes a move to a Daimon record.
+    ("agent_convert.py", "convert_agent_to_anthropic"),  # Resumes a move to a provider record.
+    ("channel_copies.py", "archive_channel_copy"),  # Serializes archival with name reuse.
+    ("channel_rules.py", "set_agent_rule"),  # Rechecks identity before changing its rule.
 }
-_PYTHON_SCOPES = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-
-
-def _scope_calls(node: ast.AST) -> list[ast.Call]:
-    calls: list[ast.Call] = []
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, _PYTHON_SCOPES):
-            continue
-        if isinstance(child, ast.Call):
-            calls.append(child)
-        calls.extend(_scope_calls(child))
-    return calls
-
-
-def _call_name(call: ast.Call, aliases: dict[str, str]) -> str:
-    target = call.func
-    if isinstance(target, ast.Name):
-        return aliases.get(target.id, target.id)
-    if isinstance(target, ast.Attribute):
-        if (
-            target.attr == "create"
-            and isinstance(target.value, (ast.Name, ast.Attribute))
-            and (target.value.id if isinstance(target.value, ast.Name) else target.value.attr)
-            == "agents"
-        ):
-            return "create_agent"
-        return target.attr
-    return ""
 
 
 def _check_agent_creation(root: Path, tracked: list[str]) -> list[Violation]:
     found: list[Violation] = []
     for path in tracked:
-        if not path.endswith(".py") or path == _CORE + "agent_lifecycle.py":
+        product = path.startswith("apps/") or (path.startswith("packages/") and "/daimon/" in path)
+        if not product or "/tests/" in path or not path.endswith(".py"):
+            continue
+        if path in {_CORE + "agent_ownership.py", _CORE + "agent_lifecycle.py"}:
             continue
         file = root / path
-        if not file.is_file():
-            continue
-        source = file.read_bytes()
-        if b"agent_name_lock" not in source:
+        if not file.is_file() or b"agent_name_lock" not in (source := file.read_bytes()):
             continue
         tree = ast.parse(source, filename=path)
-        aliases = {
-            alias.asname: alias.name
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-            for alias in node.names
-            if alias.asname and alias.name in _AGENT_CREATES | {"agent_name_lock"}
+        names = {"agent_name_lock"} | {
+            alias.asname
+            for alias in ast.walk(tree)
+            if isinstance(alias, ast.alias) and alias.name == "agent_name_lock" and alias.asname
         }
-        for node in ast.walk(tree):
-            if not isinstance(node, _PYTHON_SCOPES):
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
                 continue
-            # Conversion resumes by ID after rows move. Generic cleanup could
-            # archive the replacement that owns those rows.
-            if (
-                path == _CORE + "agent_convert.py"
-                and isinstance(node, ast.AsyncFunctionDef)
-                and node.name in {"convert_agent_to_anthropic", "convert_agent_to_daimon"}
+            target = call.func
+            if not (
+                (isinstance(target, ast.Name) and target.id in names)
+                or (isinstance(target, ast.Attribute) and target.attr == "agent_name_lock")
             ):
                 continue
-            names = {_call_name(call, aliases): call.lineno for call in _scope_calls(node)}
-            if "agent_name_lock" in names and names.keys() & _AGENT_CREATES:
-                found.append(
-                    Violation("agent-creation-lock", path, f"line {names['agent_name_lock']}")
-                )
+            owner = parents.get(call)
+            while owner is not None and not isinstance(
+                owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ):
+                owner = parents.get(owner)
+            if (
+                isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and parents.get(owner) is tree
+                and (path.removeprefix(_CORE), owner.name) in _AGENT_NAME_LOCK_EXCEPTIONS
+            ):
+                continue
+            found.append(Violation("agent-creation-lock", path, f"line {call.lineno}"))
     return found
 
 

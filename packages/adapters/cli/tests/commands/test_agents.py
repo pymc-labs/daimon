@@ -561,38 +561,44 @@ def test_model_flag_refuses_what_no_provider_runs(value: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend_fails", [False, True])
+@pytest.mark.parametrize("backend_result", ["changed", "failed", "declined"])
 async def test_agents_create_with_another_provider_sets_its_backend(
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    backend_fails: bool,
+    backend_result: str,
 ) -> None:
     """`--model openai:...` creates the record from the file, then sets the backend."""
     async with db_session_factory() as s, s.begin():
         tenant = await make_tenant(s, platform="cli", workspace_id="local")
         await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
         tenant_id = tenant.id
-    created: list[dict[str, object]] = []
+    live: list[dict[str, object]] = []
 
-    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
-        created.append(json.loads(req.content))
-        return httpx.Response(
-            200, json=_agent_json(agent_id="ag_new", name="new-agent", tenant_id=tenant_id)
-        )
+    def on_create(_req: httpx.Request, _m: object) -> httpx.Response:
+        agent = _agent_json(agent_id="ag_new", name="new-agent", tenant_id=tenant_id)
+        live.append(agent)
+        return httpx.Response(200, json=agent)
 
     router = MARouter()
-    router.add("GET", r"/v1/agents", lambda req, m: list_response([]))
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response(live))
     router.add("POST", r"/v1/agents", on_create)
+    router.add(
+        "POST", r"/v1/agents/ag_new/archive", lambda _r, _m: httpx.Response(200, json=live.pop())
+    )
     changes: list[dict[str, object]] = []
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, highlight=False, width=120)
+    yes = backend_result != "declined"
 
     async def backend_change(**kw: object) -> None:
         changes.append(kw)
-        if backend_fails:
+        if backend_result == "failed":
             raise StoreError("backend unavailable")
+        agents_cmd.confirm_or_abort(console, "Change the model backend?", yes=bool(kw["yes"]))
 
     monkeypatch.setattr(agents_cmd, "agents_backend_change", backend_change)
-    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    monkeypatch.setattr(typer, "confirm", lambda *_args, **_kwargs: False)
     rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
     spec_path = tmp_path / "agent.yaml"
     spec_path.write_text("name: new-agent\nmodel: claude-sonnet-4-6\n")
@@ -603,19 +609,27 @@ async def test_agents_create_with_another_provider_sets_its_backend(
             console=console,
             path=spec_path,
             model=ModelRef(provider="openai", id="gpt-6-luna"),
-            yes=True,
+            yes=yes,
         )
 
-    if backend_fails:
+    if backend_result == "failed":
         with pytest.raises(StoreError, match="new-agent.*backend unavailable"):
             await create()
-        assert "created agent 'new-agent'" in console.file.getvalue()  # type: ignore[attr-defined]
+    elif backend_result == "declined":
+        with pytest.raises(typer.Exit) as declined:
+            await create()
+        assert declined.value.exit_code == 1
+        assert "aborted" in output.getvalue()
+        assert "failed" not in output.getvalue()
+        await agents_get(rt=rt, console=console, name="new-agent", as_json=True)
+        assert '"ag_new"' in output.getvalue()
     else:
         await create()
 
-    assert len(created) == 1, "the record is created from the file"
+    assert "created agent 'new-agent'" in output.getvalue()
+    assert len(live) == 1, "the record is created from the file"
     assert [(c["name"], c["backend"], c["model"], c["yes"]) for c in changes] == [
-        ("new-agent", "openai", "gpt-6-luna", True)
+        ("new-agent", "openai", "gpt-6-luna", yes)
     ], "the backend change gets the provider and model, consent passed through"
 
 
@@ -717,11 +731,13 @@ async def test_cli_agent_creation_failures(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["create", "fork"])
-async def test_cli_agent_creation_rolls_back_owned_record_and_backend(
+@pytest.mark.parametrize("failure", ["backend_write", "lost_commit_reply"])
+async def test_cli_agent_creation_cleans_up_owned_records(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
+    failure: str,
 ) -> None:
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="cli", workspace_id="local")
@@ -743,24 +759,55 @@ async def test_cli_agent_creation_rolls_back_owned_record_and_backend(
         await record_born_backend(*args, **kwargs)  # type: ignore[arg-type]
         raise StoreError("first backend write failed")
 
-    monkeypatch.setattr(channel_backend, "record_born_backend", fail_after_backend_write)
-    with pytest.raises(StoreError, match="first backend write failed"):
+    record = text(
+        "SELECT id, archived_at FROM selfhosted_agents WHERE tenant_id = :tenant AND name = :name"
+    )
+    params = {"tenant": tenant.id, "name": name}
+    real_lock = agent_lifecycle.agent_name_lock
+    committed_id: str | None = None
+    lost = StoreError("commit reply lost")
+
+    @asynccontextmanager
+    async def lose_first_commit_reply(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal committed_id
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as locked:
+            yield locked
+        if committed_id is None:
+            async with committing_sessionmaker() as reader:
+                stored = (await reader.execute(record, params)).one()
+                assert stored.archived_at is None
+                committed_id = stored.id
+            raise lost
+
+    if failure == "backend_write":
+        monkeypatch.setattr(channel_backend, "record_born_backend", fail_after_backend_write)
+        message = "first backend write failed"
+    else:
+        monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lose_first_commit_reply)
+        message = str(lost)
+    with pytest.raises(StoreError, match=message) as raised:
         if command == "create":
             await agents_create(rt=rt, console=console, path=path)
         else:
             await agents_fork(rt=rt, console=console, src="base-agent", dst=name)
 
     async with committing_sessionmaker() as session:
-        for table, column in (
-            ("selfhosted_agents", "name"),
-            ("agent_backend_revision", "agent_name"),
-        ):
+        stored = (await session.execute(record, params)).one_or_none()
+        if failure == "lost_commit_reply":
+            assert raised.value is lost
+            assert stored is not None and stored.id == committed_id
+            assert stored.archived_at is not None
+        else:
+            assert stored is None
             assert not await session.scalar(
                 text(
-                    f"SELECT count(*) FROM {table} WHERE tenant_id = :tenant AND {column} = :name"
+                    "SELECT count(*) FROM agent_backend_revision "
+                    "WHERE tenant_id = :tenant AND agent_name = :name"
                 ),
-                {"tenant": tenant.id, "name": name},
-            ), f"{table} still contains {name}"
+                params,
+            )
 
 
 @pytest.mark.asyncio

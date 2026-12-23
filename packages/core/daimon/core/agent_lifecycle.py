@@ -151,41 +151,6 @@ class AgentCreation:
 
 
 @contextlib.asynccontextmanager
-async def clean_up_failed_creation(
-    client: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession] | None,
-    *,
-    tenant_id: uuid.UUID,
-    name: str | None,
-    scope: Scope,
-    discard_error: Callable[[], Exception] | None = None,
-    may_remove: CreatedAgentCheck | None = None,
-    discard: CreatedAgentDiscard | None = None,
-) -> AsyncIterator[AgentCreation]:
-    """Track a create through commit. Callers migrating their lock use `agent_creation`."""
-    creation = AgentCreation(name=name)
-    try:
-        yield creation
-    except BaseException as exc:
-        if creation.agent_id is not None:
-            outcome = await _despite_cancellation(
-                _discard_created(
-                    client,
-                    sessionmaker,
-                    creation.agent_id,
-                    tenant_id=tenant_id,
-                    scope=creation.created_scope or scope,
-                    name=creation.name,
-                    may_remove=may_remove,
-                    discard=discard,
-                )
-            )
-            if outcome == "failed" and discard_error is not None and isinstance(exc, Exception):
-                raise discard_error() from exc
-        raise
-
-
-@contextlib.asynccontextmanager
 async def agent_creation(
     client: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession] | None,
@@ -205,16 +170,8 @@ async def agent_creation(
     so it can read the committed agent and owner on its own connections.
     When may_remove returns False, keep the agent and propagate the original error.
     """
-    async with clean_up_failed_creation(
-        client,
-        sessionmaker,
-        tenant_id=tenant_id,
-        name=name,
-        scope=scope,
-        discard_error=discard_error,
-        may_remove=may_remove,
-        discard=discard,
-    ) as creation:
+    creation = AgentCreation(name=name)
+    try:
         async with contextlib.AsyncExitStack() as stack:
             records = None
             if sessionmaker is not None:
@@ -225,6 +182,23 @@ async def agent_creation(
             yield creation, records
         if start is not None and creation.agent_id is not None:
             await start(creation.agent_id)
+    except BaseException as exc:
+        if creation.agent_id is not None:
+            outcome = await _despite_cancellation(
+                _discard_created(
+                    client,
+                    sessionmaker,
+                    creation.agent_id,
+                    tenant_id=tenant_id,
+                    scope=creation.created_scope or scope,
+                    name=creation.name,
+                    may_remove=may_remove,
+                    discard=discard,
+                )
+            )
+            if outcome == "failed" and isinstance(exc, Exception):
+                raise discard_error() from exc
+        raise
 
 
 async def create_user_agent(

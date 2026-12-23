@@ -763,7 +763,7 @@ async def agents_create(
             yes=yes,
             selector=selector,
         )
-    except typer.Abort:
+    except (typer.Abort, typer.Exit):
         raise  # Declining the separate backend switch leaves the agent as created.
     except Exception as exc:
         raise StoreError(
