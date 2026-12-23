@@ -33,6 +33,7 @@ from daimon.adapters.mcp.personal_auth import (
     confirm_account_credential,
     inspect_account_credential,
 )
+from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db_transient import is_database_io_failure
@@ -47,6 +48,7 @@ from daimon.core.door_execution import (
 )
 from daimon.core.door_registration import PersonalRegistration, personal_registration
 from daimon.core.door_selection import door_declaration
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import PersonalKeyFacts
 from daimon.core.personal_access import (
     ConfirmedPersonalScope,
@@ -62,6 +64,7 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
+from daimon.core.stores.session_settle_state import find_agent_chat_session
 from daimon_door import Document, JsonValue, document_text, read_document
 from mux.contracts.errors import MuxError
 from starlette.responses import Response
@@ -77,8 +80,29 @@ class HubAuthority(Protocol):
     def access_expiry(self, resource: PersonalResource, token: str) -> datetime | None: ...
 
 
-type Entrance = PersonalAccountVerifier | HubAuthority
-type Reason = AccountRefusal | Literal["connection", "spaces_off", "hub", "tool", "changed"]
+@dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
+class AgentChatDriver:
+    """The person signed in to the hub who drives an agent-chat session's latest turn."""
+
+    tenant_id: UUID
+    account_id: UUID
+    platform_user_id: str
+    agent_id: UUID
+    grant: str
+    expires_at: datetime
+
+    async def confirm(self, sessions: Sessions) -> bool:
+        async with sessions() as db:
+            found = await find_agent_chat_session(db, grant=self.grant, account_id=self.account_id)
+        return found is not None and await driver_signed_in(
+            sessions, managed_session_id=found.managed_session_id, unplaced=True
+        )
+
+
+type Entrance = PersonalAccountVerifier | HubAuthority | AgentChatDriver
+type Reason = (
+    AccountRefusal | Literal["connection", "spaces_off", "hub", "tool", "changed", "driver"]
+)
 
 
 class PersonalRefused(Exception):
@@ -161,6 +185,16 @@ async def _authenticate(
             user = account.platform_user_id
             principal = None
         credential = account
+    elif isinstance(entrance, AgentChatDriver):
+        if not await entrance.confirm(sessions):
+            raise PersonalRefused("driver")
+        if not valid_evidence_timestamp(entrance.expires_at):
+            raise PersonalRefused("invalid")
+        tenant_id = entrance.tenant_id
+        account_id = entrance.account_id
+        user = entrance.platform_user_id
+        principal = None
+        credential = entrance.expires_at
     else:
         if target.hub_url is None:
             raise PersonalRefused("connection")
@@ -346,6 +380,12 @@ async def _observe(
                 confirmed_end = result.credential_deadline
                 if confirmed_end is None or not finite_number(confirmed_end):
                     raise PersonalRefused("unavailable")
+                if isinstance(entrance, AgentChatDriver) and entrance.agent_id not in {
+                    derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent)
+                    for agent in result.scope.tools.agents
+                }:
+                    # The agent that calls must itself be one this person may use here.
+                    raise PersonalRefused("connection")
                 credential_end = min(credential_end, confirmed_end)
                 reads, audience = _admit(result, server, tool, request)
                 deadline = min(limit, credential_end, result.deadline)

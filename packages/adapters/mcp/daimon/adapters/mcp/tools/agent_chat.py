@@ -141,7 +141,9 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SOURCE_RELEASE_AT,
     MA_METADATA_KEY_SOURCE_RELEASE_URL,
     MA_METADATA_KEY_SPEC_HASH,
+    private_person_stamp,
 )
+from daimon.core.door_registration import agent_reads_company_data
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
@@ -165,6 +167,7 @@ from daimon.core.session_ports_compat import archive_session_record
 from daimon.core.session_seal import child_seal_ids, seal_ids
 from daimon.core.session_snapshot import (
     canonical_json,
+    private_chat_shared_memory_read_only,
 )
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -1051,6 +1054,17 @@ async def _start_turn_impl(
             ma_agent,
             server_setup=True,
         )
+        # Such a conversation is private to its person, as a direct message is.
+        private_id = (
+            private_person_stamp(auth.account_id)
+            if auth.signed_in_person
+            and auth.platform == "discord"
+            and channel_id is None
+            and agent_reads_company_data(
+                runtime.settings, workspace_id=auth.external_id, agent_name=ma_agent.name
+            )
+            else None
+        )
         session = await create_session(
             runtime.client,
             agent=ma_agent,
@@ -1081,6 +1095,10 @@ async def _start_turn_impl(
             origin_channel_id=channel_id,
             origin_seal_ids=seal,
             personal_memory=personal_memory,
+            private_dm_id=private_id,
+            shared_memory_read_only=private_chat_shared_memory_read_only(
+                channel_id=channel_id, private_dm_id=private_id
+            ),
             # Vault, repo-token and env work run first: decide again right
             # before the session exists, so a pin or seal landing meanwhile
             # leaves none.

@@ -149,6 +149,9 @@ Agent chat and the hub drive only sessions that agent chat created. They
 cannot continue, cancel or archive a platform conversation, even for the same
 account and agent.
 
+In a [coding-tool conversation that can read company data](plugin.md#what-a-login-gets-you),
+the agent's shared memory is read-only.
+
 To wait for a turn, call `await_turn`. It returns when the agent says something,
 when the turn ends, or after a time limit, so the caller polls nothing.
 The limit is about 45 seconds for someone signed in from a coding tool, and

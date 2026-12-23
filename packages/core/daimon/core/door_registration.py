@@ -284,6 +284,22 @@ def _personal_addresses(candidate: PersonalRegistration) -> tuple[str, ...]:
     return candidate.key_url, candidate.hub_url
 
 
+def agent_reads_company_data(
+    settings: Settings, *, workspace_id: str | None, agent_name: str
+) -> bool:
+    """Whether a person asking this agent in this workspace may read company data as
+    themselves: a server that takes personal reads there names the agent."""
+    names = {
+        target.registration.name
+        for target in personal_registrations(settings)
+        if target.workspace_id == workspace_id
+    }
+    return any(
+        door.name in names and agent_name in (door.agents or ())
+        for door in settings.mcp_identity.doors
+    )
+
+
 def personal_registrations(
     settings: Settings,
 ) -> tuple[PersonalRegistration, ...]:

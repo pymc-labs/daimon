@@ -24,6 +24,11 @@ Claude Code is permission-checked and billed as you in that workspace. Slack
 reads run with your own Slack visibility. The `artifact_*` tools publish and
 manage [pages](artifacts.md) as you, under the daimon you name.
 
+Reading from the Spaces you belong to requires a Discord sign-in and an agent
+set up for company data. Start a fresh conversation without attaching a file.
+You can reopen it only with the same Discord sign-in. This connection is
+read-only. Ask in a Daimon chat if you need to make a change.
+
 If you see no daimons, the plugin is rarely the cause. You may not have
 authenticated that server with `/mcp`, Daimon may not be installed in any of
 your workspaces, or the deployment may have no mount for that platform.

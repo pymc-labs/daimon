@@ -850,6 +850,13 @@ def create_mcp_app(
                     client=effective_anthropic,
                     deployment=deployment_default,
                 )
+                from daimon.adapters.mcp.tools.agent_company_data import (
+                    register_agent_company_data_tools,
+                )
+
+                register_agent_company_data_tools(
+                    mcp, runtime, decide=app.state.decide_personal, signer=signer
+                )
             app.add_middleware(
                 DoorRefusalMiddleware,
                 routes=(
