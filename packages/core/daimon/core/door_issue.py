@@ -262,7 +262,7 @@ def write_subject(
 ) -> write_proofs.Subject:
     p, stamp = pin.execution, pin.stamp
     kind = dict(server.door.tools).get(tool)
-    if kind is None or kind == "read":
+    if kind != "write" and kind != "needs_a_person":
         raise ExecutionRefused("invalid")
     evidence = ProofEvidence(
         source=ProofSource(

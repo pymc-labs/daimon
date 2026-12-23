@@ -79,6 +79,9 @@ PUBLIC = {
     "GateOff", "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence",
     "Space", "History", "Own", "PrivateCoverage", "read_document", "document_text", "JsonValue",
     "__version__", "digest", "strict_json", "validate_tools",
+    # One permission for one file, and what kind of proof each kind of tool takes.
+    "FileGrantWrite", "FileFacts", "FILE_ID", "FILE_KEY", "read_file_facts", "is_write", "needs_exact_card",
+    "may_run_under_sitting", "EFFECT", "Effect",
 }  # fmt: skip
 """Every public name of the package, written out: one added or removed changes the release."""
 

@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -154,6 +155,25 @@ async def _rows(setup: ReadSetup) -> list[WriteProofRow]:
             select(WriteProof).where(WriteProof.tenant_id == setup.room.tenant_id)
         )
         return [WriteProofRow.model_validate(row) for row in rows]
+
+
+def test_write_subject_refuses_a_file_edit(issuer):
+    from daimon.core.door_execution import ExecutionRefused, ReadPin
+    from daimon.core.door_issue import write_subject
+
+    (server,) = issuer["settings"].mcp_identity.doors
+    door = server.door.model_copy(update={"tools": (("revise", "file_edit"),)})
+    server = server.model_copy(update={"door": door})
+    with pytest.raises(ExecutionRefused, match="^invalid$"):
+        write_subject(
+            ReadPin(execution=Mock(), stamp=Mock()),
+            Mock(),
+            issuer["registration"],
+            server,
+            GUILD,
+            "revise",
+            prepare_arguments("tools", "revise", {"file": "1AbC"}),
+        )
 
 
 async def test_issue_stores_the_exact_write_and_replays_without_a_card(read_setup, issuer):

@@ -60,16 +60,14 @@ its PEM block, or its JWK object without its label. During rotation, give both k
 outputs or PEM blocks, in any mix (or as one JSON list of JWKs). Only whitespace may surround
 them; a printed JWK and PEM block must name the same key.
 
-The server name must be a nonempty Unicode 16.0.0 identifier. `workspace` is the one chat
-workspace your server serves. In `tools`, declare each tool once:
-`read` changes nothing, `write` may change something, and `needs_a_person` is a write only a
-person asking in chat may approve. A routine's or saved allow's approval is refused for that
-kind (`needs_a_card`). An undeclared tool is refused. Give Daimon the same classifications.
+Choose a nonempty Unicode 16.0.0 server identifier and the chat `workspace` your server serves.
+Declare the same tool kinds in Daimon and `Door`. A `read` changes nothing. A `write` may change
+something. `needs_a_person` requires exact approval and refuses routine or saved approvals
+(`needs_a_card`). `file_edit` changes one file the person allowed. Undeclared tools are refused.
 
-Supply a plain tuple of plain two-member tuples, each with a nonempty plain string name without
-control characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one of those three plain string
-kinds. `()` is allowed. Other shapes and duplicate names are
-refused when the door is built.
+Pass `tools` as a plain tuple of plain `(name, kind)` tuples. Use plain strings and nonempty
+names without `U+0000`–`U+001F` or `U+007F`–`U+009F`. The constructor accepts `()` and refuses
+duplicate names or invalid shapes.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The
@@ -95,7 +93,7 @@ it. Its `stage` says how to answer:
 | --- | --- | --- |
 | `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed` | HTTP 401; nothing runs |
 | `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation` | an error result; the tool does not run |
-| `approval` | `needs_a_card`, `different_call` | an error result that says nothing changed |
+| `approval` | `needs_a_card`, `different_call`, `other_file`, `grant_ended` | an error result that says nothing changed |
 
 `place_unreadable` also carries `retryable`: whether trying again may help.
 
@@ -158,9 +156,12 @@ middleware after its bearer check.
   service, and your own checks of that service still apply. When both are `None`, refuse what
   needs the person's own account elsewhere and run the rest. `person.github_id` is reserved;
   the first private-service signer sends `None`.
-- **How a write was approved.** `call.document.operation` is a `CardWrite` (a person pressed a
-  card) or a `GateOff` (Daimon let it run without asking, `by` saying why: `operator`, `rule`,
-  `admin` or `routine`). The package has already checked that it fits the tool.
+- **How a write was approved.** The package checks `call.document.operation` against the tool
+  kind. `CardWrite` records exact approval from a card or the person's app. `GateOff` records
+  automatic approval by an `operator`, `rule`, `admin` or `routine`. `FileGrantWrite` covers an
+  edit to the file the person allowed.
+- **Which changes a person's own client may make.** Name them in `Door(personal_writes=...)`. The
+  default is none.
 - **What only staff may see in a shared room.** `place.all_readers_internal` is `True` only in
   a room of a Space attached to your server where Daimon found that every reader is staff. Keep
   data meant only for staff in shared rooms behind it. `False` closes only that data, and `True`
@@ -176,7 +177,8 @@ middleware after its bearer check.
   `"checked"`, or why not (`"unsupported"`, `"unlinked"`, `"stale"`, each with no chat history
   opened). Tell the person which, rather than an empty result.
 - **What a write answers.** A receipt only, built with `write_result`. When you cannot tell
-  whether a write went through, answer `outcome="unconfirmed"`.
+  whether a write went through, answer `outcome="unconfirmed"`. Otherwise say what the tool did
+  with `effect`.
 
 Everything the package returns is frozen, except a Space's `settings` and a call's `arguments`.
 Those are plain JSON objects from that one call, so you can store a copy as it is.
@@ -219,9 +221,9 @@ The package checks what Daimon sends. Your company still builds and runs the res
 
 ## Versions
 
-`daimon-door` has its own version, apart from Daimon's. `daimon-door` 0.5.0 reads audience
-document version 2 only and refuses version 1, which 0.4.0 read. The document's `v` changes
-only with the wire.
+`daimon-door` has its own release numbers. Version 0.5.0 reads audience document version 2
+only. Version 0.4.0 read version 1. Adding an operation keeps `v`. Older receivers refuse
+unknown operations as `document_unreadable` before any tool runs.
 
 Pin one commit of the Daimon repository, with the install command above. Before you move the
 pin, replay the examples against your server on the commit you move to.
