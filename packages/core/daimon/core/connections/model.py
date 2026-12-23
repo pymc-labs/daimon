@@ -148,10 +148,13 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 @dataclass(frozen=True, slots=True)
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
-    it was shared with can use it: they try it out, and every tool is offered to them."""
+    it was shared with can use it: they try it out, and every tool is offered to them.
+    `shares` are the approved shares that name the person. `given` marks one an agent holds."""
 
     connection: ConnectionRow
     tester: bool
+    shares: tuple[ShareRow, ...] = ()
+    given: bool = False
 
 
 @dataclass(frozen=True, slots=True)

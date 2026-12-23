@@ -78,13 +78,17 @@ async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tup
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
     approved = [s for s in shares if s.state == "approved" and s.connection_id is not None]
-    reaching = {s.connection_id for s in await _reaching(sessions, person, approved, now)}
+    reaching = await _reaching(sessions, person, approved, now)
     shared = {s.connection_id for s in approved}
-    return tuple(
-        Reach(conn, tester=conn.id not in shared)
+    found = (
+        Reach(
+            conn,
+            tester=conn.id not in shared,
+            shares=tuple(s for s in reaching if s.connection_id == conn.id),
+        )
         for conn in connections
-        if conn.added_by == person.account_id or conn.id in reaching
     )
+    return tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
 
 
 async def agents_shared(

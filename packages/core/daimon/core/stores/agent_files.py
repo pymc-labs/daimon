@@ -321,6 +321,18 @@ async def list_agent_files(
     return [_row(cipher, o) for o in rows]
 
 
+async def list_key_setters(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> set[uuid.UUID | None]:
+    """The accounts that last set the agent's keys; None among them when one is not known."""
+    rows = await session.scalars(
+        select(AgentFile.last_set_by_account_id)
+        .where(AgentFile.tenant_id == tenant_id, AgentFile.agent_id == agent_id)
+        .distinct()
+    )
+    return set(rows)
+
+
 async def list_agent_file_revisions(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
 ) -> tuple[tuple[str, datetime], ...]:

@@ -1,0 +1,426 @@
+"""Which connections an agent may use in a turn. The numbers are the claims each test guards."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from daimon.core._models import AgentGitHubGrant
+from daimon.core.call_place import CallPlace
+from daimon.core.channel_audience import ChannelAudience
+from daimon.core.connections import agent_use as rule
+from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
+from daimon.core.connections.model import Person, Reach, Refused
+from daimon.core.door_selection import door_space_allows
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.place_decision import (
+    Destination,
+    History,
+    Incomplete,
+    Off,
+    OpenSpace,
+    Operation,
+    Placed,
+    PlaceDecision,
+    Release,
+    Unplaced,
+    Unreadable,
+)
+from daimon.core.spaces import WORKSPACE
+from daimon.core.stores import agent_owners, connection_consents, daimon_admins, web_roles
+from daimon.core.stores import connections as store
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.agent_files import put_agent_file
+from daimon.core.stores.connections import Audience, ShareRow, SignIn
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.shared_channels import mark_channel_shared
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .support import NOW, connection
+
+Sessions = async_sessionmaker[AsyncSession]
+HERE, ELSEWHERE = uuid.uuid4(), uuid.uuid4()
+AGENT = "agent_01Helper"
+OPERATION = Operation("", "reports", "", listing=True)
+
+
+def _share(audience: Audience, space: uuid.UUID | None = None) -> ShareRow:
+    return ShareRow(
+        id=uuid.uuid4(), tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), agent_id=None,
+        audience=audience, person_id=None, space_id=space, state="approved", requested_by=None,
+        decided_by=None, decided_at=None, created_at=NOW,
+    )  # fmt: skip
+
+
+def _reach(*shares: ShareRow, sign_in: SignIn = "key", given: bool = False) -> Reach:
+    conn = connection().model_copy(update={"sign_in": sign_in})
+    return Reach(conn, tester=not shares, shares=shares, given=given)
+
+
+EVERYONE, THIS_SPACE = _share("everyone"), _share("space", HERE)
+ROOMS: tuple[RoomKind, ...] = ("private", "space", "open", "outsiders", "unreadable")
+PRIVATE = ("run", "private", "private", "refuse", "try_again")
+
+
+@pytest.mark.parametrize(
+    ("reach", "answers"),
+    [
+        (_reach(), PRIVATE),
+        (_reach(_share("person")), PRIVATE),
+        (_reach(THIS_SPACE), ("run", "run", "private", "refuse", "try_again")),
+        (_reach(_share("space", ELSEWHERE)), PRIVATE),
+        (_reach(EVERYONE), ("run", "run", "run", "refuse", "try_again")),
+        (_reach(_share("person"), THIS_SPACE), ("run", "run", "private", "refuse", "try_again")),
+        (_reach(EVERYONE, THIS_SPACE, sign_in="person"), PRIVATE),
+        (_reach(EVERYONE, sign_in="signed"), PRIVATE),
+        (_reach(given=True), ("run", "run", "run", "refuse", "run")),
+        (_reach(EVERYONE, sign_in="person", given=True), PRIVATE),
+    ],
+    ids=[
+        "only me", "named people", "that Space", "another Space", "everyone", "two shares",
+        "own sign-in", "signed", "given", "given but own sign-in",
+    ],
+)  # fmt: skip
+def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) -> None:
+    """Claims 6 and 7: the table of who may read what an agent looks up."""
+    rooms = [Room(kind, HERE if kind == "space" else None) for kind in ROOMS]
+    assert tuple(rule.room_answer(reach, room) for room in rooms) == answers
+
+
+NORTH = OpenSpace("north", ("reports",))
+ROOM = CallPlace(
+    uuid.uuid4(), "turn", "discord", "channel", uuid.uuid4(), "u1", "100", attended=True
+)
+
+
+DM = replace(ROOM, kind="dm", room_id=None)
+
+
+def _placed(**change: Any) -> Placed:
+    placed = Placed(
+        ROOM, OPERATION, "space", Destination("discord", "channel", "100", None, False), None,
+        (NORTH,), History((), (), ()), "team", Incomplete(""), None, (), Release(1, 1), "",
+        standing="member", all_readers_internal=True,
+    )  # fmt: skip
+    return replace(placed, **change)
+
+
+def _audience(*, contained: bool, known: bool) -> ChannelAudience:
+    return ChannelAudience(contained=contained, known=known, narrow=False, source="facts")
+
+
+OPEN = _audience(contained=False, known=False)
+OFF = Off(ROOM, OPERATION)
+
+
+@pytest.mark.parametrize(
+    ("place", "audience", "decision", "kind"),
+    [
+        (DM, None, None, "private"),
+        (replace(DM, kind="web", platform="web"), None, None, "private"),
+        (replace(DM, held="100"), None, None, "outsiders"),
+        (CallPlace.unknown(uuid.uuid4()), None, OFF, "unreadable"),
+        (ROOM, None, OFF, "unreadable"),
+        (ROOM, OPEN, None, "unreadable"),
+        (ROOM, OPEN, Unreadable(ROOM, OPERATION, "switch", retryable=True), "unreadable"),
+        (ROOM, _audience(contained=True, known=False), _placed(), "unreadable"),
+        (ROOM, _audience(contained=True, known=True), _placed(), "outsiders"),
+        (ROOM, OPEN, OFF, "open"),
+        (ROOM, OPEN, Unplaced(ROOM, OPERATION, "", False, ()), "open"),
+        (ROOM, OPEN, _placed(), "space"),
+        (ROOM, OPEN, _placed(spaces=(OpenSpace("gone", ()),)), "open"),
+    ],
+)
+def test_who_reads_the_room(
+    place: CallPlace, audience: ChannelAudience | None, decision: PlaceDecision | None, kind: str
+) -> None:
+    """Claim 8: a room nobody can read about is never open."""
+    room = rule.room_of(place, audience, decision, {"north": HERE})
+    assert room == Room(kind, HERE if kind == "space" else None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("decision", "allowed"),
+    [
+        (_placed(), True),
+        (_placed(spaces=(OpenSpace("north", ("other",)),)), False),
+        (_placed(classification="outside"), False),
+        (_placed(standing="guest"), False),
+        (_placed(all_readers_internal=False), False),
+        (_placed(spaces=()), False),
+        (_placed(spaces=(NORTH, NORTH)), False),
+        (_placed(spaces=(OpenSpace(WORKSPACE, ("reports",)),)), False),
+        (OFF, False),
+    ],
+)
+def test_the_room_of_one_space_is_the_same_for_attached_servers(
+    decision: PlaceDecision, allowed: bool
+) -> None:
+    assert door_space_allows(decision, "reports") is allowed
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"entry": "routine"},
+        {"entry": "handle"},
+        {"attended": False},
+        {"person": uuid.uuid4()},
+        {"person": None},
+        {"tenant_id": uuid.uuid4()},
+    ],
+)
+def test_only_the_person_asking_in_the_turn_is_named(change: dict[str, Any]) -> None:
+    """Claim 1: not the agent's owner, the session's owner or an earlier asker."""
+    assert ROOM.person is not None
+    person = Person(ROOM.tenant_id, ROOM.person, "discord", "u1")
+    assert AgentTurn(ROOM, AGENT, person, "t").consent is not None, "the asker is"
+    with pytest.raises(ValueError, match="only the person"):
+        AgentTurn(replace(ROOM, **change), AGENT, person, "t")
+    with pytest.raises(ValueError, match="only the person"):
+        AgentTurn(ROOM, AGENT, person, "")
+
+
+@dataclass
+class World:
+    """An asker who added `mine`, with `all` shared with everyone and `held` given to the agent."""
+
+    sessions: Sessions
+    tenant: Any
+    asker: Any
+
+    @property
+    def agent_id(self) -> uuid.UUID:
+        return derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
+
+    def turn(self, place: CallPlace = DM, *, asked: bool = True) -> AgentTurn:
+        place = replace(place, tenant_id=self.tenant.id, person=self.asker.id)
+        if not asked:
+            return AgentTurn(replace(place, entry="routine", attended=False), AGENT)
+        return AgentTurn(place, AGENT, Person(self.tenant.id, self.asker.id, "discord", "u1"), "t")
+
+    async def use(self, turn: AgentTurn | None = None) -> AgentUse | Refused:
+        return await rule.agent_use(
+            self.sessions, make_settings(), turn or self.turn(), now=datetime.now(UTC)
+        )
+
+    async def ready(self, turn: AgentTurn | None = None) -> AgentUse:
+        found = await self.use(turn)
+        assert isinstance(found, AgentUse), found
+        return found
+
+    async def set(self, key: str, value: str) -> None:
+        agent = key == "agent_connections"
+        async with self.sessions.begin() as session:
+            await set_feature_value(
+                session, tenant_id=self.tenant.id, key=key, value=value, set_by=None,
+                target=FeatureTarget("agent", agent_id=AGENT) if agent
+                else FeatureTarget("workspace"), surface="cli",
+            )  # fmt: skip
+
+    async def allow(self) -> None:
+        consent = self.turn().consent
+        assert consent is not None
+        async with self.sessions.begin() as session:
+            await connection_consents.allow(session, consent)
+
+
+@pytest.fixture
+async def world(committing_sessionmaker: Sessions) -> World:
+    async with committing_sessionmaker.begin() as s:
+        tenant = await make_tenant(s)
+        asker = await make_account(s, tenant=tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="u1", tenant=tenant, account=asker
+        )
+        made = {
+            key: await store.create_connection(
+                s, tenant_id=tenant.id, key=key, name=key, url=f"https://{key}.example.com/mcp",
+                sign_in="none", signed_server=None, added_by=asker.id if key == "mine" else None,
+            )
+            for key in ("mine", "all", "held")
+        }  # fmt: skip
+        await store.add_share(
+            s, tenant_id=tenant.id, connection_id=made["all"].id, audience="everyone",
+            state="approved", requested_by=None,
+        )  # fmt: skip
+        await store.give_agent(
+            s, tenant_id=tenant.id, connection_id=made["held"].id, agent_id=AGENT, given_by=None
+        )
+    world = World(committing_sessionmaker, tenant, asker)
+    await world.set("connections", "on")
+    return world
+
+
+def _keys(use: AgentUse) -> list[str]:
+    return sorted(reach.connection.key for reach in use.usable)
+
+
+def _says(use: AgentUse, key: str) -> str:
+    found = use.find(key)
+    assert isinstance(found, Refused), f"{key} is usable"
+    return found.text
+
+
+async def test_before_the_yes_every_name_gets_the_same_answer(world: World) -> None:
+    use = await world.ready()
+    assert (_keys(use), use.note) == (["held"], rule.ASK_FIRST), "what was given needs no yes"
+    assert {_says(use, key) for key in ("mine", "all", "nothing")} == {rule.ASK_FIRST}
+    await world.allow()
+    use = await world.ready()
+    assert (_keys(use), use.note) == (["all", "held", "mine"], None)
+    assert _says(use, "nothing") == rule.UNKNOWN
+
+
+async def test_a_room_never_names_what_only_the_person_has(world: World) -> None:
+    """Claim 6: the list, its note and a guess by name say nothing about `mine`."""
+    await world.allow()
+    use = await world.ready(world.turn(ROOM))
+    assert (_keys(use), use.note) == (["all", "held"], rule.ROOM_NOTE)
+    assert _says(use, "mine") == _says(use, "nothing") == rule.PRIVATE_ONLY
+    assert "mine" not in repr(use), "nor does a log line of it"
+    async with world.sessions.begin() as s:
+        await mark_channel_shared(
+            s, tenant_id=world.tenant.id, platform="discord", channel_id="100", source="platform"
+        )
+    use = await world.ready(world.turn(ROOM))
+    assert (_keys(use), use.note) == ([], rule.OUTSIDERS), "people from outside read it"
+
+
+async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:
+    """Claim 8: mode On with no room facts. Only what the agent was given runs."""
+    await world.allow()
+    await world.set("audience_hold", "on")
+    use = await world.ready(world.turn(ROOM))
+    assert (_keys(use), use.note) == (["held"], rule.TRY_AGAIN)
+    assert _says(use, "all") == rule.TRY_AGAIN
+
+
+async def test_with_nobody_asking_only_given_connections_run(world: World) -> None:
+    """Claim 1: a routine never uses its owner's connections, with On or an old yes."""
+    await world.allow()
+    await world.set("agent_connections", "on")
+    use = await world.ready(world.turn(ROOM, asked=False))
+    assert (_keys(use), use.note) == (["held"], rule.NOBODY)
+
+
+async def test_blocked_or_off_or_unreadable_uses_nothing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claim 10: also what the agent was given. A yes does not outlive the block."""
+    await world.allow()
+    await world.set("agent_connections", "off")
+    assert await world.use() == Refused(rule.OFF)
+    await world.set("agent_connections", "ask")
+    assert (await world.ready()).note == rule.ASK_FIRST, "people are asked again"
+    await world.set("connections", "off")
+    assert await world.use() == Refused(rule.OFF)
+
+    async def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("database")
+
+    monkeypatch.setattr(rule, "resolve_features", broken)
+    assert await world.use() == Refused(rule.UNCHECKED)
+
+
+async def _changer(world: World, how: str, role: Role) -> None:
+    """Someone who can change the agent in the way `how` names, holding `role` now."""
+    async with world.sessions.begin() as s:
+        who = await make_account(s, tenant=world.tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="u2", tenant=world.tenant, account=who
+        )
+        await set_role(s, who.id, role)
+        ids = {"tenant_id": world.tenant.id, "agent_id": world.agent_id}
+        grant = {"tenant_id": world.tenant.id, "platform": "discord", "actor_user_id": "u9",
+                 "is_platform_admin": True}  # fmt: skip
+        match how:
+            case "owner":
+                await agent_owners.record_creator(s, **ids, account_id=who.id)
+            case "co-owner":
+                await agent_owners.add_co_owner(
+                    s, **ids, account_id=who.id, added_by_account_id=None
+                )
+            case "web admin":
+                await web_roles.set_workspace_role(
+                    s, tenant_id=world.tenant.id, account_id=who.id, role="admin",
+                    granted_by_account_id=None,
+                )  # fmt: skip
+            case "daimon admin":
+                await daimon_admins.change_grant(s, **grant, subject_kind="user", subject_id="u2")
+            case "unknown daimon admin":
+                await daimon_admins.change_grant(s, **grant, subject_kind="user", subject_id="u3")
+            case "daimon admin role":
+                await daimon_admins.change_grant(s, **grant, subject_kind="role", subject_id="r1")
+            case "key":
+                await put_agent_file(s, **ids, key="TOKEN", content="x", set_by_account_id=who.id)
+            case "key of an unknown setter":
+                await put_agent_file(s, **ids, key="TOKEN", content="x", set_by_account_id=None)
+            case "repository":
+                s.add(
+                    AgentGitHubGrant(
+                        **ids, repo_id=7, baseline_access="read", ceiling_access="read"
+                    )
+                )
+            case _:
+                assert how == "nobody"
+
+
+@pytest.mark.parametrize(
+    ("how", "role", "counts"),
+    [
+        ("nobody", Role.USER, True),
+        ("owner", Role.ADMIN, True),
+        ("owner", Role.USER, False),
+        ("co-owner", Role.ADMIN, True),
+        ("co-owner", Role.USER, False),
+        ("web admin", Role.ADMIN, True),
+        ("web admin", Role.USER, False),
+        ("daimon admin", Role.ADMIN, True),
+        ("daimon admin", Role.USER, False),
+        ("unknown daimon admin", Role.ADMIN, False),
+        ("daimon admin role", Role.ADMIN, False),
+        ("key", Role.ADMIN, True),
+        ("key", Role.USER, False),
+        ("key of an unknown setter", Role.ADMIN, False),
+        ("repository", Role.ADMIN, False),
+    ],
+)
+async def test_on_counts_only_while_admins_alone_can_change_the_agent(
+    world: World, how: str, role: Role, counts: bool
+) -> None:
+    """Claim 9: otherwise the agent asks first."""
+    await world.set("agent_connections", "on")
+    await _changer(world, how, role)
+    use = await world.ready()
+    assert (use.allowed, use.note) == ((True, None) if counts else (False, rule.ASK_FIRST))
+
+
+async def test_on_ends_when_the_owner_stops_being_an_admin_or_cannot_be_read(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claim 9, at the next use."""
+    await world.set("agent_connections", "on")
+    async with world.sessions.begin() as s:
+        await agent_owners.record_creator(
+            s, tenant_id=world.tenant.id, agent_id=world.agent_id, account_id=world.asker.id
+        )
+        await set_role(s, world.asker.id, Role.ADMIN)
+    assert (await world.ready()).allowed
+    async with world.sessions.begin() as s:
+        await set_role(s, world.asker.id, Role.USER)
+    assert not (await world.ready()).allowed, "demoted"
+
+    async def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("database")
+
+    async with world.sessions.begin() as s:
+        await set_role(s, world.asker.id, Role.ADMIN)
+    monkeypatch.setattr(rule, "read_stored_admin", broken)
+    assert (await world.ready()).note == rule.ASK_FIRST, "unreadable"
