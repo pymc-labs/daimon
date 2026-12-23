@@ -253,6 +253,8 @@ async def test_a_thread_another_bot_opened_is_found_and_a_failed_lookup_is_logge
         ({"edited_timestamp": "2026-12-23T00:00:00+00:00"}, False),
         ({"edited_timestamp": "absent"}, False),
         ({"attachments": []}, False),
+        ({"attachments": None}, False),
+        ({"attachments": [{}]}, False),
         ({"attachments": [{"id": "9"}]}, False),
     ],
     ids=[
@@ -264,6 +266,8 @@ async def test_a_thread_another_bot_opened_is_found_and_a_failed_lookup_is_logge
         "edited",
         "no-edit-time",
         "file-removed",
+        "no-file-list",
+        "no-file-id",
         "file-replaced",
     ],
 )

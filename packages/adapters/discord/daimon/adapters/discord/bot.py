@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -3342,12 +3342,14 @@ class DaimonBot(commands.Bot):
         """
         message = self._unedited.get(payload.message_id)
         data = payload.data
+        files = cast("list[dict[str, object]] | None", data.get("attachments"))
         if (
             message is not None
             and data.get("edited_timestamp", "") is None
             and data.get("content") == message.content
-            and [int(file["id"]) for file in data.get("attachments", [])]
-            == [file.id for file in message.attachments]
+            and files is not None
+            and [str(file.get("id")) for file in files]
+            == [str(file.id) for file in message.attachments]
         ):
             return
         self._unedited.pop(payload.message_id, None)
