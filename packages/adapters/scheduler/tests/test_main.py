@@ -69,7 +69,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import promo_codes as promo_store
 from daimon.core.stores.accounts import delete_account
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import RoutineRow, ThreadSessionRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.scoped_config_write import set_fields
@@ -629,12 +629,13 @@ async def _refresh_mapped(
         {11: {"contents": "none"}},
     ),
 ) -> tuple[unittest.mock.AsyncMock, unittest.mock.AsyncMock, unittest.mock.AsyncMock]:
-    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read.
-
-    The closing prune read sees the pre-fence listing again.
-    """
-    lister = unittest.mock.AsyncMock(side_effect=[*listed, listed[0]])
+    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read."""
+    lister = unittest.mock.AsyncMock(side_effect=listed)
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={item.mapping.ma_session_id for item in listed[0]}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -819,9 +820,13 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
     await github_issued_tokens.mark_delivered(db_session, token_id=pending.token_id)
     await github_issued_tokens.mark_revoked(db_session, token_id=pending.token_id)
     await db_session.commit()
+    past_failure = (1, datetime.now(UTC) - timedelta(minutes=1))
+    fresh_refresh_state.update({session_id: past_failure, "gone": past_failure})
     async with db_session_factory() as session:
         [discovered] = await github_issued_tokens.list_live_app_sessions(session)
     assert discovered.agent_id == agent_id and discovered.expires_at is None
+    validate = unittest.mock.Mock(wraps=ThreadSessionRow.model_validate)
+    monkeypatch.setattr(ThreadSessionRow, "model_validate", validate)
     rotate = unittest.mock.AsyncMock()
     monkeypatch.setattr("daimon.adapters.scheduler.main.rotate_live_app_tokens", rotate)
     monkeypatch.setattr(
@@ -839,6 +844,8 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_not_awaited()
+    validate.assert_not_called()
+    assert fresh_refresh_state == {session_id: past_failure}
     await db_session.execute(
         text(
             "UPDATE thread_sessions SET active_turn_message_id = 'turn-1', "
@@ -851,6 +858,10 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_awaited_once()
+    # One row in the sweep and one in the fenced re-read. The prune pass
+    # needs only the ID.
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 2
+    validate.reset_mock()
     # Idle again, holding one expired and one live token from two installations:
     # the live one still gets its access check, and narrowed access replaces it.
     await db_session.execute(
@@ -860,6 +871,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         ),
         {"sid": session_id},
     )
+    expiry_by_repo = {}
     for installation_id, repo_id, expires_in in ((2, 12, -1), (3, 13, 30)):
         row = await github_issued_tokens.create_pending(
             db_session,
@@ -876,16 +888,20 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
             db_session, token_id=row.token_id, token="live", fernet=fernet
         )
         await github_issued_tokens.mark_delivered(db_session, token_id=row.token_id)
+        expiry_by_repo[repo_id] = datetime.now(UTC) + timedelta(minutes=expires_in)
         await db_session.execute(
             text("UPDATE github_issued_tokens SET expires_at = :at WHERE token_id = :id"),
-            {"at": datetime.now(UTC) + timedelta(minutes=expires_in), "id": row.token_id},
+            {"at": expiry_by_repo[repo_id], "id": row.token_id},
         )
     await db_session.commit()
     async with db_session_factory() as session:
-        [discovered] = await github_issued_tokens.list_live_app_sessions(session)
-    assert discovered.expires_at is not None and discovered.expires_at < datetime.now(UTC)
-    assert discovered.last_expires_at is not None
-    assert discovered.last_expires_at > datetime.now(UTC)
+        [discovered] = await github_issued_tokens.list_live_app_sessions(
+            session, refresh_at=datetime.now(UTC)
+        )
+    assert discovered.expires_at == expiry_by_repo[12]
+    assert discovered.last_expires_at == expiry_by_repo[13]
+    assert discovered.permissions_by_repo == {12: {"contents": "write"}, 13: {"contents": "write"}}
+    validate.reset_mock()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
         unittest.mock.AsyncMock(return_value=((url,), {12: {"contents": "read"}})),
@@ -894,6 +910,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     assert rotate.await_count == 2
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 4
 
 
 async def test_mapped_refresh_rereads_turn_state_inside_the_fence(
@@ -987,8 +1004,12 @@ async def test_mapped_refresh_reads_the_clock_per_session(
         unittest.mock.AsyncMock(return_value=False),
     )
     rotate = unittest.mock.AsyncMock()
-    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second], []])
+    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second]])
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={"first", "second"}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -1160,7 +1181,7 @@ async def test_refresh_retires_a_session_ma_reports_gone(
     lister, _, _ = await _refresh_mapped(db_session_factory, monkeypatch, [[item]], rotate=rotate)
     assert rotate.await_count == 1
     assert retrieve.await_count == 1
-    assert lister.await_count == 2, "the pre-fence listing and the prune only"
+    lister.assert_awaited_once()  # The prune uses the ID listing.
     retired_refresh_state.clear()
     await _refresh_mapped(db_session_factory, monkeypatch, [[item], [item]], rotate=rotate)
     assert rotate.await_count == 2

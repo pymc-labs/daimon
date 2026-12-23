@@ -128,6 +128,7 @@ from daimon.core.stores.github_issued_tokens import (
     decrypt_issued_token,
     finish_headless_app_session,
     list_closed_app_sessions,
+    list_live_app_session_ids,
     list_live_app_sessions,
     list_live_mcp_app_sessions,
     list_session_tokens,
@@ -1182,7 +1183,7 @@ async def _refresh_github_app_sessions(
     if fernet is None:
         return
     async with sm() as session:
-        live = await list_live_app_sessions(session)
+        live = await list_live_app_sessions(session, refresh_at=datetime.now(UTC))
     for candidate in live:
         if stopping():
             return
@@ -1460,7 +1461,7 @@ async def _refresh_github_app_sessions(
             )
     # Drop state for sessions that died or closed since the last sweep.
     async with sm() as session:
-        tracked = {item.mapping.ma_session_id for item in await list_live_app_sessions(session)}
+        tracked = await list_live_app_session_ids(session)
         tracked.update(
             item.session_id
             for item in await list_live_mcp_app_sessions(

@@ -456,6 +456,10 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
 
 
 _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+DOOR_CHECK_UNAVAILABLE = ToolConfirmationResult(
+    allow=False,
+    deny_message="The check couldn't be completed just now. Nothing ran. Call the tool again once.",
+)
 
 
 DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
@@ -874,7 +878,7 @@ async def decide_door_pause(
     except Exception as error:
         # A failed evidence read must never fall through to ordinary approval.
         log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-        return _DOOR_ACCESS
+        return DOOR_CHECK_UNAVAILABLE
 
 
 def pending_confirmation_ids(

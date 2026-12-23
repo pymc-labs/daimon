@@ -23,6 +23,7 @@ from daimon.core.stores.github_router_sessions import renew as renew_router_sess
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import CursorResult, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import ColumnElement
 
 #: A revoked row is kept this long past its `expires_at` as a short forensic
 #: trail. GitHub installation tokens live one hour, so the token is long dead.
@@ -856,21 +857,59 @@ async def recheck_token_revoke_due(
     return IssuedToken.model_validate(row), naturally_expired
 
 
+def _delivered_mapping_token() -> ColumnElement[bool]:
+    return and_(
+        GitHubIssuedToken.session_id == ThreadSession.ma_session_id,
+        GitHubIssuedToken.status == "delivered",
+        GitHubIssuedToken.superseded_at.is_(None),
+    )
+
+
+async def list_live_app_session_ids(session: AsyncSession) -> set[str]:
+    """IDs for pruning scheduler state, including idle sessions."""
+    snapshot = ThreadSession.effective_config
+    has_token = select(GitHubIssuedToken.token_id).where(_delivered_mapping_token()).exists()
+    return set(
+        await session.scalars(
+            select(ThreadSession.ma_session_id)
+            .where(
+                ThreadSession.status == "live",
+                snapshot["github_mode"].as_string() == "app",
+                # The full listing can also get the agent from a delivered token.
+                or_(
+                    snapshot["ma_agent_id"].as_string() != "",
+                    ThreadSession.ma_agent_id != "",
+                    has_token,
+                ),
+            )
+            .distinct()
+        )
+    )
+
+
 async def list_live_app_sessions(
-    session: AsyncSession, *, session_id: str | None = None
+    session: AsyncSession, *, session_id: str | None = None, refresh_at: datetime | None = None
 ) -> list[LiveAppSession]:
+    """List mapped app sessions, optionally limiting them to refresh candidates at a given time."""
     statement = (
         select(ThreadSession, GitHubIssuedToken)
-        .outerjoin(
-            GitHubIssuedToken,
-            (GitHubIssuedToken.session_id == ThreadSession.ma_session_id)
-            & (GitHubIssuedToken.status == "delivered")
-            & (GitHubIssuedToken.superseded_at.is_(None)),
-        )
+        .outerjoin(GitHubIssuedToken, _delivered_mapping_token())
         .where(ThreadSession.status == "live")
     )
     if session_id is not None:
         statement = statement.where(ThreadSession.ma_session_id == session_id)
+    if refresh_at is not None:
+        # Select sessions without narrowing the outer join. Expired tokens
+        # still contribute to the earliest expiry and permissions.
+        has_live_token = (
+            select(GitHubIssuedToken.token_id)
+            .where(_delivered_mapping_token(), GitHubIssuedToken.expires_at > refresh_at)
+            .correlate(ThreadSession)
+            .exists()
+        )
+        statement = statement.where(
+            or_(ThreadSession.active_turn_message_id.is_not(None), has_live_token)
+        )
     rows = await session.execute(statement)
     grouped: dict[str, LiveAppSession] = {}
     for mapping, token in rows:

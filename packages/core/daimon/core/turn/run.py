@@ -121,6 +121,7 @@ from daimon.core.turn.agent_notices import (
     without_skill_notice,
 )
 from daimon.core.turn.approvals import (
+    DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
     RoomWriteHost,
     agent_rule_lookup,
@@ -2400,7 +2401,7 @@ async def run_prepared_turn_impl(
                     live = await effective_session()
                 except Exception as error:
                     log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-                    return denied
+                    return DOOR_CHECK_UNAVAILABLE
                 if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
                     return denied
                 return installed_read_pause(
