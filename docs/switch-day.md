@@ -7,13 +7,12 @@ Rehearse the entire switch, including rollback, on staging before switch day.
 Use the same release, tool list, names and permissions files. Keep application
 database query timeouts enabled for the rehearsal and for switch day.
 
-This procedure starts with Spaces in Report only mode. Resolve existing Space settings before
-using it on a workspace where Spaces is already on.
-
 ## Prepare the inputs
 
-Keep the files in a private directory. Set these shell variables before the
-outage.
+Keep the files in a private working directory that survives container restarts
+and removal. On a container deployment, mount that directory from the host or
+a persistent volume. Run the commands from that directory and set these
+variables in the shell that runs them.
 
 | Variable | Value |
 | --- | --- |
@@ -48,7 +47,7 @@ Finish this preparation before shutting down the deployment.
   Private Discord chats refuse company data reads for people without that
   membership.
 - Routines on OpenAI or Gemini agents cannot read from the receiver. Review
-  those routines before moving their agents.
+  those routines before the switch.
 - Check each receiver tool that changes data. It needs a person's approval in
   a Discord room and is unavailable in private chats, except for Gmail drafts.
   A tool whose approval would show private details is unavailable everywhere.
@@ -60,10 +59,10 @@ Finish this preparation before shutting down the deployment.
   when Daimon posts.
 - Settle references to an old tool that became several new ones. Every saved
   instruction must still name the action it means.
-- During the staging rehearsal, run the preview in step 10 and settle every
-  line that is blocked, clashes or needs review. A saved rule or a switched-off
-  tool without a reviewed mapping stops the move. A switched-off tool explicitly
-  marked as gone can be removed.
+- During the staging rehearsal, store the permissions in step 8 before running
+  the preview in step 10. Settle every block, clash and item that needs review.
+  A saved rule or switched-off tool without a reviewed mapping stops the move.
+  A switched-off tool explicitly marked as gone can be removed.
 - Remove the old server from the deployment's default agent files. A default
   that still names it attaches it again at the next start.
 - Review the [receiver registration requirements](mcp-servers.md#prepare-and-check-a-signed-receiver)
@@ -86,6 +85,9 @@ where you run the `daimon` commands. Steps 10 and 11 need both too, because the
 move reads the old server's address from its registration. The running
 deployment gets the receiver declaration in step 15.
 
+The receiver declaration must serve one workspace and list every agent that
+moves. Each listed name must match exactly one active agent in that workspace.
+
 ```bash
 daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"
 ```
@@ -104,7 +106,9 @@ Review the converted file, its servers and every setting carried over.
 <!-- step report-only -->
 ### 3. Collect Discord facts and review access
 
-Set Spaces to Report only and wait for a fresh Discord facts refresh.
+Record the current Spaces setting, then set it to Report only. Wait for fresh
+Discord facts before checking access. Step 8 refuses to stage permissions
+while Spaces is On.
 
 ```bash
 daimon features set spaces shadow --tenant "$TENANT"
@@ -128,22 +132,37 @@ Say when the outage starts and that running requests and jobs may be
 interrupted. If a write was interrupted, find out what happened before anyone
 sends it again.
 
+Pause every deployment pipeline that could restart Daimon, the receiver or
+its sync jobs before the outage. Keep the pipelines paused through acceptance
+or undo.
+
 <!-- step stop -->
 ### 5. Stop the deployment
+
+For a container deployment, start a separate command container with the same
+image and settings, including database and provider access. Override its
+entrypoint with an idle command such as `sleep`. Mount the private working
+directory there and run the outage's `daimon` commands in that container.
 
 Stop all bots, APIs, relay processes, schedulers and background jobs, and the
 new server and its sync jobs. Keep the database running.
 
-The move in step 11 refuses to run while the database shows a bot or scheduler
-process, a running conversation or a long job. It cannot see an API, a relay or
-the new server, so check those yourself. After a hard stop, wait a few
-minutes for conversations and jobs to expire.
+The move and undo refuse while the database shows a process lock, an active
+conversation or a long job. Check services that hold no database lock
+yourself. After a hard stop, wait for conversation and job leases to expire.
 
 <!-- step backup -->
 ### 6. Take the final backup
 
-Follow the [backup procedure](operations.md#create-a-backup). Verify that it
-completed and record its location.
+For bundled Postgres, run
+`docker compose --profile backup run --rm backup backup "/backups/$STAMP"`
+with a fresh timestamp in `STAMP`. Verify the dump and checksum and record the
+backup path. [Local backup procedure](operations.md#create-a-backup).
+
+For managed Postgres, take an on-demand backup with your provider. On Cloud SQL,
+with `INSTANCE` set to the database instance, run
+`gcloud sql backups create --instance "$INSTANCE"`. Confirm success and record
+the backup ID. [Cloud SQL backup procedure](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/manage-standard-backups).
 
 <!-- step exports -->
 ### 7. Take the final exports
@@ -153,6 +172,11 @@ the path named by `LINKS`.
 
 <!-- step apply-policy -->
 ### 8. Store the reviewed permissions
+
+This step stores permissions without changing access while Spaces is in
+Report only. If Spaces is On, set it to Report only and repeat the access
+check in step 3 for a fresh `BASE`. If the check needs fresh Discord facts,
+restart Discord for the refresh, then repeat steps 5 through 7 before retrying.
 
 ```bash
 daimon spaces apply "$CONVERTED" --tenant "$TENANT" --base "$BASE" --stage-only --why "Scheduled server replacement" --approved-by "$APPROVER"
@@ -167,6 +191,9 @@ daimon features set spaces on --tenant "$TENANT"
 
 <!-- step preview -->
 ### 10. Review the agent move
+
+Run this preview after step 8. It reads stored permissions, even before
+Spaces is turned On.
 
 ```bash
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES" --dry-run
@@ -186,8 +213,8 @@ rule, and exits 1 when something needs a person.
   effect in any place the agent can run.
 - A read with a saved `ask` rule is refused by the receiver, which has no
   approval step for reads. Clear that rule first if people need the read.
-- The receiver cannot serve agents that Daimon holds itself. The preview shows
-  them as blocked.
+- This command moves Claude agents. OpenAI and Gemini agents can use receivers
+  for company reads in Discord. Manage their saved connections separately.
 
 <!-- step apply-swap -->
 ### 11. Move the agents
@@ -196,10 +223,10 @@ rule, and exits 1 when something needs a person.
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES"
 ```
 
-It saves the agents to a private file and prints the file's path. Copy the file
-somewhere safe and set `COPY` to its path. Then it saves all rules, changes
-each agent and checks for remaining planned edits. Continue on exit 0 with
-`Done` or `Nothing is left to move. Nothing was written.`
+The command saves the agents to a private file in the working directory. Keep
+each file it prints for undo and set `COPY` to its path. The command then saves
+the rules, changes each agent and checks for remaining edits. Continue on
+exit 0 with `Done` or `Nothing is left to move. Nothing was written.`
 
 If it stops, keep everything stopped and run it again. It finishes what is left
 and saves another file for those agents.
@@ -241,8 +268,9 @@ link to make the totals match.
 
 Apply the reviewed configuration with both registrations to the deployment.
 Start the new server and confirm that it is ready. Then start the services
-needed for acceptance. Point incoming events at the new server where needed. Keep ordinary routines paused and the
-outage in effect. Start only the workers needed for the acceptance checks.
+needed for interactive checks. Point incoming events at the new server where
+needed. Keep the scheduler stopped until the controlled run in step 16.
+Keep the outage in effect.
 
 When company data becomes available in an open Discord thread or private chat,
 the next eligible message replaces that person's session once. Continue in
@@ -273,10 +301,17 @@ the same thread.
 ### 16. Check the working system
 
 Use three test accounts with different access to the same test data. Check an
-allowed read, a search, a refused read, an approved test write and one
-controlled scheduled run under its intended owner. Confirm that incoming events
-arrive. Once the checks pass, remove the old registration and resume ordinary
-routines and workers. Confirm that workers make progress.
+allowed read, a search, a refused read and an approved test write. Confirm
+that incoming events arrive.
+
+Pause other enabled routines and record which ones to resume. Use the
+[`Run now` controls](routines.md#who-may-do-what) to make the test routine due,
+or schedule it for the first test window. Start the scheduler and verify that
+the test routine runs under its intended owner.
+
+Once the checks pass, remove the old registration and resume ordinary
+routines and workers. Confirm that workers make progress, then resume the
+deployment pipelines.
 
 <!-- step finish-reword -->
 ### 17. Finish the skipped routines
@@ -303,13 +338,10 @@ An older release can recover an answer without the receiver's audience check.
 Removing the declaration leaves existing sessions that list the receiver in
 place.
 
-Stop everything again and make sure both registrations are available. The
-command below restores agents. Run it once for each file that step 11 saved.
-
-Restore the database backup from step 6 to recover permissions, rules,
-routines and links only before ordinary work resumes. Reconcile any completed
-external writes, including controlled acceptance writes, before recovering.
-Once ordinary work resumes, plan a targeted recovery that preserves it.
+Pause the deployment pipelines and stop the services in step 5. Reconcile any
+completed external writes, including acceptance writes. Use the command
+container to restore each agent's saved system prompt, server connections
+and tool list. Run the command once per file from step 11, newest first.
 
 <!-- step undo -->
 ```bash
@@ -317,4 +349,13 @@ daimon cutover swap-server --restore "$COPY"
 ```
 
 An agent that was edited after the move stays as it is, and the command names
-it and exits 1.
+it and exits 1. Resolve those agents before restarting.
+
+Then restore the backup from step 6 to recover stored Spaces permissions, tool
+rules, reworded routine prompts and approvals, and imported or pending account
+links. The backup covers the whole database. Once ordinary work resumes, use a
+targeted recovery that preserves that work.
+
+Restore the old deployment settings and event routes, and return Spaces to
+its pre-switch setting. Start the old services and verify the old path before
+resuming deployment pipelines.
