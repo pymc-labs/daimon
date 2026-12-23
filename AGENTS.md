@@ -17,8 +17,8 @@ dev setup.
 
 Commits follow Conventional Commits (`feat|fix|docs|test|refactor|perf|chore|ci`,
 optional scope, lowercase subject); a commit-msg hook rejects anything else.
-Keep one logical change per PR, fill in the `## Summary` and `## Checklist`
-sections of the PR template, and make `pytest`, `pyright`, `ruff` and
+Keep one logical change per PR, fill in the `## Summary`, `## Proof` and
+`## Checklist` sections of the PR template, and make `pytest`, `pyright`, `ruff` and
 `lint-imports` pass locally before asking for review.
 
 CI's `conventions` job enforces the Migrations, Changelog and Documentation
@@ -162,6 +162,43 @@ shapes, failure modes) instead of inferring behavior from vendor docs or mocks
 alone. Design to work with each platform as it behaves rather than forcing it,
 update or delete stand-ins and fixtures that disagree, keep PR CI offline and
 deterministic, and clean up any disposable test resources afterward.
+
+## Tests
+
+A test may replace only what we do not own, and a replacement may say only what
+we have seen. In the bugs we traced, the test passed against something we wrote
+ourselves: a fake vendor, a patched-out function, a fresh database.
+
+1. Do not patch our own code. A test does not `monkeypatch.setattr` or `patch`
+   a name inside `daimon.*` or `mux.*`. Pass the code what it takes as an
+   argument, or set up real rows. You may still replace the clock, the
+   environment, randomness, a module's timing constant and the network edge of a
+   vendor. Never replace a function that decides who may read, write or approve
+   with your own answer. One that only raises, or passes the call through, is
+   fine.
+2. State a platform fact once. What a platform accepts, refuses or limits lives
+   in the shared stand-in (`daimon.testing`, `mux.testing`), and a test does not
+   invent its own version or put a bare `MagicMock()` where a vendor client
+   goes. When a live call shows a refusal or a limit, the same PR teaches the
+   shared stand-in to refuse.
+3. A claim about a platform needs a real call. If your PR changes what we send
+   to a platform or what we expect back, make that call and name it on the PR's
+   `Probe:` line. Say in a comment or the fixture's own note whether each value
+   is `observed`, `documented` or `synthetic`. A new or changed value is
+   `observed`, or the PR says why it cannot be.
+4. A fix shows the failure first. Show the test failing on the old code and
+   passing on the new. When your change makes an old test fail, first decide
+   which it is: the behaviour changed on purpose, only names or setup changed,
+   or you broke it. Edit the test only in the first two cases, and carry every
+   old check into the new version. In the PR, list each test you removed and
+   each check you dropped, with the test that covers it now or the promise we
+   no longer make.
+5. A check that cannot run is red. A test file belongs where a CI job collects
+   it. A deploy check that is missing its key or its service fails, and so does a
+   scheduled one, unless the environment was never set up for it.
+
+Do not start CI by hand on a branch. Open the pull request and let it choose the
+jobs its files need.
 
 ## Migrations
 
