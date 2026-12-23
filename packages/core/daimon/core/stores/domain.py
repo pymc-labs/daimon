@@ -1462,6 +1462,12 @@ class TurnOriginRow(BaseModel):
         return self.helper_key or helper_thread_key(self.thread_id, self.responder_ma_agent_id)
 
 
+class HostedReceiverOriginRow(TurnOriginRow):
+    """Origin with the receiver names needed when a hosted route is undeclared."""
+
+    hosted_receivers: tuple[str, ...] | None
+
+
 HelperAskStatus = Literal["queued", "running", "done", "failed", "stopped"]
 
 

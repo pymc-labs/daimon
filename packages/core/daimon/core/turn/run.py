@@ -2618,6 +2618,9 @@ async def run_prepared_turn_impl(
                             attended=not unattended,
                             human_invocation=human,
                             lease=lease if grant is not None else None,
+                            hosted_receivers=prepared.hosted_receiver_names
+                            if hosted_stamp
+                            else None,
                             direct_mention_message_id=expected_message_id,
                             direct_mention_user_id=(
                                 external_user_id if expected_message_id is not None else None
