@@ -1099,7 +1099,7 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
         assert again.reused and again.mapping_id == row.id
     assert len(world.creates) == 2
     assert row.effective_config.receiver_offered == (
-        ("tools", registration.digest, hash_mcp_servers(agent.mcp_servers)),
+        ("tools", registration.digest, f"{hash_mcp_servers(agent.mcp_servers)}:read"),
     )
     if not interrupt:
         assert again.snapshot.mcp_servers_sha256 != row.effective_config.mcp_servers_sha256

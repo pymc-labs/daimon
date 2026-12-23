@@ -95,6 +95,7 @@ from daimon.core.turn.prepare import (
     ContinuityOutcome,
     PreparedTurn,
     ReceiverOffer,
+    ReceiverOffers,
     bind_recorder,
     create_fresh_session,
 )
@@ -1470,7 +1471,7 @@ async def test_a_replacement_is_deferred_while_a_turn_is_running(
     moved = _agent(model_id="claude-opus-5") if reason == "model" else _agent()
     _register(transport.state, moved)
     offer = (
-        AsyncMock(return_value=(("tools", "digest", "servers"),))
+        AsyncMock(return_value=ReceiverOffers(pending=(("tools", "digest", "servers"),)))
         if reason == "mcp_servers"
         else None
     )
@@ -2001,7 +2002,7 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     _register(transport.state, moved)
     transport.fail_session_create = True
     offer = (
-        AsyncMock(return_value=(("tools", "digest", "servers"),))
+        AsyncMock(return_value=ReceiverOffers(pending=(("tools", "digest", "servers"),)))
         if reason == "mcp_servers"
         else None
     )
@@ -6024,15 +6025,35 @@ async def _receiver_creation_world(
     return deps, create, transport, vaults, watch_id
 
 
+@pytest.mark.parametrize("busy_server_edit", [False, True])
 async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
-    committing_sessionmaker, monkeypatch
+    committing_sessionmaker, monkeypatch, busy_server_edit
 ):
     from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
     from daimon.core.stores.thread_sessions import record_snapshot
     from daimon.core.turn.prepare import bind_session
 
+    def refuse_update(request):
+        if (
+            busy_server_edit
+            and request.method == "POST"
+            and request.url.path.startswith("/v1/sessions/")
+            and request.url.path.count("/") == 3
+        ):
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Cannot update agent while session is running.",
+                    },
+                },
+            )
+        raise NotHandled
+
     deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, writes=("revise",)
+        committing_sessionmaker, monkeypatch, writes=("revise",), request_observer=refuse_update
     )
     admission = create.args[1]
     kwargs = {
@@ -6063,6 +6084,20 @@ async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
                 identity_fingerprint=fingerprint_identity(snapshot),
                 mutable_fingerprint=fingerprint_mutable(snapshot),
             )
+
+        if busy_server_edit:
+            server = BetaManagedAgentsMCPServerURLDefinition(
+                name="ordinary", type="url", url="https://ordinary.example/mcp"
+            )
+            edited = admission.agent.model_copy(update={"mcp_servers": [server]})
+            _register(transport.state, edited)
+            follow_up = replace(
+                admission, agent=edited, grant=replace(admission.grant, human_invocation=False)
+            )
+            deferred = await bind_session(deps, follow_up, **kwargs)
+            assert deferred.continuity.pending == ("mcp_servers",)
+            assert deferred.snapshot is not None and deferred.snapshot.receiver_offered == history
+            _register(transport.state, admission.agent)
 
         reused = await bind_session(deps, admission, **kwargs)
         assert reused.ma_session_id == ordinary.ma_session_id
@@ -6110,6 +6145,70 @@ async def test_a_read_only_receiver_is_replaced_once_to_offer_public_writes(
         reused = await bind_session(deps, create.args[1], **kwargs)
         assert reused.ma_session_id == replaced.ma_session_id
         assert transport.creates == 2
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("ordinary_settings", ["other-declaration", "no-settings"])
+async def test_ordinary_turns_preserve_offer_history_across_processes(
+    committing_sessionmaker, monkeypatch, ordinary_settings
+):
+    from daimon.core import session_preparation
+    from daimon.core.turn import prepare
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    settings = deps.settings
+    assert settings is not None
+    doors = [
+        door.model_dump(mode="json") | {"issuer": "new-issuer"}
+        for door in settings.mcp_identity.doors
+    ]
+    other = replace(
+        deps,
+        settings=settings.model_copy(
+            update={"mcp_identity": McpIdentitySettings.model_validate({"servers": doors})}
+        ),
+    )
+    owner = create.args[1]
+    ordinary = replace(owner, grant=replace(owner.grant, human_invocation=False))
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+
+    create_session = prepare.create_ma_session
+
+    async def refuse_receivers(*args, **kwargs):
+        # Leave the attempted offer in history while the receiver mount falls back.
+        kwargs.pop("door_candidates", None)
+        return await create_session(*args, **kwargs)
+
+    monkeypatch.setattr(prepare, "create_ma_session", refuse_receivers)
+    persist = AsyncMock(wraps=session_preparation.update_mutable_fingerprint)
+    monkeypatch.setattr(session_preparation, "update_mutable_fingerprint", persist)
+    try:
+        initial = await prepare.bind_session(deps, ordinary, **kwargs)
+        session_id = initial.ma_session_id
+        for offering, unaware in ((deps, other), (other, deps)):
+            offered = await prepare.bind_session(offering, owner, **kwargs)
+            assert offered.ma_session_id != session_id
+            session_id = offered.ma_session_id
+            assert offered.snapshot is not None and not offered.snapshot.receiver_bindings
+            assert offered.snapshot.receiver_offered
+            if ordinary_settings == "no-settings":
+                unaware = replace(unaware, settings=None)
+            for _ in range(2):
+                turn = await prepare.bind_session(unaware, ordinary, **kwargs)
+                assert turn.ma_session_id == session_id
+                persist.assert_not_awaited()
+                assert turn.snapshot is not None
+                assert turn.snapshot.receiver_offered == offered.snapshot.receiver_offered
+                turn = await prepare.bind_session(offering, owner, **kwargs)
+                assert turn.ma_session_id == session_id
+        assert transport.creates == 3
     finally:
         await deps.anthropic.close()
 
@@ -6163,6 +6262,289 @@ async def test_a_thread_keeps_its_reads_when_an_added_tool_is_rolled_back(
         rolled_back = await bind_session(deps, admission, **kwargs)
         assert presents(rolled_back, settings, "summary")
         assert not presents(rolled_back, settings, "detail")
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    ("removed", "writes"),
+    [
+        pytest.param("revise", ("revise",), id="only-write"),
+        pytest.param("revise", ("revise", "approve"), id="one-of-two-writes"),
+        pytest.param("summary", (), id="read"),
+    ],
+)
+async def test_rollback_reoffers_a_tool_removed_by_refresh_once(
+    committing_sessionmaker, monkeypatch, removed, writes
+):
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, reads=("summary", "detail"), writes=writes
+    )
+    settings = deps.settings
+    assert settings is not None
+    doors = [door.model_dump(mode="json") for door in settings.mcp_identity.doors]
+    reports = doors[0]["door"]
+    reports["tools"] = [pair for pair in reports["tools"] if pair[0] != removed]
+    reports.get("cards", {}).pop(removed, None)
+    reduced = settings.model_copy(
+        update={"mcp_identity": McpIdentitySettings.model_validate({"servers": doors})}
+    )
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+
+    def report_tools(turn):
+        session = transport.state.sessions[turn.ma_session_id]
+        (toolset,) = [
+            tool
+            for tool in session.agent.tools
+            if tool.type == "mcp_toolset" and tool.mcp_server_name == "reports"
+        ]
+        return {config.name for config in toolset.configs}
+
+    try:
+        owner = create.args[1]
+        first = await bind_session(deps, owner, **kwargs)
+        assert first.snapshot is not None
+        reports_slot = next(
+            slot for slot in first.snapshot.declared_receivers if slot.name == "reports"
+        )
+        markers = {
+            marker
+            for name, digest, marker in first.snapshot.receiver_offered
+            if (name, digest) == ("reports", reports_slot.digest)
+        }
+        installed = {"summary", "detail", *writes}
+        assert len(markers) == len(installed)
+        assert report_tools(first) == installed
+
+        extra_tool = BetaManagedAgentsCustomTool(
+            type="custom",
+            name="lookup",
+            description="Look up an item",
+            input_schema=BetaManagedAgentsCustomToolInputSchema(type="object"),
+        )
+        agent = owner.agent.model_copy(update={"tools": [*owner.agent.tools, extra_tool]})
+        _register(transport.state, agent)
+        owner = replace(owner, agent=agent)
+        follow_up = replace(owner, grant=replace(owner.grant, human_invocation=False))
+        refreshed = await bind_session(replace(deps, settings=reduced), follow_up, **kwargs)
+        assert refreshed.ma_session_id == first.ma_session_id
+        if removed == "summary":
+            # Even if the ordinary tools change back before either queued edit takes
+            # effect, the provider is still showing the receiver's old tool list.
+            original_agent = create.args[1].agent
+            _register(transport.state, original_agent)
+            owner = replace(owner, agent=original_agent)
+            follow_up = replace(follow_up, agent=original_agent)
+            refreshed = await bind_session(replace(deps, settings=reduced), follow_up, **kwargs)
+            assert refreshed.ma_session_id == first.ma_session_id
+            early = await bind_session(deps, owner, **kwargs)
+            assert early.ma_session_id == first.ma_session_id
+            assert early.snapshot is not None and refreshed.snapshot is not None
+            assert early.snapshot.receiver_offered == refreshed.snapshot.receiver_offered
+        # Managed Agents applies the queued update when the turn sends its message.
+        await deps.anthropic.beta.sessions.events.send(
+            refreshed.ma_session_id,
+            events=[{"type": "user.message", "content": [{"type": "text", "text": "Continue"}]}],
+        )
+        assert report_tools(refreshed) == installed - {removed}
+        assert refreshed.snapshot is not None
+        assert refreshed.snapshot.declared_receivers[0] == reports_slot.model_copy(
+            update={"writes": tuple(tool for tool in writes if tool != removed)}
+        )
+        assert [
+            marker for marker in refreshed.snapshot.receiver_offered if marker[0] == "totals"
+        ] == [marker for marker in first.snapshot.receiver_offered if marker[0] == "totals"]
+
+        restored = await bind_session(deps, owner, **kwargs)
+        assert restored.ma_session_id != first.ma_session_id
+        assert report_tools(restored) == installed
+
+        reused = await bind_session(deps, owner, **kwargs)
+        assert reused.ma_session_id == restored.ma_session_id
+        assert transport.creates == 2
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    "case", ["ordinary-server-edit", "pre-offer", "blocked-write", "one-of-two-writes-blocked"]
+)
+async def test_reuse_records_tools_the_provider_already_holds(
+    committing_sessionmaker, monkeypatch, case
+):
+    from daimon.core import session_ports_compat
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.stores.spaces import named_space_id
+    from daimon.core.turn.prepare import bind_session
+
+    from .test_place_decision import _rule
+
+    writes = ("revise", "approve") if case == "one-of-two-writes-blocked" else ("revise",)
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, writes=writes
+    )
+    settings = deps.settings
+    assert settings is not None
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    owner = create.args[1]
+    blocked_rule = None
+    try:
+        if case == "pre-offer":
+            first = await create()
+            assert not first.snapshot.receiver_offered
+        else:
+            first = await bind_session(deps, owner, **kwargs)
+            assert first.snapshot is not None and first.snapshot.receiver_offered
+            refresh_deps = deps
+            if case == "ordinary-server-edit":
+                agent = owner.agent.model_copy(
+                    update={
+                        "mcp_servers": [
+                            BetaManagedAgentsMCPServerURLDefinition(
+                                name="ordinary-server",
+                                type="url",
+                                url="https://ordinary.example/mcp",
+                            )
+                        ]
+                    }
+                )
+            else:
+                doors = [door.model_dump(mode="json") for door in settings.mcp_identity.doors]
+                reports = doors[0]["door"]
+                reports["tools"] = [pair for pair in reports["tools"] if pair[0] != "revise"]
+                del reports["cards"]["revise"]
+                refresh_deps = replace(
+                    deps,
+                    settings=settings.model_copy(
+                        update={
+                            "mcp_identity": McpIdentitySettings.model_validate({"servers": doors})
+                        }
+                    ),
+                )
+                extra_tool = BetaManagedAgentsCustomTool(
+                    type="custom",
+                    name="lookup",
+                    description="Look up an item",
+                    input_schema=BetaManagedAgentsCustomToolInputSchema(type="object"),
+                )
+                agent = owner.agent.model_copy(update={"tools": [*owner.agent.tools, extra_tool]})
+                reports_registration = next(
+                    item for item in eligible_door_registrations(settings) if item.name == "reports"
+                )
+                tenant_id = kwargs["tenant_id"]
+                blocked_rule = _rule(
+                    tenant_id,
+                    named_space_id(tenant_id, "team"),
+                    "reports/revise",
+                    "deny",
+                    room=_RECEIVER_ROOM,
+                    url=reports_registration.local_url,
+                )
+                async with committing_sessionmaker.begin() as db:
+                    db.add(blocked_rule)
+            _register(transport.state, agent)
+            owner = replace(owner, agent=agent)
+            follow_up = replace(owner, grant=replace(owner.grant, human_invocation=False))
+            refreshed = await bind_session(refresh_deps, follow_up, **kwargs)
+            assert refreshed.ma_session_id == first.ma_session_id
+            assert refreshed.continuity.applied
+            await deps.anthropic.beta.sessions.events.send(
+                refreshed.ma_session_id,
+                events=[
+                    {"type": "user.message", "content": [{"type": "text", "text": "Continue"}]}
+                ],
+            )
+
+        retrieve = AsyncMock(wraps=session_ports_compat.retrieve_session_record)
+        monkeypatch.setattr(session_ports_compat, "retrieve_session_record", retrieve)
+        for _ in range(3):
+            reused = await bind_session(deps, owner, **kwargs)
+            assert reused.ma_session_id == first.ma_session_id
+        assert retrieve.await_count == 1
+        assert transport.creates == 1
+
+        if blocked_rule is not None:
+            async with committing_sessionmaker.begin() as db:
+                await db.delete(blocked_rule)
+            restored = await bind_session(deps, owner, **kwargs)
+            assert restored.ma_session_id != first.ma_session_id
+            assert restored.snapshot is not None
+            assert restored.snapshot.declared_receivers[0].writes == writes
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_receiver_offered_stays_bounded_across_server_edits(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core import session_ports_compat
+    from daimon.core.turn.prepare import bind_session
+
+    tools = ("summary", "detail", "revise")
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, reads=tools[:2], writes=tools[2:]
+    )
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    owner = create.args[1]
+    retrieve = AsyncMock(wraps=session_ports_compat.retrieve_session_record)
+    monkeypatch.setattr(session_ports_compat, "retrieve_session_record", retrieve)
+    try:
+        first = await bind_session(deps, owner, **kwargs)
+        assert first.snapshot is not None
+        receivers = first.snapshot.declared_receivers
+        original_servers = owner.agent.mcp_servers
+        edited_servers = [
+            [
+                BetaManagedAgentsMCPServerURLDefinition(
+                    name="ordinary", type="url", url=f"https://ordinary.example/{suffix}"
+                )
+            ]
+            for suffix in ("one", "two", "three")
+        ]
+        server_lists = (edited_servers[0], original_servers, *edited_servers[1:], original_servers)
+        for servers in server_lists:
+            agent = owner.agent.model_copy(update={"mcp_servers": servers})
+            _register(transport.state, agent)
+            owner = replace(owner, agent=agent)
+            follow_up = replace(owner, grant=replace(owner.grant, human_invocation=False))
+            refreshed = await bind_session(deps, follow_up, **kwargs)
+            assert refreshed.ma_session_id == first.ma_session_id
+            assert refreshed.snapshot is not None and not refreshed.snapshot.receiver_offered
+            await deps.anthropic.beta.sessions.events.send(
+                refreshed.ma_session_id,
+                events=[
+                    {"type": "user.message", "content": [{"type": "text", "text": "Continue"}]}
+                ],
+            )
+            retrieve.reset_mock()
+            marker_hash = hash_mcp_servers(servers)
+            expected = {
+                (slot.name, slot.digest, f"{marker_hash}:{tool}")
+                for slot in receivers
+                for tool in tools
+            }
+            for _ in range(2):
+                prepared = await bind_session(deps, owner, **kwargs)
+                assert prepared.ma_session_id == first.ma_session_id
+                assert prepared.snapshot is not None
+                assert set(prepared.snapshot.receiver_offered) == expected
+                assert len(prepared.snapshot.receiver_offered) == len(receivers) * len(tools)
+            assert retrieve.await_count == 1
+        assert transport.creates == 1
     finally:
         await deps.anthropic.close()
 
@@ -6310,6 +6692,7 @@ async def test_receiver_overrides_preserve_all_ordinary_inputs(
         "unchanged",
         "changed-registration",
         "first-tool-removed",
+        "write-tool-removed",
         "agent-removed",
         "unregistered",
         "own-server",
@@ -6321,7 +6704,10 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
     """An ordinary tool change keeps each installed receiver that is still declared for
     the agent, and never adds one or lets it stand in for a server the agent now has."""
     deps, create, transport, vaults, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, reads=("summary", "detail")
+        committing_sessionmaker,
+        monkeypatch,
+        reads=("summary", "detail"),
+        writes=("revise",) if case == "write-tool-removed" else (),
     )
     try:
         fresh = await create()
@@ -6336,11 +6722,23 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
             else ["reports", "totals"]
         )
         servers = []
-        if case in ("changed-registration", "agent-removed", "first-tool-removed"):
+        if case in (
+            "changed-registration",
+            "agent-removed",
+            "first-tool-removed",
+            "write-tool-removed",
+        ):
             doors = [door.model_dump() for door in deps.settings.mcp_identity.doors]
             assert doors[0]["name"] == "reports"
             if case == "first-tool-removed":
                 doors[0]["door"]["tools"] = [["detail", "read"]]
+            elif case == "write-tool-removed":
+                assert [slot.writes for slot in fresh.snapshot.declared_receivers] == [
+                    ("revise",),
+                    ("revise",),
+                ]
+                doors[0]["door"]["tools"] = [["summary", "read"], ["detail", "read"]]
+                doors[0]["door"].pop("cards")
             else:
                 doors[0].update(
                     {"agents": ["another"]} if case == "agent-removed" else {"issuer": "other"}
@@ -6394,6 +6792,10 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
             reports = expected_toolsets[0]
             assert reports["mcp_server_name"] == "reports"
             assert reports["configs"].pop(0)["name"] == "summary"
+        elif case == "write-tool-removed":
+            reports = expected_toolsets[0]
+            assert reports["mcp_server_name"] == "reports"
+            assert reports["configs"].pop()["name"] == "revise"
         assert tools[2:] == expected_toolsets
         assert update["agent"]["mcp_servers"] == [
             server.model_dump(mode="json")
@@ -6404,6 +6806,11 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
             row = await get_thread_session_by_id(db, id=fresh.mapping_id)
         assert row is not None and row.effective_config is not None
         assert [slot.name for slot in row.effective_config.declared_receivers] == kept
+        if case == "write-tool-removed":
+            assert row.effective_config.declared_receivers == (
+                fresh.snapshot.declared_receivers[0].model_copy(update={"writes": ()}),
+                fresh.snapshot.declared_receivers[1],
+            )
         assert row.effective_config.chat_session_id == fresh.snapshot.chat_session_id
         assert row.effective_config.vault_id == "vlt_0"
         assert row.effective_config.tools_sha256 == hash_tools(agent.tools)
