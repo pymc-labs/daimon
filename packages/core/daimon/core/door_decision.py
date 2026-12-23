@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 from weakref import WeakKeyDictionary
@@ -404,6 +404,7 @@ async def decide_read(
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
+    utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> ReadDecision | PrivateReadDecision:
     """Check current permission for a signed read.
 
@@ -435,6 +436,7 @@ async def decide_read(
                 arguments=admitted_arguments,
                 arguments_json=arguments_json,
                 ready_by=ready_by,
+                utc_now=utc_now,
             )
             if app_use == "file":
                 caller = dispatch.document.caller

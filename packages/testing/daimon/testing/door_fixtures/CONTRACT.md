@@ -41,6 +41,8 @@ public keys, and declares each tool once as `read` (it changes nothing), `write`
 `needs_a_person` (a write that needs approval of the exact call), or `file_edit` (a
 change inside one file, under a permission the person gave for that file). `personal_writes` names
 the changes a person's own client may make here. It is empty unless the server says otherwise.
+A `file_edit` tool may access only the file named in the signed `file` argument. No other
+argument may let it reach another file.
 With the package:
 
 ```python
@@ -479,6 +481,9 @@ A done or failed answer should also carry `_meta: {"daimon/effect": ...}`, what 
 another value first, and nothing was done) or `partial` (a part was done). The tool sets it from
 the service's own answer. Nothing works it out from text. Without it Daimon tells a person who
 confirmed in their own app that it does not know whether the change happened.
+
+A `file_edit` tool must mark every answer, including refusals. Use `daimon/effect` for a known
+outcome or `daimon/outcome: unconfirmed` when the outcome is uncertain.
 
 A read or a `file_edit` that concerns one file may carry
 `_meta["daimon/file"] = {"v": 1, "id": FileId, "kind": "document" | "spreadsheet" |

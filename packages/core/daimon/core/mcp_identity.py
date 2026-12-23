@@ -41,13 +41,17 @@ from daimon.core.turn_origin import origin_place
 from daimon_door import (
     CardWrite,
     Document,
+    FileGrantWrite,
     GateOff,
     LiveCaller,
+    PersonalCaller,
     Placed,
     Read,
     digest,
     document_text,
     key_id,
+    may_run_under_sitting,
+    strict_json,
 )
 
 if TYPE_CHECKING:
@@ -779,6 +783,15 @@ def workflow_revision(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class SignedEdit:
+    """One edit whose attempt is recorded: what is signed, and which way its permission came."""
+
+    tool: str
+    arguments: str
+    origin: Literal["chat", "app"]
+
+
 class ReservedAudience(ValueError):
     """The configured identity key cannot issue for this receiver name."""
 
@@ -806,7 +819,12 @@ class IdentitySigner:
             document: Document | None,
             *,
             draft_arguments: str | None = None,
+            edit: SignedEdit | None = None,
         ) -> tuple[str, str | None, str]:
+            if edit is not None:
+                if draft_arguments is not None or not edits(server, now, document, edit):
+                    raise ReservedAudience("receiver registration differs")
+                return encode_document(server, workspace, now, document)
             draft = (
                 draft_arguments is not None
                 and document is not None
@@ -825,6 +843,33 @@ class IdentitySigner:
             ):
                 raise ReservedAudience("receiver registration differs")
             return encode_document(server, workspace, now, document)
+
+        def edits(
+            server: DoorServer, now: datetime, document: Document | None, edit: SignedEdit
+        ) -> bool:
+            """A permission opened by a chat's card serves that chat's live person alone, and one
+            opened in the person's own app serves that person's app alone."""
+            if edit.origin not in ("chat", "app"):
+                return False
+            try:
+                arguments = strict_json(edit.arguments)
+                op = digest(f"{server.name}\n{edit.tool}\n{edit.arguments}")
+            except ValueError:
+                return False
+            carried = LiveCaller if edit.origin == "chat" else PersonalCaller
+            return (
+                document is not None
+                and isinstance(document.operation, FileGrantWrite)
+                and isinstance(document.caller, carried)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and may_run_under_sitting(dict(server.door.tools).get(edit.tool))
+                and document.operation.op == op
+                and isinstance(arguments, dict)
+                and arguments.get("file") == document.operation.file
+                and now.timestamp() < document.operation.until <= now.timestamp() + 1800
+            )
 
         def encode_approved_write(
             server: DoorServer, workspace: str, now: datetime, document: Document
