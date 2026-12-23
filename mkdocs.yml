@@ -64,6 +64,7 @@ nav:
       - Configuration: configuration.md
       - Features: features.md
       - MCP tools: mcp-tools.md
+  - Blueprint: https://pymc-labs.github.io/daimon/blueprint/
   - Contributing: https://github.com/pymc-labs/daimon/blob/main/CONTRIBUTING.md
 
 # Every page in docs/ is published, listed or not, so a page left out of the

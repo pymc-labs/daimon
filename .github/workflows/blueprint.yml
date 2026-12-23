@@ -1,0 +1,77 @@
+name: Blueprint
+
+# Draws the code map (scripts/blueprint/) of a pull request with its changes marked and links
+# it in a comment. docs.yml publishes the map of main.
+on:
+  pull_request:
+    paths:
+      - "packages/**"
+      - "apps/**"
+      - "web/src/**"
+      - "scripts/blueprint/**"
+      - ".github/workflows/blueprint.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: blueprint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The merge commit and its parents; the first parent is main.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: test
+        run: python3 -m unittest discover scripts/blueprint
+
+      # Fails when a new file or folder needs a line, after drawing the map.
+      - name: build
+        if: ${{ !cancelled() }}
+        run: python3 scripts/blueprint/build.py blueprint.html --base HEAD^1 --summary summary.md --strict
+
+      - name: open the map in a browser
+        if: ${{ !cancelled() }}
+        run: |
+          google-chrome --headless --no-sandbox --virtual-time-budget=20000 \
+            --dump-dom "file://$PWD/blueprint.html" | grep -q 'class="node'
+
+      # Unzipped, so the link opens the page itself.
+      - id: map
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: blueprint.html
+          archive: false
+          if-no-files-found: error
+
+      # One comment, kept up to date. A fork's token cannot comment, so its summary stays on
+      # the run's page.
+      - name: comment
+        if: ${{ !cancelled() && steps.map.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAP_URL: ${{ steps.map.outputs.artifact-url }}
+          COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.number }}/comments
+          CAN_COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          marker='<!-- blueprint -->'
+          { echo "$marker"; echo '### Blueprint'; sed "s|MAP_URL|$MAP_URL|" summary.md; } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$CAN_COMMENT" = true ] || exit 0
+          id=$(gh api --paginate "$COMMENTS" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\")
+              | select(.body | startswith(\"$marker\")) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md --silent
+          elif grep -qF "$MAP_URL" comment.md; then
+            gh api "$COMMENTS" -F body=@comment.md --silent
+          fi

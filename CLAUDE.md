@@ -7,6 +7,9 @@ report hosts), `defaults/` (seeded agents, environments, skills), `docs/`,
 `scripts/`. `CONTRIBUTING.md` has the full tour, the dependency rules and the
 dev setup.
 
+To agree on a design before writing it, open a PR with files that hold only
+docstrings and empty definitions; `scripts/blueprint/` draws them as planned.
+
 Commits follow Conventional Commits (`feat|fix|docs|test|refactor|perf|chore|ci`,
 optional scope, lowercase subject); a commit-msg hook rejects anything else.
 Keep one logical change per PR, fill in the `## Summary` and `## Checklist`

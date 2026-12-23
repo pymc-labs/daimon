@@ -77,6 +77,8 @@ RULES: tuple[tuple[str, str], ...] = (
     # The lane proxy tests (sidecar suite) read the lane files as well.
     ("deploy/lanes/", "lanes"),
     ("scripts/azure/", "repo"),
+    # Its own workflow, blueprint.yml, tests it.
+    ("scripts/blueprint/", "tooling"),
     # The Teams package builder is tested beside the manifest it fills in.
     ("scripts/teams/", "teams-builder"),
     ("tests/test_", "repo"),

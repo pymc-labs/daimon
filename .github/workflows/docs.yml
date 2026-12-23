@@ -21,8 +21,14 @@ on:
       - "packages/adapters/sidecar/daimon/adapters/sidecar/settings.py"
       - "packages/adapters/mcp/daimon/adapters/mcp/**"
       - "apps/*/src/*/config.py"
+      # What the blueprint maps.
+      - "packages/**"
+      - "apps/**"
+      - "web/src/**"
+      - "scripts/blueprint/**"
       - ".github/workflows/docs.yml"
   # Repeated rather than shared: GitHub Actions does not support YAML anchors.
+  # The blueprint's paths are left out: blueprint.yml draws it for pull requests.
   pull_request:
     paths:
       - "docs/**"
@@ -86,6 +92,12 @@ jobs:
       - name: llms-full.txt
         if: github.event_name == 'push'
         run: uv run --no-project python scripts/generate_llms_txt.py --full site/llms-full.txt
+
+      # The code map. The site still publishes if it cannot be drawn.
+      - name: blueprint
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: python3 scripts/blueprint/build.py site/blueprint/index.html
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name == 'push'
