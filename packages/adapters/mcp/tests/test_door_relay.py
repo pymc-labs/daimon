@@ -1893,6 +1893,10 @@ async def test_signed_read_reply_after_signing_deadline(
     assert _read_events(logs, "door.read_signed") == [("tools", _digest(wire.calls[0][1].token_id))]
     assert (response.status_code, response.content) == (200, expected)
     assert len(_read_events(logs, "door.read_released")) == released
+    if released:
+        assert not _events(logs, "mcp_identity.relay_refused")
+    else:
+        _refusal(logs, 200, "unavailable")
     assert len(read_setup.script.requests) == 2
     assert await read_setup.stored() == (None, None)
 
