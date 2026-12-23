@@ -166,7 +166,8 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
                 for value in (
                     row.ma_session_id,
                     row.ma_agent_id,
-                    row.channel_id,
+                    # A private chat's session row has no channel, only its `dm:` scope.
+                    row.thread_id if row.thread_id.startswith("dm:") else row.channel_id,
                     row.thread_id,
                     place.channel_id,
                     snapshot.ma_agent_id,
@@ -314,6 +315,13 @@ def effective_session_matches(
     if snapshot is None or type(snapshot.agent_version) is not int:
         return False
     try:
+        if pin.private:
+            _effective_arrays(session)
+            return (
+                type(session.resources) is list
+                and pin.agent_name == snapshot.agent_name
+                and private_session_matches(session, private_pin(execution), execution.mapping)
+            )
         if not {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set:
             return False
         agent = session.agent
@@ -340,6 +348,11 @@ def effective_session_matches(
         )
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False
+
+
+def private_pin(execution: ExecutionFacts) -> PrivateReadPin:
+    pin = execution.pin
+    return PrivateReadPin(pin.origin_id, pin.grant, execution.lease, pin.message_id)
 
 
 def private_session_matches(
