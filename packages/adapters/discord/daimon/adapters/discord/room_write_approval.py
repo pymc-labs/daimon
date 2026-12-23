@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -361,6 +362,7 @@ class RoomWriteApprovals:
         self._waiters: dict[UUID, _Waiter] = {}
         self._refreshing: dict[UUID, asyncio.Task[None]] = {}
         self._startup_refreshes: set[asyncio.Task[None]] = set()
+        self._startup_reads = asyncio.Semaphore(5)
         self._posting: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
     async def _retry_edit(
@@ -440,7 +442,10 @@ class RoomWriteApprovals:
     async def _observe_card(
         self, sessions: Sessions, row: WriteProofRow, *, startup_clock: Clock | None = None
     ) -> tuple[WriteProofRow, datetime] | None:
-        async with sessions() as db:
+        async with (
+            self._startup_reads if startup_clock is not None else nullcontext(),
+            sessions() as db,
+        ):
             observed = await proofs.read_card_proof(
                 db,
                 tenant=row.tenant_id,
@@ -477,6 +482,13 @@ class RoomWriteApprovals:
         if startup:
             watched += ("approved",)
         if row.status not in watched or row.id in self._refreshing:
+            return
+        if (
+            observed_at_startup is not None
+            and row.status == "unconfirmed"
+            and row.claimed_at is not None
+            and observed_at_startup >= row.claimed_at + timedelta(seconds=_SETTLEMENT_WATCH_S)
+        ):
             return
 
         approval_wait = (
@@ -577,7 +589,7 @@ class RoomWriteApprovals:
             current_text = display.content
             has_controls = len(container.children) > 1
 
-            async def show(latest: WriteProofRow) -> None:
+            async def show(latest: WriteProofRow, *, after_restart: bool = True) -> None:
                 nonlocal current_text, has_controls
                 server, digest = registered.get(latest.server, (None, None))
                 if digest != latest.evidence.attachment.registration_digest:
@@ -594,7 +606,7 @@ class RoomWriteApprovals:
                 notice = (
                     Notice(_ENDED)
                     if latest.status == "pending"
-                    else _stored_notice(latest, server, after_restart=True)
+                    else _stored_notice(latest, server, after_restart=after_restart)
                 )
                 view = _view(page, notice=notice, proof=latest.id)
                 text = next(
@@ -616,8 +628,9 @@ class RoomWriteApprovals:
 
                 await self._retry_edit(edit)
 
-            if _startup_notice_ready(row, now):
-                await show(row)
+            notice_ready = _startup_notice_ready(row, now)
+            if notice_ready or has_controls:
+                await show(row, after_restart=notice_ready)
             if may_edit():
                 self._start_settlement_refresh(
                     row,

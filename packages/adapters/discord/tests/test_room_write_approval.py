@@ -765,12 +765,14 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     [
         ("pending", "This request has ended.", "pending"),
         ("approved_claimed", "Change saved", "done"),
+        ("approved_buttons", "Change saved", "done"),
         ("approved_expires", "Expired", "expired"),
         ("expired_at_start", "Expired", "expired"),
         ("claimed", "Change saved", "done"),
         ("claim_ages", "Change saved", "done"),
         ("stale_claim", "Change saved", "done"),
         ("unconfirmed", "Change saved", "done"),
+        ("old_unconfirmed", "couldn't confirm", "unconfirmed"),
         ("settled_after_snapshot", "Change saved", "done"),
         ("already_closed", "Change saved in the data server", "done"),
         ("shutdown", "Approved.", "approved"),
@@ -794,19 +796,23 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
         card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
         async with asyncio.timeout(4):
             assert (await card.run()).allow
-        active_view = card.transport.edits[-1]
+        active_view = card.transport.edits[0 if state in ("approved_buttons", "claim_ages") else -1]
     claimed = None
     if state in (
         "claimed",
         "claim_ages",
         "stale_claim",
         "unconfirmed",
+        "old_unconfirmed",
         "settled_after_snapshot",
         "already_closed",
     ):
         claimed = await card.case.claimed()
-        if state == "unconfirmed":
-            await card.case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+        if state in ("unconfirmed", "old_unconfirmed"):
+            await card.case.commit(
+                settlement(claimed, proofs.WriteResolution.LOST),
+                seconds=92 if state == "old_unconfirmed" else 4,
+            )
         if state == "already_closed":
             await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
             active_view = _view(
@@ -849,6 +855,8 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
 
     restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll, timeout_at=timeout_at)
     card.now = at(40 if state in ("stale_claim", "expired_at_start") else 10)
+    if state == "old_unconfirmed":
+        card.now = at(93)  # The claim is 90 seconds old. The loss is only one second old.
     read = AsyncMock(wraps=proofs.read_card_proof)
     monkeypatch.setattr(proofs, "read_card_proof", read)
     async with card.case.factory() as db:
@@ -887,23 +895,66 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     await recover()
     fetch.assert_awaited_once_with(44)
     fetch.side_effect = None
+    if state == "old_unconfirmed":
+        assert not restarted._startup_refreshes
+    if state in ("approved_buttons", "claim_ages"):
+        message.edit.assert_awaited_once()
+        expected = "Approved." if state == "approved_buttons" else "Making the change…"
+        assert expected in displayed()
     async with asyncio.timeout(4):
-        if state in ("approved_claimed", "approved_expires", "shutdown", "watch_timeout"):
+        if state in (
+            "approved_claimed",
+            "approved_buttons",
+            "approved_expires",
+            "shutdown",
+            "watch_timeout",
+        ):
             tick = await ticks.get()
-            message.edit.assert_not_awaited()
+            if state != "approved_buttons":
+                message.edit.assert_not_awaited()
             assert (await card.stored()).status == "approved"
-            if state == "approved_claimed":
+            if state in ("approved_claimed", "approved_buttons"):
                 claimed = await card.case.claimed(seconds=11)
                 tick.set_result(None)
                 tick = await ticks.get()
-                message.edit.assert_not_awaited()
+                assert message.edit.await_count == int(state == "approved_buttons")
                 await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=12)
                 tick.set_result(None)
             elif state == "approved_expires":
                 card.now = row.expires_at
                 tick.set_result(None)
             elif state == "shutdown":
+                # Hold five reads open while a sixth startup watch reaches its poll.
+                entered = []
+                first_five = asyncio.Event()
+                hold = asyncio.Event()
+
+                async def hold_read(_db, *, proof, **_kwargs):
+                    entered.append(proof)
+                    if len(entered) == 5:
+                        first_five.set()
+                    await hold.wait()
+
+                read.side_effect = hold_read
+                approved = await card.stored()
+                for _ in range(5):
+                    restarted._start_settlement_refresh(
+                        approved.model_copy(update={"id": uuid4()}),
+                        sessions=card.case.factory,
+                        show=AsyncMock(),
+                        observed_at_startup=card.now,
+                        db_clock=card.db_clock,
+                    )
+                other_ticks = [await ticks.get() for _ in range(5)]
+                for resume in (tick, *other_ticks):
+                    resume.set_result(None)
+                await first_five.wait()
+                assert len(entered) == 5
+                watches = set(restarted._startup_refreshes)
+                assert len(watches) == 6
                 restarted.stop_startup_refreshes()
+                outcomes = await asyncio.gather(*watches, return_exceptions=True)
+                assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
             else:
                 assert timer is not None
                 timer.reschedule(asyncio.get_running_loop().time() - 1)
@@ -911,7 +962,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
             tick = await ticks.get()
             if state in ("stale_claim", "unconfirmed"):
                 assert "couldn't confirm" in displayed()
-            else:
+            elif state != "claim_ages":
                 message.edit.assert_not_awaited()
             if state == "claim_ages":
                 read.reset_mock()
