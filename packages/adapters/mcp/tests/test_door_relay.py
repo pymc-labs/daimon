@@ -2913,9 +2913,19 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
 @pytest.mark.parametrize(
-    "action", ["approve", "deny", "stop", "repeat", "renew", "batch-in-order", "batch-reversed"]
+    ("action", "own_tools"),
+    [
+        ("approve", True),
+        ("approve", False),
+        ("deny", True),
+        ("stop", True),
+        ("repeat", True),
+        ("renew", True),
+        ("batch-in-order", True),
+        ("batch-reversed", True),
+    ],
 )
-async def test_room_write_from_mention_to_relay(read_setup, wire, action):
+async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_tools):
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
@@ -2960,6 +2970,8 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action):
     settings, identity = options["settings"], options["credential"]
     (declaration,) = settings.mcp_identity.doors
     signer = wire.signer_for(declaration)
+    # A session with Daimon's own tools shares its ordinary token with the receiver.
+    receiver_name = None if own_tools else declaration.name
     async with setup.sessions.begin() as db:
         await mux_state.release_lease(db, setup.lease)
         token, jti, expiry = await mint_chat_mcp_token(
@@ -2970,7 +2982,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action):
             now=datetime.now(UTC),
             chat_session_id=identity.grant,
             session_kind="room",
-            receiver_name=declaration.name,
+            receiver_name=receiver_name,
         )
         renewed_token, _, _ = await mint_chat_mcp_token(
             db,
@@ -2980,7 +2992,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action):
             now=datetime.now(UTC),
             chat_session_id=identity.grant,
             session_kind="room",
-            receiver_name=declaration.name,
+            receiver_name=receiver_name,
         )
     identity = replace(identity, jti=jti, expires_at=expiry)
     transport = DiscordTransport()
@@ -3107,8 +3119,8 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action):
                                 "daimon_chat_jti": str(identity.jti),
                                 "daimon_chat_session": identity.grant,
                                 "daimon_session_kind": "room",
-                                "daimon_receiver_name": "tools",
-                            },
+                            }
+                            | ({} if own_tools else {"daimon_receiver_name": "tools"}),
                         }
                     ]
                 )
