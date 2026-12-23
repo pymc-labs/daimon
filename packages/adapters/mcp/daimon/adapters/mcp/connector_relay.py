@@ -65,6 +65,7 @@ from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
+from daimon.core.stores.domain import HostedReceiverOriginRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
@@ -437,14 +438,14 @@ class ConnectorRelay:
         ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
         try:
             async with asyncio.timeout_at(ready_by if hosted_receiver else None):
-                origin = await self._origin(turn) if turn is not None else None
+                origin = (
+                    await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
+                    if turn is not None
+                    else None
+                )
                 connector = None
-                if (
-                    not declared
-                    and turn is not None
-                    and turn.carded
-                    and origin is not None
-                    and key in (origin.hosted_receivers or ())
+                if isinstance(origin, HostedReceiverOriginRow) and key in (
+                    origin.hosted_receivers or ()
                 ):
                     return _handshake(request_id, method, key) or _hosted_unavailable(
                         request_id, method
@@ -629,7 +630,9 @@ class ConnectorRelay:
             logged=False,
         )
 
-    async def _origin(self, turn: RelayTurn) -> TurnOriginRow | None:
+    async def _origin(
+        self, turn: RelayTurn, *, include_hosted_receivers: bool
+    ) -> TurnOriginRow | None:
         async with self._sessionmaker() as session:
             origin = await get_session_origin(
                 session,
@@ -638,6 +641,7 @@ class ConnectorRelay:
                 platform=turn.platform,
                 chat_session_id=turn.chat_session_id,
                 now=self._clock(),
+                include_hosted_receivers=include_hosted_receivers,
             )
         if origin is None or (
             derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id)

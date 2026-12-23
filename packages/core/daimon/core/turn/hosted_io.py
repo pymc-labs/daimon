@@ -25,6 +25,7 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsEventParams,
     BetaManagedAgentsSessionEvent,
 )
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
@@ -863,7 +864,7 @@ class OpenAITurnIO(HostedTurnIO):
             log.warning(
                 "turn.openai_pause_stop_unconfirmed",
                 session_id=self._session.id,
-                error_class=type(error).__name__,
+                causes=backend_refusal_causes(error),
             )
 
     async def _connect_pending(self, actions: Sequence[RequiredAction]) -> bool:

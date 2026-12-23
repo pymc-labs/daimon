@@ -404,10 +404,10 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.stores.accounts import get_account
-    from daimon.core.stores.domain import Role
+    from daimon.core.stores.domain import HostedReceiverOriginRow, Role
     from daimon.core.stores.mcp_oauth_flows import forget_account_sign_in
     from daimon.core.stores.tenants import get_tenant
-    from daimon.core.stores.turn_origins import get_active_origin
+    from daimon.core.stores.turn_origins import get_active_origin, get_session_origin
     from daimon.core.turn_origin import turn_origin
     from daimon.testing.db import statements
     from daimon.testing.factories import make_platform_principal
@@ -476,14 +476,21 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
 
             async def before_send():
                 async with sessions() as db:
-                    bound = await get_active_origin(
-                        db,
-                        origin_id=origin.id,
-                        tenant_id=tenant.id,
-                        account_id=account.id,
-                        platform="discord",
-                        now=request.now(),
-                    )
+                    scope = {
+                        "tenant_id": tenant.id,
+                        "account_id": account.id,
+                        "platform": "discord",
+                        "now": request.now(),
+                    }
+                    if stamped:
+                        bound = await get_session_origin(
+                            db,
+                            chat_session_id=str(origin.id),
+                            include_hosted_receivers=True,
+                            **scope,
+                        )
+                    else:
+                        bound = await get_active_origin(db, origin_id=origin.id, **scope)
                 assert bound is not None
                 seen.append(bound)
 
@@ -508,16 +515,15 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
             assert outcome.state.error is None, outcome.state.error
             if stamped:
                 assert any(
-                    bound.chat_session_id == str(origin.id)
+                    isinstance(bound, HostedReceiverOriginRow)
+                    and bound.chat_session_id == str(origin.id)
                     and bound.lease_holder is not None
                     and bound.lease_fence is not None
                     and bound.hosted_receivers == ("company-data",)
                     for bound in seen
                 )
             else:
-                assert seen and all(
-                    bound.lease_holder is None and bound.hosted_receivers is None for bound in seen
-                )
+                assert seen and all(bound.lease_holder is None for bound in seen)
 
     first = await _bind(request, reuse=False)
     assert not first.hosted_receiver_mounted

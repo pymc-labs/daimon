@@ -1424,7 +1424,6 @@ class TurnOriginRow(BaseModel):
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     chat_session_id: str | None = None
-    hosted_receivers: tuple[str, ...] | None = None
     lease_holder: str | None = None
     lease_fence: int | None = None
     door_release_revision: int | None = None
@@ -1461,6 +1460,12 @@ class TurnOriginRow(BaseModel):
         if self.helper_of is None:
             return self.thread_id
         return self.helper_key or helper_thread_key(self.thread_id, self.responder_ma_agent_id)
+
+
+class HostedReceiverOriginRow(TurnOriginRow):
+    """Origin with the receiver names needed when a hosted route is undeclared."""
+
+    hosted_receivers: tuple[str, ...] | None
 
 
 HelperAskStatus = Literal["queued", "running", "done", "failed", "stopped"]
