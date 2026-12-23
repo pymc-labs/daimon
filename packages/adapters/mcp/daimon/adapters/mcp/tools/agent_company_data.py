@@ -15,6 +15,17 @@ from typing import Protocol, cast
 import anthropic
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.company_data_changes import (
+    ASK_IN_CHAT,
+    BAD_TEAM,
+    CONFIRM_TOOLS,
+    NOTHING,
+    OFF,
+    TOOL_DENIED,
+    ChangeDesk,
+    ChangeRefused,
+    outcome,
+)
 from daimon.adapters.mcp.door_transport import DoorRequest
 from daimon.adapters.mcp.personal_decision import (
     AgentChatDriver,
@@ -27,8 +38,10 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
+from daimon.core.door_selection import door_declaration
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
+from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED
 from daimon.core.stores.session_settle_state import (
     find_agent_chat_session,
     mark_company_data_read,
@@ -50,6 +63,7 @@ BUSY = (
     "Wait until this answer has finished, then ask again."
 )
 NO_ANSWER = "The company-data server couldn’t answer. Try again later."
+TEAM_CHECK_FAILED = "Nothing changed. I couldn’t check which team is connected. Try again."
 EMPTY = "The company-data server answered, but the answer was empty."
 NEW_CONVERSATION = (
     "This conversation can't read company data. Start a new conversation, without a file, "
@@ -76,6 +90,7 @@ def register_agent_company_data_tools(
     *,
     decide: _Decide,
     signer: IdentitySigner,
+    desk: ChangeDesk,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     async def _driver(auth: AuthIdentity) -> tuple[str, AgentChatDriver, str, str]:
@@ -146,13 +161,24 @@ def register_agent_company_data_tools(
             raise ToolError(refusal_answer("connection")[1])
         return targets[0]
 
-    async def _ask(
-        ctx: Context, server: str | None, method: str, params: dict[str, JsonValue]
-    ) -> dict[str, JsonValue]:
+    async def _requester(
+        ctx: Context, server: str | None
+    ) -> tuple[str, AgentChatDriver, str, PersonalRegistration]:
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
         session_id, driver, token, agent_name = await _driver(auth)
-        target = _target(auth.external_id, server, agent_name)
+        return session_id, driver, token, _target(auth.external_id, server, agent_name)
+
+    async def _call(
+        driver: AgentChatDriver,
+        token: str,
+        target: PersonalRegistration,
+        method: str,
+        params: dict[str, JsonValue],
+        *,
+        for_change: str | None = None,
+    ) -> tuple[PersonalDecision, dict[str, JsonValue]]:
+        """Exchange one personal request. Callers handing read content to the agent use _ask."""
         body: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": 1, "method": method}
         if params:
             body["params"] = params
@@ -165,42 +191,158 @@ def register_agent_company_data_tools(
             )
         except PersonalRefused as refused:
             if refused.reason == "driver":
-                raise ToolError(BUSY) from None
-            if refused.reason == "invalid":
-                raise ToolError(NOT_A_PERSON) from None
-            if refused.reason == "tool" and isinstance(refused.detail, dict):
+                message = BUSY
+            elif refused.reason == "invalid":
+                message = NOT_A_PERSON
+            elif refused.reason == "tool" and isinstance(refused.detail, dict):
                 error = cast("dict[str, JsonValue]", refused.detail["error"])
-                raise ToolError(str(error["message"])) from None
-            raise ToolError(refusal_answer(refused.reason)[1]) from None
-        reply = await exchange_personal(decision, signer=signer, transport=transport)
+                message = str(error["message"])
+            else:
+                message = refusal_answer(refused.reason)[1]
+            raise ToolError(f"{NOTHING} {message}" if for_change is not None else message) from None
+        if for_change is not None and for_change in decision.scope.tools.denied:
+            raise ToolError(TOOL_DENIED)
+        reply = await exchange_personal(
+            decision,
+            signer=signer,
+            transport=transport,
+            changes=method == "tools/list" and await desk.enabled(),
+        )
         if reply.answer is None:
+            raise ToolError(TEAM_CHECK_FAILED if for_change is not None else NO_ANSWER)
+        return decision, cast("dict[str, JsonValue]", reply.answer["result"])
+
+    async def _ask(
+        ctx: Context, server: str | None, params: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        session_id, driver, token, target = await _requester(ctx, server)
+        _, result = await _call(driver, token, target, "tools/call", params)
+        # Committed before the agent sees a word, an error's included. If it can't be
+        # recorded, the agent gets nothing.
+        try:
+            async with runtime.session_factory.begin() as db:
+                recorded = await mark_company_data_read(db, managed_session_id=session_id)
+        except SQLAlchemyError:
+            recorded = False
+        if not recorded:
             raise ToolError(NO_ANSWER)
-        if method == "tools/call":
-            # Committed before the agent sees a word, an error's included. If it can't be
-            # recorded, the agent gets nothing.
-            try:
-                async with runtime.session_factory.begin() as db:
-                    recorded = await mark_company_data_read(db, managed_session_id=session_id)
-            except SQLAlchemyError:
-                recorded = False
-            if not recorded:
-                raise ToolError(NO_ANSWER)
-        return cast("dict[str, JsonValue]", reply.answer["result"])
+        return result
+
+    async def _check_team(
+        driver: AgentChatDriver,
+        token: str,
+        target: PersonalRegistration,
+        tool: str,
+        arguments: dict[str, JsonValue],
+    ) -> None:
+        declaration = door_declaration(runtime.settings, target.registration)
+        if declaration is None:
+            raise ToolError(f"{NOTHING} {refusal_answer('connection')[1]}")
+        door = declaration.door
+        card = door.cards.get(tool)
+        if door.from_apps.get(tool) not in ("everyday", "sensitive") or card is None:
+            return
+        if "team" not in dict(card.fields):
+            return
+        has_team_lookup = "connected_teams" in dict(door.tools)
+        team = arguments.get("team")
+        if "team" not in arguments and has_team_lookup:
+            raise ToolError(
+                "Nothing changed. Call connected_teams with the change's tool name first. "
+                "If more than one is connected, ask the person which team to use."
+            )
+        if not isinstance(team, str) or not team or team != team.strip():
+            raise ToolError(BAD_TEAM)
+        if not has_team_lookup:
+            return
+        _, answer = await _call(
+            driver,
+            token,
+            target,
+            "tools/call",
+            {"name": "connected_teams", "arguments": {"tool": tool}},
+            for_change=tool,
+        )
+        structured = answer.get("structuredContent")
+        teams = structured.get("teams") if isinstance(structured, dict) else None
+        if (
+            answer.get("isError") is True
+            or not isinstance(structured, dict)
+            or structured.get("tool") != tool
+            or not isinstance(structured.get("connection"), str)
+            or not isinstance(teams, list)
+            or any(not isinstance(name, str) for name in teams)
+        ):
+            raise ToolError(TEAM_CHECK_FAILED)
+        if team not in teams:
+            raise ToolError("Nothing changed. That team isn't connected.")
 
     @mcp.tool
     async def find_company_data(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, names: list[str] | None = None, server: str | None = None
     ) -> list[dict[str, JsonValue]]:
-        """List the company data this person may read. Pass ``names`` to get the inputs of
-        the tools you will read with ``read_company_data``. Leave ``server`` out."""
-        result = await _ask(ctx, server, "tools/list", {})
+        """List the company data this person may read and the changes an agent may prepare.
+        Pass ``names`` to get the inputs for ``read_company_data`` or
+        ``prepare_company_data_change``. Leave ``server`` out."""
+        _, driver, token, target = await _requester(ctx, server)
+        decision, result = await _call(driver, token, target, "tools/list", {})
         tools = cast("list[dict[str, JsonValue]]", result["tools"])
-        if names is None:
-            return [
-                {"name": tool["name"], "about": str(tool.get("description", ""))[:160]}
-                for tool in tools
-            ]
-        return [t for t in tools if t["name"] in names]
+        kinds = dict(decision.server.door.tools)
+        listed: list[dict[str, JsonValue]] = []
+        for tool in tools:
+            name = str(tool["name"])
+            if names is not None and name not in names:
+                continue
+            entry: dict[str, JsonValue] = (
+                {"name": name, "about": str(tool.get("description", ""))[:160]}
+                if names is None
+                else dict(tool)
+            )
+            if kinds.get(name) != "read":
+                entry["change"] = "Prepare it with prepare_company_data_change."
+            listed.append(entry)
+        return listed
+
+    @mcp.tool
+    async def prepare_company_data_change(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        tool: str,
+        arguments: dict[str, JsonValue],
+        retry_of: str | None = None,
+        server: str | None = None,
+    ) -> str:
+        """Prepare one change to company data for the person to confirm in their own app.
+        This tool changes nothing. If the change takes a team, set ``team`` to its exact name.
+        If the server lists ``connected_teams``, use ``read_company_data`` to call it with the
+        change's tool name. Ask which team to use if several are connected.
+        Pass ``retry_of``, the earlier request, only when the person knowingly asks again
+        after an unknown or partial result."""
+        _, driver, token, target = await _requester(ctx, server)
+        if not await desk.enabled():
+            raise ToolError(OFF)
+        await _check_team(driver, token, target, tool, arguments)
+        try:
+            change = await desk.prepare(
+                driver=driver,
+                token=token,
+                target=target,
+                tool=tool,
+                arguments=arguments,
+                retry_of=retry_of,
+            )
+        except ChangeRefused as refused:
+            raise ToolError(str(refused)) from None
+        if change.state != "waiting":
+            return f"Request {change.code}. {outcome(change)}"
+        minutes = max(1, int((change.expires_at - datetime.now(UTC)).total_seconds() // 60))
+        summary = f"Nothing has changed yet. Request {change.code} waits {minutes} minutes: "
+        if not APP_CONFIRMATION_TOOLS_REGISTERED:
+            return f"{summary}{change.change}\n{ASK_IN_CHAT}"
+        return (
+            f"{summary}{change.change}\nThe person's app gets this from Daimon and asks them "
+            f"through {CONFIRM_TOOLS[change.kind]}. Say that it waits for their confirmation, "
+            "and stop there."
+        )
 
     @mcp.tool
     async def read_company_data(  # pyright: ignore[reportUnusedFunction]
@@ -210,7 +352,7 @@ def register_agent_company_data_tools(
         server: str | None = None,
     ) -> str:
         """Read company data as the person who asked. It changes nothing."""
-        result = await _ask(ctx, server, "tools/call", {"name": tool, "arguments": arguments or {}})
+        result = await _ask(ctx, server, {"name": tool, "arguments": arguments or {}})
         content = cast("list[dict[str, JsonValue]]", result["content"])
         said = "\n".join(str(block["text"]) for block in content if block["type"] == "text")
         if result.get("isError") is True:

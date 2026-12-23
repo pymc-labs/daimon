@@ -242,6 +242,8 @@ class LockedPersonalRead:
         [PersonalEvidenceRequest], Awaitable[ConfirmedPersonalScope | PersonalEvidenceRefusal]
     ]
     lock_hub: Callable[[datetime], Awaitable[float]]
+    record: Callable[[Callable[[AsyncSession], Awaitable[None]]], Awaitable[None]]
+    """Write one step under the locks and evidence just confirmed; it commits with them."""
 
 
 class PersonalIdentityChanged(ExecutionRefused):
@@ -1689,11 +1691,18 @@ async def locked_personal_read(
         def snapshot() -> _OwnedContext[PersonalSnapshot]:
             return _OwnedContext(snapshot_body(), _Use(transaction))
 
+        async def record(step: Callable[[AsyncSession], Awaitable[None]]) -> None:
+            with operation("closed"):
+                if confirmed_deadline is None or not evidence_window_live(confirmed_deadline):
+                    transaction.refuse_use()
+                await step(transaction.original.db)
+
         yield LockedPersonalRead(
             lock_identity=lock_identity,
             snapshot=snapshot,
             evidence=evidence,
             lock_hub=lock_hub,
+            record=record,
         )
         with _execution_errors():
             transaction.check_operation("closed")

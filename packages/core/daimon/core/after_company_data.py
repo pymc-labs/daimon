@@ -27,6 +27,9 @@ AFTER_COMPANY_DATA_REFUSAL: Final = (
 AFTER_COMPANY_DATA_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
     {
         **{name: "reads company data as the same person" for name in COMPANY_DATA_TOOLS},
+        "prepare_company_data_change": (
+            "stores a change that only the person's own app can confirm; sends nothing"
+        ),
         "search_tools": "finds Daimon's own tools",
         "where_am_i": "describes the current place",
         "now": "wall-clock time",

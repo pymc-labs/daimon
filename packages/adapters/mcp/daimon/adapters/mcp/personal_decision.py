@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
@@ -46,6 +48,7 @@ from daimon.core.personal_access import (
     PersonalEvidenceRequest,
     PersonalScope,
     personal_read_document,
+    personal_write_document,
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_evidence import (
@@ -56,8 +59,16 @@ from daimon.core.signed_evidence import (
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon.core.stores.session_settle_state import find_agent_chat_session
-from daimon_door import Document, JsonValue, document_text, read_document
+from daimon_door import (
+    CardWrite,
+    Document,
+    JsonValue,
+    document_text,
+    needs_exact_card,
+    read_document,
+)
 from mux.contracts.errors import MuxError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
@@ -124,12 +135,30 @@ class PersonalDecision:
     deadline: float
 
     @property
+    def changes(self) -> tuple[str, ...]:
+        """The changes this person's own app may be asked to confirm."""
+        return tuple(
+            name
+            for name, use in self.server.door.from_apps.items()
+            if use in ("everyday", "sensitive")
+            and name in self.server.door.cards
+            and name not in self.scope.tools.denied
+        )
+
+    @property
     def admitted(self) -> DoorRequest:
         return DoorRequest(request_envelope(self.body), self.protocol)
 
     @property
     def document(self) -> Document | None:
         return None if self.audience is None else read_document(self.audience)
+
+
+type Step = Callable[[AsyncSession, PersonalDecision], Awaitable[None]]
+
+
+async def _run_step(step: Step, decision: PersonalDecision, db: AsyncSession) -> None:
+    await step(db, decision)
 
 
 def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
@@ -178,8 +207,21 @@ def _admit(
     server: DoorServer,
     tool: str | None,
     request: DoorRequest,
+    approved: CardWrite | None,
 ) -> tuple[tuple[str, ...], str | None]:
     tools = evidence.scope.tools
+    if approved is not None:
+        # An "ask" rule is met by the person's confirmation; a deny never is.
+        if (
+            tool is None
+            or tool in tools.denied
+            or not needs_exact_card(dict(server.door.tools).get(tool))
+        ):
+            raise PersonalRefused("tool")
+        document = personal_write_document(evidence, approved)
+        if not isinstance(document, Document):
+            raise PersonalRefused("unavailable")
+        return (), document_text(document)
     if tool is None:
         reads = personal_read_names(
             server.door,
@@ -237,6 +279,8 @@ async def _observe(
     target: PersonalRegistration,
     admitted: DoorRequest,
     ready_by: float,
+    approved: CardWrite | None,
+    step: Step | None,
 ) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
@@ -320,7 +364,7 @@ async def _observe(
                     # The agent that calls must itself be one this person may use here.
                     raise PersonalRefused("connection")
                 credential_end = min(credential_end, confirmed_end)
-                reads, audience = _admit(result, server, tool, request)
+                reads, audience = _admit(result, server, tool, request, approved)
                 deadline = min(limit, credential_end, result.deadline)
                 outcome = PersonalDecision(
                     binding,
@@ -334,6 +378,8 @@ async def _observe(
                     deadline,
                 )
                 _require_live(deadline)
+                if step is not None:
+                    await locked.record(partial(_run_step, step, outcome))
             elif result != "synchronizing":
                 if result == "connection":
                     raise PersonalRefused("connection")
@@ -362,7 +408,11 @@ async def decide_personal(
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
+    approved: CardWrite | None = None,
+    step: Step | None = None,
 ) -> PersonalDecision:
+    """Decide one request. `step` is written in the same transaction, under the same locks, as
+    the last check, so it commits only if everything still holds."""
     started = asyncio.get_running_loop().time()
     ready_by = started + FACTS_WAIT_S
     try:
@@ -380,6 +430,8 @@ async def decide_personal(
                 target,
                 admitted,
                 ready_by,
+                approved,
+                step,
             )
     except PersonalRefused:
         raise

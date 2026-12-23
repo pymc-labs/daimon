@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import structlog
 from cryptography.fernet import MultiFernet
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
@@ -34,6 +35,7 @@ from daimon.core.config import Settings
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
+from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED
 from daimon.core.stores.domain import Platform
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import AuthProvider
@@ -75,12 +77,20 @@ class HubPagesMiddleware(Middleware):
         return tools
 
 
+_CHANGES = (
+    " An answer can carry changes to company data that wait for the person. Nothing has changed "
+    "until the person confirms one; each says how. The tools for a change take its request, not a "
+    "daimon_id."
+)
+
+
 def build_hub_app(
     *,
     platform: Platform,
     runtime: McpRuntime,
     auth: AuthProvider,
     billing_config: BillingConfig | None,
+    desk: ChangeDesk | None = None,
 ) -> FastMCP:
     mcp = FastMCP(
         name=f"daimon-{platform}",
@@ -88,12 +98,13 @@ def build_hub_app(
         instructions=(
             "Every daimon reachable here belongs to a chat space. "
             "Call list_daimons first; every other tool takes a daimon_id from that list."
+            + (_CHANGES if desk is not None and APP_CONFIRMATION_TOOLS_REGISTERED else "")
         ),
     )
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
-    register_hub_tools(mcp, runtime, billing_config=billing_config)
+    register_hub_tools(mcp, runtime, billing_config=billing_config, desk=desk)
     return mcp
 
 
@@ -165,6 +176,7 @@ def mount_hub_apps(
     sessionmaker: async_sessionmaker[AsyncSession],
     billing_config: BillingConfig | None,
     fernet: MultiFernet | None,
+    desk: ChangeDesk | None = None,
 ) -> list[str]:
     """Mount configured hub apps on ``app``. Returns the platforms mounted."""
     hub = settings.hub
@@ -199,7 +211,11 @@ def mount_hub_apps(
         app_root_url=app_root_url,
     ):
         mcp = build_hub_app(
-            platform=platform, runtime=runtime, auth=provider, billing_config=billing_config
+            platform=platform,
+            runtime=runtime,
+            auth=provider,
+            billing_config=billing_config,
+            desk=desk if platform == "discord" else None,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):

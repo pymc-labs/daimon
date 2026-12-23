@@ -922,6 +922,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
     assert result == AskResult(
         handle="ses_ask001",
         message="Final answer",
+        turn_began=result.turn_began,
         image_blocks=(image,),
     )
     deliver.assert_awaited_once_with(

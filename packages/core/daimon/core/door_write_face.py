@@ -110,7 +110,7 @@ Reason = Literal[
 ]
 
 
-class _Unshowable(Exception):
+class Unshowable(Exception):
     def __init__(self, reason: Reason) -> None:
         super().__init__(reason)
         self.reason: Reason = reason
@@ -118,7 +118,7 @@ class _Unshowable(Exception):
 
 def _require(condition: bool, reason: Reason) -> None:
     if not condition:
-        raise _Unshowable(reason)
+        raise Unshowable(reason)
 
 
 def _refusal(server: DoorServer, tool: str, reason: Reason) -> Refusal:
@@ -171,8 +171,8 @@ _BLANK = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 _UNSEEN = frozenset({"Cn", "Co", "Zs", "Zl", "Zp"})
 
 
-def _string(value: str) -> str:
-    """A recorded string in quotation marks, which keep "", "null" and null apart."""
+def shown_string(value: str) -> str:
+    """A recorded string that can be shown; quotation marks keep "", "null" and null apart."""
     unsafe: Reason = "The request has text that can’t be shown safely."
     directions: set[str] = set()
     for line in value.split("\n"):
@@ -192,7 +192,7 @@ def _string(value: str) -> str:
             if direction in ("R", "AL", "L"):
                 directions.add("L" if direction == "L" else "R")
     _require(len(directions) < 2 and unicodedata.is_normalized("NFC", value), unsafe)
-    return f'"{value}"'
+    return value
 
 
 def _visible(char: str) -> bool:
@@ -216,6 +216,17 @@ def _requester_name(facts: Facts) -> Quote:
 
 
 def _lines(card: DoorCard, ordered: str) -> list[Line]:
+    return [
+        Line(_quote(label), _value(f'"{shown}"' if text else shown))
+        for _, label, shown, text in card_values(card, ordered)
+    ]
+
+
+type CardValue = tuple[str, str, str, bool]
+"""An argument's path, its label, its value, and whether the value is text."""
+
+
+def card_values(card: DoorCard, ordered: str) -> list[CardValue]:
     """Every recorded value under its declared label, in declared order.
 
     A list sits where its first label is, with each item's lines together.
@@ -226,7 +237,7 @@ def _lines(card: DoorCard, ordered: str) -> list[Line]:
     first: dict[str, int] = {}
     for path, index in order.items():
         first.setdefault(path.partition("[]")[0], index)
-    found: list[tuple[tuple[int, int, int], Line]] = []
+    found: list[tuple[tuple[int, int, int], CardValue]] = []
 
     def visit(value: object, path: str, number: int = 0) -> None:
         if isinstance(value, dict) and (value or not path):
@@ -243,13 +254,13 @@ def _lines(card: DoorCard, ordered: str) -> list[Line]:
         _require(path in labels, unlabelled)
         label = " ".join(labels[path].replace("{n}", str(number or "")).split())
         if isinstance(value, str):
-            shown = _string(value)
+            shown = shown_string(value)
         elif isinstance(value, Decimal):
             shown = format(value, "f")
         else:
             shown = json.dumps(value)
         place = (first[path.partition("[]")[0]], number, order[path])
-        found.append((place, Line(_quote(label), _value(shown))))
+        found.append((place, (path, label, shown, isinstance(value, str))))
 
     visit(json.loads(ordered, parse_float=Decimal), "")
     return [line for _, line in sorted(found, key=lambda item: item[0])]
@@ -319,7 +330,7 @@ def render_write_face(
         # Six messages, each with room for 2,000 UTF-16 code units.
         _require(_largest(card, notices) <= 6 * 2_000, "The request is too long to show in full.")
         return card if facts.status == "pending" else replace(card, buttons=())
-    except _Unshowable as error:
+    except Unshowable as error:
         return _refusal(server, tool, error.reason)
 
 

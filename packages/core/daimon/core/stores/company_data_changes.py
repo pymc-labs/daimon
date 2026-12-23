@@ -32,6 +32,9 @@ type Result = Literal[
 ]
 type State = Literal["waiting", "expired", "running"] | Result
 
+# Flip when the hub registers the tools to confirm a change and check its outcome.
+APP_CONFIRMATION_TOOLS_REGISTERED: Final[bool] = False
+
 WAITS: Final = timedelta(minutes=15)
 START_WITHIN: Final = timedelta(seconds=20)
 """A claimed change that has not started by then never will."""

@@ -91,7 +91,7 @@ def _registration(declaration):
     )
 
 
-async def _exchange(declaration, request, response, *, document=None):
+async def _exchange(declaration, request, response, *, document=None, app_changes=()):
     registration = _registration(declaration)
     signer = IdentitySigner(
         generate_signing_key(), door_names=frozenset({"records"}), doors=(registration,)
@@ -113,14 +113,16 @@ async def _exchange(declaration, request, response, *, document=None):
         NOW,
         document,
         transport=httpx.MockTransport(respond),
+        app_changes=app_changes,
     )
 
 
-async def _listing(declaration, result):
+async def _listing(declaration, result, app_changes=()):
     return await _exchange(
         declaration,
         DoorRequest(LIST, "2025-06-18"),
         httpx.Response(200, json={"jsonrpc": "2.0", "id": 9, "result": result}),
+        app_changes=app_changes,
     )
 
 
@@ -276,15 +278,19 @@ async def test_personal_catalogue_never_guesses_a_read(
 
 
 async def test_personal_listing_shows_only_the_tools_both_sides_know():
-    declaration = DoorSettings(tools=(("summary", "read"), ("later", "read")))
+    declaration = DoorSettings(
+        tools=(("summary", "read"), ("later", "read"), ("rewrite", "write"), ("newer", "write"))
+    )
     unknown = {"name": "unreviewed", "inputSchema": {"type": "object"}}
-    reply = await _listing(declaration, {"tools": [READ, unknown]})
+    change = WRITE | {"inputSchema": {"type": "object"}}
+    reply = await _listing(declaration, {"tools": [READ, change, unknown]}, ("rewrite", "newer"))
     assert personal_protocol.public_personal_answer(
         DoorRequest(LIST, "2025-06-18"),
         reply,
         declaration=declaration,
         permitted_reads=("summary", "later"),
-    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ]}}
+        permitted_changes=("rewrite", "newer"),
+    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ, change]}}
 
 
 async def test_personal_listing_contains_only_effective_reviewed_reads():

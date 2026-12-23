@@ -31,11 +31,13 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Literal
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.identity import (
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
@@ -76,10 +78,12 @@ from daimon.adapters.mcp.tools.agent_chat import (
     still_waiting,
 )
 from daimon.adapters.mcp.tools.artifacts import register_hub_artifact_tools
+from daimon.adapters.mcp.tools.hub_changes import with_waiting_changes
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
@@ -91,6 +95,7 @@ from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.session_settle_state import conversation_grant_of
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import list_chat_standings
 from fastmcp import Context, FastMCP
@@ -348,8 +353,31 @@ async def _list_my_sessions_impl(
 
 
 def register_hub_tools(
-    mcp: FastMCP, runtime: McpRuntime, *, billing_config: BillingConfig | None
+    mcp: FastMCP,
+    runtime: McpRuntime,
+    *,
+    billing_config: BillingConfig | None,
+    desk: ChangeDesk | None = None,
 ) -> None:
+    async def _with_changes(
+        ctx: Context,
+        auth: AuthIdentity,
+        handle: str,
+        result: ToolResult,
+        turn_began: datetime | None,
+    ) -> ToolResult:
+        if desk is None or turn_began is None:
+            return result
+        try:
+            async with runtime.session_factory() as db:
+                grant = await conversation_grant_of(db, managed_session_id=handle)
+            return await with_waiting_changes(ctx, desk, result, grant, auth.account_id, turn_began)
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            log.warning("mcp.company_data.waiting_changes_unread", **database_failure_fields(error))
+            return result
+
     _provider_chat.install(runtime, billing_config)
 
     async def _admitted(
@@ -443,21 +471,22 @@ def register_hub_tools(
                 if handle is not None:
                     await _verify_account_owns_session(runtime, auth, handle)
                 try:
-                    return _ask_tool_result(
-                        await _ask_impl(
-                            runtime,
-                            auth,
-                            message,
-                            handle=handle,
-                            recheck=recheck,
-                            # A hub caller is a person, verified by their platform login.
-                            personal_memory=True,
-                            deadline=budget.wait_until,
-                            on_started=sent.append,
-                        )
+                    answer = await _ask_impl(
+                        runtime,
+                        auth,
+                        message,
+                        handle=handle,
+                        recheck=recheck,
+                        # A hub caller is a person, verified by their platform login.
+                        personal_memory=True,
+                        deadline=budget.wait_until,
+                        on_started=sent.append,
                     )
                 except AskStillRunning as running:
                     return _unfinished(_WORKING, running.handle)
+                return await _with_changes(
+                    ctx, auth, answer.handle, _ask_tool_result(answer), answer.turn_began
+                )
 
         task = keep(work())
         if await in_time(task, budget):
@@ -581,16 +610,17 @@ def register_hub_tools(
                         if wait_seconds <= 0
                         else max(1.0, min(wait_seconds, budget.wait_left()))
                     )
-                    return _turn_news_result(
-                        await _await_turn_impl(
-                            runtime,
-                            auth,
-                            handle,
-                            after=after,
-                            wait_seconds=wait,
-                            resume=resume,
-                            on_tick=still_waiting(ctx),
-                        )
+                    news = await _await_turn_impl(
+                        runtime,
+                        auth,
+                        handle,
+                        after=after,
+                        wait_seconds=wait,
+                        resume=resume,
+                        on_tick=still_waiting(ctx),
+                    )
+                    return await _with_changes(
+                        ctx, auth, handle, _turn_news_result(news), news.turn_began
                     )
         except TimeoutError:
             if not cut.expired():

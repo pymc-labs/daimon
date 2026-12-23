@@ -30,3 +30,9 @@ async def test_the_switch_starts_off_and_every_off_makes_a_new_number(db_nullpoo
 def test_the_command_is_registered_and_takes_only_on_or_off() -> None:
     result = CliRunner().invoke(app, ["company-data", "app-changes", "maybe"])
     assert result.exit_code == 2 and "say on or off" in result.output, result.output
+
+
+def test_turning_on_refuses_until_apps_can_confirm() -> None:
+    result = CliRunner().invoke(app, ["company-data", "app-changes", "on"])
+    assert result.exit_code == 1
+    assert result.output == "Apps can't confirm changes to company data yet.\n"
