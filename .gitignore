@@ -31,13 +31,17 @@ site/
 /docs/mcp-tools.md
 /docs/llms.txt
 
-# Local symlinks into the private companion repo. CLAUDE.md is tracked: it
-# carries the repo-wide conventions every contributor and coding agent needs.
+# Local symlinks into the private companion repo. AGENTS.md is tracked: it carries
+# the repo-wide rules, and CLAUDE.md is a symlink to it. The local names below add
+# to it, each for the coding agents that load that name.
 /infra
 /deploy/azure/**/*.json
 !/deploy/azure/azd/main.parameters.json
-/AGENTS.md
+/AGENTS.local.md
+/CLAUDE.local.md
+/GEMINI.md
 /.agents
+/.codex
 
 # Per-deployment Fly configs derived from *.example.toml templates.
 apps/notebook-host/fly.notebook.toml

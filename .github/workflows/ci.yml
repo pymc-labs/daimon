@@ -53,7 +53,7 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: python3 scripts/ci/plan.py tests --base "$BASE"
 
-  # The delivery-flow rules (CLAUDE.md, CONTRIBUTING.md), checked on the merge
+  # The delivery-flow rules (AGENTS.md, CONTRIBUTING.md), checked on the merge
   # result against its base. No path filter and no `needs`, so it always
   # reports and can be a required check. Stdlib only: no dependency install.
   conventions:

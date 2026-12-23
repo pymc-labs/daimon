@@ -38,6 +38,9 @@ FILES: dict[str, str] = {
     ".pre-commit-config.yaml": "tooling",
     "azure.yaml": "repo",
     "Makefile": "repo",
+    # The conventions tests check that each message names a section of these.
+    "AGENTS.md": "repo",
+    "CONTRIBUTING.md": "repo",
     "scripts/setup-test-db.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",

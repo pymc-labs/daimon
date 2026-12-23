@@ -28,7 +28,7 @@ readonly SELF="scripts/lint_designators.sh"
 # Code, config, tests and seeded defaults.
 readonly CODE_TREES=(packages apps scripts .github qa defaults tests)
 # Everything that ships in the repo, prose included.
-readonly ALL_TREES=("${CODE_TREES[@]}" docs deploy formal web README.md CONTRIBUTING.md CHANGELOG.md)
+readonly ALL_TREES=("${CODE_TREES[@]}" docs deploy formal web README.md AGENTS.md CONTRIBUTING.md CHANGELOG.md)
 # Generic account names that may appear in /home/<name>/ examples.
 readonly GENERIC_HOMES='(claude|daimon|harness|qa|work|user|runner|app|node|ubuntu|me|you|example)'
 

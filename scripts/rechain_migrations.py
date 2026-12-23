@@ -23,7 +23,7 @@ from pathlib import Path
 VERSIONS = Path("packages/core/alembic/versions")
 HEAD_FILE = Path("packages/core/alembic/head.txt")
 MERGE = "0168_merge_main_preview"
-_STALE = 'merge main, run scripts/rechain_migrations.py (CLAUDE.md "Migrations" item 3)'
+_STALE = 'merge main, run scripts/rechain_migrations.py (AGENTS.md "Migrations" item 3)'
 MAX_ID = 32  # alembic_version.version_num is varchar(32)
 _NUMBERED = re.compile(r"^(\d+)([a-z]?)_")
 
