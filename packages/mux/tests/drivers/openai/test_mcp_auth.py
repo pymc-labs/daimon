@@ -1136,7 +1136,7 @@ def test_shared_credential_requires_one_ref_under_the_first_url(
     assert refused.value.missing == (missing,), "mixed refs or foreign URLs refuse"
 
 
-@pytest.mark.parametrize("edit", ["url", "policy", "digest"])
+@pytest.mark.parametrize("edit", ["url", "policy", "lifted", "digest"])
 def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> None:
     context = _offline_context()
     raw: Object = {
@@ -1150,6 +1150,9 @@ def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> No
         tools[-1]["transport"] = {"type": "http", "server_url": URL + "/connectors/other"}
     elif edit == "policy":
         tools[-1]["allowed_tools"] = ["delete_everything"]
+    elif edit == "lifted":
+        listed = next(t for t in tools if t.get("allowed_tools"))
+        listed["allowed_tools"] = None
     else:
         intent = json.loads(str(metadata[KEY]))
         metadata[KEY] = json.dumps({**intent, "digest": "0" * 32})
