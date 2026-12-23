@@ -94,6 +94,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/simulated/", "simulated"),
     ("tests/", "tests"),
     ("qa/", "tests"),
+    # Live probes: no CI job runs them; their contract is a repo test.
+    ("probes/", "repo"),
     ("packages/mux/", "mux"),
     ("packages/door/daimon_door/", "door-runtime"),
     ("packages/door/", "door"),
