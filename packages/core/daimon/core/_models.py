@@ -4101,7 +4101,7 @@ class GitHubIssuedToken(Base):
     __tablename__ = "github_issued_tokens"
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'stored', 'delivered', 'revoked')"),
-        # Revoked rows are most of the table and no query reads them.
+        # Revoked rows are most of the table and only the prune reads them.
         Index(
             "ix_github_issued_tokens_live_session",
             "session_id",
@@ -4112,6 +4112,22 @@ class GitHubIssuedToken(Base):
             "router_session_id",
             postgresql_where=text("router_session_id IS NOT NULL AND status = 'delivered'"),
         ),
+        Index(
+            "ix_github_issued_tokens_live_expiry",
+            "expires_at",
+            postgresql_where=text("status IN ('stored', 'delivered')"),
+        ),
+        Index(
+            "ix_github_issued_tokens_due",
+            "revoke_after",
+            postgresql_where=text("status = 'delivered' AND revoke_after IS NOT NULL"),
+        ),
+        Index(
+            "ix_github_issued_tokens_closed",
+            "expires_at",
+            postgresql_where=text("status IN ('revoked', 'pending')"),
+        ),
+        Index("ix_github_issued_tokens_requester", "requester_account_id"),
     )
     token_id: Mapped[UuidPk]
     # Tenant deletion must revoke live installation tokens before this row cascades.

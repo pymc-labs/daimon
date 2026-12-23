@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -68,7 +69,7 @@ from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import new_thread_session
 from daimon.testing.ma_models import ma_agent
 from pydantic import SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 
 from .github_app_setup import seed_app_permission_groups
@@ -2401,3 +2402,146 @@ def test_repos_refused_at_mint_do_not_replace_the_session_every_turn() -> None:
     assert "repo_set" in identity_change_reasons(
         recorded.model_copy(update={"unavailable_repos": ()}), still_covered, now=now
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", ["before", "during"])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_idle_session_rotates_after_its_expired_tokens_are_closed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    closed: str,
+    fails: bool,
+) -> None:
+    """Several installations become one while the session is idle and its tokens expire.
+
+    The scheduler closes the expired rows before the rotation reads them, or while it runs.
+    A rotation that then fails has no old token to put back, so the session is archived.
+    """
+    tenant_id, agent_id = await _seed_multi_installation_grants(
+        db_session_factory, repos=((771, 101, True), (772, 201, False))
+    )
+    monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
+    minted = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal minted
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        minted += 1
+        return httpx.Response(201, json={"token": f"token-{minted}"})
+
+    async def prepare(*_args: Any, **kwargs: Any) -> AppSessionAccess:
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("anthropic", "vault_id")}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await prepare_app_access(db_session_factory, client, **kwargs)
+
+    async def close_expired(*_args: Any, **_kwargs: Any) -> None:
+        async with db_session_factory.begin() as session:
+            await github_issued_tokens.close_expired_tokens(
+                session, now=datetime.now(UTC), batch=10
+            )
+
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    config = GithubAppSettings(app_id="123", private_key=SecretStr("unused"))
+    initial = await prepare(
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        account_id=None,
+        provisional_session_id="pending-idle",
+        config=config,
+        fernet=fernet,
+        cache=PermissionCache(),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await finish_app_delivery(
+            db_session_factory,
+            client,
+            access=initial,
+            provisional_session_id="pending-idle",
+            session_id="idle",
+        )
+    snapshot = SessionSnapshot.model_validate(
+        {
+            "ma_agent_id": "agent",
+            "model_id": "model",
+            "system_sha256": None,
+            "skills_sha256": "skills",
+            "environment_id": "environment",
+            "github_mode": "app",
+            "repo_urls": ["https://github.com/owner771/repo101"],
+            "token_repo_urls": list(initial.token_repo_urls),
+            "token_scopes": initial.token_scopes,
+            "repo_url": None,
+            "repo_branch": None,
+            "memory_store_id": None,
+            "vault_id": "vault",
+            "tools_sha256": "tools",
+            "mcp_servers_sha256": "servers",
+            "env_sha256": None,
+            "agent_version": 1,
+            "agent_name": "Agent",
+        }
+    )
+    async with db_session_factory.begin() as session:
+        await new_thread_session(
+            session,
+            tenant_id=tenant_id,
+            thread_id="idle-thread",
+            ma_session_id="idle",
+            effective_config=snapshot,
+        )
+        await session.execute(
+            update(GitHubIssuedToken).values(expires_at=datetime.now(UTC) - timedelta(hours=2))
+        )
+        await session.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == 201))
+    if closed == "before":
+        await close_expired()
+    async with db_session_factory() as session:
+        forced = await session_installations_needing_rotation(session, session_id="idle")
+    assert forced, "the turn asks for a rotation by installation"
+    monkeypatch.setattr(github_app_session, "prepare_app_access", prepare)
+    monkeypatch.setattr(github_app_session, "rotate_session_repo_token", _done_call)
+    vault_writes = 0
+
+    async def write_vault(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal vault_writes
+        vault_writes += 1
+        await close_expired()
+        if fails:
+            raise RuntimeError("vault write failed")
+
+    archive = AsyncMock()
+    monkeypatch.setattr(github_app_session, "add_app_credentials", write_vault)
+    monkeypatch.setattr(github_app_session, "archive_session", archive)
+    monkeypatch.setattr(github_app_session, "revoke_app_access", AsyncMock())
+
+    async def rotate() -> AppSessionAccess:
+        return await rotate_live_app_tokens(
+            cast(AsyncAnthropic, None),
+            db_session_factory,
+            session_id="idle",
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            account_id=None,
+            vault_id="vault",
+            resource_ids={"https://github.com/owner771/repo101": "resource"},
+            config=config,
+            fernet=fernet,
+            installation_ids=forced,
+        )
+
+    if fails:
+        with pytest.raises(RuntimeError, match="vault write failed"):
+            await rotate()
+        assert vault_writes == 1, "no empty access is written over the vault"
+        archive.assert_awaited_once()
+        return
+    access = await rotate()
+    archive.assert_not_awaited()
+
+    assert [token.repo_ids for token in access.tokens] == [(101,)]
+    assert access.token_scopes == ()
+    async with db_session_factory() as session:
+        rows = list(await session.scalars(select(GitHubIssuedToken)))
+    assert sorted(row.status for row in rows) == ["delivered", "revoked", "revoked"]

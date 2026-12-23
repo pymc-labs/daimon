@@ -124,6 +124,7 @@ from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
 from daimon.core.stores.github_connect import delete_expired_flows
 from daimon.core.stores.github_issued_tokens import (
     LiveMcpAppSession,
+    close_expired_tokens,
     closed_app_session_for_id,
     decrypt_issued_token,
     finish_headless_app_session,
@@ -946,6 +947,10 @@ def _never_stopping() -> bool:
     return False
 
 
+#: One statement a tick; a backlog drains over the next ticks.
+_EXPIRED_TOKEN_BATCH = 2000
+
+
 # The three GitHub session steps end between two sessions once `stopping` is true:
 # a token swap cut in the middle can leave a session without its GitHub access.
 @scheduler_step
@@ -957,6 +962,12 @@ async def _sweep_github_app_tokens(
 ) -> None:
     if fernet is None:
         return
+    async with sm.begin() as session:
+        closed = await close_expired_tokens(
+            session, now=datetime.now(UTC), batch=_EXPIRED_TOKEN_BATCH
+        )
+    if closed:
+        log.info("scheduler.github_tokens_expired.closed", count=closed)
     async with sm() as session:
         stale = await select_stale_tokens(session)
         stale.extend(await select_abandoned_pending_tokens(session))

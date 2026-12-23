@@ -39,6 +39,7 @@ from daimon.adapters.scheduler.main import (
     _refresh_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # MCP token renewal
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # tick and usage-sweep loops
     _settle_promo_credit,  # pyright: ignore[reportPrivateUsage]  # test seam for the promo settlement wrapper
+    _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the token close step
     _sweep_github_issued_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the closed-token prune wrapper
     _sweep_long_jobs,  # pyright: ignore[reportPrivateUsage]  # long-job claim boundary
     _sweep_privacy_deletes,  # pyright: ignore[reportPrivateUsage]  # privacy retry boundary
@@ -3015,6 +3016,70 @@ async def test_github_token_prune_deletes_closed_rows_and_keeps_live_ones(
             (await session.execute(text("SELECT token_id FROM github_issued_tokens"))).scalars()
         )
     assert remaining == {young_revoked, old_delivered}
+
+
+async def test_github_token_sweep_closes_expired_rows_without_calling_github(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    token_prune_state: dict[str, datetime],
+) -> None:
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    ids: dict[str, uuid.UUID] = {}
+    for name, status, expired_ago in (
+        ("old", "delivered", timedelta(days=8)),
+        ("expired", "delivered", timedelta(hours=2)),
+        ("expired_stored", "stored", timedelta(hours=2)),
+        ("just_expired", "delivered", timedelta(minutes=30)),
+        ("live", "delivered", timedelta(minutes=-30)),
+    ):
+        ids[name] = uuid.uuid4()
+        await db_session.execute(
+            text("""
+            INSERT INTO github_issued_tokens
+                (token_id, tenant_id, agent_id, session_id, installation_id, repo_ids,
+                 permissions, grant_versions, expires_at, status)
+            VALUES (:token_id, :tenant, gen_random_uuid(), 'sesn_expiry', 77, ARRAY[1]::bigint[],
+                    '{}'::jsonb, '{}'::jsonb, :expires_at, :status)
+            """),
+            {
+                "token_id": ids[name],
+                "tenant": tenant.id,
+                "expires_at": now - expired_ago,
+                "status": status,
+            },
+        )
+    await db_session.commit()
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+
+    with (
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.revoke_token",
+            side_effect=AssertionError("called GitHub"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.select_stale_tokens", return_value=[]),
+    ):
+        await _sweep_github_app_tokens(db_session_factory, fernet=fernet)
+
+    async def statuses() -> dict[uuid.UUID, str]:
+        async with db_session_factory() as session:
+            rows = await session.execute(text("SELECT token_id, status FROM github_issued_tokens"))
+            return {row.token_id: row.status for row in rows}
+
+    assert await statuses() == {
+        ids["old"]: "revoked",
+        ids["expired"]: "revoked",
+        ids["expired_stored"]: "revoked",
+        ids["just_expired"]: "delivered",
+        ids["live"]: "delivered",
+    }
+    async with db_session_factory() as session:
+        audited = await session.scalar(text("SELECT count(*) FROM security_audit_events"))
+    assert audited == 0, "closing an expired token writes no audit row"
+
+    await _sweep_github_issued_tokens(db_session_factory)
+    assert ids["old"] not in await statuses(), "a closed row goes 7 days after its expiry"
+    assert ids["expired"] in await statuses()
 
 
 async def test_sweep_retired_turn_card_intents_swallows_sqlalchemy_error(
