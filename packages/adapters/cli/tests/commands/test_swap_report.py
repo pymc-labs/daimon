@@ -125,7 +125,11 @@ NAMES = parse_table(
             "move_note": "save_note",
             "compute_list_files": "show_files",
         },
-        "gone": {"erase_note": "Remove notes by hand."},
+        "gone": {
+            "erase_note": "Remove notes by hand.",
+            "total_note": "Ask for the new total in person.",
+        },
+        "off_to": {"total_note": "look_note"},
         "after_server": [],
     }
 )
@@ -1214,6 +1218,7 @@ PREVIEWS = {
     "gone": (1, "Remove notes by hand."),
     "allow": (0, "destination/post_note would save allow/chat"),
     "gone-off": (0, "toolset source/erase_note False always_ask"),
+    "gone-off-carried": (0, "destination/look_note would save deny/chat"),
     "off-elsewhere": (1, _dropped("deny", "other rooms in Space north")),
     "off-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
     "deny-elsewhere-room": (1, _dropped("deny", f"room {ROOM} in Space north")),
@@ -1454,11 +1459,14 @@ def _preview_tool(name: str, case: str) -> dict[str, object]:
     }
     if case == "gone-off":
         override["name"] = "erase_note"
+    if case == "gone-off-carried":
+        override["name"] = "total_note"
     off = {
         "override",
         "extension",
         "duplicate-config",
         "gone-off",
+        "gone-off-carried",
         "off-elsewhere",
         "off-elsewhere-room",
         "off-elsewhere-unserved-room",
@@ -2434,6 +2442,8 @@ async def test_swap_preview(
         assert last == "Would move 1 + already saved 0 + left 5 = 6 source rows"
     if case == "gone-off":
         assert last == TOTAL_ONE
+    if case == "gone-off-carried":
+        assert last == TOTAL_TWO
     if case == "override":
         assert "-> destination/post_note would save deny/chat" in result.stdout
         assert last == TOTAL_TWO
