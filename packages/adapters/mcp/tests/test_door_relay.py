@@ -817,6 +817,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
     from mux.contracts.ids import ModelRef, ThreadRef
     from mux.contracts.resources import AgentSpec, ProviderBinding
     from mux.state.lease import Slot
+    from structlog.testing import capture_logs
 
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
@@ -1117,8 +1118,22 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     else _json_reply(RESULT),
                 )
             )
-        listed = await send(LIST)
+        with capture_logs() as logs:
+            listed = await send(LIST)
         assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
+        refusals = [entry for entry in logs if entry["event"] == "door.hosted_request_refused"]
+        if case == "room":
+            assert refusals == []
+        elif case == "missing-mention":
+            assert refusals == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/list",
+                    "reason": "invocation",
+                }
+            ]
         if case == "stopped":
             refusal = "This run was stopped before I could return the answer."
         elif case.startswith("withdrawn"):

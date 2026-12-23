@@ -111,21 +111,22 @@ async def _offered_reads(
     pin: HostedReadPin,
     saved: BetaManagedAgentsAgent,
     credential: HostedCredential,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], str | None]:
     origin = pin.origin
-    if (
-        settings.mcp.public_url is None
-        or not saved_agent_matches(
-            saved,
-            tenant_id=origin.tenant_id,
-            ma_agent_id=origin.responder_ma_agent_id,
-            agent_name=origin.responder_name,
-            provider=pin.binding.provider,
-        )
-        or (registration, declaration)
-        not in eligible_agent_doors(settings, saved, provider=pin.binding.provider)
+    if settings.mcp.public_url is None:
+        return (), "public_url_missing"
+    if not saved_agent_matches(
+        saved,
+        tenant_id=origin.tenant_id,
+        ma_agent_id=origin.responder_ma_agent_id,
+        agent_name=origin.responder_name,
+        provider=pin.binding.provider,
     ):
-        return ()
+        return (), "saved_agent_mismatch"
+    if (registration, declaration) not in eligible_agent_doors(
+        settings, saved, provider=pin.binding.provider
+    ):
+        return (), "receiver_not_offered"
     connections = await door_connections(
         db, tenant_id=origin.tenant_id, agent_id=credential.agent_id, account_id=origin.account_id
     )
@@ -138,8 +139,9 @@ async def _offered_reads(
         other_receiver_urls=(registration.for_session(str(settings.mcp.public_url)).local_url,),
         normalize_name=native_server_name if pin.binding.provider == INLINE_REUSE.provider else str,
     ):
-        return ()
-    return declared_door_choice(registration, declaration).reads
+        return (), "receiver_conflict"
+    reads = declared_door_choice(registration, declaration).reads
+    return reads, None if reads else "no_declared_reads"
 
 
 async def listed_hosted_reads(
@@ -150,22 +152,27 @@ async def listed_hosted_reads(
     registration: DoorRegistration,
     credential: HostedCredential,
     saved: BetaManagedAgentsAgent,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], str | None]:
     async with read_only_snapshot(sessions) as db:
         pin = await identify_hosted_read(db, credential=credential)
         await _classify(db, pin, credential, "")
-        reads = await _offered_reads(
+        reads, refusal = await _offered_reads(
             db, settings, declaration, registration, pin, saved, credential
         )
+    if refusal is not None:
+        return (), refusal
     private = pin.lease.slot.thread.thread_id.startswith("dm:")
-    return tuple(
+    eligible = tuple(name for name in reads if private or name not in PERSONAL_GOOGLE_TOOLS)
+    if not eligible:
+        return (), "private_reads_only"
+    permitted = tuple(
         name
-        for name in reads
-        if (private or name not in PERSONAL_GOOGLE_TOOLS)
-        and operator_permits_door_read(
+        for name in eligible
+        if operator_permits_door_read(
             settings.tool_safety, server=declaration.name, tool=name, arguments=None
         )
     )
+    return permitted, None if permitted else "read_policy_denied"
 
 
 async def decide_hosted_read(
@@ -199,9 +206,10 @@ async def decide_hosted_read(
 
         async with read_decision_io(), read_only_snapshot(sessions) as db:
             pin = await identify_hosted_read(db, credential=credential)
-            if tool_name not in await _offered_reads(
+            offered, _ = await _offered_reads(
                 db, settings, declaration, registration, pin, saved, credential
-            ):
+            )
+            if tool_name not in offered:
                 raise ReadRefused("access")
             proof = await _classify(db, pin, credential, tool_name)
 

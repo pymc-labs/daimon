@@ -26,7 +26,12 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_JTI_CLAIM,
     DaimonJWTVerifier,
 )
-from daimon.adapters.mcp.door_relay import SessionRequest, receiver_tool_error, served_receiver
+from daimon.adapters.mcp.door_relay import (
+    SessionRequest,
+    log_hosted_refusal,
+    receiver_tool_error,
+    served_receiver,
+)
 from daimon.adapters.mcp.door_transport import canonical_path
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
@@ -286,6 +291,26 @@ def _handshake(request_id: JsonValue, method: str, key: str) -> Response | None:
     return None
 
 
+def _hosted_result(request_id: JsonValue, method: str, text: str) -> Response:
+    if method == "tools/list":
+        return _reply(request_id, {"tools": []})
+    return receiver_tool_error(request_id, text)
+
+
+def _hosted_refusal(
+    key: str,
+    request_id: JsonValue,
+    method: str,
+    reason: str,
+    *,
+    text: str = HOSTED_UNAVAILABLE_TEXT,
+) -> Response:
+    # A fail-closed answer is already a normal MCP result, so the hosted
+    # failure wrapper leaves it alone and does not report a connector error.
+    log_hosted_refusal(key, method, reason)
+    return _hosted_result(request_id, method, text)
+
+
 def _rpc_body(response: Response) -> dict[str, JsonValue]:
     try:
         body = strict_json(bytes(response.body).decode("utf-8"))
@@ -374,6 +399,7 @@ class ConnectorRelay:
                         if method == "notifications/initialized":
                             answer = Response(status_code=202)
                     elif method == "tools/list":
+                        log_hosted_refusal(key, method, "verifier_unavailable")
                         answer = _reply(message["id"], {"tools": []})
                     elif method in ("initialize", "ping"):
                         answer = _handshake(message["id"], method, key)
@@ -416,6 +442,16 @@ class ConnectorRelay:
         message, raw_body = parsed
         method = str(message["method"])
         hosted_request = provider_turn and "id" in message
+        # A rejected bearer has no trusted surface, including when a provider
+        # reconnects with a revoked credential.
+        if (
+            declared
+            and access is None
+            and header.lower().startswith("bearer ")
+            and "id" in message
+            and method in ("tools/list", "tools/call")
+        ):
+            log_hosted_refusal(key, method, "credential_rejected")
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (
             hosted_request
@@ -505,9 +541,7 @@ class ConnectorRelay:
             )
         if (handshake := _handshake(request_id, method, key)) is not None:
             return handshake
-        if method == "tools/list":
-            return _reply(request_id, {"tools": []})
-        return receiver_tool_error(request_id, text)
+        return _hosted_result(request_id, method, text)
 
     async def _handle_message(
         self,
@@ -534,7 +568,10 @@ class ConnectorRelay:
                 answer = _handshake(request_id, method, key)
                 assert answer is not None
                 return answer
+        tools_rpc = "id" in message and method in ("tools/list", "tools/call")
         if relay_off or (unbound and provider_turn and not hosted_receiver):
+            if relay_off and hosted_receiver and tools_rpc:
+                return _hosted_refusal(key, request_id, method, "relay_disabled")
             return Response(status_code=404 if relay_off else 403)
         if unbound and not hosted_receiver:
             if method == "notifications/initialized":
@@ -562,51 +599,81 @@ class ConnectorRelay:
             return answer
         saved = None
         ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-        async with asyncio.timeout_at(ready_by if provider_turn else None):
-            origin = (
-                await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
-                if turn is not None
-                else None
-            )
-            connector = None
-            if isinstance(origin, HostedReceiverOriginRow) and key in (
-                origin.hosted_receivers or ()
+        try:
+            async with asyncio.timeout_at(ready_by if provider_turn else None):
+                origin = (
+                    await self._origin(turn, include_hosted_receivers=turn.carded and not declared)
+                    if turn is not None
+                    else None
+                )
+                connector = None
+                if isinstance(origin, HostedReceiverOriginRow) and key in (
+                    origin.hosted_receivers or ()
+                ):
+                    return Response(status_code=404)
+                if origin is not None and turn is not None:
+                    if hosted_receiver and self._load_hosted_agent is not None:
+                        loaded = await self._load_hosted_agent(turn, origin)
+                        if loaded is None:
+                            return _hosted_refusal(
+                                key, request_id, method, "saved_agent_unavailable"
+                            )
+                        connectors, saved = loaded
+                    else:
+                        connectors = await self._turn_connectors(turn, origin)
+                    connector = connectors.get(key)
+        except Exception as error:
+            if hosted_receiver and (
+                isinstance(error, TimeoutError) or is_database_io_failure(error)
             ):
-                return Response(status_code=404)
-            if origin is not None and turn is not None:
-                if hosted_receiver and self._load_hosted_agent is not None:
-                    loaded = await self._load_hosted_agent(turn, origin)
-                    if loaded is None:
-                        return Response(status_code=503)
-                    connectors, saved = loaded
-                else:
-                    connectors = await self._turn_connectors(turn, origin)
-                connector = connectors.get(key)
+                reason = (
+                    "origin_lookup_timeout"
+                    if isinstance(error, TimeoutError)
+                    else "origin_lookup_unavailable"
+                )
+                return _hosted_refusal(key, request_id, method, reason)
+            raise
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
+            workspace = frozenset({f"discord:{claims.get('external_id')}"})
             write_call = (
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
-            if (
-                turn is not None
-                and turn.platform == "discord"
-                and not (turn.shared or turn.held or SEAL_CLAIM in claims)
-                and turn.token_jti is not None
-                and turn.expires_at is not None
-                and turn.confirmed_call_id is None
-                and origin is not None
-                and str(origin.id) == turn.chat_session_id
-                and origin.attended
-                and served is not None
-                and saved is not None
-                and served[1].workspaces == frozenset({f"discord:{claims.get('external_id')}"})
-                and isinstance(asker, str)
-                and asker.strip()
-                and self._signed_door is not None
-                and method in ("tools/list", "tools/call")
-                and not write_call
-            ):
+            # Keep the admission checks in order so the log names the first refusal.
+            if turn is None:
+                refusal = "turn_unbound"
+            else:
+                checks = (
+                    (turn.platform == "discord", "unsupported_platform"),
+                    (not turn.shared, "shared_turn"),
+                    (not turn.held, "held_turn"),
+                    (SEAL_CLAIM not in claims, "sealed_turn"),
+                    (turn.token_jti is not None, "credential_unregistered"),
+                    (turn.expires_at is not None, "credential_expiry_missing"),
+                    (turn.confirmed_call_id is None, "confirmed_call"),
+                    (origin is not None, "origin_missing"),
+                    (
+                        origin is not None and str(origin.id) == turn.chat_session_id,
+                        "origin_grant_mismatch",
+                    ),
+                    (origin is not None and origin.attended, "unattended_origin"),
+                    (served is not None, "receiver_unavailable"),
+                    (saved is not None, "saved_agent_unavailable"),
+                    (
+                        served is not None and served[1].workspaces == workspace,
+                        "receiver_workspace_mismatch",
+                    ),
+                    (isinstance(asker, str) and bool(asker.strip()), "asker_missing"),
+                    (self._signed_door is not None, "signed_handler_unavailable"),
+                    (tools_rpc, "unsupported_method"),
+                    (not write_call, "hosted_write"),
+                )
+                refusal = next((reason for passed, reason in checks if not passed), None)
+            if refusal is None:
+                assert turn is not None and turn.token_jti is not None
+                assert turn.expires_at is not None and isinstance(asker, str)
+                assert served is not None and saved is not None and self._signed_door is not None
                 hosted = HostedCredential(
                     turn.tenant_id,
                     turn.account_id,
@@ -619,14 +686,12 @@ class ConnectorRelay:
                 return await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )
-            if method == "tools/list":
-                return _reply(request_id, {"tools": []})
             message_text = (
                 "I can read company data, but I can’t make changes or save Gmail drafts here."
                 if write_call
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
-            return receiver_tool_error(request_id, message_text)
+            return _hosted_refusal(key, request_id, method, refusal, text=message_text)
         if origin is None or connector is None:
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
