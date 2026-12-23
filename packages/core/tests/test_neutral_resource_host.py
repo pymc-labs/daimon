@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 import pytest_asyncio
-from daimon.core import agent_fork
+from daimon.core import agent_fork, channel_rules
 from daimon.core.agent_fork import fork_host_agent
 from daimon.core.authz import Subject
 from daimon.core.channel_rules import set_channel_rule
@@ -573,6 +573,64 @@ async def test_add_refusals_precede_skill_mutation(setup: Setup, reason: str) ->
             )
     case.trace.assert_consumed()
     assert all(request.method == "GET" for request in case.trace.requests)
+
+
+@pytest.mark.parametrize("failure_at", ["catalog", "channel"])
+async def test_failed_native_channel_copy_removes_the_exact_agent(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, failure_at: str
+) -> None:
+    case = SDKCase(setup)
+    original = spec()
+    await case.seed_agent(original)
+    case.trace.queue(
+        reply("GET", "/agents/original", raw_agent(original, case.scope)),
+        reply("GET", "/agents/original", raw_agent(original, case.scope)),
+        reply("POST", "/agents", raw_agent(spec("team-alpha"), case.scope, "new-native")),
+        reply("DELETE", "/agents/new-native", {"id": "new-native", "deleted": True}),
+    )
+    failure = OSError(f"{failure_at} failed")
+    if failure_at == "catalog":
+        put_agent = PostgresNeutralCatalog.put_agent
+
+        async def fail_copy_publication(self, scope, catalog_id, agent, **kwargs):
+            if catalog_id == "team-alpha":
+                raise failure
+            return await put_agent(self, scope, catalog_id, agent, **kwargs)
+
+        monkeypatch.setattr(PostgresNeutralCatalog, "put_agent", fail_copy_publication)
+    else:
+
+        async def fail_channel_write(*args: object, **kwargs: object) -> None:
+            raise failure
+
+        monkeypatch.setattr(channel_rules, "write_channel_default", fail_channel_write)
+
+    anthropic = ScriptedTransport()
+    async with case.sdk() as sdk, anthropic.client() as legacy:
+        with pytest.raises(OSError, match=str(failure)) as caught:
+            await set_channel_rule(
+                legacy,
+                case.sessions,
+                tenant_id=uuid.UUID(case.scope.tenant_id),
+                platform="discord",
+                channel_id="123",
+                subject=Subject(is_admin=True, operator=True),
+                default=DeploymentDefault(agent_name="source"),
+                readers="own",
+                copy=True,
+                copy_from="source",
+                channel_label="Team Alpha",
+                resource_host=case.host(sdk),
+                actor_account_id=uuid.UUID(case.scope.account_id),
+            )
+        assert caught.value is failure
+    case.trace.assert_consumed()
+    assert not anthropic.requests
+    row = await case.catalog.get_agent(case.scope, "team-alpha")
+    if failure_at == "catalog":
+        assert row is None
+    else:
+        assert row is not None and row.agent.lifecycle == "deleted"
 
 
 async def test_source_owned_unversioned_pin_needs_native_default_resolution_before_copy_write(

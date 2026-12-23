@@ -27,6 +27,7 @@ from daimon.adapters.mcp.auth import verifier as auth_verifier
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
     TOKEN_JTI_CLAIM,
+    TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
 from daimon.adapters.mcp.connector_relay import (
@@ -67,6 +68,7 @@ from daimon.core.connector_relay import (
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, mint_agent_mcp_token, token_jti
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
@@ -81,7 +83,7 @@ from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
-from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
+from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token, revoke_mcp_token
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -1192,6 +1194,137 @@ def discovery_app() -> Starlette:
     return Starlette(
         routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST"])]
     )
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "ordinary"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "openai-unbound",
+        "openai-bound",
+        "openai-non-provider",
+        "gemini-unbound",
+        "gemini-bound",
+        "forged",
+        "revoked",
+        "rejected",
+        "practice",
+        "anonymous",
+    ],
+)
+async def test_openai_template_initialize_waits_for_a_turn(
+    rig: Rig, declared: bool, case: str, monkeypatch: pytest.MonkeyPatch
+):
+    # Keep the literal independent of the production constant so label drift fails this test.
+    openai_label = "openai-agent-turn"
+    rig.receivers = (_receiver("data"),)
+    key = "data" if declared else _KEY
+    relay = rig.relay()
+    verifier = DaimonJWTVerifier(secret=_SECRET.encode(), sessionmaker=rig.sessions)
+    relay._auth = verifier
+    now = dt.datetime.now(dt.UTC)
+    label = (
+        NO_CONFIRMATION_LABEL if case.startswith("gemini-") or case == "forged" else openai_label
+    )
+    if case == "rejected":
+        bearer = "invalid"
+    elif case == "anonymous":
+        bearer = None
+    else:
+        async with rig.sessions.begin() as session:
+            if case == "practice":
+                tenant = await make_tenant(session, id=EVAL_TENANT_ID)
+                account = await make_account(session, tenant=tenant)
+                tenant_id, account_id = tenant.id, account.id
+            else:
+                tenant_id, account_id = rig.tenant_id, rig.account_id
+            bearer = await mint_agent_mcp_token(
+                session,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                agent_id=rig.agent_id,
+                label=label,
+                secret=_SECRET.encode(),
+                now=now,
+                ttl_days=0.005,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface=None if case == "openai-non-provider" else "provider_turn",
+            )
+            if case == "revoked":
+                await revoke_mcp_token(session, jti=token_jti(bearer), now=now)
+        if case in {"openai-bound", "gemini-bound", "forged"}:
+            claims = jwt.decode(bearer, _SECRET, algorithms=["HS256"])
+            if case == "forged":
+                claims[TOKEN_LABEL_CLAIM] = openai_label
+            else:
+                claims["chat_session_id"] = rig.grant
+            bearer = jwt.encode(claims, _SECRET, algorithm="HS256")
+        if case not in {"revoked", "rejected"}:
+            access = await verifier.verify_receiver_token(bearer, receiver=key)
+            assert access is not None
+            assert access.claims[TOKEN_LABEL_CLAIM] == label
+            assert access.claims["no_confirmation_surface"] is (case != "openai-non-provider")
+
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer is not None else {}
+    events = []
+    monkeypatch.setattr(
+        connector_relay, "report_ops_event", lambda *args, **kwargs: events.append(args)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
+    ) as client:
+
+        async def send(method: str, **fields: JsonValue) -> httpx.Response:
+            return await client.post(
+                f"/mcp/connectors/{key}",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 9, "method": method, **fields},
+            )
+
+        with capture_logs() as logs:
+            initialized = await send("initialize")
+        if case == "openai-unbound":
+            assert initialized.status_code == 401
+            error = initialized.json()
+            assert error["error"] == "invalid_token"
+            assert initialized.headers["www-authenticate"] == (
+                f'Bearer error="invalid_token", error_description="{error["error_description"]}"'
+            )
+            assert [entry for entry in logs if entry["event"] == "door.hosted_request_refused"] == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": key,
+                    "method": "initialize",
+                    "reason": "turn_unbound",
+                }
+            ]
+            assert not any(entry["event"] == "connector_relay.hosted_failure" for entry in logs)
+            assert not events
+        elif not declared and case == "openai-non-provider":
+            assert (initialized.status_code, initialized.content) == (403, b"")
+        elif not declared and case in {"revoked", "rejected", "anonymous"}:
+            assert (initialized.status_code, initialized.content) == (401, b"")
+        else:
+            assert _result(initialized)["serverInfo"]["name"] == key
+        assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+
+        if case in {"openai-unbound", "gemini-unbound", "forged"}:
+            assert _result(await send("tools/list")) == {"tools": []}
+            called = _result(await send("tools/call", params={"name": "read", "arguments": {}}))
+            assert called["isError"] is True
+            assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+        elif case == "revoked":
+            listed = await send("tools/list")
+            if declared:
+                assert _result(listed) == {"tools": []}
+            else:
+                assert (listed.status_code, listed.content) == (401, b"")
+            assert (
+                await send("tools/call", params={"name": "read", "arguments": {}})
+            ).status_code == 401
+            assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
 
 
 @pytest.mark.parametrize(

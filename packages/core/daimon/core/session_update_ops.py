@@ -63,6 +63,7 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_restricted_receiver_credentials,
 )
+from daimon.core.receiver_offer_history import record_receiver_offers
 from daimon.core.session_compat import (
     ChangeReason,
     RemirrorVaultCredentials,
@@ -298,6 +299,7 @@ async def apply_update_ops(
     chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
     scoped_vault: str | None = None
+    prune_receiver_offers = partial(record_receiver_offers, agent=agent)
 
     if recorded.github_transport == "router":
         # A refresh point for the router record, like the vault refresh below.
@@ -435,11 +437,12 @@ async def apply_update_ops(
                 # The update replaces both arrays, so an installed receiver is sent again.
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
-                if recorded.receiver_bindings and settings is not None:
+                trimmed: set[str] = set()
+                if recorded.receiver_bindings and isinstance(settings, Settings):
                     from daimon.core.door_comparison import installed_door_pairs
                     from daimon.core.door_selection import report_receiver_name_conflict
 
-                    pairs = installed_door_pairs(
+                    pairs, trimmed = installed_door_pairs(
                         settings,
                         recorded,
                         agent,
@@ -479,24 +482,19 @@ async def apply_update_ops(
                         "mcp_servers_sha256": hash_mcp_servers(servers),
                     }
                 )
-                kept = {server.name for server, _ in pairs}
-                dropped = {
-                    (slot.name, slot.digest)
-                    for slot in recorded.receiver_bindings
-                    if slot.name not in kept
+                kept = {
+                    server.name: {config.name for config in toolset.configs}
+                    for server, toolset in pairs
                 }
-                if dropped:
-                    # A dropped receiver can be offered again when its configuration returns.
-                    snapshot = snapshot.model_copy(
+                declared = tuple(
+                    item.model_copy(
                         update={
-                            "receiver_offered": tuple(
-                                marker
-                                for marker in snapshot.receiver_offered
-                                if marker[:2] not in dropped
-                            )
+                            "writes": tuple(name for name in item.writes if name in kept[item.name])
                         }
                     )
-                declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
+                    for item in recorded.declared_receivers
+                    if item.name in kept
+                )
                 if scoped_vault is not None and promotes_receiver:
                     assert mcp.public_url is not None and mcp.jwt_secret is not None
                     assert chat_session_id is not None
@@ -519,6 +517,9 @@ async def apply_update_ops(
                     snapshot = snapshot.model_copy(
                         update={
                             "declared_receivers": declared,
+                            "receiver_tools_after_refresh": {
+                                name: tuple(sorted(tool_names)) for name, tool_names in kept.items()
+                            },
                             "receiver_vault_id": (
                                 recorded.receiver_vault_id
                                 if declared or snapshot.receiver_only
@@ -526,6 +527,13 @@ async def apply_update_ops(
                             ),
                         }
                     )
+                invalidated_offers = {
+                    (slot.name, slot.digest)
+                    for slot in recorded.receiver_bindings
+                    if slot.name in trimmed or slot.name not in kept
+                }
+                # A rollback can offer removed tools again.
+                snapshot = prune_receiver_offers(snapshot, invalidated=invalidated_offers)
                 applied.extend(("tools", "mcp_servers"))
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):

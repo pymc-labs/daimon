@@ -97,6 +97,7 @@ from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, Sessio
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
@@ -1011,6 +1012,9 @@ async def _run_admitted_dm_turn(
             "execution_incomplete", message="The run did not complete."
         )
     answer = extract_final_response(outcome.state.content)
+    if not (origin == "routine" and own_dm_reach):
+        # Owner routines go to the routine outbox, which formats them on delivery.
+        answer = display_reply_links(answer)
     if not answer and not may_end_empty:
         answer = "The reply finished without text."
     return _DmTurn(

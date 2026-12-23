@@ -565,14 +565,23 @@ async def test_live_discord_private_admission(
     case,
     reason,
 ):
+    from daimon.core import discord_admission
     from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
     from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import discord_admission_kv
     from daimon.testing.db import statements
 
     from packages.adapters.discord.tests.audience_fakes import rest_member
     from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
 
     api = _api()
+    # This test checks who is admitted. Give its real database transactions and
+    # fake Discord scan their own budgets instead of using the service's latency limits.
+    monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SCAN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_CLAIM_TTL", timedelta(seconds=70))
+    monkeypatch.setattr(api, "FACTS_WAIT_S", 60.0)
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
@@ -602,8 +611,6 @@ async def test_live_discord_private_admission(
         request = replace(request, deployment_default=DeploymentDefault())
         await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
     if case in ("observation-invalidated", "observation-expired"):
-        from daimon.core.stores import discord_admission_kv
-
         now = _at(3)
 
         async def db_now(session):

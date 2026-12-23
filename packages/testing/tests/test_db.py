@@ -14,6 +14,7 @@ import uuid
 import pytest
 from daimon.core import agent_identity
 from daimon.core._models import Base
+from daimon.testing import db as db_fixtures
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
     _assert_committing_pool_clean,  # pyright: ignore[reportPrivateUsage]
@@ -618,7 +619,9 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
     started = asyncio.Event()
     rollback_started = asyncio.Event()
     release_rollback = asyncio.Event()
+    drain_reached_faces = asyncio.Event()
     original_exit = AsyncSessionTransaction.__aexit__
+    cancel_faces = agent_identity.cancel_pending_agent_faces
 
     async def delayed_exit(self: AsyncSessionTransaction, *args: object) -> None:
         rollback_started.set()
@@ -629,6 +632,10 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
         await session.execute(text("SELECT id FROM tenants FOR KEY SHARE"))
         started.set()
         await asyncio.Event().wait()
+
+    def observe_drain_cancellation() -> None:
+        cancel_faces()
+        drain_reached_faces.set()
 
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
@@ -644,19 +651,24 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
             default_agent_name=None,
         )
         assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await started.wait()
         # Existing suite-local autouse fixtures may request cancellation first.
         # The shared DB cleanup must still see and await that task's rollback.
-        agent_identity.cancel_pending_agent_faces()
-        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        cancel_faces()
+        await rollback_started.wait()
+        monkeypatch.setattr(
+            agent_identity, "cancel_pending_agent_faces", observe_drain_cancellation
+        )
         drain = asyncio.create_task(_drain_background_tasks())
-        await asyncio.sleep(0)
+        # Also wake if the drain exits before reaching face cancellation.
+        drain.add_done_callback(lambda _: drain_reached_faces.set())
+        await drain_reached_faces.wait()
         assert task.cancelling() == 1, "cleanup must not interrupt an in-flight rollback"
         assert not drain.done(), "cleanup must wait for the shielded SQLAlchemy rollback"
         release_rollback.set()
-        await asyncio.wait_for(drain, timeout=2)
+        await drain
         assert task.done(), "cleanup must await cancellation and transaction rollback"
-        await asyncio.wait_for(_drop_schema(engine, schema), timeout=10)
+        await _drop_schema(engine, schema)
     finally:
         release_rollback.set()
         if drain is not None and not drain.done():
@@ -683,26 +695,33 @@ async def test_background_face_transaction_finishes_before_fresh_schema_drop(
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
     schema: str | None = None
-    fresh = _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"])
+    schema_dropped = False
+
+    async def drop_after_face(engine: AsyncEngine, name: str) -> None:
+        nonlocal schema_dropped
+        assert task is not None and task.done(), "the face must finish before schema drop"
+        await _drop_schema(engine, name)
+        schema_dropped = True
+
     try:
-        session = await fresh.__aenter__()
-        schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
-        task = agent_identity.queue_agent_face(
-            async_sessionmaker(session.bind),
-            tenant_id=uuid.uuid4(),
-            agent_name="fresh-teardown-race",
-            metadata=None,
-            default_agent_name=None,
-        )
-        assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
-        await asyncio.wait_for(fresh.__aexit__(None, None, None), timeout=10)
-        assert task is not None and task.done()
+        async with _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"]) as session:
+            schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
+            task = agent_identity.queue_agent_face(
+                async_sessionmaker(session.bind),
+                tenant_id=uuid.uuid4(),
+                agent_name="fresh-teardown-race",
+                metadata=None,
+                default_agent_name=None,
+            )
+            assert task is not None
+            await started.wait()
+            monkeypatch.setattr(db_fixtures, "_drop_schema", drop_after_face)
+        assert schema_dropped
     finally:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if schema is not None:
+        if schema is not None and not schema_dropped:
             cleanup = build_test_engine(
                 os.environ["DAIMON_DATABASE__TEST_URL"], schema, poolclass=NullPool
             )

@@ -460,7 +460,8 @@ def test_destination_shape(platform: str, kind: str, destination_id: str, ok: bo
 
 
 def test_the_fallback_post_carries_the_tail() -> None:
-    assert render_fallback_post(_row()).endswith("\n\nAll green.")
+    row = _row(delivery_payload="All [green](/workspace/outputs/report.txt).")
+    assert render_fallback_post(row).endswith("\n\nAll green.")
 
 
 def test_the_fallback_post_names_the_agent_unless_the_post_carries_its_identity() -> None:
@@ -526,7 +527,12 @@ def test_the_fallback_post_keeps_a_schedule_it_cannot_say_exactly_as_cron() -> N
 def test_the_fallback_dm_names_agent_and_schedule_then_why_then_the_result(
     reason: str, why: str
 ) -> None:
-    row = _row(agent_name="research", cron_expr="0 9 * * *", timezone="UTC")
+    row = _row(
+        agent_name="research",
+        cron_expr="0 9 * * *",
+        timezone="UTC",
+        delivery_payload="All [green](/workspace/outputs/report.txt).",
+    )
     assert render_fallback_dm(row, reason) == (
         f"research, every day at 09:00 UTC\n\n{why}\n\nAll green."
     ), "each line of the DM sits a blank line from the next"

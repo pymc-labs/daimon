@@ -585,7 +585,7 @@ async def decide_room_write(
 def installed_read_pause(
     call: ToolCall,
     slot: DeclaredReceiver,
-    registration: DoorRegistration,
+    registration: DoorRegistration | None,
     declaration: DoorServer | None,
     *,
     agent_name: str,
@@ -603,7 +603,8 @@ def installed_read_pause(
     )
 
     if (
-        declaration is None
+        registration is None
+        or declaration is None
         or agent_name not in declaration.agents
         or call.server_name != slot.name
         or registration.name != slot.name

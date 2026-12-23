@@ -777,7 +777,7 @@ async def test_watch_report_turn_also_requires_explicit_unattended():
 @pytest.mark.parametrize(
     ("final", "may_end_empty", "answer"),
     [
-        ("report", False, "report"),
+        ("[report](/workspace/outputs/report.txt)", False, "report"),
         ("", False, "The reply finished without text."),
         ("", True, ""),
     ],

@@ -626,7 +626,7 @@ class TeamsTurnLifecycle(OutputGate):
     def _answer_text(self, state: TurnState) -> str:
         sealed = extract_sealed_responses(state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS)
         parts = [text for _, text in sealed]
-        if final := extract_final_response(state.content):
+        if final := extract_final_response(state.content, display=True):
             parts.append(final)
         return "\n\n".join(parts)
 

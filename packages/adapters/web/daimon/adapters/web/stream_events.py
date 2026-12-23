@@ -50,7 +50,7 @@ def view_of(
 ) -> ReplyView:
     """The reply in `content`. `hidden` are steps an earlier segment showed finished;
     `shown_text` is the answer it showed, so this segment carries only what follows."""
-    text = extract_final_response(list(content))
+    text = extract_final_response(list(content), display=True)
     if shown_text and text.startswith(shown_text):
         text = text[len(shown_text) :].lstrip()
     steps = tuple(
