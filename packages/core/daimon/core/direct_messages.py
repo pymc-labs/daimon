@@ -523,11 +523,7 @@ async def dm_watch_source(
 async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
     """Delete the conversation and retire its sessions, then refuse with the sealed copy."""
     async with deps.sessionmaker.begin() as session:
-        retired = await quarantine_conversation(session, conversation=conversation)
-    if retired is None:
-        raise DirectMessageAccessRevoked(
-            "delivery_access_revoked", message="Private access revoked."
-        )
+        closed, retired = await quarantine_conversation(session, conversation=conversation)
     for session_id in retired:
         with suppress(anthropic.APIError):
             scope = resource_scope(
@@ -547,6 +543,10 @@ async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
                 scope=scope,
                 session_ref=ref,
             ).archive()
+    if not closed:
+        raise DirectMessageAccessRevoked(
+            "delivery_access_revoked", message="Private access revoked."
+        )
     raise DirectMessageAccessRevoked("source_sealed", message=SEALED_SINCE_MESSAGE)
 
 
