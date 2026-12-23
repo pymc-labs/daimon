@@ -32,10 +32,13 @@ from daimon.core.place_decision import (
 )
 from daimon.core.stores import agent_owners, connection_consents
 from daimon.core.stores import connections as store
+from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import SignIn
+from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.spaces import space_ids
 from daimon.core.web_roles_rules import is_admin, role_of_account
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
@@ -117,6 +120,31 @@ class AgentTurn:
             self.place.platform,
             self.conversation,
         )
+
+
+async def turn_of(session: AsyncSession, origin: TurnOriginRow, place: CallPlace) -> AgentTurn:
+    """The turn a record is of, with the person who asks now: `place.person`, never the
+    session's or the credential's owner. Nobody asks in a turn no person started, in a
+    helper's turn (its person asked another agent), in one held for outsiders or when the
+    sender is one."""
+    person = None
+    asks = place.entry == "turn" and place.attended and place.held is None
+    if asks and origin.helper_of is None and not origin.sender_foreign and place.person:
+        found = await get_account_with_tenant(session, account_id=place.person)
+        if (
+            found is not None
+            and found.tenant_id == origin.tenant_id
+            and found.platform_user_id is not None
+            and found.foreign_home_id is None
+        ):
+            person = Person(
+                found.tenant_id,
+                found.account_id,
+                found.platform,
+                found.platform_user_id,
+                found.external_id,
+            )
+    return AgentTurn(place, origin.responder_ma_agent_id, person, origin.session_thread_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,4 +337,5 @@ __all__ = [
     "reasons",
     "room_answer",
     "room_of",
+    "turn_of",
 ]

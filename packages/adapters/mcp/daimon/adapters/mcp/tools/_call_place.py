@@ -29,31 +29,39 @@ async def call_place(
     runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
 ) -> CallPlace:
     """Where this call is and whom it is for, using the caller's session when supplied."""
+    return (await placed_turn(runtime, auth, session=session))[0]
+
+
+async def placed_turn(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
+) -> tuple[CallPlace, TurnOriginRow | None]:
+    """`call_place`, and the turn record it was read from, None outside a chat turn."""
     held = auth.hold.channel_id if auth.hold is not None else None
     unknown = CallPlace.unknown(auth.tenant_id, auth.platform or "", held=held)
     if auth.routine_id is not None:
-        return await _routine_place(runtime, auth, unknown, session=session)
+        return await _routine_place(runtime, auth, unknown, session=session), None
     origin = await get_session_turn_origin(runtime, auth, session=session) or await _web_origin(
         runtime, auth, session=session
     )
     if origin is not None:
-        return of_turn(
+        place = of_turn(
             origin,
             person=auth.requester_account_id or origin.account_id,
             asker_user_id=None if origin.platform == "web" else auth.platform_user_id,
             held=held,
         )
+        return place, origin
     bound = token_channel_id(auth)
     if bound is not None and auth.token_kind == "agent" and not auth.is_chat_execution:
         return of_bound_key(
             auth.tenant_id, platform=auth.platform or "", person=auth.account_id, room=bound,
             held=held,
-        )  # fmt: skip
+        ), None  # fmt: skip
     if _personal(auth):
-        return of_personal(auth.tenant_id, person=auth.account_id)
+        return of_personal(auth.tenant_id, person=auth.account_id), None
     # Any other credential (a turn or run whose record is gone, an older chat or watch
     # credential with no session, a Slack turn's, an operator's) proves no place.
-    return unknown
+    return unknown, None
 
 
 def _personal(auth: AuthIdentity) -> bool:
@@ -128,4 +136,4 @@ async def _web_origin(
     return origin
 
 
-__all__ = ["call_place"]
+__all__ = ["call_place", "placed_turn"]

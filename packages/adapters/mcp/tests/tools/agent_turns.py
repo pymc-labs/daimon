@@ -1,0 +1,122 @@
+"""An agent's running turns over a real database: the turn records Daimon writes and the
+credentials it signs for each kind of run."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core.config import Settings
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.domain import AccountRow, FeatureTarget, Role, TenantRow, TurnOriginRow
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import settings as make_settings
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+AGENT = "agent_analyst"
+GRANT = "grant-1"
+
+
+@dataclass
+class Turns:
+    """A workspace with one agent and two people, `ana` ("u-ana") and `ben` ("u-ben")."""
+
+    runtime: McpRuntime
+    tenant: TenantRow
+    ana: AccountRow
+    ben: AccountRow
+    router: MARouter = field(repr=False)
+
+    @property
+    def agent_id(self) -> uuid.UUID:
+        return derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
+
+    def auth(self, account_id: uuid.UUID | None = None, **fields: Any) -> AuthIdentity:
+        """The agent's session credential for `account_id`, by default Ana's."""
+        given: dict[str, Any] = {
+            "account_id": account_id or self.ana.id,
+            "tenant_id": self.tenant.id,
+            "role": Role.USER,
+            "platform": "discord",
+            "external_id": self.tenant.external_id,
+            "platform_user_id": "u-ana",
+            "chat_agent_id": self.agent_id,
+            "chat_session_id": GRANT,
+        }
+        return AuthIdentity(**(given | fields))
+
+    async def turn(
+        self, asker: AccountRow | None = None, *, dm: bool = True, **fields: Any
+    ) -> TurnOriginRow:
+        """A running turn, by default Ana's in a private chat."""
+        now = datetime.now(UTC)
+        room = "D1" if dm else "C1"
+        given: dict[str, Any] = {
+            "tenant_id": self.tenant.id,
+            "account_id": (asker or self.ana).id,
+            "platform": "discord",
+            "parent_channel_id": room,
+            "thread_id": room if dm else "T1",
+            "responder_ma_agent_id": AGENT,
+            "responder_name": "Analyst",
+            "configuration_target_ma_agent_id": None,
+            "configuration_target_name": None,
+            "role": Role.USER,
+            "expires_at": now + timedelta(hours=1),
+            "now": now,
+            "sender_foreign": False,
+            "shared_channel": False,
+            "chat_session_id": GRANT,
+            "platform_channel_id": None if dm else "T1",
+        }
+        async with self.runtime.session_factory.begin() as session:
+            return await create_origin(session, **(given | fields))
+
+    async def feature(self, key: str, value: str) -> None:
+        agent = key == "agent_connections"
+        async with self.runtime.session_factory.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=self.tenant.id,
+                target=FeatureTarget("agent", agent_id=AGENT)
+                if agent
+                else FeatureTarget("workspace"),
+                key=key,
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+
+async def agent_turns(
+    sessions: async_sessionmaker[AsyncSession], settings: Settings | None = None
+) -> Turns:
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        people: list[AccountRow] = []
+        for user in ("u-ana", "u-ben"):
+            account = await make_account(session, tenant=tenant)
+            await make_platform_principal(
+                session, platform="discord", external_id=user, tenant=tenant, account=account
+            )
+            people.append(account)
+    agent = ma_agent(id=AGENT, name="Analyst", tenant_id=tenant.id)
+    router = MARouter()
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    runtime = McpRuntime(
+        session_factory=sessions,
+        client=build_fake_anthropic(router.dispatch),
+        settings=settings or make_settings(),
+        deployment_default=DeploymentDefault(),
+    )
+    return Turns(runtime, tenant, people[0], people[1], router)
