@@ -75,12 +75,12 @@ def registration_digest(door: DoorServer) -> str:
     return digest(json.dumps(fields, sort_keys=True, separators=(",", ":")))
 
 
-def door_declaration_digests(identity: McpIdentitySettings) -> dict[str, str]:
+def door_declaration_digests(identity: McpIdentitySettings) -> list[dict[str, str]]:
     """Return each declared receiver's digest for startup logs."""
-    return {
-        door.name: registration_digest(door)
+    return [
+        {"name": door.name, "digest": registration_digest(door)}
         for door in sorted(identity.doors, key=lambda door: door.name)
-    }
+    ]
 
 
 def _ordinary_addresses(

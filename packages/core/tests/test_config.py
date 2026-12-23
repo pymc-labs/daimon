@@ -1604,6 +1604,7 @@ def test_declared_door_refuses_ordinary_collision_in_either_order(collision: str
 
 def test_door_declaration_log_fields() -> None:
     from daimon.core.door_registration import door_declaration_digests, registration_digest
+    from daimon.core.observability import redact_log_event
 
     identity = McpIdentitySettings.model_validate(
         {
@@ -1617,20 +1618,26 @@ def test_door_declaration_log_fields() -> None:
                 },
                 _door_input()
                 | {
-                    "name": "archive",
-                    "url": "https://archive.example/mcp",
-                    "audience": "archive",
+                    "name": "auth-data",
+                    "url": "https://auth.example/mcp",
+                    "audience": "auth-data",
                 },
             ]
         }
     )
-    orchard, archive = identity.doors
+    orchard, auth_data = identity.doors
 
-    assert door_declaration_digests(identity) == {
-        "archive": registration_digest(archive),
-        "orchard-ledger": registration_digest(orchard),
+    event = redact_log_event(
+        None, "info", {"event": "door.declaration", "receivers": door_declaration_digests(identity)}
+    )
+    assert event == {
+        "event": "door.declaration",
+        "receivers": [
+            {"name": "auth-data", "digest": registration_digest(auth_data)},
+            {"name": "orchard-ledger", "digest": registration_digest(orchard)},
+        ],
     }
-    assert door_declaration_digests(McpIdentitySettings()) == {}
+    assert door_declaration_digests(McpIdentitySettings()) == []
 
 
 def test_registration_digest_tracks_scope_but_ignores_set_order() -> None:
