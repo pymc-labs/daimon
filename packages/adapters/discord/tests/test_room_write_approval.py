@@ -27,6 +27,7 @@ from daimon.core.door_write_face import (
     ThreadApproval,
     render_stored_approval,
 )
+from daimon.core.posted_controls.lifecycle import drain_card_edits, queue_card_edit
 from daimon.core.stores import mux_state, turn_origins
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
@@ -39,6 +40,7 @@ from daimon.testing.turn_fakes import FakeAnthropic, YieldEvent, run_turn_on_leg
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Lease, Slot
 from sqlalchemy import event as sql_event
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -288,6 +290,75 @@ class RunningCard:
 
     async def stored(self):
         return (await self.case.rows())[self.issued.row.id]
+
+
+@pytest.mark.parametrize(
+    "loss", ["before_send", "before_enable", "queued_enable", "before_delete", "before_retry"]
+)
+async def test_card_writes_stop_at_lease_loss(card_case, loss):
+    card = RunningCard(card_case)
+    held = loss != "before_send"
+    card.cards = RoomWriteApprovals(
+        may_edit=lambda: held,
+        wait_for_edit_retry=lambda _: lose_lease(),
+    )
+
+    async def lose_lease():
+        nonlocal held
+        held = False
+
+    original_apply = card.apply_live
+    edit_attempts = []
+
+    async def apply(build):
+        event = build(compare)
+        if isinstance(event, proofs.Post):
+            if loss == "before_delete":
+                await lose_lease()
+                raise ExecutionRefused("changed")
+            if loss == "before_retry":
+                raise ExecutionRefused("changed")
+            result = await original_apply(build)
+            if loss == "before_enable":
+                await lose_lease()
+            return result
+        return await original_apply(build)
+
+    async def stop_if_enabled(_view):
+        card.stopped.set()
+
+    async def edit_if_held(_view):
+        edit_attempts.append(held)
+        raise OSError("Discord disconnected")
+
+    card.apply_live = apply
+    card.transport.before_enable_ack = stop_if_enabled
+    if loss == "before_retry":
+        card.transport.reject_delete = True
+        card.transport.before_edit = edit_if_held
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        if loss == "queued_enable":
+            release = asyncio.Event()
+            blocker = queue_card_edit(
+                release.wait(), card_key=("discord", 44), failure_errors=(), failed_event="blocked"
+            )
+            run = tasks.create_task(card.run())
+            try:
+                while not card.cards._waiters:
+                    await asyncio.sleep(0)
+                await lose_lease()
+            finally:
+                release.set()
+                await blocker
+            assert not (await run).allow
+        else:
+            assert not (await card.run()).allow
+        assert await drain_card_edits(1) == 0
+    assert len(card.transport.sent) == int(loss != "before_send")
+    assert len(card.transport.visible) == len(card.transport.sent)
+    assert not card.transport.edits
+    assert edit_attempts == ([True] if loss == "before_retry" else [])
+    assert not any(isinstance(event, proofs.EnableAck) for event in card.events)
 
 
 @pytest.mark.parametrize(
@@ -1033,6 +1104,7 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         ("suppressed", "unknown"),
         ("before_sweep", "unknown"),
         ("lost_answer", "saved"),
+        ("restart_pending", "saved"),
         ("lost_answer", "refused"),
         ("other_change", "unknown"),
         ("lookup_failed", "unknown"),
@@ -1088,13 +1160,28 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
         return decision.retire_unsent
 
     second.cards = RoomWriteApprovals(wait_for_poll=poll, timeout_at=second.timeout_at)
-    restarted = RoomWriteApprovals(wait_for_poll=poll)
+    restarted = RoomWriteApprovals(
+        wait_for_poll=poll, wait_for_edit_retry=lambda _: asyncio.sleep(0)
+    )
     check = "Check whether it was saved before asking again."
     unchanged = "Nothing changed.\n\nAsk again if you still want this."
     handled = "Already handled.\n\nThis request was not sent again."
     try:
         async with asyncio.timeout(4):
             await approve(first)
+            deleted_snapshot = None
+            if order == "restart_pending":
+                await first.transport.send(
+                    view=_view(
+                        "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                assert (
+                    await case.commit(
+                        proofs.Post(row.id, 0, "45", True, compare=compare), seconds=4
+                    )
+                ).outcome is proofs.Outcome.POSTED
             if order == "expired":
 
                 async def expire(_view):
@@ -1119,7 +1206,7 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
                 claimed = await case.claimed(seconds=19)
                 assert claimed.id == first.issued.row.id
             else:
-                if order != "suppressed":
+                if order not in ("suppressed", "restart_pending"):
                     retire_second = await approve(second)
                 claimed = await case.claimed(seconds=6)
                 assert claimed.id == first.issued.row.id
@@ -1127,19 +1214,32 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
                     second.stopped.set()
                 if order in ("lost_answer", "other_change", "lookup_failed", "deleted"):
                     await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=7)
-                if order in ("lookup_failed", "deleted"):
+                if order == "lookup_failed":
+                    fail_once = True
                     read = proofs.observe_card_proof
 
                     async def fail_for_unsent_card(db, *, proof, **kwargs):
-                        if proof == row.id:
-                            if order == "deleted":
-                                return None
+                        nonlocal fail_once
+                        if proof == row.id and fail_once:
+                            fail_once = False
                             raise OSError("database unavailable")
                         return await read(db, proof=proof, **kwargs)
 
                     monkeypatch.setattr(proofs, "observe_card_proof", fail_for_unsent_card)
                 second.now = at(8)
-                await retire_second()
+                if order == "deleted":
+                    async with case.factory.begin() as db:
+                        deleted_snapshot = await proofs.recent_posted_cards(
+                            db, clock=second.db_clock
+                        )
+                        assert row.id in {candidate.id for candidate in deleted_snapshot}
+                        await db.execute(
+                            text("DELETE FROM write_proofs WHERE id = :id"), {"id": row.id}
+                        )
+                if order != "restart_pending":
+                    await retire_second()
+                if order == "deleted":
+                    assert row.id not in await case.rows()
 
             live_initial = _text(first.transport.visible[45])
             first.now = at(37 if order in ("sweep", "before_sweep") else 22)
@@ -1165,8 +1265,11 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
             channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=messages.__getitem__))
             async with case.factory() as db:
                 candidates = await proofs.recent_posted_cards(db, clock=first.db_clock)
+            if order == "lookup_failed":
+                # A finished card gets one failed startup read too.
+                fail_once = True
             await restarted.reconcile_startup(
-                candidates,
+                deleted_snapshot if deleted_snapshot is not None else candidates,
                 client=SimpleNamespace(
                     user=author, get_partial_messageable=lambda *_, **__: channel
                 ),
@@ -1179,9 +1282,25 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
                 edit = messages[message_id].edit.await_args
                 return _text(edit.kwargs["view"] if edit else original_views[message_id])
 
+            if order == "restart_pending":
+                assert displayed(45).endswith(check)
+                assert (await second.stored()).status == "pending"
+                await case.commit(settlement(claimed, proofs.Success("saved")), seconds=23)
+                await refresh(restarted)
+                assert displayed(45).endswith(handled)
+                return
             assert displayed(44).endswith(check)
             if order == "deleted":
                 assert live_initial.endswith("Approved.\n\nThe change will start in a moment.")
+                messages[45].edit.assert_not_awaited()
+                return
+            if order == "lookup_failed":
+                assert live_initial.endswith(check)
+                assert live_unresolved.endswith(unchanged)
+                assert [call.args[0] for call in channel.fetch_message.await_args_list].count(
+                    45
+                ) == 2
+                assert displayed(45).endswith(unchanged)
                 messages[45].edit.assert_not_awaited()
                 return
             expected = unchanged if order == "other_change" else check
@@ -1329,7 +1448,7 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
 
     async def wait_for_poll():
         tick = asyncio.get_running_loop().create_future()
-        ticks.put_nowait(tick)
+        ticks.put_nowait((asyncio.current_task(), tick))
         await tick
 
     restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll)
@@ -1361,24 +1480,18 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
             sessions=card.case.factory,
             db_clock=card.db_clock,
         )
-        assert "This request has ended." in _text(open_message.edit.await_args.kwargs["view"])
         if loss == "lease_expires":
+            assert "couldn't confirm" in _text(open_message.edit.await_args.kwargs["view"])
             async with asyncio.timeout(4):
-                tick = await ticks.get()
+                polling = dict([await ticks.get(), await ticks.get()])
                 held_message.edit.assert_not_awaited()
                 assert (await card.stored()).status == "approved"
                 card.now = at(21)
-                watch = restarted._refreshing[row.id]
-                tick.set_result(None)
-                next_tick = asyncio.create_task(ticks.get())
-                try:
-                    done, _ = await asyncio.wait(
-                        (watch, next_tick), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    assert watch in done
-                finally:
-                    next_tick.cancel()
-                    await asyncio.gather(next_tick, return_exceptions=True)
+                for proof_id in (row.id, sibling.id):
+                    watch = restarted._refreshing[proof_id]
+                    polling[watch].set_result(None)
+                    await asyncio.shield(watch)
+        assert "This request has ended." in _text(open_message.edit.await_args.kwargs["view"])
         assert (await card.stored()).status == "retired"
         assert "Nothing changed." in _text(held_message.edit.await_args.kwargs["view"])
     finally:
