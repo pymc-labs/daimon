@@ -9,13 +9,15 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from daimon.adapters.discord import audience_sync
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import discord_raw_facts as raw_store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.discord_raw_facts import (
     Channel,
     Member,
@@ -26,6 +28,7 @@ from daimon.core.stores.discord_raw_facts import (
 )
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import set_provision_status
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -433,41 +436,267 @@ async def test_a_lost_single_change_leaves_no_trusted_raw_facts_until_a_whole_se
     assert raw is not None and raw.usable(clock.now)
 
 
-async def test_a_stalled_switch_read_counts_as_off_and_the_room_facts_still_publish(
-    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def retry_pauses(monkeypatch: pytest.MonkeyPatch) -> asyncio.Queue[tuple[float, asyncio.Event]]:
+    pauses: asyncio.Queue[tuple[float, asyncio.Event]] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        resume = asyncio.Event()
+        pauses.put_nowait((delay, resume))
+        await resume.wait()
+
+    monkeypatch.setattr(
+        audience_sync, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    return pauses
+
+
+@pytest.mark.parametrize("during_pause", ["quiet", "change", "raw-only", "aged", "disconnect"])
+async def test_a_stalled_switch_read_publishes_rooms_then_retries(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    retry_pauses: asyncio.Queue[tuple[float, asyncio.Event]],
+    during_pause: str,
 ) -> None:
-    """The switch read is bounded on its own: past `switch_wait_s` this publish writes no raw
-    facts, and the room facts publish as if both switches were Off."""
-    entered, stalled = asyncio.Event(), asyncio.Event()
+    entered = asyncio.Event()
     switch_deadline = asyncio.timeout(None)
+    timers = iter((switch_deadline,))
     wait = 2.0
+    reads = 0
 
     def timeout(budget: float | None) -> asyncio.Timeout:
-        if budget == wait:
-            return switch_deadline
-        return asyncio.timeout(budget)
+        return next(timers, asyncio.timeout(budget)) if budget == wait else asyncio.timeout(budget)
 
-    async def stall(*_args: Any) -> bool:
-        entered.set()
-        await stalled.wait()
+    async def read_switch(*_args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            entered.set()
+            await asyncio.Event().wait()
         return True
 
-    monkeypatch.setattr(audience_sync, "raw_facts_wanted", stall)
-    monkeypatch.setattr(
-        audience_sync, "asyncio", SimpleNamespace(**(vars(asyncio) | {"timeout": timeout}))
-    )
+    monkeypatch.setattr(audience_sync, "raw_facts_wanted", read_switch)
+    monkeypatch.setattr(audience_sync.asyncio, "timeout", timeout)
     clock, world = sync.Clock(), sync.World()
+    if during_pause == "raw-only":
+        world.server.members[5]["communication_disabled_until"] = UNTIL
     audience = world.sync(pooled, clock, switch_wait_s=wait)
     with capture_logs() as logs:
         await audience.tick([world.guild])
         try:
             await asyncio.wait_for(entered.wait(), 2)
             switch_deadline.reschedule(asyncio.get_running_loop().time())
-            await asyncio.wait_for(audience.settle(), 5)
+            delay, resume = await asyncio.wait_for(retry_pauses.get(), 2)
+            assert 0 < delay < 10
+            assert switch_deadline.expired()
+            assert (await sync._fact(pooled, clock, "1")).known
+            assert await _raw(pooled) is None
+
+            if during_pause == "disconnect":
+                await audience.disconnected([world.guild])
+            elif during_pause in ("change", "raw-only"):
+                later = "2026-05-03T00:00:00+00:00"
+                world.server.members[5]["communication_disabled_until"] = later
+                audience.gateway_event(
+                    "GUILD_MEMBER_UPDATE", fake.GUILD, _timeout(later), world.guild
+                )
+            elif during_pause == "aged":
+                clock.now += timedelta(seconds=audience_sync.RECONCILE_EVERY_S)
+            if during_pause != "change":
+                resume.set()
+            await asyncio.wait_for(audience.settle(), 2)
+            raw = await _raw(pooled)
+            if during_pause == "disconnect":
+                assert raw is None and reads == 1
+                assert not (await sync._fact(pooled, clock, "1")).known
+            else:
+                assert raw is not None and raw.usable(clock.now)
+                assert reads == 2
+                assert _sorted(raw.facts) == _expected(world.server)
+                assert world.server.reads["members"] == (1 if during_pause == "quiet" else 2)
         finally:
-            stalled.set()
-    assert switch_deadline.expired()
-    assert TENANT in audience._published, "published"
-    assert (await sync._fact(pooled, clock, "1")).known
-    assert "discord.audience.switch_unread" in [e["event"] for e in logs]
-    assert await _raw(pooled) is None and not audience._raw
+            await audience.disconnected([world.guild])
+
+    events = [entry["event"] for entry in logs]
+    assert events.count("discord.audience.switch_unread") == 1
+    assert events.count("discord.audience.switch_recovered") == (during_pause != "disconnect")
+    assert [
+        entry["raw_facts"] for entry in logs if entry["event"] == "discord.audience.published"
+    ] == ([False] if during_pause == "disconnect" else [False, True])
+
+
+async def test_unread_switch_retries_back_off_to_the_normal_reconcile_interval(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    retry_pauses: asyncio.Queue[tuple[float, asyncio.Event]],
+) -> None:
+    reads = 0
+
+    async def unread(*_args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        raise TimeoutError
+
+    monkeypatch.setattr(audience_sync, "raw_facts_wanted", unread)
+    world = sync.World()
+    audience = world.sync(pooled, sync.Clock(), reconcile_every_s=10)
+    publishes = sync._spy(monkeypatch, "publish_facts")
+    await audience.tick([world.guild])
+    delays: list[float] = []
+    try:
+        for attempt in range(5):
+            delay, resume = await asyncio.wait_for(retry_pauses.get(), 2)
+            assert reads == attempt + 1
+            assert len(publishes) == world.server.reads["members"] == 1
+            delays.append(delay)
+            resume.set()
+        assert 0 < delays[0] < delays[1] < delays[2] <= delays[3] == delays[4] == 10
+    finally:
+        await audience.disconnected([world.guild])
+
+
+@pytest.mark.parametrize("failure", ["write", "replay"])
+async def test_switch_recovery_waits_for_a_successful_raw_publish(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    retry_pauses: asyncio.Queue[tuple[float, asyncio.Event]],
+    failure: str,
+) -> None:
+    world, clock = sync.World(), sync.Clock()
+    audience = world.sync(pooled, clock)
+    reads = 0
+
+    async def read_switch(*_args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise TimeoutError
+        return True
+
+    real_replace = raw_store.replace_raw_facts
+    real_replay = audience._raw_replay
+
+    async def replace(*args: Any, **kwargs: Any) -> None:
+        if failure == "write" and reads == 2:
+            raise TimeoutError
+        await real_replace(*args, **kwargs)
+
+    def replay(tenant_id: Any) -> Any:
+        if failure == "replay" and reads == 2:
+            return None
+        return real_replay(tenant_id)
+
+    monkeypatch.setattr(audience_sync, "raw_facts_wanted", read_switch)
+    monkeypatch.setattr(raw_store, "replace_raw_facts", replace)
+    monkeypatch.setattr(audience, "_raw_replay", replay)
+
+    with capture_logs() as logs:
+        assert await audience.reconcile(world.guild)
+        try:
+            _, resume = await asyncio.wait_for(retry_pauses.get(), 2)
+            resume.set()
+            task = audience._slots[TENANT].task
+            assert task is not None
+            await asyncio.wait_for(task, 2)
+            assert not any(e["event"] == "discord.audience.switch_recovered" for e in logs)
+            assert await _raw(pooled) is None
+
+            _, resume = await asyncio.wait_for(retry_pauses.get(), 2)
+            resume.set()
+            await asyncio.wait_for(audience.settle(), 2)
+            raw = await _raw(pooled)
+            assert raw is not None and raw.usable(clock.now)
+        finally:
+            await audience.disconnected([world.guild])
+
+    recovery = [i for i, e in enumerate(logs) if e["event"] == "discord.audience.switch_recovered"]
+    raw_publish = [i for i, e in enumerate(logs) if e.get("raw_facts") is True]
+    assert len(recovery) == len(raw_publish) == 1
+    assert raw_publish[0] < recovery[0]
+
+
+@pytest.mark.parametrize("pause", ["debounce", "switch"])
+async def test_reconcile_waiter_sees_no_publish_when_a_disconnect_cancels_the_pause(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    retry_pauses: asyncio.Queue[tuple[float, asyncio.Event]],
+    pause: str,
+) -> None:
+    world = sync.World()
+    audience = world.sync(pooled, sync.Clock(), debounce_s=1)
+    if pause == "switch":
+
+        async def unread(*_args: Any) -> bool:
+            raise TimeoutError
+
+        monkeypatch.setattr(audience_sync, "raw_facts_wanted", unread)
+    assert await audience.reconcile(world.guild)
+    if pause == "debounce":
+        audience.refresh(world.guild)
+    await asyncio.wait_for(retry_pauses.get(), 2)
+
+    started = asyncio.Event()
+
+    async def wait_for_publish() -> bool:
+        started.set()
+        return await audience.reconcile(world.guild)
+
+    waiter = asyncio.create_task(wait_for_publish())
+    await started.wait()
+    await audience.disconnected([world.guild])
+    assert not await waiter
+
+
+@pytest.mark.parametrize("inactive", ["missing", "archived", "no-roles", "roles-removed"])
+async def test_an_inactive_workspace_does_not_keep_retrying_its_switch(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    retry_pauses: asyncio.Queue[tuple[float, asyncio.Event]],
+    inactive: str,
+) -> None:
+    world = sync.World(fake.GUILD + 1 if inactive == "missing" else fake.GUILD)
+    audience = world.sync(pooled, sync.Clock())
+
+    async def unread(_tenant_id: Any) -> None:
+        return None
+
+    monkeypatch.setattr(audience, "_raw_wanted", unread)
+    if inactive == "archived":
+        await set_provision_status(pooled, tenant_id=TENANT, archive=True)
+    if inactive == "roles-removed":
+        assert await audience.reconcile(world.guild)
+        await asyncio.wait_for(retry_pauses.get(), 2)
+    if inactive in ("no-roles", "roles-removed"):
+        async with pooled.begin() as session:
+            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+
+    try:
+        if inactive == "roles-removed":
+            await audience.tick([world.guild])
+        else:
+            assert not await audience.reconcile(world.guild)
+        slot = next(iter(audience._slots.values()))
+        assert slot.switch_retry_s is None
+        await asyncio.wait_for(audience.settle(), 2)
+        assert world.server.reads["members"] == 1
+        assert retry_pauses.empty()
+    finally:
+        await audience.disconnected([world.guild])
+
+
+async def test_an_off_workspace_reads_the_switch_once(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = 0
+    real = audience_sync.raw_facts_wanted
+
+    async def count(*args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        return await real(*args)
+
+    monkeypatch.setattr(audience_sync, "raw_facts_wanted", count)
+    _, world, _ = await _published(pooled)
+
+    assert reads == world.server.reads["members"] == 1
+    assert await _raw(pooled) is None
