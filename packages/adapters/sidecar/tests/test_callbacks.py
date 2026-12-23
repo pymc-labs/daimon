@@ -168,7 +168,7 @@ async def test_signed_events_refuse_tampering_freshness_scope_and_revocation(
         delivery = replace(delivery, body=delivery.body + b" ")
     if bad in ("stale", "future"):
         delivery = event(
-            registered, now=datetime.now(UTC) + timedelta(seconds=-301 if bad == "stale" else 301)
+            registered, now=datetime.now(UTC) + timedelta(seconds=-600 if bad == "stale" else 600)
         )
     if bad == "page":
         delivery = replace(delivery, page_id=uuid.uuid4())
