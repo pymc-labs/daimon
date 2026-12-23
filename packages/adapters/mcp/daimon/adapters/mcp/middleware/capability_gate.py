@@ -32,6 +32,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
+from daimon.core.after_company_data import after_company_data_refusal
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.door_registration import personal_registrations
@@ -54,7 +55,11 @@ from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
-from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
+from daimon.core.stores.session_settle_state import (
+    AgentChatSession,
+    find_agent_chat_session,
+    has_read_company_data,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
@@ -299,6 +304,23 @@ async def _in_agent_chat(runtime: McpRuntime, auth: AuthIdentity) -> bool:
     return found is not None and found[0].channel_id is None
 
 
+async def _after_company_data(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, arguments: Mapping[str, Any]
+) -> str | None:
+    """The rule a paused call is answered by (`_agent_chat_safety`), held again on arrival.
+
+    It also stops a call that was allowed just before the read was recorded."""
+    call = ToolCall(
+        tool_use_id="", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=dict(arguments)
+    )
+    refusal = after_company_data_refusal(call)
+    if refusal is None or (found := await _agent_chat_session(runtime, auth)) is None:
+        return None
+    async with runtime.session_factory() as db:
+        read = await has_read_company_data(db, managed_session_id=found[0].managed_session_id)
+    return refusal if read else None
+
+
 _NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."
 
 
@@ -441,6 +463,8 @@ class CapabilityGateMiddleware(Middleware):
         ):
             raise NotFoundError(f"Unknown tool: {tool!r}")
         arguments = context.message.arguments or {}
+        if refused := await _after_company_data(self._runtime, auth, tool, arguments):
+            raise ToolError(refused)
         origin_context_id = arguments.get("origin_context_id")
         parts = candidate_old_names(tool, arguments)
         # A new own tool is refused here only when every older tool its call can stand

@@ -175,6 +175,7 @@ _NOT_ID_COLUMNS: Final = frozenset(
         ("usage_reconcile_progress", "agent_chat_grant"),
         ("usage_reconcile_progress", "agent_chat_channel"),
         ("usage_reconcile_progress", "agent_chat_account_id"),
+        ("usage_reconcile_progress", "agent_chat_company_data_read_at"),
     }
 )
 

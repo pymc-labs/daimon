@@ -334,6 +334,7 @@ _NAMES_THE_COLUMNS = {
     "packages/core/alembic/versions/0230_agent_chat_signed_in.py": "adds a column",
     "packages/core/alembic/versions/0231_agent_chat_send_count.py": "adds two columns",
     "packages/core/alembic/versions/0232_agent_chat_session_grant.py": "adds three columns",
+    "packages/core/alembic/versions/0291_company_data_read.py": "adds a column",
 }
 
 
@@ -347,6 +348,7 @@ def test_no_other_file_names_the_agent_chat_columns() -> None:
         "agent_chat_grant",
         "agent_chat_channel",
         "agent_chat_account_id",
+        "agent_chat_company_data_read_at",
     )
     naming = sorted(
         str(path.relative_to(_REPO))

@@ -26,8 +26,11 @@ manage [pages](artifacts.md) as you, under the daimon you name.
 
 Reading from the Spaces you belong to requires a Discord sign-in and an agent
 set up for company data. Start a fresh conversation without attaching a file.
-You can reopen it only with the same Discord sign-in. This connection is
-read-only. Ask in a Daimon chat if you need to make a change.
+You can reopen it only with the same Discord sign-in. Once the agent reads company data,
+it can only use Daimon's read tools for the rest of that conversation. Start a new
+conversation for other work, or ask in a Daimon chat. If an admin enables
+`monitor_mcp`, workspace admins can read these answers, including company data.
+Monitoring is off by default.
 
 If you see no daimons, the plugin is rarely the cause. You may not have
 authenticated that server with `/mcp`, Daimon may not be installed in any of
