@@ -81,6 +81,8 @@ def _ci() -> dict[str, Any]:
         (".github/workflows/ci.yml", "all"),
         ("scripts/ci/plan.py", "all"),
         ("scripts/lint_anti_patterns.sh", "repo"),
+        ("scripts/check_test_patches.py", "repo"),
+        ("scripts/never_patch.txt", "repo"),
         ("newfile", "all"),
     ],
 )

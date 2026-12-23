@@ -194,9 +194,10 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    a name inside `daimon.*` or `mux.*`. Pass the code what it takes as an
    argument, or set up real rows. You may still replace the clock, the
    environment, randomness, a module's timing constant and the network edge of a
-   vendor. Never replace a function that decides who may read, write or approve
-   with your own answer. One that only raises, or passes the call through, is
-   fine.
+   vendor. The functions that decide who may read, write or approve are listed
+   in `scripts/never_patch.txt`. CI warns about a new test that replaces one
+   with its own answer, unless the line says `# patch-ok: <reason>`. A
+   replacement that only raises, or passes the call through, is fine.
 2. State a platform fact once. What a platform accepts, refuses or limits lives
    in the shared stand-in (`daimon.testing`, `mux.testing`), and a test does not
    invent its own version or put a bare `MagicMock()` where a vendor client
