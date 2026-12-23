@@ -51,7 +51,10 @@ def _places(spaces: SpacePlan) -> list[tuple[str | None, str]]:
     found: list[tuple[str | None, str]] = [
         (None, name) for name in (WORKSPACE, *sorted(routing.named))
     ]
-    rooms = {place.room for place in spaces.placements if place.room is not None}
+    # A moving agent can run in a pinned room even if its usual caller cannot use the receiver.
+    rooms = set(routing.pinned) | {
+        place.room for place in spaces.placements if place.room is not None
+    }
     for room in (*sorted(rooms), _OTHER_ROOMS):
         if room in routing.pinned:
             # A room set has no name: the room's own Space stands in for the workspace's.

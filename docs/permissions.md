@@ -93,18 +93,14 @@ MCP tool on one agent:
 daimon agents tool-rules --help
 ```
 
-The MCP tool `set_agent_tool_rule` does the same. The key is exactly
-`server/tool`, bound to the agent and the server URL attached under that name.
-A server name never contains `/`, and attaching one is refused.
-Changing either makes the rule stop matching. Only a person can edit rules: an
-agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Use [Tool safety](https://pymc-labs.github.io/daimon/features/) and enable
-[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules).
-Tool safety defaults on. Agent rules default off.
+Only human admins can edit rules, and each edit is audited. The
+`set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
+agent and server URL. Renaming the server or changing its URL breaks the match. Enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
+to use agent rules. Tool safety defaults on. Agent rules default off.
 
-- **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all.
+- **Scope.** Channel rules cover the channel and its threads. `deny` beats
+  `ask`, which beats `allow`. The operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
@@ -139,6 +135,16 @@ even where the rule does not name the channel.
 > `deny` rules always apply. With the `host_call_gate` feature off, an OpenAI or
 > Gemini turn whose agent has an `ask` rule is refused, and the operator log
 > records `turn.backend_unsupported`.
+
+### Rooms pinned to a Space
+
+The room's agent pin chooses who answers in a fresh thread. The Space
+controls access. `deny` and `ask` rules follow the agent until a Space holds
+them. The agent's room set, a Space for its pinned rooms, keeps its keys and rules.
+
+When moving a room out of that set, unpin the agent, apply, and pin it again
+even if apply is refused. The default agent can answer while the pin is unset.
+[Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
 
 ## Approval overrides
 

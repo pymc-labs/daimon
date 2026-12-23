@@ -151,11 +151,6 @@ def pin_default(status: SpaceStatus | None, deployment: str | None) -> str | Non
     return deployment
 
 
-def competing_pin(agent: str | None, default: str | None, kind: str | None) -> bool:
-    """A named Space competes with a nondefault agent outside an agent's room set."""
-    return agent is not None and agent != default and kind != "room_set"
-
-
 async def room_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
     """Each room kept in a Space of its own, by room."""
     rows = await session.execute(

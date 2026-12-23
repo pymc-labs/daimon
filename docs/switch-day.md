@@ -100,8 +100,8 @@ Require an exact match.
 daimon spaces convert "$POLICY" --server "$RECEIVER" --output "$CONVERTED"
 ```
 
-Review the converted file, including its servers and settings. Before switch day, agree on the
-file and which agent answers in each room pinned to both a Space and an agent.
+Approve the converted file before switch day. Review
+[room pins and tool rules](permissions.md#rooms-pinned-to-a-space).
 
 <!-- step report-only -->
 ### 3. Collect Discord facts and review access
@@ -119,7 +119,7 @@ daimon spaces check "$CONVERTED" --tenant "$TENANT" --full
 ```
 
 Review the access changes and look for **fits** under **Data server fit** for each room
-that should use it. Set `BASE` to the printed value. If facts are incomplete, refresh and rerun.
+that should use it. If facts are incomplete, refresh and rerun.
 
 ## Procedure
 
@@ -133,9 +133,8 @@ For room data, type a bot @mention in a fresh message. Reply pings, role mention
 edits and forum starters do not count. Repeat a queued mention when the bot is free.
 After moving a room into or out of a pinned Space, start new threads there.
 
-Pause deploys through acceptance or rollback. Before stopping services, pause new work
-and let deliveries and approval cards finish. Record and remove each conflicting agent
-pin. Repeat the full check in step 3 until it is clean, then stop services and back up.
+Pause deploys through acceptance or rollback. Pause new work and let deliveries
+and approval cards finish. Handle room-set moves in step 8 with services stopped.
 
 Save and detach the old server connections on OpenAI and Gemini agents before
 shutting down. Any such connection blocks the preview in step 10 and the move.
@@ -182,14 +181,40 @@ the path named by `LINKS`.
 <!-- step apply-policy -->
 ### 8. Store the reviewed permissions
 
-This step stores permissions without changing access while Spaces is in
-Report only. If Spaces is On, set it to Report only and repeat the access
-check in step 3 for a fresh `BASE`. If the check needs fresh Discord facts,
-restart Discord for the refresh, then repeat steps 5 through 7 before retrying.
+Keep Spaces in Report only. If Discord facts are stale, restart Discord
+to refresh them, then repeat steps 5 through 7.
+
+For each room moving out of an agent's room set, set `ROOM_ID` and record
+the agent pin as `PINNED_AGENT`.
+
+```bash
+daimon config --tenant "$TENANT" get --scope "channel:$ROOM_ID"
+daimon agents --tenant "$TENANT" tool-rules list "$PINNED_AGENT"
+```
+
+Stop if the list shows `deny` or `ask` and review what the move would drop.
+Unpin each affected room before apply.
+
+```bash
+daimon config --tenant "$TENANT" unset agent_name --scope "channel:$ROOM_ID"
+```
+
+Run the check in step 3 and set `BASE` to the printed value.
 
 ```bash
 daimon spaces apply "$CONVERTED" --tenant "$TENANT" --base "$BASE" --stage-only --why "Scheduled server replacement" --approved-by "$APPROVER"
 ```
+
+Restore each pin even if apply is refused. The default agent can answer
+while services are running and the pin is unset.
+
+```bash
+daimon config --tenant "$TENANT" set "agent_name=$PINNED_AGENT" --scope "channel:$ROOM_ID"
+daimon config --tenant "$TENANT" get --scope "channel:$ROOM_ID"
+daimon spaces check "$CONVERTED" --tenant "$TENANT" --full
+```
+
+Before restarting, verify each pin and the check's answering-agent line.
 
 <!-- step enable-spaces -->
 ### 9. Turn on Spaces
@@ -201,15 +226,14 @@ daimon features set spaces on --tenant "$TENANT"
 <!-- step preview -->
 ### 10. Review the agent move
 
-Run this preview after step 8. It reads stored permissions, even before
-Spaces is turned On.
+Preview after step 8, even with Spaces in Report only.
 
 ```bash
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES" --dry-run
 ```
 
-Repeat `--from` for each old server. The preview lists every agent, prompt and
-rule, and exits 1 when something needs a person.
+Repeat `--from` for each old server. Review the fresh-thread preview.
+Exit 1 requires review.
 
 - Allowances and restrictions become ordinary saved rules for the receiver.
   When two old tools become one, the stricter rule wins.

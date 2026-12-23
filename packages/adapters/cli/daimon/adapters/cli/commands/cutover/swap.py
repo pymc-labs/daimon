@@ -700,7 +700,7 @@ def _unserved(
 
 def render_plan(plan: SwapPlan, *, dry_run: bool = True) -> tuple[list[str], int]:
     """Print completed decisions without inspecting any additional records."""
-    lines = ["Dry run. Nothing was written." if dry_run else "The plan:"]
+    lines = ["Dry run. Nothing was written." if dry_run else "The plan:", "For new threads"]
     lines.extend(plan.operator_lines)
     lines.extend(_move_line(move) for move in plan.moves)
     counts = Counter(item.status for item in plan.report.outcomes)
