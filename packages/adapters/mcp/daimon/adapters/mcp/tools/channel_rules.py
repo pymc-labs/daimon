@@ -163,7 +163,6 @@ async def _set_channel_rule_impl(
             carry=carry,
             copy_name=copy_name,
             copy_ma_agent_id=copy_ma_agent_id,
-            archive_on_failure=False,
         )
 
     try:

@@ -1416,14 +1416,14 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
         )
         monkeypatch.setattr(agents_mod, "_start_on_backend", AsyncMock(side_effect=error))
 
-    cleanup_names: list[str] = []
+    locked_names: list[str] = []
     real_lock = agent_lifecycle.agent_name_lock
 
-    def track_cleanup_lock(*args: Any, name: str, **kwargs: Any):
-        cleanup_names.append(name)
+    def track_name_lock(*args: Any, name: str, **kwargs: Any):
+        locked_names.append(name)
         return real_lock(*args, name=name, **kwargs)
 
-    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_cleanup_lock)
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_name_lock)
 
     with pytest.raises(RuntimeError, match=f"{failure_at} failed") as failed:
         await _fork_agent_impl(
@@ -1438,7 +1438,7 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     assert failed.value is error
     assert created[0]["name"] == "src-2"
     assert created[1:] == [{"archived": "ag_new1"}]
-    assert cleanup_names == ["src-2"]
+    assert locked_names == ["src", "src-2"]
 
 
 async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(

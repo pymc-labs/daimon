@@ -99,9 +99,17 @@ class PostgresNeutralCatalog:
         ) or not account_scope_id.strip():
             raise ValueError("an alternate provider and a nonblank workspace are required")
         self._sessions = sessions
-        self._provider = provider
+        self._provider: Provider = provider
         self._workspace = account_scope_id
         self._shared_slot = shared_slot
+
+    def with_records(self, sessions: async_sessionmaker[AsyncSession]) -> PostgresNeutralCatalog:
+        return PostgresNeutralCatalog(
+            sessions,
+            provider=self._provider,
+            account_scope_id=self._workspace,
+            shared_slot=self._shared_slot,
+        )
 
     def _key(self, scope: Scope, *, library: bool = False) -> dict[str, Any]:
         """The row key of `scope`'s own rows, or with `library` of its team's library rows."""

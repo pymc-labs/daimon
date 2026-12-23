@@ -11,6 +11,8 @@ from pathlib import Path
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core import channel_backend
+from daimon.core._models import SelfHostedAgentRecord
 from daimon.core.access_policy import OPEN_ACCESS_POLICY, TenantAccessPolicy
 from daimon.core.agent_admin import archive as archive_agent_as_admin
 from daimon.core.agent_editing import (
@@ -57,6 +59,7 @@ from mux.contracts.ids import Provider, ResourceRef, Revision
 from mux.contracts.resources import Agent
 from mux.errors import ProviderError
 from mux.profiles import backend_selection, selectable_models
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DEFAULTS_ROOT = Path(__file__).resolve().parents[3] / "defaults"
@@ -225,6 +228,58 @@ async def test_fork_archive_and_purge_without_anthropic(
     )
     assert result.db.accounts == 1, f"the account purge finishes with no Anthropic key: {result}"
     assert calls.requests == [], f"no Anthropic request on a keyless install: {calls.requests}"
+
+
+@pytest.mark.parametrize("only_key", ["openai"], indirect=True)
+async def test_owned_copy_rolls_back_its_record_when_the_first_backend_write_fails(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    only_key: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = await _keyless_tenant(db_session, only_key)
+    calls = AnthropicCalls()
+    client = calls.client()
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
+    backend_ids: list[str] = []
+    record_born_backend = channel_backend.record_born_backend
+
+    async def write_then_fail(session: AsyncSession, **kwargs) -> None:
+        await record_born_backend(session, **kwargs)
+        backend_ids.append(kwargs["record_id"])
+        raise OSError("first backend write failed")
+
+    monkeypatch.setattr(channel_backend, "record_born_backend", write_then_fail)
+    with pytest.raises(OSError, match="first backend write failed"):
+        await fork_agent(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            source_name="default",
+            new_name="helper",
+            public_url=None,
+            subject=Subject(is_admin=True),
+            default_agent_name="default",
+        )
+    assert len(backend_ids) == 1
+    async with db_session_factory() as session:
+        assert (
+            await session.scalar(
+                select(SelfHostedAgentRecord.id).where(SelfHostedAgentRecord.id == backend_ids[0])
+            )
+            is None
+        )
+        assert (
+            await agent_backends.current(
+                session,
+                tenant.id,
+                derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=backend_ids[0]),
+            )
+            is None
+        )
+    assert not calls.requests
 
 
 async def _keyless_tenant(db_session, provider: str, agent_name: str = "default"):
