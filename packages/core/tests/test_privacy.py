@@ -39,10 +39,13 @@ from daimon.core.erasure import ERASABLE
 from daimon.core.errors import StoreError
 from daimon.core.privacy import (
     DELETE_PAUSED,
+    HELD_LABELS,
     MONITORED_LINE,
+    NOT_LISTED,
     PurgePreview,
     PurgePreviewRow,
     account_other_providers,
+    cascade_lines,
     collect_purge_preview,
     delete_scope_lines,
     deletion_scope,
@@ -105,6 +108,27 @@ def test_monitored_people_are_told_on_the_privacy_panel() -> None:
     for count, words in ((1, "1 record admins can read"), (3, "3 records admins can read")):
         row = PurgePreviewRow(count=count, example=None)
         assert summary_line(preview.model_copy(update={"monitored_events": row})) == words
+
+
+def test_every_erased_category_has_words_or_a_reason_to_be_left_out() -> None:
+    listed, left_out = set(HELD_LABELS), set(NOT_LISTED)
+    assert not listed & left_out, f"both listed and left out: {sorted(listed & left_out)}"
+    missing = set(PurgePreview.model_fields) - listed - left_out
+    assert not missing, f"add to HELD_LABELS, or to NOT_LISTED with a reason: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("name", sorted({*HELD_LABELS, "account"}))
+def test_cascade_lines_when_only_one_category_is_held_then_names_it(
+    platform: str, name: str
+) -> None:
+    empty = PurgePreviewRow(count=0, example=None)
+    preview = PurgePreview(**{field: empty for field in PurgePreview.model_fields})
+    held = preview.model_copy(update={name: PurgePreviewRow(count=2, example="x")})
+    lines = cascade_lines(held, platform=platform)
+    assert len(lines) == 1, f"{platform} delete confirmation hides {name}: {lines}"
+    if name in HELD_LABELS:
+        assert held_lines(held), f"the held-data list hides {name}"
 
 
 def test_restricted_network_confirm_names_selected_channel_and_spaced_action() -> None:
@@ -1123,6 +1147,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "workflows": "workflows",
         "ops_events": "ops_events",
         "selfhosted_memories": "selfhosted_memories",
+        "personal_repo_memories": "personal_repo_memories",
         "mux_slots": "mux_slots",
         "mux_binding_generations": "mux_binding_generations",
         "mux_journal_sessions": "mux_journal_sessions",
@@ -1615,6 +1640,39 @@ async def test_erasure_previews_and_deletes_self_hosted_personal_memory_even_arc
         assert await selfhosted_memory.count_for_account(session, account_id=other.id) == 1, (
             "another person's memory stays"
         )
+
+
+async def test_erasure_names_and_deletes_personal_repository_memory_only(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    from daimon.core._models import RepoMemory
+
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    for scope in ("user", "repo"):
+        db_session.add(
+            RepoMemory(
+                tenant_id=tenant.id,
+                repo_id=17,
+                name=scope,
+                title="Style",
+                body="Use tabs.",
+                kind="directive",
+                scope=scope,
+                created_by_account_id=person.id,
+            )
+        )
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=person.id)
+    assert "1 personal repository memory" in held_lines(preview), "named, the shared one is not"
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=person.id
+    )
+    assert report.db.personal_repo_memories == 1, "erased as previewed"
+    async with db_session_factory() as session:
+        left = (await session.scalars(select(RepoMemory.name))).all()
+    assert left == ["repo"], "the shared memory stays"
 
 
 async def test_collect_purge_preview_linked_principals_example_omits_platform_names(

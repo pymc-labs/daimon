@@ -493,7 +493,7 @@ def summary_of(view: AgentView, *, draft_changes: int, runs_in: Sequence[str]) -
         spend_estimated=view.spend_estimated,
         can_edit=view.can_edit,
         draft_changes=draft_changes,
-        model_label=view.model.id,
+        model_label=model_choice_id({"id": view.model.id, "speed": view.model.speed}),
         backend=view.model.backend,
         runs_in=[kind for kind in _RUNS_IN if kind in runs_in],
     )

@@ -6,7 +6,9 @@ import uuid
 from functools import partial
 
 import pytest
+from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.roster import Roster, RosterAgent, load_roster, order_roster, paginate
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.scope import ChannelScopeRef, ConfigTier, DeploymentDefault
@@ -136,7 +138,12 @@ async def test_load_roster_marks_the_channel_default_as_answering_here(
     router = MARouter()
     router.add_agent_list(
         ma_agent(id="ag_alpha", name="alpha", tenant_id=tenant.id),
-        ma_agent(id="ag_zulu", name="zulu", tenant_id=tenant.id),
+        ma_agent(
+            id="ag_zulu",
+            name="zulu",
+            tenant_id=tenant.id,
+            model=BetaManagedAgentsModelConfig(id=OPUS, speed="fast"),
+        ),
     )
     await set_fields(
         db_session,
@@ -161,6 +168,7 @@ async def test_load_roster_marks_the_channel_default_as_answering_here(
     assert [row.name for row in roster.rows] == ["zulu", "alpha"], (
         "the answering agent leads the roster"
     )
+    assert roster.answering.model_id == OPUS_FAST, "a fast agent is told apart from a standard one"
 
 
 @pytest.mark.parametrize(

@@ -50,6 +50,7 @@ from daimon.adapters.cli.commands.workflows import workflows_app
 from daimon.adapters.cli.commands.workflows_ops import ops_app
 from daimon.adapters.cli.logging import configure_bootstrap_logging
 from daimon.adapters.cli.run.command import run_command
+from daimon.core.db import MIGRATE_HINT, is_unmigrated
 from daimon.core.observability import install_log_redaction, redact_text
 
 # Typer's pretty exceptions print frame locals and raw messages; unhandled
@@ -134,6 +135,9 @@ def main() -> None:
     except (SystemExit, KeyboardInterrupt):
         raise
     except BaseException as exc:
+        if is_unmigrated(exc):
+            print(MIGRATE_HINT, file=sys.stderr)
+            raise SystemExit(1) from None
         trace = "".join(traceback.format_exception(exc))
         print(redact_text(trace), file=sys.stderr, end="")
         raise SystemExit(1) from None

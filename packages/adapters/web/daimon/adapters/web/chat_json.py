@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.model_presets import model_choice_id
 from daimon.core.stores.domain import WebMessageRow, WebThreadRow
 from pydantic import BaseModel
 
@@ -30,7 +31,7 @@ def agent_ref(agent: BetaManagedAgentsAgent | None, agent_id: str, avatar: str =
         id=agent.id,
         name=agent.name,
         avatar=avatar,
-        model=agent.model.id,
+        model=model_choice_id(agent.model),
         description=agent.description or "",
     )
 
@@ -58,7 +59,7 @@ def agent_json(
         "id": agent.id,
         "name": agent.name,
         "avatar": avatar,
-        "model": model if model is not None else agent.model.id,
+        "model": model if model is not None else model_choice_id(agent.model),
         "description": agent.description or "",
     }
 

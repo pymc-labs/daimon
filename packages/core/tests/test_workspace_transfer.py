@@ -50,6 +50,7 @@ from daimon.core.checkpoint_prompt import (
     HANDOFF_TOO_LARGE_MARKER,
     handoff_filename,
 )
+from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
@@ -1113,6 +1114,15 @@ def test_the_reason_the_controls_carry_is_derived_from_the_destination() -> None
             f"destination {destination_agent_name} on {destination_model_id} reads as "
             f"{expected!r} to the session being asked"
         )
+    assert (
+        _checkpoint_reason(
+            old_snapshot=_snapshot(model_id=OPUS),
+            from_agent_name="analysis-bot",
+            destination_model_id=OPUS_FAST,
+            destination_agent_name="analysis-bot",
+        )
+        == CHECKPOINT_REASON_MODEL_CHANGE
+    ), "a change of speed alone is a model change"
 
 
 async def test_the_checkpoint_controls_carry_the_reason_they_were_given(

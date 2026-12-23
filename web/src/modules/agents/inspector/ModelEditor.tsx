@@ -88,7 +88,7 @@ export function ModelEditor({ agent, config, catalog, ro, update }: Props) {
             <Reason reason={noFast}>
               <span className="flex items-center gap-3">
                 <Switch checked={m.speed === "fast"} disabled={ro || !!noFast} onCheckedChange={(v) => update((c) => { c.model.speed = v ? "fast" : "standard" }, 0)} />
-                {!noFast && <span className="text-xs text-muted-foreground">6x price</span>}
+                {!noFast && <span className="text-xs text-muted-foreground">2x price</span>}
               </span>
             </Reason>
           </Field>

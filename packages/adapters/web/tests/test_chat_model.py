@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
+from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.adapters.web.chat_model import model_on, thread_model
 from daimon.adapters.web.refusals import backend_refusal
 from daimon.core.ma_identity import derive_agent_uuid
@@ -41,6 +42,8 @@ def test_the_header_model_follows_the_provider_the_chat_is_on() -> None:
     assert model_on(agent, "anthropic", picked) == "claude-sonnet-4-6", "Claude is the record"
     assert model_on(agent, "openai", picked) == "gpt-6-astra", "the model picked on that provider"
     assert model_on(agent, "openai", None) != "claude-sonnet-4-6", "never a Claude id elsewhere"
+    fast = ma_agent(model=BetaManagedAgentsModelConfig(id="claude-opus-5-5", speed="fast"))
+    assert model_on(fast, "anthropic", None) == "claude-opus-5-5-fast", "fast has its own name"
 
 
 def test_a_refusal_card_offers_the_way_back_only_to_an_admin() -> None:

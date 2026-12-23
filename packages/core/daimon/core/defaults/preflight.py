@@ -16,19 +16,25 @@ whole apply before touching skills/envs/agents if any are rejected.
 
 from __future__ import annotations
 
+import json
 import uuid
+from collections.abc import Iterable
 
 import anthropic
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.model_presets import ModelSelection
 from daimon.core.mux_backend import platform_scope
 from daimon.core.mux_compat import archive_agent, create_agent
 
 _log = structlog.get_logger(__name__)
 
 
-async def check_model_accepted(client: AsyncAnthropic, model: str) -> str | None:
+async def check_model_accepted(client: AsyncAnthropic, model: ModelSelection) -> str | None:
     """Probe whether `client.beta.agents.create(model=...)` is currently accepted.
+
+    Sends the model as it was authored, so a refused speed, effort or geography
+    shows here too.
 
     Returns:
         ``None`` if MA accepted the create (probe agent is archived
@@ -52,8 +58,10 @@ async def check_model_accepted(client: AsyncAnthropic, model: str) -> str | None
     return None
 
 
-async def check_models_accepted(client: AsyncAnthropic, models: set[str]) -> dict[str, str | None]:
-    """Probe each unique model in turn. Order is unspecified; caller doesn't depend on it.
+async def check_models_accepted(
+    client: AsyncAnthropic, models: Iterable[ModelSelection]
+) -> dict[str, str | None]:
+    """Probe each distinct model once, keyed by its id or, with options, its JSON.
 
     Sequential rather than concurrent because each probe is a cheap two-call
     burst (create + archive) and parallelizing would multiply the orphan-risk
@@ -61,10 +69,13 @@ async def check_models_accepted(client: AsyncAnthropic, models: set[str]) -> dic
     """
     results: dict[str, str | None] = {}
     for model in models:
+        key = model if isinstance(model, str) else json.dumps(model, sort_keys=True)
+        if key in results:
+            continue
         result = await check_model_accepted(client, model)
-        results[model] = result
+        results[key] = result
         if result is not None:
-            _log.warning("defaults.preflight.model_rejected", model=model, reason=result)
+            _log.warning("defaults.preflight.model_rejected", model=key, reason=result)
         else:
-            _log.info("defaults.preflight.model_accepted", model=model)
+            _log.info("defaults.preflight.model_accepted", model=key)
     return results

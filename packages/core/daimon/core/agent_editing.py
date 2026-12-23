@@ -67,7 +67,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_attach import replaced_server_url
 from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
-from daimon.core.model_presets import ModelSelection, model_choice_id
+from daimon.core.model_presets import OPUS_FAST, ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -346,6 +346,8 @@ def unknown_model_refusal(model: ModelSelection) -> str | None:
     if not is_priced_claude_model(choice_id):
         allowed = ", ".join(priced_claude_ids())
         return f"Model '{choice_id}' is not available. Choose one of: {allowed}"
+    if isinstance(model, dict) and model.get("speed") == "fast" and choice_id != OPUS_FAST:
+        return f"Model '{choice_id}' has no fast speed here. Leave speed out, or use {OPUS_FAST}"
     return None
 
 

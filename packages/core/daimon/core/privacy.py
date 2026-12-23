@@ -24,7 +24,7 @@ scope and erases those rows.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
@@ -127,6 +127,7 @@ class PurgePreview(BaseModel):
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     selfhosted_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    personal_repo_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
     mux_slots: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -146,62 +147,114 @@ class PurgePreview(BaseModel):
     retained_shared_provider_records: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
 
 
-def held_lines(preview: PurgePreview) -> list[str]:
-    """The non-zero held-data categories, one counted phrase each."""
-    categories = (
-        (preview.linked_principals, "linked account"),
-        (preview.routines, "routine"),
-        (preview.watches, "page watch"),
-        (preview.lead_intakes, "lead intake"),
-        (preview.user_configs, "saved settings"),
-        (preview.user_skills, "skill you synced"),
-        (preview.github_connect_requests, "GitHub setup request"),
-        (preview.github_connect_click_intents, "GitHub connect button"),
-        (preview.github_user_links, "linked GitHub account"),
-        (preview.mcp_tokens, "Daimon access token"),
-        (preview.connector_tokens, "saved connector sign-in"),
-        (preview.gemini_records, "Gemini conversation record"),
-        (preview.selfhosted_operations, "self-hosted retry record"),
-        (preview.slack_user_tokens, "saved access token"),
-        (preview.slack_turn_contexts, "temporary request record"),
-        (preview.task_continuations, "follow-up task"),
-        (preview.turn_outcomes, "reply record"),
-        (preview.thread_sessions, "conversation link"),
-        (preview.switch_cards, "pending model switch"),
-        (preview.direct_message_conversations, "private conversation"),
-        (preview.dm_carry_overs, "imported earlier conversation"),
-        (preview.held_timers, "imported timer"),
-        (preview.tag_opt_outs, "never-tag setting"),
-        (preview.dm_picks, "private conversation agent choice"),
-        (preview.dm_rules, "private conversation routing rule"),
-        (preview.dm_grant_users, "private conversation access entry"),
-        (preview.daimon_admins, "Daimon admin grants"),
-        (preview.agent_post_requesters, "post an agent made for you"),
-        (preview.platform_user_names, "remembered name"),
-        (preview.away_statuses, "away status"),
-        (preview.teams_messages, "message record"),
-        (preview.microsoft_user_tokens, "saved Microsoft account"),
-        (preview.artifacts, "artifact page"),
-        (preview.artifact_mentions, "mention on someone's artifact page"),
-        (preview.web_people, "web app profile"),
-        (preview.web_admin_grants, "web app admin role"),
-        (preview.mux_slots, "saved conversation"),
-        (preview.mux_journal_events, "saved conversation message"),
-        (preview.host_call_cards, "approval request"),
-        (preview.write_proofs, "signed approval record"),
-        (preview.monitored_events, "record admins can read"),
-        (preview.workflows, "workflow record"),
-        (preview.ops_events, "failure record"),
-        (preview.selfhosted_memories, "personal memory file"),
-    )
-    parts = [
-        "saved settings"
-        if row is preview.user_configs
-        else f"{row.count} {label if row.count == 1 else _plural(label)}"
-        for row, label in categories
-        if row.count > 0
+#: What a person reads for each record an erasure removes them from: one, then many.
+#: Fields with the same words are counted together. A `PurgePreview` field belongs here or
+#: in `NOT_LISTED`; `tests/test_privacy.py` fails on one in neither.
+HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
+    "linked_principals": ("linked account", "linked accounts"),
+    "principal_links": ("link between your accounts", "links between your accounts"),
+    "routines": ("routine", "routines"),
+    "watches": ("page watch", "page watches"),
+    "lead_intakes": ("lead intake", "lead intakes"),
+    "user_configs": ("saved settings", "saved settings"),
+    "user_skills": ("skill you synced", "skills you synced"),
+    "message_feedback": ("rating you gave a reply", "ratings you gave replies"),
+    "support_escalations": ("help request you sent", "help requests you sent"),
+    "support_settlers_cleared": ("help request you settled", "help requests you settled"),
+    "support_requests_anonymized": ("help request limit record", "help request limit records"),
+    "support_person_limits": ("help request limit record", "help request limit records"),
+    "secret_shares": ("secret shared privately", "secrets shared privately"),
+    "credential_requests": ("request for a key or sign-in", "requests for a key or sign-in"),
+    "wizard_sessions": ("unfinished setup form", "unfinished setup forms"),
+    "github_connect_requests": ("GitHub setup request", "GitHub setup requests"),
+    "github_connect_click_intents": ("GitHub connect button", "GitHub connect buttons"),
+    "github_user_links": ("linked GitHub account", "linked GitHub accounts"),
+    "github_user_access": ("GitHub access check", "GitHub access checks"),
+    "account_external_ids": ("linked outside account", "linked outside accounts"),
+    "pending_identity_links": (
+        "outside account waiting to be linked",
+        "outside accounts waiting to be linked",
+    ),
+    "mcp_tokens": ("Daimon access token", "Daimon access tokens"),
+    "connector_tokens": ("saved connector sign-in", "saved connector sign-ins"),
+    "gemini_records": ("Gemini conversation record", "Gemini conversation records"),
+    "selfhosted_operations": ("self-hosted retry record", "self-hosted retry records"),
+    "slack_user_tokens": ("saved access token", "saved access tokens"),
+    "slack_turn_contexts": ("temporary request record", "temporary request records"),
+    "task_continuations": ("follow-up task", "follow-up tasks"),
+    "turn_outcomes": ("reply record", "reply records"),
+    "thread_sessions": ("conversation link", "conversation links"),
+    "agent_chat_session_links": ("agent chat you started", "agent chats you started"),
+    "switch_cards": ("pending model switch", "pending model switches"),
+    "long_job_cancel_audit": ("record of a stopped long job", "records of stopped long jobs"),
+    "direct_message_conversations": ("private conversation", "private conversations"),
+    "dm_carry_overs": ("imported earlier conversation", "imported earlier conversations"),
+    "held_timers": ("imported timer", "imported timers"),
+    "tag_opt_outs": ("never-tag setting", "never-tag settings"),
+    "dm_picks": ("private conversation agent choice", "private conversation agent choices"),
+    "dm_rules": ("private conversation routing rule", "private conversation routing rules"),
+    "dm_grant_users": (
+        "private conversation access entry",
+        "private conversation access entries",
+    ),
+    "daimon_admins": ("Daimon admin grant", "Daimon admin grants"),
+    "access_policy_notes": ("note on an access change", "notes on access changes"),
+    "routine_tool_approvals": ("routine approval you decided", "routine approvals you decided"),
+    "prompt_rewrite_backups": ("backup of text you wrote", "backups of text you wrote"),
+    "agent_post_requesters": ("post an agent made for you", "posts agents made for you"),
+    "platform_user_names": ("remembered name", "remembered names"),
+    "away_statuses": ("away status", "away statuses"),
+    "teams_messages": ("message record", "message records"),
+    "microsoft_user_tokens": ("saved Microsoft account", "saved Microsoft accounts"),
+    "artifacts": ("artifact page", "artifact pages"),
+    "artifact_mentions": (
+        "mention on someone's artifact page",
+        "mentions on other people's artifact pages",
+    ),
+    "web_people": ("web app profile", "web app profiles"),
+    "web_admin_grants": ("web app admin role", "web app admin roles"),
+    "mux_slots": ("saved conversation", "saved conversations"),
+    "mux_journal_events": ("saved conversation message", "saved conversation messages"),
+    "mux_journal_sessions": ("conversation upkeep record", "conversation upkeep records"),
+    "mux_binding_generations": ("conversation upkeep record", "conversation upkeep records"),
+    "mux_leases": ("conversation upkeep record", "conversation upkeep records"),
+    "mux_release_requests": ("conversation upkeep record", "conversation upkeep records"),
+    "mux_operations": ("conversation upkeep record", "conversation upkeep records"),
+    "host_call_cards": ("approval request", "approval requests"),
+    "write_proofs": ("signed approval record", "signed approval records"),
+    "monitored_events": ("record admins can read", "records admins can read"),
+    "workflows": ("workflow record", "workflow records"),
+    "ops_events": ("failure record", "failure records"),
+    "selfhosted_memories": ("personal memory file", "personal memory files"),
+    "personal_repo_memories": (
+        "personal repository memory",
+        "personal repository memories",
+    ),
+}
+
+#: The fields `held_lines` leaves out, each with its reason.
+NOT_LISTED: Final[Mapping[str, str]] = {
+    "account": "the account itself; the delete confirmation has its own line",
+    "retained_shared_conversations": "stays; the confirmation says so under what is kept",
+    "retained_shared_operations": "stays with the shared conversation",
+    "retained_accounting_records": "stays; the confirmation says usage records are kept",
+    "retained_shared_provider_records": "stays with the shared conversation",
+}
+
+
+def held_lines(
+    preview: PurgePreview, *, bold: str = "", skip: Collection[str] = frozenset()
+) -> list[str]:
+    """The non-zero held-data categories outside ``skip``, one counted phrase each."""
+    counts: dict[tuple[str, str], int] = {}
+    for name, label in HELD_LABELS.items():
+        row: PurgePreviewRow = getattr(preview, name)
+        if row.count > 0 and name not in skip:
+            counts[label] = counts.get(label, 0) + row.count
+    return [
+        one if one == many else f"{bold}{count}{bold} {one if count == 1 else many}"
+        for (one, many), count in counts.items()
     ]
-    return parts
 
 
 def cascade_lines(
@@ -226,64 +279,47 @@ def cascade_lines(
 
     slack = f" {app}" if app else ""
     p = preview
-    lines = (
-        (
-            p.linked_principals,
+    lines = {
+        "linked_principals": (
             f"🔑 Remove {n(p.linked_principals, 'linked account')}, "
-            f"for example {ex(p.linked_principals)}",
+            f"for example {ex(p.linked_principals)}"
         ),
-        (p.routines, f"⏰ Cancel {n(p.routines, 'routine')}"),
-        (p.principal_links, f"🔗 Remove {n(p.principal_links, 'link')} between your accounts"),
-        (p.user_configs, "⚙ Remove your saved settings"),
-        (
-            p.user_skills,
-            f"🧰 Forget {n(p.user_skills, 'skill')} you synced, for example {ex(p.user_skills)}",
+        "routines": f"⏰ Cancel {n(p.routines, 'routine')}",
+        "principal_links": f"🔗 Remove {n(p.principal_links, 'link')} between your accounts",
+        "user_configs": "⚙ Remove your saved settings",
+        "user_skills": (
+            f"🧰 Forget {n(p.user_skills, 'skill')} you synced, for example {ex(p.user_skills)}"
         ),
-        (p.github_user_links, f"🔗 Unlink {n(p.github_user_links, 'GitHub account')}"),
-        (p.mcp_tokens, f"🎫 Delete {n(p.mcp_tokens, 'Daimon access token')}"),
-        (p.slack_user_tokens, f"🔐 Delete {n(p.slack_user_tokens, f'saved{slack} access token')}"),
-        (
-            p.microsoft_user_tokens if platform == "teams" else None,
-            "🔌 Disconnect your Microsoft account",
+        "github_user_links": f"🔗 Unlink {n(p.github_user_links, 'GitHub account')}",
+        "mcp_tokens": f"🎫 Delete {n(p.mcp_tokens, 'Daimon access token')}",
+        "slack_user_tokens": (f"🔐 Delete {n(p.slack_user_tokens, f'saved{slack} access token')}"),
+        "slack_turn_contexts": (
+            f"💬 Delete {n(p.slack_turn_contexts, f'temporary{slack} request record')}"
         ),
-        (
-            p.slack_turn_contexts,
-            f"💬 Delete {n(p.slack_turn_contexts, f'temporary{slack} request record')}",
-        ),
-        (
-            p.direct_message_conversations,
+        "direct_message_conversations": (
             "💬 Delete Daimon's saved data for "
-            f"{n(p.direct_message_conversations, 'private conversation')}",
+            f"{n(p.direct_message_conversations, 'private conversation')}"
         ),
-        (
-            p.mux_slots if platform != "teams" else None,
-            f"💬 Delete Daimon's copy of {n(p.mux_slots, 'saved conversation')}, with its messages",
-        ),
-        (p.account, "🪪 Remove your account"),
-    )
-    return [line for row, line in lines if row is not None and row.count > 0]
+    }
+    if platform == "teams":
+        lines["microsoft_user_tokens"] = "🔌 Disconnect your Microsoft account"
+    else:
+        lines["mux_slots"] = (
+            f"💬 Delete Daimon's copy of {n(p.mux_slots, 'saved conversation')}, with its messages"
+        )
+    shown = [line for name, line in lines.items() if getattr(p, name).count > 0]
+    # Some of these records stay for others and only lose the person, so not "delete".
+    if rest := held_lines(p, bold=bold, skip=lines):
+        shown.append(f"🧹 Clear your data from {', '.join(rest)}")
+    if p.account.count > 0:
+        shown.append("🪪 Remove your account")
+    return shown
 
 
 def summary_line(preview: PurgePreview) -> str:
     """The non-zero held-data categories, comma-joined, for the privacy panels."""
     parts = held_lines(preview)
     return ", ".join(parts) if parts else "nothing listed here"
-
-
-def _plural(label: str) -> str:
-    if label == "page watch":
-        return "page watches"
-    if label == "skill you synced":
-        return "skills you synced"
-    if label == "link from an agent to your GitHub keys":
-        return "links from agents to your GitHub keys"
-    if label == "post an agent made for you":
-        return "posts agents made for you"
-    if label == "mention on someone's artifact page":
-        return "mentions on other people's artifact pages"
-    if label == "record admins can read":
-        return "records admins can read"
-    return f"{label}s"
 
 
 PRIVACY_TITLE: Final[str] = "🔒 Your data"

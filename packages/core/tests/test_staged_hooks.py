@@ -58,6 +58,9 @@ UNGATED: dict[str, Mention] = {
         "says: a cache filled while `github_user_access` was Report only is still the person's"
     ),
     "core/daimon/core/features/registry.py": Mention("declares the switches"),
+    "core/daimon/core/privacy.py": Mention(
+        "the erasure entry's words in the delete confirmation, shown whatever the switch says"
+    ),
     STAGED: Mention("names the staged switches"),
     "core/daimon/core/spaces.py": Mention(
         "the access policy's and the Spaces file's `spaces:` key"

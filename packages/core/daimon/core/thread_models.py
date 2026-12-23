@@ -386,13 +386,13 @@ def with_model_override(
     """The agent as a turn runs it: the stored agent with the conversation's model, if any.
 
     The agent's effort carries over to the picked model unless the conversation chose
-    one, and is dropped where the model takes none. Speed carries over only where the
-    model stays the same.
+    one, and is dropped where the model takes none. Its speed carries over only when no
+    model was picked: a pick is its own choice, even of the agent's model.
     """
     if model_override is None and effort is None:
         return agent
     model_id = model_override or agent.model.id
-    speed = agent.model.speed if model_id == agent.model.id else "standard"
+    speed = agent.model.speed if model_override is None else "standard"
     kept = effort or agent_effort(agent)
     if kept is not None and kept not in model_efforts(model_id):
         kept = None

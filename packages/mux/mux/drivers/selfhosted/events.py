@@ -714,7 +714,9 @@ class SelfHostedEvents:
                 idempotency_key=turn_id,
                 model=model,
                 tool_policy=policy,
-                instructions=agent.spec.system or "",
+                instructions="\n\n".join(
+                    filter(None, (agent.spec.system, turn.extra_instructions))
+                ),
                 input=parts,
                 mcp_servers=servers,
                 skills=skills,

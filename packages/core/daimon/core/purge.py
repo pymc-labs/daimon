@@ -234,6 +234,8 @@ class PurgeReport(BaseModel):
     ops_events: int = 0
     # Files in the person's own self-hosted memory, archived stores included.
     selfhosted_memories: int = 0
+    # Repository directives the person saved for themselves; shared ones stay.
+    personal_repo_memories: int = 0
     web_admin_grants: int = 0
     # The account's private provider slots and what hangs off them (stores.mux_erasure).
     mux_slots: int = 0

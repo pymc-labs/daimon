@@ -41,7 +41,7 @@ from daimon.core.config import (
     load_settings,
 )
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
@@ -1906,6 +1906,7 @@ async def run(
             crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
             allow_plaintext=settings.crypto.allow_plaintext,
         )
+        await ensure_database_migrated(sm)
 
         # Signal handlers and normal clients outlive the lock during shutdown.
         signal_handlers = stack.enter_context(contextlib.ExitStack())

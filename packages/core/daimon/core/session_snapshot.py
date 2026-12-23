@@ -63,6 +63,7 @@ from daimon.core.mcp_server_url import (
 )
 from daimon.core.model_presets import model_choice_id
 from daimon.core.permissions import WEB_PLACE_PREFIX
+from daimon.core.repo_instructions import without_repo_instructions
 from daimon.core.repo_memory_tools import disable_mcp_tools, suppress_legacy_readers
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -705,7 +706,7 @@ def _snapshot_from_session(
         ma_agent_id=agent.id,
         model_id=agent.model.id,
         model_speed=getattr(agent.model, "speed", None) or "standard",
-        system_sha256=hash_system(agent.system),
+        system_sha256=hash_system(without_repo_instructions(agent.system)),
         skills_sha256=skills_sha256,
         environment_id=session.environment_id,
         github_mode=github_mode,
