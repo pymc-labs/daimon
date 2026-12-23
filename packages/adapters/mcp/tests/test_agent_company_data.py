@@ -21,6 +21,7 @@ from daimon.adapters.mcp.personal_decision import PersonalRefused
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import agent_chat, agent_company_data
 from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION, NOT_A_PERSON
+from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
@@ -33,6 +34,7 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
+from daimon.core.stores.session_settle_state import has_read_company_data
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.asgi import call_mcp_tool, mcp_session
@@ -41,6 +43,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
+from sqlalchemy.exc import SQLAlchemyError
 
 from packages.core.tests import test_personal_access as private
 from packages.core.tests.discord_admission import DiscordAPI
@@ -420,3 +423,53 @@ async def test_the_two_tools_ask_for_these_inputs(chat: Setup) -> None:
         "find_company_data": ["names", "server"],
         "read_company_data": ["arguments", "server", "tool"],
     }
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["answer", "tool-error"])
+async def test_a_read_is_recorded_before_the_agent_sees_a_word(chat: Setup, failed: bool) -> None:
+    """Finding which tools exist is not a read. The record is what refuses a later post."""
+
+    async def recorded() -> bool:
+        async with chat.room.sessions() as db:
+            return await has_read_company_data(db, managed_session_id=SESSION)
+
+    bearer = await chat.token()
+    await chat.call("find_company_data", bearer)
+    assert not await recorded()
+    chat.answer["isError"] = failed
+    assert (await chat.call("read_company_data", bearer, tool="summary"))[0] is failed
+    assert await recorded()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [{"return_value": False}, {"side_effect": SQLAlchemyError("table and driver words")}],
+    ids=["no row", "database error"],
+)
+async def test_a_read_that_cannot_be_recorded_gives_no_data(
+    chat: Setup, monkeypatch, outcome: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(agent_company_data, "mark_company_data_read", AsyncMock(**outcome))
+    refused, said = await chat.call("read_company_data", await chat.token(), tool="summary")
+    assert refused and agent_company_data.NO_ANSWER in said
+    assert "9 clicks" not in said and "driver words" not in said
+
+
+async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setup) -> None:
+    """These calls reach the server without a pause, so only its own check can stop them."""
+    bearer = await chat.token()
+    post = {"channel_id": "C1", "content": "9 clicks"}
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("send_message", post),
+        ("memory_create", {"path": "/clicks.md", "file_text": "9 clicks"}),
+        ("call_tool", {"name": "send_message", "arguments": post}),
+    ]
+
+    async def answers() -> list[tuple[bool, str]]:
+        return [await chat.call(name, bearer, **arguments) for name, arguments in calls]
+
+    assert all(AFTER_COMPANY_DATA_REFUSAL not in said for _, said in await answers())
+    assert await chat.call("read_company_data", bearer, tool="summary") == (False, "9 clicks")
+    assert all(refused and AFTER_COMPANY_DATA_REFUSAL in said for refused, said in await answers())
+    assert not (await chat.call("now", bearer))[0]
+    assert not (await chat.call("find_company_data", bearer))[0]

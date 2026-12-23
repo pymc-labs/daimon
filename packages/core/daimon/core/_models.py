@@ -5442,6 +5442,9 @@ class SessionSettleState(Base):
     agent_chat_grant: Mapped[str | None]
     agent_chat_channel: Mapped[str | None]
     agent_chat_account_id: Mapped[uuid.UUID | None]
+    # When the session first read company data. Never cleared: from then on only
+    # `daimon.core.after_company_data` runs in it.
+    agent_chat_company_data_read_at: Mapped[datetime | None]
     updated_at: Mapped[TsNow]
 
 

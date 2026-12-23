@@ -49,6 +49,7 @@ from daimon.adapters.mcp.tools._ctx import (
     _policy_gate,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._session_access import hub_access_mode
+from daimon.core.after_company_data import after_company_data_refusal
 from daimon.core.agent_chat_requester import UNREAD, EarlierTurn
 from daimon.core.compute_sessions import agent_chat_owner
 from daimon.core.defaults.metadata import (
@@ -61,7 +62,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.headless_runner import unattended_ceiling_s
 from daimon.core.mcp_tool_annotations import relay_catalogues, session_relay_token
 from daimon.core.stores import session_settle_state
-from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS
+from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS, ToolCall
 from daimon.core.turn.approvals import (
     AnnotationLookup,
     build_decision_events,
@@ -72,6 +73,7 @@ from daimon.core.turn.approvals import (
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.io import TurnEvent, TurnStream, turn_io
+from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.turn.reducers import apply
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import (
@@ -806,9 +808,16 @@ async def _answer(
         entry_point="mcp_chat",
         owner_tools=await owner_tools(runtime, auth, session),
     )
-    decisions = [
-        (call.tool_use_id, await posture.decide(call)) for call in tool_calls_for(turn.state, ids)
-    ]
+    async with runtime.session_factory() as db:
+        read = await session_settle_state.has_read_company_data(db, managed_session_id=session.id)
+
+    async def decide(call: ToolCall) -> ToolConfirmationResult:
+        # Every MCP call of an agent chat pauses for this answer, Daimon's own included.
+        if read and (refusal := after_company_data_refusal(call)) is not None:
+            return ToolConfirmationResult(allow=False, deny_message=refusal)
+        return await posture.decide(call)
+
+    decisions = [(call.tool_use_id, await decide(call)) for call in tool_calls_for(turn.state, ids)]
 
     async def names() -> tuple[str | None, ...]:
         from daimon.adapters.mcp.tools.agent_chat import (

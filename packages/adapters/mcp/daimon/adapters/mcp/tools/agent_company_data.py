@@ -30,12 +30,16 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_pe
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
-from daimon.core.stores.session_settle_state import find_agent_chat_session
+from daimon.core.stores.session_settle_state import (
+    find_agent_chat_session,
+    mark_company_data_read,
+)
 from daimon_door import JsonValue
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token
 from mux.errors import MuxError
+from sqlalchemy.exc import SQLAlchemyError
 
 NOT_A_PERSON = (
     "Company data needs a person who is signed in to Daimon in their coding tool. "
@@ -75,7 +79,7 @@ def register_agent_company_data_tools(
     signer: IdentitySigner,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
-    async def _driver(auth: AuthIdentity) -> tuple[AgentChatDriver, str, str]:
+    async def _driver(auth: AuthIdentity) -> tuple[str, AgentChatDriver, str, str]:
         access = get_access_token()
         if (
             access is None
@@ -118,7 +122,7 @@ def register_agent_company_data_tools(
             auth.chat_session_id,
             datetime.fromtimestamp(access.expires_at, UTC),
         )
-        return driver, access.token, session.agent.name
+        return found.managed_session_id, driver, access.token, session.agent.name
 
     def _target(workspace: str | None, server: str | None, agent_name: str) -> PersonalRegistration:
         settings = runtime.settings
@@ -148,7 +152,7 @@ def register_agent_company_data_tools(
     ) -> dict[str, JsonValue]:
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
-        driver, token, agent_name = await _driver(auth)
+        session_id, driver, token, agent_name = await _driver(auth)
         target = _target(auth.external_id, server, agent_name)
         body: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": 1, "method": method}
         if params:
@@ -173,6 +177,16 @@ def register_agent_company_data_tools(
         reply = await exchange_personal(decision, signer=signer, transport=transport)
         if reply.answer is None:
             raise ToolError(NO_ANSWER)
+        if method == "tools/call":
+            # Committed before the agent sees a word, an error's included. If it can't be
+            # recorded, the agent gets nothing.
+            try:
+                async with runtime.session_factory.begin() as db:
+                    recorded = await mark_company_data_read(db, managed_session_id=session_id)
+            except SQLAlchemyError:
+                recorded = False
+            if not recorded:
+                raise ToolError(NO_ANSWER)
         return cast("dict[str, JsonValue]", reply.answer["result"])
 
     @mcp.tool
