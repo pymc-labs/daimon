@@ -49,6 +49,22 @@ def _json(value: str | int) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def approved_body(request_id: str | int, tool: str, ordered: str, audience: str) -> bytes:
+    return (
+        '{"jsonrpc":"2.0","id":'
+        + _json(request_id)
+        + ',"method":"tools/call","params":{"name":'
+        + _json(tool)
+        + ',"arguments":'
+        + ordered
+        + ',"_meta":{"daimon/audience":'
+        + _json(audience)
+        + ',"daimon/arguments":'
+        + _json(ordered)
+        + "}}}"
+    ).encode()
+
+
 async def send_approved_write(
     sessions: Sessions,
     *,
@@ -117,19 +133,7 @@ async def send_approved_write(
             raise ReservedAudience("missing write audience")
         # Paste the approved argument object as JSON, preserving the bytes shown
         # on the card. Only the envelope and audience are encoded here.
-        body = (
-            '{"jsonrpc":"2.0","id":'
-            + _json(call.request_id)
-            + ',"method":"tools/call","params":{"name":'
-            + _json(claim.row.tool)
-            + ',"arguments":'
-            + claim.arguments.ordered
-            + ',"_meta":{"daimon/audience":'
-            + _json(audience)
-            + ',"daimon/arguments":'
-            + _json(claim.arguments.ordered)
-            + "}}}"
-        ).encode()
+        body = approved_body(call.request_id, claim.row.tool, claim.arguments.ordered, audience)
         status, content_type, session_id, payload = await exchange_write(
             engine=engine,
             claim=claim.row,
@@ -165,7 +169,7 @@ async def send_approved_write(
     if isinstance(answer, dict):
         return answer
     if resolution is WriteResolution.LOST:
-        return _error(_UNKNOWN)
+        return _error(f"{_UNKNOWN}\n{answer}" if answer else _UNKNOWN)
     if resolution is WriteResolution.REFUSED:
         return _error(f"{_RECEIVER_REFUSED}\n{answer}" if answer else _RECEIVER_REFUSED)
     return _error(WRITE_NOT_SENT)

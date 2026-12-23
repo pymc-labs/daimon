@@ -2032,6 +2032,7 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
         "lost_commit",
         "commit_deadline",
         "receiver_refused",
+        "receiver_unsure",
         "signing_error",
         "classification_error",
         "cancel_after_send",
@@ -2118,6 +2119,8 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 reply = RESULT
                 if case == "receiver_refused":
                     reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "receiver_unsure":
+                    reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"_meta":{"daimon/outcome":"unconfirmed"},"content":[{"type":"text","text":"1 saved, 2 not tried"}]}}'
                 if case == "rpc_internal_error":
                     reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
                 writer.write(
@@ -2343,6 +2346,11 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
                 assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
                 assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
+            elif case == "receiver_unsure":
+                assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                assert result["isError"] and result["content"][0]["text"] == (
+                    "I couldn't confirm whether the change was saved.\n1 saved, 2 not tried"
+                )
             elif case == "receiver_refused":
                 assert row.status == "failed" and row.receipt.reason == "receiver_refused"
                 (summary,) = result["content"]
