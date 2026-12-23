@@ -523,7 +523,8 @@ async def decide_room_write(
     if (
         snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
-        or call.tool_name not in declared_door_choice(registration, declaration).writes
+        or call.tool_name
+        not in declared_door_choice(registration, declaration, private=pin.private).writes
         or (installed := installed_door_registration(settings, snapshot, registration)) is None
     ):
         return DOOR_WRITE_DENIED
@@ -544,6 +545,7 @@ async def decide_room_write(
                     sessions=sessions,
                     scope=scope,
                     now=clock(),
+                    session_kind="private" if pin.private else "room",
                 )
         except Exception as error:
             if stopped.is_set() or loop.time() >= turn_ends_at or not _temporary(error):

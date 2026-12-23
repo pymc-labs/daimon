@@ -193,7 +193,7 @@ async def _private_proof(
     return proof, execution.expires_at
 
 
-async def _live_proof(
+async def live_private_proof(
     db: AsyncSession,
     *,
     credential: SessionCredential,
@@ -293,7 +293,7 @@ async def decide_private_read(
             raise ReadRefused(refusal.reason, unverified) from None
         now = await database_clock(db)
         if claim is None:
-            proof, _ = await _live_proof(
+            proof, _ = await live_private_proof(
                 db,
                 credential=credential,
                 origin=origin,
@@ -441,7 +441,7 @@ async def decide_private_read(
             raise
         expires_at = min(current.expires_at, lease.expires_at - LEASE_MARGIN)
         if claim is None:
-            current_proof, conversation = await _live_proof(
+            current_proof, conversation = await live_private_proof(
                 db,
                 credential=credential,
                 origin=current,

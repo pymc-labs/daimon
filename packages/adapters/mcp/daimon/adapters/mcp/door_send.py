@@ -19,7 +19,13 @@ from daimon.core.config import Settings
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_execution import Sessions, require_write_dispatch
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_send import WRITE_NOT_SENT, claim_write, refuse_write, settle_write
+from daimon.core.door_send import (
+    WRITE_NOT_SENT,
+    claim_write,
+    may_send_write,
+    refuse_write,
+    settle_write,
+)
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
@@ -58,7 +64,7 @@ async def send_approved_write(
     utc_now: Callable[[], datetime],
     deadline: float,
 ) -> dict[str, JsonValue]:
-    if credential.session_kind != "room" or credential.hold is not None:
+    if not may_send_write(credential):
         return _error(refuse_write("ineligible_session").title)
     engine = sessions.kw.get("bind")
     if not isinstance(engine, AsyncEngine) or raw_body is None:

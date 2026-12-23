@@ -154,17 +154,18 @@ def write_may_be_asked(
     if tool == PRIVATE_DRAFT:
         return False
     server, door = declaration.name, declaration.door
+    private = _private_person(caller)
     rule = receiver_restriction(restrictions, server=server, tool=tool)
     decision = decide(
         reserved=True,
         verified=declaration.channel_scoped is False,
-        declared=dict(door.tools).get(tool) if door.public_card(tool) else None,
+        declared=(dict(door.tools).get(tool) if door.card_in(tool, private=private) else None),
         denied=rule == "deny"
         or operator_denied_key(policy, server_name=server, tool_name=tool) is not None,
         read_only=caller.held is not None,
         explicit_ask=rule == "ask",
         operator_write=False,
-        attended_write=_personal_caller(caller),
+        attended_write=_personal_caller(caller) or private,
         automatic=False,
     )
     return decision is Decision.ASK
@@ -822,6 +823,24 @@ def _personal_caller(caller: CallPlace) -> bool:
         and caller.routine_id is None
         and caller.reach is False
         and caller.held in (None, caller.room_id)
+    )
+
+
+def _private_person(caller: CallPlace) -> bool:
+    """A person's own private chat, attended. A routine that reports there is neither."""
+    return (
+        caller.entry == "turn"
+        and caller.platform == "discord"
+        and caller.kind == "dm"
+        and isinstance(caller.person, uuid.UUID)
+        and _nonblank(caller.asker_user_id)
+        and caller.room_id is None
+        and caller.thread_id is not None
+        and session_kind_for_thread(caller.thread_id) == "private"
+        and caller.public_thread is False
+        and caller.attended is True
+        and caller.routine_id is None
+        and caller.held is None
     )
 
 
