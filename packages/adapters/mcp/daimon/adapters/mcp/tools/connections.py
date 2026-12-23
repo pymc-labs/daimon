@@ -19,10 +19,8 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
-from daimon.adapters.mcp.tools.agent_removal import require_mcp_detach_allowed
+from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools.agents import require_agent_setup_change
-from daimon.adapters.mcp.tools.reachability import admin_caller
 from daimon.adapters.mcp.tools.setup_target import (
     get_chat_origin,
     origin_channel_id,
@@ -47,9 +45,6 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
-from daimon.core.credential_requests import mcp_permission_message
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_attach import decide_mcp_connect
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -233,10 +228,7 @@ async def _entry(deps: CallDeps, actor: Actor, name: str) -> views.Entry:
 def _say(outcome: Outcome) -> str:
     """The outcome in words; a refusal raises."""
     match outcome:
-        case Done():
-            said = (outcome.text, outcome.notice, words.UNSYNCED if outcome.unsynced else "")
-            return " ".join(part for part in said if part)
-        case Waiting():
+        case Done() | Waiting():
             return outcome.text
         case Refused():
             raise ToolError(outcome.text)
@@ -628,31 +620,6 @@ async def review_connection_impl(
     return _said(done)
 
 
-async def _agent_change_refusal(
-    runtime: McpRuntime, auth: AuthIdentity, agent: BetaManagedAgentsAgent, conn: ConnectionRow
-) -> str | None:
-    """Why the asker may not give `conn` to `agent`, as `attach_mcp_server` decides it."""
-    deps = runtime.connections
-    assert deps is not None, "the asker was already checked"
-    url = await agents.address_for(deps.changes, conn, agent.id)
-    if isinstance(url, Refused):
-        return url.text
-    decision = await decide_mcp_connect(
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        agent=agent,
-        agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id),
-        server_name=conn.key,
-        url=url,
-        platform=auth.platform or "",
-        caller=admin_caller(auth),
-        default=runtime.deployment_default,
-        shares_token=conn.sign_in == "key",
-        owned=await caller_owns_agent(runtime, auth, agent.id),
-    )
-    return f"{mcp_permission_message(agent.name)} Ask an admin." if decision.refused else None
-
-
 async def give_connection_to_agent_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -669,9 +636,7 @@ async def give_connection_to_agent_impl(
         runtime, auth, target, agent_name=agent, connection_editor=True
     )
     conn = (await _entry(deps, actor, connection)).connection
-    if (refusal := await _agent_change_refusal(runtime, auth, target, conn)) is not None:
-        raise ToolError(refusal)
-    return _say(await agents.give(deps.changes, actor, conn.id, target.id))
+    return _say(await agents.give(deps.changes, actor, conn.id, target))
 
 
 async def take_connection_from_agent_impl(
@@ -686,8 +651,8 @@ async def take_connection_from_agent_impl(
     deps, actor = await _asker(runtime, auth)
     # The agent first, as for giving: a private channel's own agent refuses before a lookup.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    await require_mcp_detach_allowed(
-        runtime, auth, target, agent_name=agent, server_name=connection
+    await require_agent_setup_change(
+        runtime, auth, target, agent_name=agent, connection_editor=True
     )
     conn = (await _entry(deps, actor, connection)).connection
     return _say(await agents.take(deps.changes, actor, conn.id, target.id))
@@ -709,8 +674,7 @@ async def decide_connection_request_impl(
     decided = await requests.decide(deps.changes, actor, request_id, approve=approve, skills=skills)
     if isinstance(decided, Refused):
         raise ToolError(decided.text)
-    text = "Approved." if approve else "Declined."
-    return f"{text} {words.UNSYNCED}" if decided.unsynced else text
+    return "Approved." if approve else "Declined."
 
 
 async def _agent_audience_impl(

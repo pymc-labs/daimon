@@ -41,7 +41,6 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.adapters.mcp.tools.skill_uploads import require_skill_change
 from daimon.core.agent_mcp_credentials import forget_mirrored_mcp_token
-from daimon.core.connections import agents as connection_agents
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.skills import resolve_custom_skill_titles
@@ -78,16 +77,29 @@ def _agent_names(agent: BetaManagedAgentsAgent, requested: str) -> tuple[str, ..
     return (requested, agent.name, str(agent.metadata.get(MA_METADATA_KEY_NAME) or ""))
 
 
-async def require_mcp_detach_allowed(
+async def _detach_mcp_server_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    agent: BetaManagedAgentsAgent,
     *,
     agent_name: str,
     server_name: str,
-) -> None:
-    """Refuse, as `detach_mcp_server` does, when the asker may not disconnect a server
-    from `agent`."""
+    expected_ma_agent_id: str | None = None,
+    origin_context_id: str | None = None,
+) -> AgentInfo:
+    # Reserved-name check first and unconditionally — before any agent lookup
+    # or I/O, mirroring _attach_mcp_server_impl's guard.
+    rejection = get_reserved_mcp_rejection(server_name=server_name, url="", public_url=None)
+    if rejection is not None:
+        raise ToolError(rejection)
+
+    origin = await get_chat_origin(runtime, auth, origin_context_id)
+    agent = await resolve_setup_agent(
+        runtime,
+        auth,
+        name=agent_name,
+        expected_ma_agent_id=expected_ma_agent_id,
+        location_channel_id=origin_channel_id(origin),
+    )
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None, action=None)
     # `mcp_remove` sits in `decide_operation`'s attachment family, not the spec
     # family `_reject_system_agent` enforces: the token form attaches a server
@@ -114,39 +126,6 @@ async def require_mcp_detach_allowed(
             "and the caller is not one. Tell them an admin can ask Daimon: disconnect "
             f"{server_name} from {agent_name}. Nothing was changed. Do not retry."
         )
-
-
-async def _detach_mcp_server_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    agent_name: str,
-    server_name: str,
-    expected_ma_agent_id: str | None = None,
-    origin_context_id: str | None = None,
-) -> AgentInfo:
-    # Reserved-name check first and unconditionally — before any agent lookup
-    # or I/O, mirroring _attach_mcp_server_impl's guard.
-    rejection = get_reserved_mcp_rejection(server_name=server_name, url="", public_url=None)
-    if rejection is not None:
-        raise ToolError(rejection)
-
-    origin = await get_chat_origin(runtime, auth, origin_context_id)
-    agent = await resolve_setup_agent(
-        runtime,
-        auth,
-        name=agent_name,
-        expected_ma_agent_id=expected_ma_agent_id,
-        location_channel_id=origin_channel_id(origin),
-    )
-    await require_mcp_detach_allowed(
-        runtime, auth, agent, agent_name=agent_name, server_name=server_name
-    )
-
-    if refusal := await connection_agents.held_refusal(
-        runtime.session_factory, auth.tenant_id, agent.id, {server_name}
-    ):
-        raise ToolError(refusal)
 
     existing = list(agent.mcp_servers or [])
     target_server = next((s for s in existing if s.name == server_name), None)

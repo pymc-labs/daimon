@@ -45,7 +45,6 @@ from daimon.core.connections.model import (
 from daimon.core.connections.requests import ConnectionStatus
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import Refused as Unreached
-from daimon.core.connections.words import UNSYNCED
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.panel_audit import record_panel_write
@@ -74,8 +73,6 @@ _CALLS_SHOWN = 50
 _PEOPLE_SHOWN = 50
 _SOMEONE = "Someone"
 _DELETED_SPACE = "Deleted Space"
-#: Set on an answer whose change could not update every agent.
-NOTICE = "X-Daimon-Notice"
 
 
 class Ref(BaseModel):
@@ -342,11 +339,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return _Names(people, {id_: label for label, id_ in named.items()})
 
     async def settle(
-        actor: Actor, action: str, outcome: Outcome | Decided, response: Response | None = None
+        actor: Actor, action: str, outcome: Outcome | Decided
     ) -> Done | Waiting | Decided:
-        """Record the write, then answer a refusal as its status. `action` is a fixed code.
-        A change that left agents out of date, or that carries a warning, says so on
-        `response`, the one this route returns."""
+        """Record the write, then answer a refusal as its status. `action` is a fixed code."""
         result = (
             "refused"
             if isinstance(outcome, Refused)
@@ -365,10 +360,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         )
         if isinstance(outcome, Refused):
             raise _refusal(outcome.text)
-        if response is not None and isinstance(outcome, Done | Decided) and outcome.unsynced:
-            response.headers[NOTICE] = UNSYNCED
-        elif response is not None and isinstance(outcome, Done) and outcome.notice:
-            response.headers[NOTICE] = outcome.notice
         return outcome
 
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
@@ -525,16 +516,14 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         caller: Manager,
     ) -> Response:
         actor = await asker(caller)
-        answer = Response(status_code=204)
         await settle(
             actor,
             "decide",
             await requests.decide(
                 deps().changes, actor, request_id, approve=body.approve, skills=body.skills
             ),
-            answer,
         )
-        return answer
+        return Response(status_code=204)
 
     @router.get(f"{base}/calls")
     async def recent_calls(  # pyright: ignore[reportUnusedFunction]
@@ -597,14 +586,12 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 actor,
                 "skills",
                 await requests.set_skills_mode(deps().changes, actor, connection_id, body.skills),
-                response,
             )
         if body.changes is not None:
             done = await settle(
                 actor,
                 "changes",
                 await requests.set_changes(deps().changes, actor, connection_id, body.changes),
-                response,
             )
             if isinstance(done, Waiting):
                 response.status_code = 202
@@ -613,39 +600,31 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     @router.delete(f"{base}/{{connection_id}}", status_code=204)
     async def remove(connection_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        answer = Response(status_code=204)
-        await settle(
-            actor, "remove", await requests.remove(deps().changes, actor, connection_id), answer
-        )
-        return answer
+        await settle(actor, "remove", await requests.remove(deps().changes, actor, connection_id))
+        return Response(status_code=204)
 
     @router.put(f"{base}/{{connection_id}}/key", status_code=204)
     async def save_key(connection_id: uuid.UUID, body: KeyBody, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        answer = Response(status_code=204)
         await settle(
-            actor, "key", await keys.set_key(deps().changes, actor, connection_id, body.key), answer
+            actor, "key", await keys.set_key(deps().changes, actor, connection_id, body.key)
         )
-        return answer
+        return Response(status_code=204)
 
     @router.post(f"{base}/{{connection_id}}/pause")
     async def pause(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, caller: User, response: Response
+        connection_id: uuid.UUID, caller: User
     ) -> Connection:
         actor = await asker(caller)
-        await settle(
-            actor, "pause", await requests.pause(deps().changes, actor, connection_id), response
-        )
+        await settle(actor, "pause", await requests.pause(deps().changes, actor, connection_id))
         return await connection_doc(actor, connection_id)
 
     @router.post(f"{base}/{{connection_id}}/resume")
     async def resume(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, caller: User, response: Response
+        connection_id: uuid.UUID, caller: User
     ) -> Connection:
         actor = await asker(caller)
-        await settle(
-            actor, "resume", await requests.resume(deps().changes, actor, connection_id), response
-        )
+        await settle(actor, "resume", await requests.resume(deps().changes, actor, connection_id))
         return await connection_doc(actor, connection_id)
 
     @router.post(f"{base}/{{connection_id}}/shares")
@@ -664,18 +643,14 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 person_id=body.person_id,
                 space_id=body.space_id,
             ),
-            response,
         )
         return await _shared(actor, done, response)
 
     @router.delete(f"{base}/{{connection_id}}/shares/{{share_id}}", status_code=204)
     async def unshare(connection_id: uuid.UUID, share_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        answer = Response(status_code=204)
-        await settle(
-            actor, "unshare", await requests.unshare(deps().changes, actor, share_id), answer
-        )
-        return answer
+        await settle(actor, "unshare", await requests.unshare(deps().changes, actor, share_id))
+        return Response(status_code=204)
 
     @router.post(f"{base}/{{connection_id}}/sign-in")
     async def start_sign_in(connection_id: uuid.UUID, caller: User) -> Link:  # pyright: ignore[reportUnusedFunction]
@@ -700,7 +675,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         name: str,
         body: ToolBody,
         caller: Manager,
-        response: Response,
     ) -> Tool:
         actor = await asker(caller)
         choice = "off" if body.state == "off" else body.kind
@@ -710,7 +684,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             await requests.review_tool(deps().changes, actor, connection_id, name, choice)
             if choice is not None
             else Refused("Choose whether this tool reads or changes."),
-            response,
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_tools(
@@ -734,14 +707,12 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         uri: str,
         body: SkillBody,
         caller: Manager,
-        response: Response,
     ) -> Skill:
         actor = await asker(caller)
         await settle(
             actor,
             "skill",
             await requests.approve_skill(deps().changes, actor, connection_id, uri),
-            response,
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_skills(
@@ -754,15 +725,14 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.post(f"{base}/{{connection_id}}/agents", status_code=201)
     async def give(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: GiveBody, caller: User, response: Response
+        connection_id: uuid.UUID, body: GiveBody, caller: User
     ) -> Held:
         actor = await asker(caller)
         agent = await editable(caller, body.agent_id)
         await settle(
             actor,
             "give",
-            await agents.give(deps().changes, actor, connection_id, agent.id),
-            response,
+            await agents.give(deps().changes, actor, connection_id, agent),
         )
         faces = await avatars_of(runtime, actor.person.tenant_id, [agent])
         return Held(id=agent.id, name=_agent_name(agent), avatar=faces.get(agent.id))
@@ -771,14 +741,12 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def take(connection_id: uuid.UUID, agent_id: str, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         agent = await editable(caller, agent_id)
-        answer = Response(status_code=204)
         await settle(
             actor,
             "take",
             await agents.take(deps().changes, actor, connection_id, agent.id),
-            answer,
         )
-        return answer
+        return Response(status_code=204)
 
     @router.get("/api/agents/{agent_id}/shares")
     async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]
@@ -805,7 +773,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 person_id=body.person_id,
                 space_id=body.space_id,
             ),
-            response,
         )
         return await _shared(actor, done, response)
 
@@ -813,13 +780,11 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def unshare_agent(agent_id: str, share_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         agent = await editable(caller, agent_id)
-        answer = Response(status_code=204)
         await settle(
             actor,
             "unshare_agent",
             await requests.unshare_agent(deps().changes, actor, agent, share_id),
-            answer,
         )
-        return answer
+        return Response(status_code=204)
 
     return router

@@ -21,8 +21,8 @@ from daimon.adapters.discord.credential_oauth import build_invite_card
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.connections import calls, keys, words
-from daimon.core.connections.model import Actor, Done, Person, Refused
+from daimon.core.connections import calls, keys
+from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
@@ -167,8 +167,6 @@ class ConnectionKeyModal(discord.ui.Modal):
                 detail=conn.name,
             ),
         )
-        if isinstance(outcome, Done) and outcome.unsynced:
-            await _say(interaction, words.UNSYNCED)
 
 
 async def start_sign_in_from_click(

@@ -3,7 +3,6 @@ decides, a refusal keeps its words, and no answer carries a saved key."""
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -11,10 +10,9 @@ from typing import Any
 import httpx
 import pytest
 from daimon.core.config import Settings
-from daimon.core.connections import agents, calls
+from daimon.core.connections import calls
 from daimon.core.connections.upstream import Refused as Unreached
-from daimon.core.connections.words import UNSYNCED
-from daimon.core.stores import connections, security_audit
+from daimon.core.stores import security_audit
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
@@ -184,47 +182,6 @@ async def test_a_person_who_does_not_manage_a_connection_reads_its_host_not_its_
     assert URL not in listed.text + detail.text, "the address is not theirs to read"
     assert managed.json()["url"] == URL, "who manages a connection reads it"
     assert detail.json()["note"] == "The server did not answer.", "why a panel may be out of date"
-
-
-async def test_a_change_that_left_agents_out_of_date_says_so(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def unsynced(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
-        return ("ag_w",)
-
-    monkeypatch.setattr(agents, "sync", unsynced)
-    async with _two_clients(db_session, db_session_factory) as (_, member, _admin):
-        conn = await _add(member, sign_in="key")
-        paused = await member.post(f"{BASE}/{conn['id']}/pause", headers=OWN)
-        saved = await member.put(f"{BASE}/{conn['id']}/key", json={"key": KEY}, headers=OWN)
-    assert paused.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers a body"
-    assert saved.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers 204"
-
-
-async def test_removing_a_connection_says_when_copies_of_its_key_are_left(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def left(*_args: Any, **_kwargs: Any) -> bool:
-        return False
-
-    monkeypatch.setattr(agents, "detach", left)
-    async with _two_clients(db_session, db_session_factory) as (_, member, admin):
-        conn = await _add(member)
-        async with db_session_factory.begin() as db:
-            await connections.give_agent(
-                db,
-                tenant_id=admin.tenant_id,
-                connection_id=uuid.UUID(conn["id"]),
-                agent_id="ag_w",
-                given_by=None,
-            )
-        removed = await member.delete(f"{BASE}/{conn['id']}", headers=OWN)
-    assert removed.status_code == 204, removed.text
-    assert removed.headers["X-Daimon-Notice"] == agents.KEY_COPIES_LEFT
 
 
 async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_knows(
