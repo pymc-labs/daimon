@@ -49,6 +49,7 @@ async def create_credential_request(
     parent_channel_id: str | None = None,
     origin_thread_id: str | None = None,
     posted_message_id: str | None = None,
+    connection_id: uuid.UUID | None = None,
 ) -> CredentialRequestRow:
     """Insert a fresh, unused credential-request row and return it.
 
@@ -81,6 +82,7 @@ async def create_credential_request(
         parent_channel_id=parent_channel_id,
         origin_thread_id=origin_thread_id,
         posted_message_id=posted_message_id,
+        connection_id=connection_id,
     )
     session.add(orm)
     await session.flush()

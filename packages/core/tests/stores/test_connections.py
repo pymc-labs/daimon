@@ -1,4 +1,4 @@
-"""Connections: unique keys and addresses, shares and requests that stay single, tools that
+"""Connections: unique keys, shares and requests that stay single, tools that
 wait again when they change, and what erasing an account and deleting a workspace leave."""
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import pytest
 from daimon.core._models import Tenant
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
+from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionTaken, ToolNote
@@ -43,24 +44,21 @@ async def _count(session: AsyncSession, table: str) -> int:
     return int(await session.scalar(select(func.count()).select_from(text(table))) or 0)
 
 
-async def test_a_key_or_address_in_use_is_refused(db_session: AsyncSession) -> None:
+async def test_a_key_in_use_is_refused_and_an_address_is_not(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     first = await _connection(db_session, tenant.id)
-    with pytest.raises(ConnectionTaken) as same_key:
+    with pytest.raises(ConnectionTaken):
         await _connection(db_session, tenant.id)
-    assert same_key.value.field == "key", "the key is named first"
-    with pytest.raises(ConnectionTaken) as same_url:
-        await store.create_connection(
-            db_session,
-            tenant_id=tenant.id,
-            key="other",
-            name="Other",
-            url=first.url,
-            sign_in="none",
-            signed_server=None,
-            added_by=None,
-        )
-    assert same_url.value.field == "url", "the address is named when only it repeats"
+    await store.create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="other",
+        name="Other",
+        url=first.url,
+        sign_in="none",
+        signed_server=None,
+        added_by=None,
+    )
     other = await make_tenant(db_session)
     await _connection(db_session, other.id)
 
@@ -321,7 +319,15 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         tenant_id=tenant.id,
         connection_id=connection.id,
         agent_id="agent_1",
+        name="docs",
         given_by=admin.id,
+    )
+    await agent_people.allow(
+        db_session,
+        tenant_id=tenant.id,
+        connection_id=connection.id,
+        agent_id="agent_1",
+        account_id=admin.id,
     )
     await store.note_skills(
         db_session,
@@ -353,6 +359,7 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connection_tools",
         "connection_skills",
         "connection_agents",
+        "connection_agent_people",
         "connection_requests",
         "connection_consents",
     ):

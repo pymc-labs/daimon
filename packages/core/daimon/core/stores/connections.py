@@ -24,8 +24,9 @@ from daimon.core._models import (
     Tenant,
 )
 from daimon.core.errors import StoreError
+from daimon.core.stores import connection_agent_people as people
 from daimon.core.stores import locked_batch_ids
-from daimon.core.stores.connection_requests import TELL_FOR
+from daimon.core.stores.connection_requests import TELL_FOR, drop_for_agent
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -50,11 +51,11 @@ the store."""
 
 
 class ConnectionTaken(StoreError):
-    """The workspace already has a connection with this key or this address."""
+    """The workspace already has a connection with this key."""
 
-    def __init__(self, field: Literal["key", "url"]) -> None:
-        super().__init__(f"a connection with this {field} exists")
-        self.field = field
+
+class AgentNameTaken(StoreError):
+    """The agent already uses this name for another connection."""
 
 
 class ConnectionRow(BaseModel):
@@ -121,14 +122,20 @@ class ConnectionSkillRow(BaseModel):
     name: str
     digest: str
     state: SkillState
+    noted_at: datetime
 
 
 class ConnectionAgentRow(BaseModel):
+    """A connection an agent was given. `name` is what the agent calls it, `outside` whether it
+    may be used where people from outside read."""
+
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
     tenant_id: uuid.UUID
     connection_id: uuid.UUID
     agent_id: str
+    name: str
+    outside: bool = False
     given_by: uuid.UUID | None
     given_at: datetime
 
@@ -169,7 +176,8 @@ async def create_connection(
     skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
 ) -> ConnectionRow:
-    """Add a connection. Raises `ConnectionTaken` when the key or the address is in use."""
+    """Add a connection. Raises `ConnectionTaken` when the key is in use; an address may have
+    any number of connections."""
     orm = Connection(
         tenant_id=tenant_id,
         key=key,
@@ -186,10 +194,8 @@ async def create_connection(
             session.add(orm)
             await session.flush()
     except IntegrityError as exc:
-        text = str(exc.orig)
-        for field in ("key", "url"):
-            if f"uq_connections_{field}" in text:
-                raise ConnectionTaken(field) from exc
+        if "uq_connections_key" in str(exc.orig):
+            raise ConnectionTaken("a connection with this key exists") from exc
         raise
     await session.refresh(orm)
     return ConnectionRow.model_validate(orm)
@@ -571,7 +577,12 @@ async def note_skills(
     )
     stmt = stmt.on_conflict_do_update(
         index_elements=["connection_id", "uri"],
-        set_={"name": stmt.excluded.name, "digest": stmt.excluded.digest, "state": "waiting"},
+        set_={
+            "name": stmt.excluded.name,
+            "digest": stmt.excluded.digest,
+            "state": "waiting",
+            "noted_at": func.now(),
+        },
         where=ConnectionSkill.digest != stmt.excluded.digest,
     ).returning(ConnectionSkill.uri)
     return list(await session.scalars(stmt))
@@ -616,16 +627,50 @@ async def give_agent(
     tenant_id: uuid.UUID,
     connection_id: uuid.UUID,
     agent_id: str,
+    name: str,
     given_by: uuid.UUID | None,
 ) -> bool:
-    """Record that the connection was given to a Managed Agents agent. False when it
-    already was."""
-    result = await session.execute(
+    """Record that the connection was given to a Managed Agents agent, which calls it `name`.
+    False when it already was: nothing changes then. Raises `AgentNameTaken` when the agent calls
+    another connection so."""
+    stmt = (
         insert(ConnectionAgent)
         .values(
-            tenant_id=tenant_id, connection_id=connection_id, agent_id=agent_id, given_by=given_by
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            agent_id=agent_id,
+            name=name,
+            given_by=given_by,
         )
         .on_conflict_do_nothing(index_elements=["connection_id", "agent_id"])
+    )
+    try:
+        async with session.begin_nested():
+            return _changed(await session.execute(stmt))
+    except IntegrityError as exc:
+        if "uq_connection_agents_name" in str(exc.orig):
+            raise AgentNameTaken("the agent uses this name for another connection") from exc
+        raise
+
+
+async def set_agent_outside(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    agent_id: str,
+    outside: bool,
+) -> bool:
+    """Whether the agent may use the connection where people from outside read. False when it was
+    not given the connection."""
+    result = await session.execute(
+        update(ConnectionAgent)
+        .where(
+            ConnectionAgent.tenant_id == tenant_id,
+            ConnectionAgent.connection_id == connection_id,
+            ConnectionAgent.agent_id == agent_id,
+        )
+        .values(outside=outside)
     )
     return _changed(result)
 
@@ -633,6 +678,10 @@ async def give_agent(
 async def ungive_agent(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, agent_id: str
 ) -> bool:
+    """Take the connection from the agent, with the yes of everyone who let it use theirs."""
+    await people.end_for_agent(
+        session, tenant_id=tenant_id, agent_id=agent_id, connection_id=connection_id
+    )
     result = await session.execute(
         delete(ConnectionAgent).where(
             ConnectionAgent.tenant_id == tenant_id,
@@ -644,7 +693,9 @@ async def ungive_agent(
 
 
 async def forget_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> None:
-    """Drop every connection given to an agent that is archived."""
+    """Drop every connection given to an agent that is archived, and what was asked for it."""
+    await people.end_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
+    await drop_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
     await session.execute(
         delete(ConnectionAgent).where(
             ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id
@@ -667,12 +718,15 @@ async def list_agents(
 
 async def agent_connections(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
-) -> list[ConnectionRow]:
-    """The connections given to a Managed Agents agent."""
-    rows = await session.scalars(
-        select(Connection)
+) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
+    """The connections given to a Managed Agents agent, by the agent's name for each."""
+    rows = await session.execute(
+        select(Connection, ConnectionAgent)
         .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
         .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
-        .order_by(Connection.key)
+        .order_by(ConnectionAgent.name)
     )
-    return [ConnectionRow.model_validate(r) for r in rows]
+    return [
+        (ConnectionRow.model_validate(conn), ConnectionAgentRow.model_validate(held))
+        for conn, held in rows
+    ]

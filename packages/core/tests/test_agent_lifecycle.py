@@ -340,8 +340,9 @@ async def test_archive_takes_the_connections_given_to_the_agent(
     )
     for agent_id in ("ag_doomed", "ag_kept"):
         await connections.give_agent(
-            db_session, tenant_id=tenant.id, connection_id=conn.id, agent_id=agent_id, given_by=None
-        )
+            db_session, tenant_id=tenant.id, connection_id=conn.id, agent_id=agent_id, name="docs",
+            given_by=None,
+        )  # fmt: skip
     await db_session.commit()
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 

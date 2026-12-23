@@ -31,6 +31,7 @@ from daimon.core.stores import (
     agent_posts,
     artifact_pages,
     away,
+    connection_agent_people,
     connection_consents,
     connection_requests,
     connections,
@@ -772,6 +773,13 @@ ERASABLE: tuple[Erasable, ...] = (
             (connection_consents.count_for_account, connection_consents.delete_for_account),
         ),
         tables=("connection_consents",),
+    ),
+    replace(
+        by_account(
+            "connection_agent_people",
+            (connection_agent_people.count_for_account, connection_agent_people.delete_for_account),
+        ),
+        tables=("connection_agent_people",),
     ),
     by_account(
         "direct_message_conversations",

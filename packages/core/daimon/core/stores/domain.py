@@ -1089,6 +1089,7 @@ class CredentialRequestRow(BaseModel):
     account_id: uuid.UUID
     target: str
     mcp_server_url: str | None
+    connection_id: uuid.UUID | None = None
     requester_platform_user_id: str
     channel_id: str
     platform: str | None = None

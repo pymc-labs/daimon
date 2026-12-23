@@ -39,7 +39,7 @@ class SecurityAuditEntry(BaseModel):
     """``agent``, ``operator`` or ``cli`` for a registered token; None otherwise."""
     token_jti: uuid.UUID | None = None
     scope: str | None = None
-    """The operator-token scope the call was checked against."""
+    """The operator-token scope the call was checked against, or the connection it used."""
     target_channel_id: str | None = None
     """Channel tidy tools only: the channel of the message edited or deleted."""
     target_message_id: str | None = None
@@ -230,15 +230,15 @@ async def list_recent(
     before: Cursor | None = None,
     account_id: uuid.UUID | None = None,
     tool_name: str | None = None,
-    tool_prefix: str | None = None,
+    subject: tuple[str, str] | None = None,
     operation: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
 ) -> list[SecurityAuditRow]:
     """Newest first; `before` is the `(occurred_at, id)` of the last event seen.
 
-    `since` is inclusive and `until` exclusive; `tool_prefix` matches the start of the tool
-    name literally. Reads the tenant-time index.
+    `since` is inclusive and `until` exclusive; `subject` is a `scope` and, for events without
+    one, the literal start of the tool name. Reads the tenant-time index.
     """
     stmt = select(SecurityAuditEvent).where(SecurityAuditEvent.tenant_id == tenant_id)
     if before is not None:
@@ -250,8 +250,15 @@ async def list_recent(
         stmt = stmt.where(SecurityAuditEvent.account_id == account_id)
     if tool_name is not None:
         stmt = stmt.where(SecurityAuditEvent.tool_name == tool_name)
-    if tool_prefix is not None:
-        stmt = stmt.where(SecurityAuditEvent.tool_name.startswith(tool_prefix, autoescape=True))
+    if subject is not None:
+        scope, prefix = subject
+        stmt = stmt.where(
+            (SecurityAuditEvent.scope == scope)
+            | (
+                SecurityAuditEvent.scope.is_(None)
+                & SecurityAuditEvent.tool_name.startswith(prefix, autoescape=True)
+            )
+        )
     if operation is not None:
         stmt = stmt.where(SecurityAuditEvent.operation == operation)
     if since is not None:

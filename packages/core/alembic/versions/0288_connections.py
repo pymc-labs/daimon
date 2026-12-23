@@ -4,10 +4,12 @@
 through it); `connection_shares` says who reaches a connection or an agent, and waits for an
 admin's approval; `connection_tools` (one row per wording of a tool) and `connection_skills`
 hold what a server lists, each with a digest so a changed one goes back to waiting;
-`connection_agents` records the agents a connection was given to; `connection_requests` holds
-the decisions admins are asked for; `connection_consents` records that a person let an agent
-use their connections in one conversation.
-The credential form gains the `connection_key` and `connection_sign_in` kinds. Contract only for
+`connection_agents` records the agents a connection was given to, each with its own name for it;
+`connection_agent_people` who lets such an agent use their own sign-in; `connection_requests`
+holds the decisions admins are asked for; `connection_consents` records that a person let an
+agent use their connections in one conversation.
+The credential form gains the `connection_key` and `connection_sign_in` kinds, and the
+`connection_id` they are for. Contract only for
 the replaced check on `credential_requests.kind`: it accepts every kind the release still
 running writes.
 
@@ -94,7 +96,6 @@ def upgrade() -> None:
         tenant_key,
         _account("connections", "added_by"),
         sa.UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
-        sa.UniqueConstraint("tenant_id", "url", name="uq_connections_url"),
         sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
         _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed'"),
         _one_of("connections", "changes", "'reads', 'ask', 'allowed'"),
@@ -185,6 +186,7 @@ def upgrade() -> None:
         sa.Column("name", sa.Text(), nullable=False),
         sa.Column("digest", sa.Text(), nullable=False),
         sa.Column("state", sa.Text(), server_default="waiting", nullable=False),
+        _now("noted_at"),
         sa.PrimaryKeyConstraint("connection_id", "uri", name="pk_connection_skills"),
         tenant_key,
         _connection("connection_skills"),
@@ -197,12 +199,31 @@ def upgrade() -> None:
         tenant_column,
         sa.Column("connection_id", _UUID, nullable=False),
         sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("name", sa.Text(), nullable=False),
+        sa.Column("outside", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("given_by", _UUID, nullable=True),
         _now("given_at"),
         sa.PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
         tenant_key,
         _connection("connection_agents"),
         _account("connection_agents", "given_by"),
+        sa.UniqueConstraint("tenant_id", "agent_id", "name", name="uq_connection_agents_name"),
+    )
+
+    tenant_column, tenant_key = _tenant("connection_agent_people")
+    op.create_table(
+        "connection_agent_people",
+        tenant_column,
+        sa.Column("connection_id", _UUID, nullable=False),
+        sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("account_id", _UUID, nullable=False),
+        _now("allowed_at"),
+        sa.PrimaryKeyConstraint(
+            "connection_id", "agent_id", "account_id", name="pk_connection_agent_people"
+        ),
+        tenant_key,
+        _connection("connection_agent_people"),
+        _account("connection_agent_people", "account_id", "CASCADE"),
     )
 
     tenant_column, tenant_key = _tenant("connection_requests")
@@ -213,6 +234,8 @@ def upgrade() -> None:
         sa.Column("kind", sa.Text(), nullable=False),
         sa.Column("connection_id", _UUID, nullable=True),
         sa.Column("share_id", _UUID, nullable=True),
+        sa.Column("agent_id", sa.Text(), nullable=True),
+        sa.Column("form_id", sa.Text(), nullable=True),
         sa.Column(
             "payload", postgresql.JSONB(), server_default=sa.text("'{}'::jsonb"), nullable=False
         ),
@@ -236,14 +259,21 @@ def upgrade() -> None:
             ondelete="CASCADE",
             name="fk_connection_requests_connection_shares",
         ),
+        sa.ForeignKeyConstraint(
+            ["form_id"],
+            ["credential_requests.token"],
+            ondelete="SET NULL",
+            name="fk_connection_requests_credential_requests",
+        ),
         _account("connection_requests", "requested_by"),
         _account("connection_requests", "decided_by"),
-        _one_of("connection_requests", "kind", "'share', 'changes', 'tools', 'skills'"),
+        _one_of("connection_requests", "kind", "'share', 'changes', 'tools', 'skills', 'agent'"),
         _one_of("connection_requests", "state", "'open', 'approved', 'declined'"),
         sa.CheckConstraint(
             "(kind = 'share' OR share_id IS NULL)"
             " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
-            " AND (kind = 'share' OR connection_id IS NOT NULL)",
+            " AND (kind = 'share' OR connection_id IS NOT NULL)"
+            " AND (kind = 'agent') = (agent_id IS NOT NULL)",
             name="ck_connection_requests_subject",
         ),
     )
@@ -252,8 +282,15 @@ def upgrade() -> None:
         "connection_requests",
         ["connection_id", "kind", "share_id"],
         unique=True,
-        postgresql_where=sa.text("state = 'open'"),
+        postgresql_where=sa.text("state = 'open' AND kind <> 'agent'"),
         postgresql_nulls_not_distinct=True,
+    )
+    op.create_index(
+        "uq_connection_requests_agent",
+        "connection_requests",
+        ["connection_id", "agent_id", "requested_by"],
+        unique=True,
+        postgresql_where=sa.text("state = 'open' AND kind = 'agent'"),
     )
     op.create_index("ix_connection_requests_state", "connection_requests", ["tenant_id", "state"])
 
@@ -283,12 +320,14 @@ def upgrade() -> None:
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
         f"CHECK (kind IN ({_KINDS}, 'connection_key', 'connection_sign_in'))"
     )
+    op.add_column("credential_requests", sa.Column("connection_id", _UUID, nullable=True))
 
 
 def downgrade() -> None:
     op.execute(
         "DELETE FROM credential_requests WHERE kind IN ('connection_key', 'connection_sign_in')"
     )
+    op.drop_column("credential_requests", "connection_id")
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
@@ -296,6 +335,7 @@ def downgrade() -> None:
     )
     op.drop_table("connection_consents")
     op.drop_table("connection_requests")
+    op.drop_table("connection_agent_people")
     op.drop_table("connection_agents")
     op.drop_table("connection_skills")
     op.drop_table("connection_tools")
