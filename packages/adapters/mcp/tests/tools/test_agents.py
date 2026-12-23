@@ -4211,13 +4211,14 @@ async def test_fork_agent_impl_rejects_guild_stamped_name_collision(
     client = build_fake_anthropic(router.dispatch)
 
     auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="already exists"):
+    with capture_logs() as logs, pytest.raises(ToolError, match="already exists"):
         await _fork_agent_impl(
             _runtime(client, session_factory=db_session_factory),
             auth,
             source_name="source",
             new_name="myfork",
         )
+    assert all(entry["event"] != "create_agent.outcome_unknown" for entry in logs)
 
 
 async def test_fork_agent_impl_new_copy_if_taken_takes_the_next_free_name(

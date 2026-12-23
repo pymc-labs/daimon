@@ -31,6 +31,7 @@ from daimon.core.defaults import reconcile_agents
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
@@ -56,6 +57,28 @@ _TOOLSET: Tool = {
     "default_config": {"enabled": True, "permission_policy": _ALLOW},
     "configs": [{"name": "bash", "enabled": False, "permission_policy": _ALLOW}],
 }
+
+
+@pytest.mark.parametrize("event", ["kept", "outcome_unknown"])
+async def test_creation_logs_the_final_agent_name(event: str) -> None:
+    tenant_id = uuid.uuid4()
+    with capture_logs() as logs, pytest.raises((OSError, AgentDiscardFailedError)):
+        async with agent_lifecycle.agent_creation(
+            build_fake_anthropic(MARouter().dispatch),
+            None,
+            tenant_id=tenant_id,
+            name="copy",
+            scope=resource_scope(tenant_id=str(tenant_id)),
+            discard_error=lambda: AgentDiscardFailedError("copy-2"),
+        ) as (creation, _):
+            creation.name = "copy-2"
+            if event == "kept":
+                creation.remember("ag_copy")
+                creation.keep(agent_lifecycle.ChannelCopyUnconfirmed("copy-2"))
+            raise OSError("connection lost")
+
+    [entry] = [entry for entry in logs if entry["event"] == f"create_agent.{event}"]
+    assert entry["agent_name"] == "copy-2"
 
 
 @pytest.mark.parametrize(

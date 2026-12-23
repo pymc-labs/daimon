@@ -1448,6 +1448,7 @@ async def _fork_agent_impl(
             scope=_edit_actor(auth).scope(),
             discard_error=lambda: AgentDiscardFailedError(new_name),
             start=start,
+            refusals=(DaimonError, ToolError),
         ) as (creation, records):
             assert records is not None
             locked = replace(runtime, session_factory=records)
