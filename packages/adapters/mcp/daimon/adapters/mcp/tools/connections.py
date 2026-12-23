@@ -269,17 +269,20 @@ async def _carded(
     *,
     card: str,
     tools: Sequence[str] = (),
+    skills: Sequence[str] = (),
     first_share: bool = False,
 ) -> ConnectionRow:
     """The connection `card`'s press was about, by the name it gave. One made since under that
-    name is another. So is a tool worded since: one of `tools`, or any where a `first_share`
-    approves all that wait."""
+    name is another. So is a tool worded or a skill changed since: one of `tools` or `skills`,
+    or any tool where a `first_share` approves all that wait."""
     deps, actor, asking = asked
     conn = (await _entry(deps, actor, connection)).connection
     async with runtime.session_factory() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        held = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     every = first_share and not conn.reviewed
     noted = [t.noted_at for t in rows if t.name in tools or (every and t.state == "waiting")]
+    noted += [s.noted_at for s in held if s.name in skills or s.uri in skills]
     await require_older_than_card(
         runtime,
         auth,
@@ -698,7 +701,13 @@ async def review_connection_impl(
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="review_connection")
     conn = await _carded(
-        runtime, auth, asked, connection, card="review_connection", tools=(*reads, *changes, *off)
+        runtime,
+        auth,
+        asked,
+        connection,
+        card="review_connection",
+        tools=(*reads, *changes, *off),
+        skills=skills,
     )
     return _say(
         await requests.review(
