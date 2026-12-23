@@ -34,8 +34,10 @@ def test_the_checkouts_env_file_is_ignored_and_a_tests_own_is_read(tmp_path: Pat
     (tmp_path / ".env").write_text(_ENV)
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "test_inner.py").write_text(_INNER)
-    # A variable the developer exported wins over any file, so the inner run gets none of them.
+    # A variable the developer exported wins over any file, so the inner run gets none of them,
+    # nor the outer run's own pytest options.
     env = {name: value for name, value in os.environ.items() if not name.startswith("DAIMON_")}
+    env.pop("PYTEST_ADDOPTS", None)
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_inner.py"],
         cwd=tmp_path,
@@ -43,5 +45,6 @@ def test_the_checkouts_env_file_is_ignored_and_a_tests_own_is_read(tmp_path: Pat
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert done.returncode == 0, done.stdout + done.stderr
