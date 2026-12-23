@@ -324,6 +324,10 @@ async def _review(on: _Reading, sent: _Review) -> ConnectionCard | Refused:
     )
 
 
+def _everyone_there(agent: str) -> str:
+    return f"Everyone who can use {agent} can use it there, also after it is no longer shared."
+
+
 async def _give(on: _Reading, sent: _Give) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
@@ -337,7 +341,7 @@ async def _give(on: _Reading, sent: _Give) -> ConnectionCard | Refused:
         f"Give {name} to {to}?",
         f"{name} not given to {to}",
         [
-            f"Everyone who can use {to} can use it there, also after it is no longer shared.",
+            _everyone_there(to),
             _can(conn),
             f"Its tools: {_words(inbox.tool_list(approved))}."
             if approved
@@ -383,6 +387,9 @@ async def _asks(on: _Reading, sent: _Decide, asked: inbox.Asked) -> list[str] | 
             if conn is None or wanted not in inbox.CHANGES_WORDS:
                 return Refused(UNREADABLE)
             lines = [f"{_can(conn, wanted)} Today it can {_today(conn)}."]
+        case "agent":
+            to = _name(asked.agent)
+            lines = [f"Give {name} to {to}. {_everyone_there(to)}", *lines]
         case "tools" | "skills":
             pass
     if asked.tools:

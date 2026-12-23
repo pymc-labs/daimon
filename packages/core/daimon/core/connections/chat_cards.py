@@ -56,7 +56,7 @@ CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
 
 _ASKS: Final[dict[str, str]] = {
     "share": "Share a connection",
-    "agent": "Share an agent",
+    "agent": "Give a connection to an agent",
     "changes": "Let a connection make more changes",
     "tools": "Review new tools",
     "skills": "Review new skills",
@@ -68,6 +68,7 @@ _DETAIL: Final[dict[str, str]] = {
     "changes": "Setting",
     "tools": "New tools",
     "skills": "New skills",
+    "agent": "Give to",
 }
 
 
@@ -91,12 +92,9 @@ def _card(
 
 
 def _ask(entry: Asked) -> str:
-    kind = (
-        "agent"
-        if entry.request.kind == "share" and entry.connection is None
-        else entry.request.kind
-    )
-    return _ASKS[kind]
+    if entry.request.kind == "share" and entry.connection is None:
+        return "Share an agent"
+    return _ASKS[entry.request.kind]
 
 
 def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | None) -> list[str]:
@@ -114,8 +112,9 @@ def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | Non
             facts.append(
                 f"Others would use {owner}'s key" if owner else "Others would use the saved key"
             )
-    if entry.request.kind == "share":
-        facts.append(f"{_DETAIL['share']}: {inbox.audience(entry, who=who)}")
+    if entry.request.kind in ("share", "agent"):
+        to = entry.agent or inbox.audience(entry, who=who)
+        facts.append(f"{_DETAIL[entry.request.kind]}: {to}")
         if entry.tools:
             facts.append(f"{inbox.TOOLS_IT_APPROVES}: {_fit(inbox.tool_list(entry.tools))}")
     elif what := inbox.detail(entry, who=who):

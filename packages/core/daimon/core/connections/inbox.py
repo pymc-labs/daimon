@@ -45,10 +45,11 @@ CHANGES_WORDS: Final[dict[Changes, str]] = {
 @dataclass(frozen=True, slots=True)
 class Asked:
     """A request with what a decision needs. `name` is the connection's name, or the agent's
-    for an agent share. `space` names the Space a share is for. `first_share` is true while no
-    tool of the connection was reviewed: approving also approves the tools it names. `tools`
-    and `skills` are the waiting ones a `tools`, `skills` or first share request names, as it
-    named them."""
+    for an agent share. `agent` names the agent a connection is asked for, `space` the Space a
+    share is for. `first_share` is true while no tool of the connection was reviewed: approving
+    also approves the tools it names. `tools`
+    and `skills` are the waiting ones a `tools`, `skills`, `agent` or first share request names,
+    as it named them."""
 
     request: ConnectionRequestRow
     connection: ConnectionRow | None
@@ -59,9 +60,14 @@ class Asked:
     tools: tuple[ConnectionToolRow, ...]
     skills: tuple[ConnectionSkillRow, ...]
 
+    @property
+    def agent(self) -> str | None:
+        """The agent an `agent` request is for, as its asker knew it."""
+        return str(self.request.payload.get("agent")) if self.request.agent_id else None
+
 
 def named(request: ConnectionRequestRow, key: Literal["tools", "skills"]) -> dict[str, str]:
-    """What a `tools` or `skills` request names: each wording's digest with its tool's name, or
+    """What a request names: each wording's digest with its tool's name, or
     each skill with the digest it showed."""
     held: object = request.payload.get(key)
     if not isinstance(held, dict):
@@ -113,7 +119,7 @@ async def _asked(
         )
         tools: tuple[ConnectionToolRow, ...] = ()
         skills: tuple[ConnectionSkillRow, ...] = ()
-        if conn is not None and (request.kind == "tools" or first_share):
+        if conn is not None and (request.kind in ("tools", "agent") or first_share):
             shown = named(request, "tools")
             tools = tuple(
                 t
@@ -178,6 +184,9 @@ def detail(entry: Asked, *, who: str | None = None) -> str:
             return tool_list(entry.tools)
         case "skills":
             return ", ".join(s.name for s in entry.skills)
+        case "agent":
+            said = f"{entry.agent}"
+            return f"{said}\n{TOOLS_IT_APPROVES}: {tool_list(entry.tools)}" if entry.tools else said
     return ""
 
 
@@ -202,6 +211,11 @@ def told(request: ConnectionRequestRow, name: str) -> str:
             if approved:
                 return f"The new skills of {name} were approved."
             return f"The new skills of {name} stay hidden until an admin approves them."
+        case "agent":
+            to = request.payload.get("agent")
+            if approved:
+                return f"{to} can use {name} now."
+            return f"Your request to give {name} to {to} was declined. Ask an admin."
     return ""
 
 

@@ -18,6 +18,8 @@ from typing import Any, Final, Literal
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_github import agent_name_of
+from daimon.core.authz import agent_names
 from daimon.core.connections import agents, inbox
 from daimon.core.connections.access import shareable_agent
 from daimon.core.connections.model import (
@@ -34,6 +36,7 @@ from daimon.core.connections.model import (
     SignIn,
     SkillsMode,
     Waiting,
+    keys_missing,
     manages,
     may_resume,
 )
@@ -46,6 +49,8 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_re
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
+from daimon.core.permissions import sealed_outside
+from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
@@ -53,6 +58,7 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
+    AgentNameTaken,
     ConnectionRow,
     ConnectionSkillRow,
     ConnectionTaken,
@@ -144,6 +150,8 @@ async def add(
     names an operator's server and takes its address: any `url` given with it is ignored."""
     if not name.strip():
         return Refused("Give the connection a name.")
+    if (missing := keys_missing(deps.fernet, sign_in)) is not None:
+        return Refused(missing)
     if sign_in == "signed":
         if not actor.admin:
             return Refused("Only an admin can add this kind of connection. Ask an admin.")
@@ -186,11 +194,7 @@ async def add(
                 signed_server=signed_server,
                 added_by=actor.person.account_id,
             )
-        except ConnectionTaken as err:
-            if err.field == "url":
-                return Refused(
-                    "This server is already added. Ask an admin to share the existing connection."
-                )
+        except ConnectionTaken:
             return Refused("Another connection took this name just now. Add it again.")
     return Done(f"{conn.name} is added.", connection=conn)
 
@@ -298,9 +302,11 @@ async def _ask(
     session: AsyncSession,
     actor: Actor,
     *,
-    kind: Literal["share", "changes"],
+    kind: Literal["share", "changes", "agent"],
     connection_id: uuid.UUID | None,
     share_id: uuid.UUID | None = None,
+    agent_id: str | None = None,
+    form_id: str | None = None,
     payload: dict[str, Any],
 ) -> Waiting:
     return Waiting(
@@ -310,6 +316,8 @@ async def _ask(
             kind=kind,
             connection_id=connection_id,
             share_id=share_id,
+            agent_id=agent_id,
+            form_id=form_id,
             payload=payload,
             requested_by=actor.person.account_id,
             requester_platform=actor.person.platform,
@@ -616,6 +624,19 @@ async def _agent_refusal(
     return shareable_agent(policy, agent)
 
 
+async def _channel_agent_refusal(
+    deps: Deps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
+) -> Refused | None:
+    """A channel's own agent changes only inside its channel, and a request is decided anywhere."""
+    async with deps.sessions() as session:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+    if sealed_outside(policy, (), agent_names=agent_names(agent.name, agent.metadata)) is None:
+        return None
+    return Refused(
+        f"{agent.name} belongs to one channel. Ask an admin to give it the connection there."
+    )
+
+
 async def share_agent(
     deps: Deps,
     actor: Actor,
@@ -691,6 +712,38 @@ async def unshare_agent(
     return Done("Not shared any more.")
 
 
+async def ask_for_agent(
+    deps: Deps,
+    actor: Actor,
+    connection_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    *,
+    form_id: str | None = None,
+) -> Outcome:
+    """Ask an admin to give a connection the actor manages to an agent they may not change. The
+    request names the tools that wait: approving gives the connection and approves exactly those.
+    `form_id` is the request card that holds the work that waits for this."""
+    if (refusal := await _channel_agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
+        return refusal
+    async with deps.sessions.begin() as session:
+        conn = await _connection(session, actor, connection_id)
+        if conn is None:
+            return Refused(agents.GONE)
+        if not manages(actor, conn):
+            return Refused(NOT_YOURS)
+        if (refusal := agents.giving_refusal(deps, conn, agent)) is not None:
+            return refusal
+        return await _ask(
+            session,
+            actor,
+            kind="agent",
+            connection_id=conn.id,
+            agent_id=agent.id,
+            form_id=form_id,
+            payload={"agent": agent_name_of(agent), "tools": await _waiting_tools(session, conn)},
+        )
+
+
 async def decide(
     deps: Deps,
     actor: Actor,
@@ -704,7 +757,7 @@ async def decide(
     if not actor.admin:
         return Refused(ADMIN_ONLY)
     tenant_id, me, now = actor.person.tenant_id, actor.person.account_id, deps.clock()
-    if approve and (refusal := await _agent_share_refusal(deps, tenant_id, request_id)):
+    if approve and (refusal := await _agent_problem(deps, tenant_id, request_id)):
         return Refused(refusal)
     async with deps.sessions.begin() as session:
         req = await queue.get_request(
@@ -729,30 +782,49 @@ async def decide(
             if req.connection_id is not None
             else None
         )
-        await _carry_out(session, req, conn, approve=approve, skills=skills, by=me, now=now)
+        try:
+            await _carry_out(session, req, conn, approve=approve, skills=skills, by=me, now=now)
+        except AgentNameTaken:  # another giving took the free name in this moment
+            await session.rollback()
+            return Refused("The agent was just given another connection. Try again.")
     name = inbox.name_of(decided, conn)
     return Decided(decided, name, inbox.told(decided, name))
 
 
-async def _agent_share_refusal(
-    deps: Deps, tenant_id: uuid.UUID, request_id: uuid.UUID
-) -> str | None:
-    """An agent share is checked again when it is approved: the agent may have changed."""
+async def _agent_problem(deps: Deps, tenant_id: uuid.UUID, request_id: uuid.UUID) -> str | None:
+    """An agent share, and a connection for an agent, are checked again when they are approved:
+    the agent or the connection may have changed."""
     async with deps.sessions() as session:
         req = await queue.get_request(session, tenant_id=tenant_id, request_id=request_id)
+        conn = (
+            await store.get_connection(
+                session, tenant_id=tenant_id, connection_id=req.connection_id
+            )
+            if req is not None and req.connection_id is not None
+            else None
+        )
         row = (
             await store.get_share(session, tenant_id=tenant_id, share_id=req.share_id)
             if req is not None and req.share_id is not None
             else None
         )
-    if row is None or row.agent_id is None:
+    if req is not None and req.agent_id is not None:
+        ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=req.agent_id)
+    elif row is not None and row.agent_id is not None:
+        ours = row.agent_id
+    else:
         return None
     agent = await find_agent_by_derived_uuid(
-        deps.client, tenant_id=tenant_id, agent_id=row.agent_id, records=deps.sessions
+        deps.client, tenant_id=tenant_id, agent_id=ours, records=deps.sessions
     )
     if agent is None:
         return "This agent is gone. Decline the request."
-    return await _agent_refusal(deps, tenant_id, agent)
+    if conn is None:
+        return await _agent_refusal(deps, tenant_id, agent)
+    refusal = agents.giving_refusal(deps, conn, agent) or await _channel_agent_refusal(
+        deps, tenant_id, agent
+    )
+    return None if refusal is None else refusal.text
 
 
 async def _carry_out(
@@ -790,10 +862,12 @@ async def _carry_out(
                 session, tenant_id=tenant_id, connection_id=conn.id, changes=wanted
             )
             return
-        case "tools":
-            assert conn is not None, "a tools request names its connection"
+        case "tools" | "agent":
+            assert conn is not None, "a tools or agent request names its connection"
             if not approve:
                 return
+            if req.agent_id is not None:
+                await agents.add_to_agent(session, conn, req.agent_id, by=by)
             shown = inbox.named(req, "tools")
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
                 if tool.state == "waiting" and tool.digest in shown:
@@ -832,9 +906,10 @@ async def forget_left(
 async def forget_absent(
     session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, present: Collection[str]
 ) -> None:
-    """After a full member list: whoever holds a share or an open request here and is not in
-    `present` left."""
+    """After a full member list: whoever holds a share, an open request or a yes to an agent here
+    and is not in `present` left."""
     held = {s.person_id for s in await store.list_shares(session, tenant_id=tenant_id)}
+    held |= await agent_people.list_people(session, tenant_id=tenant_id)
     held |= {r.requested_by for r in await queue.list_open(session, tenant_id=tenant_id)}
     users = await platform_external_ids(
         session, tenant_id=tenant_id, platform=platform, account_ids={a for a in held if a}
@@ -846,6 +921,5 @@ async def _forget(session: AsyncSession, tenant_id: uuid.UUID, account_ids: set[
     for account_id in account_ids:
         await store.delete_shares_for_account(session, account_id=account_id, tenant_id=tenant_id)
         await queue.erase_for_account(session, account_id=account_id, tenant_id=tenant_id)
-        await connection_consents.delete_for_account(
-            session, account_id=account_id, tenant_id=tenant_id
-        )
+        for consents in (connection_consents, agent_people):
+            await consents.delete_for_account(session, account_id=account_id, tenant_id=tenant_id)

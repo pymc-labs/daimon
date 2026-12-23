@@ -26,6 +26,7 @@ from daimon.adapters.mcp.tools.agents import require_agent_setup_change
 from daimon.adapters.mcp.tools.setup_target import (
     get_chat_origin,
     origin_channel_id,
+    require_unsealed_agent,
     resolve_setup_agent,
 )
 from daimon.core.agent_github import agent_name_of
@@ -479,7 +480,7 @@ async def show_connection_impl(
         use = await agent_use(
             deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
         )
-        reach = use if isinstance(use, Refused) else use.find(conn.key)
+        reach = use if isinstance(use, Refused) else use.of(conn.id)
         unasked = reach.text if isinstance(reach, Refused) else None
     in_room = only is not None
     detail = await views.detail(deps, actor, conn.id, in_room=in_room, unasked=unasked)
@@ -706,6 +707,22 @@ async def review_connection_impl(
     )
 
 
+async def _require_giver(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    actor: Actor,
+    target: BetaManagedAgentsAgent,
+    agent_name: str,
+) -> None:
+    """Who may give an agent connections: who may change it, and an admin for the built-in one."""
+    if agents.built_in_by_admin(actor, target):
+        await require_unsealed_agent(runtime, auth, target)
+        return
+    await require_agent_setup_change(
+        runtime, auth, target, agent_name=agent_name, connection_editor=True
+    )
+
+
 async def give_connection_to_agent_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -718,11 +735,15 @@ async def give_connection_to_agent_impl(
     asked = deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
     # The agent first: a private channel's own agent refuses before anything else is looked up.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    await require_agent_setup_change(
-        runtime, auth, target, agent_name=agent, connection_editor=True
-    )
+    give = agents.give
+    try:
+        await _require_giver(runtime, auth, actor, target, agent)
+    except ToolError:
+        if actor.admin:
+            raise
+        give = requests.ask_for_agent
     conn = await _carded(runtime, auth, asked, connection, card="give_connection_to_agent")
-    return _say(await agents.give(deps.changes, actor, conn.id, target))
+    return _say(await give(deps.changes, actor, conn.id, target))
 
 
 async def take_connection_from_agent_impl(
@@ -737,9 +758,7 @@ async def take_connection_from_agent_impl(
     deps, actor, _ = await _asker(runtime, auth)
     # The agent first, as for giving: a private channel's own agent refuses before a lookup.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    await require_agent_setup_change(
-        runtime, auth, target, agent_name=agent, connection_editor=True
-    )
+    await _require_giver(runtime, auth, actor, target, agent)
     conn = (await _entry(deps, actor, connection)).connection
     return _say(await agents.take(deps.changes, actor, conn.id, target.id))
 
@@ -959,8 +978,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin_context_id: OriginContext = None,
     ) -> str:
         """Give a connection to an agent, so the agent can use its approved tools. Only the
-        person who added the connection or an admin may, and only where they may change that
-        agent. They confirm on a card."""
+        person who added the connection or an admin may, and they confirm on a card. Where they
+        may not change that agent, an admin is asked to give it."""
         return await give_connection_to_agent_impl(
             runtime,
             await _auth(ctx),

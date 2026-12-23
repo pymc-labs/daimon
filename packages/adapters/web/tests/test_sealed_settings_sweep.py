@@ -147,15 +147,6 @@ OTHER_REFUSAL: dict[tuple[str, bool | None], tuple[int, str, str]] = {
         "is managed by defaults",
         _MANAGED,
     ),
-    ("POST /api/integrations/connections/{connection_id}/agents", True): (
-        403,
-        "is managed by defaults",
-        _MANAGED,
-    ),
-    (
-        "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}",
-        True,
-    ): (403, "is managed by defaults", _MANAGED),
     ("POST /api/agents/{agent_id}/shares", True): (403, "is managed by defaults", _MANAGED),
     ("DELETE /api/agents/{agent_id}/shares/{share_id}", True): (
         403,

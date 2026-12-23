@@ -19,7 +19,7 @@ from daimon.adapters.web.agent_access import actor_of, agents_client, change_dep
 from daimon.adapters.web.caller import WebCaller, requires
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core import agent_editing
+from daimon.core import agent_admin, agent_editing
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.connections import agents, calls, inbox, keys, requests, views
 from daimon.core.connections import deps as connection_deps
@@ -51,6 +51,7 @@ from daimon.core.panel_audit import record_panel_write
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
+from daimon.core.stores.connection_requests import RequestKind
 from daimon.core.stores.connections import ShareRow
 from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.spaces import space_ids
@@ -166,7 +167,7 @@ class Mentioned(BaseModel):
 
 class Request(BaseModel):
     id: str
-    kind: Literal["share", "changes", "tools", "skills"]
+    kind: RequestKind
     connection: Mentioned | None
     agent: Ref | None
     requested_by: Ref | None
@@ -420,6 +421,22 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
 
+    async def givable(caller: WebCaller, actor: Actor, agent_id: str) -> BetaManagedAgentsAgent:
+        """The agent, if this person may give it a connection or take one from it."""
+        if actor.admin:
+            try:
+                target = await agent_admin.load_admin_target(
+                    change_deps(runtime).edit,
+                    actor=actor_of(caller),
+                    ma_agent_id=agent_id,
+                    what="Giving a connection",
+                )
+            except AgentEditError as exc:
+                raise edit_refusal(exc) from exc
+            if agents.built_in_by_admin(actor, target.agent):
+                return target.agent
+        return await editable(caller, agent_id)
+
     async def _shared(actor: Actor, done: Done | Waiting | Decided, response: Response) -> Share:
         """The share a change made or asked for; 202 when an admin has yet to decide."""
         if isinstance(done, Waiting):
@@ -496,7 +513,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                     connection=None
                     if conn is None
                     else Mentioned(id=str(conn.id), name=conn.name, host=shown_host(conn)),
-                    agent=None
+                    agent=Ref(id=row.agent_id, name=entry.agent or "")
+                    if row.agent_id is not None
+                    else None
                     if conn is not None
                     else Ref(
                         id=agent.id if agent else str(share.agent_id if share else ""),
@@ -755,7 +774,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         connection_id: uuid.UUID, body: GiveBody, caller: User
     ) -> Held:
         actor = await asker(caller)
-        agent = await editable(caller, body.agent_id)
+        agent = await givable(caller, actor, body.agent_id)
         await settle(
             actor,
             "give",
@@ -767,7 +786,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     @router.delete(f"{base}/{{connection_id}}/agents/{{agent_id}}", status_code=204)
     async def take(connection_id: uuid.UUID, agent_id: str, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        agent = await editable(caller, agent_id)
+        agent = await givable(caller, actor, agent_id)
         await settle(
             actor,
             "take",

@@ -9,14 +9,16 @@ import uuid
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
-from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
+from daimon.core.connections.model import NOT_YOURS, Actor, Decided, Done, Refused, Waiting
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.permissions import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
@@ -333,10 +335,8 @@ async def test_no_connection_is_added_under_a_doors_name_or_at_its_address(world
 
 async def test_a_name_that_is_taken_gets_a_number(world: World) -> None:
     first = await _add(world, world.member)
-    second = await _add(world, world.member, url="https://docs2.example.com/mcp")
-    assert (first.key, second.key) == ("docs", "docs-2")
-    again = await requests.add(world.deps, world.member, name="Other", url=URL, sign_in="none")
-    assert isinstance(again, Refused) and "already added" in again.text
+    second = await _add(world, world.member)
+    assert (first.key, second.key) == ("docs", "docs-2"), "one address may be added twice"
 
 
 async def test_resume_is_for_an_admin_or_the_adder_while_nothing_is_shared(world: World) -> None:
@@ -460,6 +460,67 @@ async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_membe
     assert isinstance(
         await requests.unshare_agent(world.deps, world.member, agent, done.share.id), Done
     )
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_an_admin_gives_a_connection_a_member_asked_for(world: World, approve: bool) -> None:
+    conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    agent = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
+    refused = await requests.ask_for_agent(world.deps, world.other_member, conn.id, agent)
+    assert refused == Refused(NOT_YOURS)
+    waiting = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
+    again = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
+    assert isinstance(waiting, Waiting) and isinstance(again, Waiting)
+    assert waiting.request.id == again.request.id, "one open request a person"
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, waiting.request.id)
+    assert entry is not None and entry.agent == "helper"
+    assert [t.name for t in entry.tools] == ["edit", "look"]
+    assert inbox.detail(entry).startswith("helper\n")
+    async with world.deps.sessions.begin() as session:
+        await store.note_tools(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id,
+            listed=[ToolNote("look", "d-look", "read", {}), ToolNote("edit", "new", "change", {})],
+        )  # fmt: skip
+
+    decided = await requests.decide(world.deps, world.admin, waiting.request.id, approve=approve)
+
+    assert isinstance(decided, Decided)
+    async with world.deps.sessions() as session:
+        held = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    if approve:
+        assert [(h.agent_id, h.given_by) for h in held] == [
+            (AGENT_ID, world.admin.person.account_id)
+        ], "an admin gave it, so the member tries no tool that waits"
+        assert await _tools(world, conn) == {
+            "look": ("approved", "read"),
+            "edit": ("waiting", "change"),
+        }
+        assert decided.told == "helper can use Docs now."
+    else:
+        assert not held and (await _tools(world, conn))["look"] == ("waiting", None)
+        assert decided.told.endswith("was declined. Ask an admin.")
+
+
+async def test_no_request_gives_a_connection_to_a_channel_s_own_agent(world: World) -> None:
+    """It changes only inside its channel, and an admin decides a request anywhere."""
+    conn = await _add(world, world.member)
+    agent = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
+    before = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
+    assert isinstance(before, Waiting)
+    async with world.deps.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=world.tenant_id,
+            policy=TenantAccessPolicy(
+                channel_rules={"C9": ChannelRule(readers="own", writers="own")},
+                agent_rules={"helper": AgentRule(runs_in=("C9",))},
+            ),
+        )
+    approved = await requests.decide(world.deps, world.admin, before.request.id, approve=True)
+    asked = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
+    for refused in (approved, asked):
+        assert isinstance(refused, Refused) and "belongs to one channel" in refused.text
 
 
 async def test_an_approval_covers_only_what_its_card_showed(world: World) -> None:

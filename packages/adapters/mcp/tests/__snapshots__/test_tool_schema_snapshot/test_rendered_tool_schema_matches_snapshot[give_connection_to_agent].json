@@ -1,8 +1,8 @@
 {
   "description": [
     "Give a connection to an agent, so the agent can use its approved tools. Only the",
-    "person who added the connection or an admin may, and only where they may change that",
-    "agent. They confirm on a card."
+    "person who added the connection or an admin may, and they confirm on a card. Where they",
+    "may not change that agent, an admin is asked to give it."
   ],
   "parameters": {
     "additionalProperties": false,

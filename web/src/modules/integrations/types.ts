@@ -102,7 +102,7 @@ export type ShareBody = { audience: Audience; person_id?: string; space_id?: str
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
 
-export type RequestKind = "share" | "changes" | "tools" | "skills"
+export type RequestKind = "share" | "changes" | "tools" | "skills" | "agent"
 export type ConnectionRequest = {
   id: string
   kind: RequestKind
