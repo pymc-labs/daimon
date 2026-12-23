@@ -39,6 +39,11 @@ REVOKED_RETENTION: Final = timedelta(days=7)
 #: to store, though nothing bounds a store's delay. See
 #: formal/github_issued_tokens_prune/README.md.
 PENDING_GRACE: Final = timedelta(hours=1)
+#: A `stored` or `delivered` row this far past `expires_at` holds a dead token:
+#: `expires_at` is set 55 minutes out and GitHub's token lives an hour from the
+#: mint, so closing a row at `expires_at` would lose track of a live token. The
+#: hour also covers clock skew. See formal/github_issued_tokens_prune/README.md.
+EXPIRED_GRACE: Final = timedelta(hours=1)
 
 
 class IssuedToken(BaseModel):
@@ -218,8 +223,8 @@ async def prune_closed_tokens(session: AsyncSession, *, now: datetime, batch: in
 
     Closed means `revoked` more than REVOKED_RETENTION past `expires_at`, or
     `pending` (never stored) more than PENDING_GRACE past `expires_at`. `stored`
-    and `delivered` rows are never deleted, whatever their age: they are the
-    record of a token that may still be live and of the session that holds it.
+    and `delivered` rows are never deleted here, whatever their age:
+    `close_expired_tokens` marks them `revoked` once their token is dead.
 
     One statement selects, locks and deletes. The subquery locks its rows with
     FOR UPDATE SKIP LOCKED, so a row another transaction is storing, revoking or
@@ -253,6 +258,36 @@ async def prune_closed_tokens(session: AsyncSession, *, now: datetime, batch: in
     )
     result = await session.execute(
         delete(GitHubIssuedToken).where(GitHubIssuedToken.token_id.in_(select(victims.c.token_id)))
+    )
+    return cast(CursorResult[object], result).rowcount or 0
+
+
+async def close_expired_tokens(session: AsyncSession, *, now: datetime, batch: int) -> int:
+    """Mark up to `batch` tokens long past expiry `revoked`; return how many. The caller commits.
+
+    GitHub has already ended these tokens, so nothing is sent to it and no audit
+    row is written: the mint row records the expiry. Locked rows wait for the
+    next run, as in `prune_closed_tokens`, which later deletes what this closes.
+    """
+    if batch <= 0:
+        raise ValueError("batch must be positive")
+    expired = (
+        select(GitHubIssuedToken.token_id)
+        .where(
+            GitHubIssuedToken.status.in_(("stored", "delivered")),
+            GitHubIssuedToken.expires_at < now - EXPIRED_GRACE,
+        )
+        .order_by(GitHubIssuedToken.expires_at, GitHubIssuedToken.token_id)
+        .limit(batch)
+        .with_for_update(skip_locked=True)
+        .cte("expired")
+        .prefix_with("MATERIALIZED")
+    )
+    result = await session.execute(
+        update(GitHubIssuedToken)
+        .where(GitHubIssuedToken.token_id.in_(select(expired.c.token_id)))
+        .values(status="revoked", revoked_at=now)
+        .execution_options(synchronize_session=False)
     )
     return cast(CursorResult[object], result).rowcount or 0
 

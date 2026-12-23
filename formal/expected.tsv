@@ -419,6 +419,22 @@ github_issued_tokens_prune	IssuedTokensPrune	IssuedTokensPruneSplitNoGrace	viola
 github_issued_tokens_prune	IssuedTokensPrune	IssuedTokensPruneSplitStallUnbounded	violates:NeverDeleteLiveRow	54	-	unsafe: select then delete by id loses to a store stalled past the grace
 github_issued_tokens_prune	IssuedTokensPrune	IssuedTokensPruneWitnessPending	violates:NoPendingPruned	25	-	witness: a pending row is pruned
 github_issued_tokens_prune	IssuedTokensPrune	IssuedTokensPruneWitnessRevoked	violates:NoRevokedPruned	30	-	witness: a revoked row is pruned
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseSafe	clean	341	-	the code: an hour's grace, one locking statement, a bounded store and delivery: no live token lost, a row closed once, GitHub asked once, a session can always rotate
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseBacklog	clean	389	-	rows already 7 days old when the closer first runs: the same properties hold
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseBacklogRowMissing	violates:NoRowMissing	336	-	witness: a backlog row is closed and pruned while a caller holds its id; revoke_session_tokens raises unknown token once and its retry succeeds
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseStallUnbounded	clean	579	-	a store or delivery stalled for hours: still no live token lost
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseStallUnboundedDelivery	violates:DeliveryFindsRow	95	-	witness: a delivery stalled past the grace finds its row closed and fails; the token is already dead
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseStallUnboundedReopens	violates:ClosedStaysClosed	138	-	witness: keep_failed_rotation_tokens writes delivered over a row closed after its unlocked read; the next tick closes it again
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseNoGrace	violates:NoLiveTokenLost	22	-	unsafe: closed at expires_at, five minutes before GitHub ends the token: a live token without a row
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseNoGraceDelivery	violates:DeliveryFindsRow	42	-	unsafe: closed at expires_at while a session is being created; the delivery fails
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseClockFarAhead	violates:NoLiveTokenLost	61	-	unsafe: the scheduler's clock so far ahead that the hour ends before the token does
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenClosePending	clean	347	-	closing pending rows as well adds nothing after the grace: the prune already deletes them at that age
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenClosePendingNoGrace	violates:MinterFindsRow	28	-	unsafe: pending rows closed at expires_at; a mint in flight finds its row closed
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseNoRecheck	violates:ClosedOnce	191	-	unsafe: select ids, then update by id: a row the sweep closed in between is closed a second time
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseNoRotationFix	violates:SessionCanRotate	88	-	unsafe: a rotation to one installation with no old token left asks for a partial refresh and is refused every time; reachable through the revoke sweep alone
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseNoRotationFixClosed	violates:SessionCanRotateAfterClose	156	-	unsafe: the same dead end after the closer took the old rows
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseWitnessPruned	violates:NeverClosedThenPruned	161	-	witness: a closed row is pruned
+github_issued_tokens_prune	ExpiredTokenClose	ExpiredTokenCloseWitnessArchived	violates:NeverArchivedByClose	209	-	witness: a rotation that fails after its swap, with the old row closed before or during it, archives the idle session instead of restoring a dead token
 # ---- agent tool rules (proposed) ----
 tool_rules	ToolRules	ToolRulesSafe	clean	8906	-	per-call rule read, admin-only Always allow saved after settlement, compare-and-set save
 tool_rules	ToolRules	ToolRulesRuleWitness	violates:NoRuleRun	7	-	witness: a call runs on a rule without a card

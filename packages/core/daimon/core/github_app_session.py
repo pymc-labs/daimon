@@ -1548,7 +1548,7 @@ async def _rotate_live_app_tokens_unlocked(
         refresh_installation_ids = installation_ids
         if old_access is not None and installation_ids:
             target_multi = len({repo.installation_id for _, repo, _ in grant_view[0]}) > 1
-            if bool(old_access.token_scopes) != target_multi:
+            if not old_access.tokens or bool(old_access.token_scopes) != target_multi:
                 refresh_installation_ids = ()
         # Rotation never retries a refused repo, even after its 60 minutes: only
         # the turn-boundary replacement does, so retries stay one per turn.
@@ -1687,7 +1687,8 @@ async def _rotate_live_app_tokens_unlocked(
                         hard_stale_ids = {
                             row.token_id for row in await select_stale_tokens(session)
                         }
-                    if any(
+                    # No old token left counts as unusable too: there is nothing to restore.
+                    if not old_access.tokens or any(
                         token.token_id not in usable_ids or token.token_id in hard_stale_ids
                         for token in old_access.tokens
                     ):

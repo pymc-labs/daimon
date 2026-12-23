@@ -409,6 +409,7 @@ async def test_a_stop_ends_a_github_session_pass_between_two_sessions(
 
     for attribute, value in {
         "session_mutation_fence": fence,
+        "close_expired_tokens": AsyncMock(return_value=0),
         "select_stale_tokens": rows("tokens"),
         "select_abandoned_pending_tokens": AsyncMock(return_value=[]),
         "select_due_superseded_tokens": AsyncMock(return_value=[]),

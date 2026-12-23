@@ -17,7 +17,11 @@ from daimon.core.stores import github_issued_tokens
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-INDEX = "ix_github_issued_tokens_live_session"
+INDEXES = (
+    "ix_github_issued_tokens_live_session",
+    "ix_github_issued_tokens_live_expiry",
+    "ix_github_issued_tokens_due",
+)
 SESSIONS = 200
 REVOKED = 20_000
 
@@ -151,10 +155,11 @@ async def test_live_token_reads_use_the_partial_index(db_session: AsyncSession) 
     with_index = await _explain_store_reads(db_session)
     for name, scans in with_index.items():
         assert "Seq Scan" not in scans, (name, scans)
-        assert any(scan.endswith(f" on {INDEX}") for scan in scans), (name, scans)
+        assert any(scan.split(" on ")[-1] in INDEXES for scan in scans), (name, scans)
 
-    # Control: without the index the same reads scan the whole table.
-    await db_session.execute(text(f"DROP INDEX {INDEX}"))
+    # Control: without the indexes the same reads scan the whole table.
+    for index in INDEXES:
+        await db_session.execute(text(f"DROP INDEX {index}"))
     without_index = await _explain_store_reads(db_session)
     for name, scans in without_index.items():
         assert "Seq Scan" in scans, (name, scans)
