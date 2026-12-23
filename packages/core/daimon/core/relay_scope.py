@@ -6,7 +6,7 @@ an agent stays in that channel (it runs held, `daimon.core.turn_hold`) and the
 agent keeps no long-term memory. An agent with no such server is untouched, as is
 one whose servers all set `channel_scoped=false` (they check each call's asker and
 place themselves).
-One predicate decides both: `agent_has_identity_relay`. Pure: no I/O.
+Channel-scoped relays also keep the agent from using a data server.
 """
 
 from __future__ import annotations
@@ -44,13 +44,21 @@ def agent_has_identity_relay(
     `unscoped` names the servers that set `channel_scoped=false`; a relay URL naming
     any other server, configured or not, restricts the agent.
     """
+    return bool(scoped_relay_names(server_urls, public_url=public_url, unscoped=unscoped))
+
+
+def scoped_relay_names(
+    server_urls: Iterable[str], *, public_url: str | None, unscoped: frozenset[str]
+) -> tuple[str, ...]:
+    """The names in relay addresses that are channel-scoped or unregistered."""
     if public_url is None:
-        return False
+        return ()
     base = relay_base(public_url)
-    return any(
-        canonical_mcp_url(url)[len(base) :] not in unscoped
+    names = (
+        canonical_mcp_url(url)[len(base) :]
         for url in identity_relay_urls(server_urls, public_url=public_url)
     )
+    return tuple(name for name in names if name not in unscoped)
 
 
 def identity_relay_server_names(

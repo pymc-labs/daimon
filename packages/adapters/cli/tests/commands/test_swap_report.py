@@ -1216,7 +1216,15 @@ PREVIEWS = {
     ),
     "one-read": (0, "destination/look_note would save ask/chat"),
     "unserved": (1, "destination serves no one until its entry sets channel_scoped to false"),
-    "other-relay": (1, "blocked. Another saved relay address keeps destination off this agent"),
+    "unregistered-relay": (
+        1,
+        "blocked. Relay elsewhere keeps destination off this agent. Its entry is channel-scoped or missing",
+    ),
+    "scoped-relay": (
+        1,
+        "blocked. Relay elsewhere keeps destination off this agent. Its entry is channel-scoped or missing",
+    ),
+    "other-relay": (0, "keeps 1 signed relays beside destination"),
     "own-relay": (0, TOTAL_ONE),
     "unattached": (0, TOTAL_ONE),
     "unregistered": (1, "Keep archive in DAIMON_MCP_IDENTITY__SERVERS until every agent has"),
@@ -1458,7 +1466,7 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["alias"] = SOURCE + "/"
     if case == "invalid":
         bindings["bad"] = "without-a-host"
-    if case == "other-relay":
+    if case in {"other-relay", "scoped-relay", "unregistered-relay"}:
         bindings["elsewhere"] = "https://deployment.example/mcp-identity/elsewhere"
     if case in LOCAL - {"archived-owner"}:
         del bindings["source"]
@@ -2041,6 +2049,16 @@ async def test_swap_preview(
         "deny-elsewhere-operator": ["destination/post_note"],
     }
     registered = [e for e in OLD_SERVERS if case != "unregistered" or e["name"] != "archive"]
+    if case in {"other-relay", "scoped-relay"}:
+        registered.append(
+            {
+                "name": "elsewhere",
+                "url": "https://service.example/elsewhere",
+                "issuer": "example-issuer",
+                "audience": "elsewhere",
+                "channel_scoped": case == "scoped-relay",
+            }
+        )
     safety = {
         "denied": denied.get(case, []),
         "effects": {"source/send_note": "write"} if case == "effect" else {},

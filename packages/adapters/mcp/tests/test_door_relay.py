@@ -489,6 +489,49 @@ async def discovery(sessions, wire):
         )
 
 
+@pytest.mark.parametrize("pack_path", ["pack", "../mcp/connectors/tools"])
+async def test_pack_credential_cannot_call_a_receiver(discovery, pack_path):
+    from daimon.core.mcp_identity import RelayBinding, relay_url
+    from daimon.core.mcp_vault import chat_mcp_credential
+
+    endpoint = discovery.entry
+    settings = endpoint.settings
+    async with endpoint.sessions.begin() as db:
+        pack = await chat_mcp_credential(
+            db,
+            account_id=discovery.account_id,
+            agent_id=discovery.agent_id,
+            jwt_secret=DISCOVERY_SECRET.encode(),
+            now=datetime.now(UTC),
+            public_url=relay_url(str(settings.mcp.public_url), pack_path),
+            relay=RelayBinding("reader", session_key=uuid4(), grant=discovery.grant),
+        )
+    token = pack["auth"]["token"]
+
+    async def unexpected(*_args):
+        pytest.fail("the pack credential must not reach the signed handler or load connectors")
+
+    relay = ConnectorRelay(
+        auth=DaimonJWTVerifier(secret=DISCOVERY_SECRET.encode(), sessionmaker=endpoint.sessions),
+        settings=settings,
+        sessionmaker=endpoint.sessions,
+        public_url=str(settings.mcp.public_url),
+        load_connectors=unexpected,
+        token_for=unexpected,
+        post_card=unexpected,
+        signed_door=unexpected,
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://app.example",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        assert (await client.post(PATH, json=CALL)).status_code == 401
+        listing = await client.post(PATH, json=LIST)
+        assert listing.status_code == 200 and listing.json()["result"]["tools"] == []
+
+
 @pytest.fixture
 async def signed_call(read_setup, wire):
     setup = read_setup
@@ -798,6 +841,8 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
         "withdrawn-room",
         "withdrawn-private",
         "parallel",
+        "unscoped-relay",
+        "scoped-relay",
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
@@ -813,20 +858,46 @@ async def test_hosted_company_reads_through_the_connector_relay(
     from daimon.core.stores.domain import BackendAgent, Role
     from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
     from daimon.core.turn.admission import Admission
-    from daimon.core.turn.runtime_manifest import _hosted_receiver_names
+    from daimon.core.turn.runtime_manifest import _hosted_receiver_names, hosted_receiver_names
     from mux.contracts.ids import ModelRef, ThreadRef
-    from mux.contracts.resources import AgentSpec, ProviderBinding
+    from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding
     from mux.state.lease import Slot
     from structlog.testing import capture_logs
 
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
     settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    pack = case in {"unscoped-relay", "scoped-relay"}
+    if pack:
+        from daimon.core.mcp_identity import relay_url
+
+        settings = Settings.model_validate(
+            settings.model_dump()
+            | {
+                "mcp_identity": {
+                    "servers": [
+                        *settings.mcp_identity.doors,
+                        {
+                            "name": "pack",
+                            "issuer": "example",
+                            "audience": "pack",
+                            "url": "https://pack.example/mcp",
+                            "channel_scoped": case == "scoped-relay",
+                        },
+                    ]
+                }
+            }
+        )
+        attached = (
+            MCPConnection(name="pack", url=relay_url(str(settings.mcp.public_url), "pack")),
+        )
+    else:
+        attached = None
     agent_id = setup.issued.facts.authority.agent_id
     now = datetime.now(UTC)
     private = case in ("private", "withdrawn-private")
     ma_agent_id = AGENT
-    owned = case in ("room", "private", "sealed")
+    owned = case in {"room", "private", "sealed"} or pack
     record_scope = resource_scope(
         tenant_id=str(origin.tenant_id), account_id=str(origin.account_id)
     )
@@ -843,7 +914,11 @@ async def test_hosted_company_reads_through_the_connector_relay(
     if owned:
         record = await create_owned_agent(
             signed_call.provider,
-            AgentSpec(name="reader", model=ModelRef(provider=profile.provider, id="example")),
+            AgentSpec(
+                name="reader",
+                model=ModelRef(provider=profile.provider, id="example"),
+                mcp_servers=attached,
+            ),
             scope=record_scope,
             records=setup.sessions,
         )
@@ -872,7 +947,27 @@ async def test_hosted_company_reads_through_the_connector_relay(
         )
         assert await _hosted_receiver_names(
             preparation, source, provider=profile.provider, on_name_conflict=None
-        ) == (() if case == "sealed" else ("tools",))
+        ) == (() if case in {"sealed", "scoped-relay"} else ("tools",))
+        if pack:
+            from daimon.core.connector_relay import relay_url as receiver_url
+
+            manifest_request = SimpleNamespace(
+                admission=preparation.admission,
+                verified_counterpart=None,
+                target_spec=source.source.spec.model_copy(
+                    update={
+                        "mcp_servers": (
+                            MCPConnection(
+                                name="tools",
+                                url=receiver_url(str(settings.mcp.public_url), "tools"),
+                            ),
+                        )
+                    }
+                ),
+            )
+            assert hosted_receiver_names(settings, manifest_request) == (
+                () if case == "scoped-relay" else ("tools",)
+            )
         if not private:
             await setup.change_origin(responder_ma_agent_id=ma_agent_id)
 
@@ -1093,7 +1188,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert response.status_code == 200
             return response.json()["result"]
 
-        eligible = case in ("room", "private", "stopped", "parallel")
+        eligible = case in ("room", "private", "stopped", "parallel", "unscoped-relay")
         catalogue = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -1125,8 +1220,10 @@ async def test_hosted_company_reads_through_the_connector_relay(
             for entry in logs
             if entry["event"] in ("door.hosted_request_refused", "door.list_unavailable")
         ]
-        if case == "room":
+        if case in {"room", "unscoped-relay"}:
             assert refusals == []
+        elif case == "scoped-relay":
+            assert any(entry.get("reason") == "receiver_not_offered" for entry in refusals)
         elif case == "missing-mention":
             assert refusals == [
                 {
@@ -1180,7 +1277,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     }
                 ],
             }
-        elif case in ("room", "private", "parallel"):
+        elif case in ("room", "private", "parallel", "unscoped-relay"):
             assert result == json.loads(RESULT)["result"]
             # Initial pin, pre-dispatch confirmation and buffered reply confirmation.
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeGuard, cast
 
@@ -27,7 +27,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import PRIVATE_DRAFT as PRIVATE_DRAFT
-from daimon.core.mcp_identity import identity_relay_urls, session_kind_for_thread
+from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
 from daimon.core.mux_compat import list_credentials, retrieve_agent
@@ -42,6 +42,7 @@ from daimon.core.place_decision import (
     is_receiver_tool_restricted,
     receiver_restriction,
 )
+from daimon.core.relay_scope import scoped_relay_names
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -397,6 +398,13 @@ def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> 
     )
 
 
+def relays_allow_receivers(settings: Settings, server_urls: Iterable[str]) -> bool:
+    root = settings.mcp.public_url
+    return root is not None and not scoped_relay_names(
+        server_urls, public_url=str(root), unscoped=settings.mcp_identity.unscoped_names
+    )
+
+
 def eligible_agent_doors(
     settings: Settings,
     agent: BetaManagedAgentsAgent,
@@ -423,7 +431,7 @@ def eligible_agent_doors(
         servers, _ = agent_arrays(agent)
     except ValueError:
         return []
-    if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
+    if not relays_allow_receivers(settings, (server.url for server in servers)):
         return []
     return [
         (registration, declaration)
@@ -1024,9 +1032,8 @@ async def select_door_mount(
         effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
     except ValueError:
         return ()
-    if identity_relay_urls(
-        (server.url for server in (*admitted_servers, *effective_servers)),
-        public_url=str(public_url),
+    if not relays_allow_receivers(
+        request.settings, (server.url for server in (*admitted_servers, *effective_servers))
     ):
         return ()
 
@@ -1062,7 +1069,7 @@ async def select_door_mount(
         saved_servers, _ = agent_arrays(saved)
     except ValueError:
         return ()
-    if identity_relay_urls((server.url for server in saved_servers), public_url=str(public_url)):
+    if not relays_allow_receivers(request.settings, (server.url for server in saved_servers)):
         return ()
 
     await lock_agent_vault(session, account_id=account_id, agent_id=agent_id)

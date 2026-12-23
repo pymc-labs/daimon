@@ -1120,8 +1120,6 @@ async def _select(session, transport, inputs):
         ("padded-name", "input"),
         ("admitted-version", "input"),
         ("local-admission", "input"),
-        ("effective-relay", "input"),
-        ("admitted-relay", "input"),
         ("absent-account", "account"),
         ("absent-principal", "account"),
         ("wrong-asker", "account"),
@@ -1144,9 +1142,13 @@ async def _select(session, transport, inputs):
         ("stale", "saved"),
         ("bool-version", "saved"),
         ("string-version", "saved"),
-        ("signed-sibling", "saved"),
         ("driver-tenant", "error"),
         ("driver-http", "error"),
+        *(
+            (f"relay-{where}-{kind}", stage if kind != "unscoped" else "complete")
+            for where, stage in (("saved", "saved"), ("admitted", "input"), ("effective", "input"))
+            for kind in ("unscoped", "scoped", "unregistered", "receiver")
+        ),
     ],
 )
 async def test_selection_requires_personal_owner_and_current_saved_agent(
@@ -1154,7 +1156,32 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
 ):
     from daimon.core import door_selection, mux_compat
 
-    inputs = _selection_inputs()
+    sibling = None
+    where = None
+    settings = _settings()
+    if case.startswith("relay-"):
+        _, where, kind = case.split("-")
+        if kind in {"unscoped", "scoped"}:
+            settings = _settings(
+                additional=(
+                    {
+                        "name": "other",
+                        "url": "https://service.example/other",
+                        "issuer": "example",
+                        "audience": "other",
+                        "channel_scoped": kind == "scoped",
+                    },
+                )
+            )
+        name = "reports" if kind == "receiver" else "other"
+        sibling = {**SERVER, "name": "alias", "url": f"https://host.example/mcp-identity/{name}"}
+    inputs = _selection_inputs(settings=settings)
+    if sibling is not None and where in {"admitted", "effective"}:
+        relay_servers = ma_agent(mcp_servers=[sibling]).mcp_servers
+        if where == "effective":
+            inputs["servers"] = relay_servers
+        else:
+            inputs["agent"] = inputs["agent"].model_copy(update={"mcp_servers": relay_servers})
     request = inputs["request"]
     if stage in {"account", "complete"} and case != "absent-account":
         await _selection_account(
@@ -1193,26 +1220,12 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
             }[case]
             inputs["agent"] = inputs["agent"].model_copy(update=update)
             inputs["agent_id"] = derive_agent_uuid(tenant_id=TENANT, ma_agent_id=inputs["agent"].id)
-        case "effective-relay" | "admitted-relay":
-            relay = ma_agent(
-                mcp_servers=[
-                    {**SERVER, "name": "other", "url": "https://host.example/mcp-identity/other"}
-                ]
-            )
-            if case == "effective-relay":
-                inputs["servers"] = relay.mcp_servers
-            else:
-                inputs["agent"] = inputs["agent"].model_copy(
-                    update={"mcp_servers": relay.mcp_servers}
-                )
 
     saved_body = ma_agent_payload(name="reader", tenant_id=TENANT)
     if case == "driver-tenant":
         saved_body["metadata"][MA_METADATA_KEY_TENANT] = str(AGENT)
-    if case == "signed-sibling":
-        saved_body["mcp_servers"] = [
-            {**SERVER, "name": "other", "url": "https://host.example/mcp-identity/other"}
-        ]
+    if where == "saved" and sibling is not None:
+        saved_body["mcp_servers"] = [sibling]
     if case == "missing-stamp":
         del saved_body["metadata"][MA_METADATA_KEY_TENANT]
         saved_body["metadata"]["tenant_id"] = str(TENANT)

@@ -22,6 +22,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import identity_relay_urls, relay_url
 from daimon.core.mcp_server_url import same_mcp_url, same_receiver_endpoint
 from daimon.core.observability import redact_text
+from daimon.core.relay_scope import scoped_relay_names
 from daimon.core.stores.agent_mcp_credentials import list_connection_metadata
 from daimon.core.stores.agent_tool_rules import StoredAgentToolRule, rule_writer_space
 from daimon.core.stores.selfhosted_resources import list_live_agent_records
@@ -580,6 +581,7 @@ def _plan_agent(
     door: DoorServer,
     names: Table,
     public_url: str,
+    unscoped: frozenset[str],
 ) -> AgentPlan:
     who = f"Agent {saved.name} ({saved.id}) v{saved.revision}"
     bindings = {server.name: server.url for server in agent.mcp_servers}
@@ -600,11 +602,20 @@ def _plan_agent(
         else:
             lines.append(f"{who} blocked. {door.name} cannot serve an agent Daimon holds itself")
         review = True
-    staying = (url for name, url in bindings.items() if name not in saved.source_names)
-    relays = identity_relay_urls(staying, public_url=public_url)
-    if source and not saved.destination_names and relays:
-        lines.append(f"{who} blocked. Another saved relay address keeps {door.name} off this agent")
-        review = True
+    if source and not saved.destination_names:
+        staying = tuple(url for name, url in bindings.items() if name not in saved.source_names)
+        blocked = scoped_relay_names(staying, public_url=public_url, unscoped=unscoped)
+        if blocked:
+            for name in blocked:
+                lines.append(
+                    f"{who} blocked. Relay {name} keeps {door.name} off this agent. "
+                    "Its entry is channel-scoped or missing"
+                )
+            review = True
+        else:
+            count = len(identity_relay_urls(staying, public_url=public_url))
+            if count:
+                lines.append(f"{who} keeps {count} signed relays beside {door.name}")
     for name in saved.destination_names:
         lines.append(f"{who} receiver endpoint already saved as {name}")
         review = True
@@ -781,6 +792,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
                 door,
                 names,
                 str(root),
+                settings.mcp_identity.unscoped_names,
             )
             for saved in inventory.agents
         )
