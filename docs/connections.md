@@ -31,7 +31,7 @@ Choose how people sign in to the server:
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
 | Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and in chat opens that form as soon as a shared-key connection is added. It shows the saved key to nobody.
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and in chat opens that form as soon as a shared-key connection is added. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
@@ -81,7 +81,11 @@ Removing a connection deletes it with the agents it was given to, its shares, re
 
 ## Give a connection to an agent
 
-The person who added a connection, or an admin, gives it to an agent they may change. Giving saves one record: the agent keeps no copy of the connection's address or key. A connection where each person signs in, or one signed by Daimon, cannot be given, and neither can any connection to an agent without Daimon's tools.
+The person who added a connection, or an admin, gives it to an agent they may change. In chat, someone who may not change the agent asks an admin instead: approving gives the connection and approves the tools the request names. An admin can also give connections to the built-in agent. An agent without Daimon's tools cannot be given one. Giving saves one record: the agent keeps no copy of the connection's address or key.
+
+The agent uses the tools an admin approved. Whoever gave the connection can also try the tools that wait, when they ask the agent themselves.
+
+Where each person signs in, the agent uses the sign-in of the person it answers, once they signed in from the agent's card. A routine uses its owner's. A task from another agent uses nobody's.
 
 Anyone who may change the agent takes a connection from it in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
 
@@ -103,7 +107,7 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 
 In a conversation the agent looks things up with the access of the person it answers. A task another agent hands over asks that person first, also with On. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
 
-In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
+In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room, except where people from outside read. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
 
 Company data an operator set up for the agent is already in its conversation as tools of their own.
 
