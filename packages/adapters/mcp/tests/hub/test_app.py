@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -13,6 +13,7 @@ from daimon.adapters.mcp.hub.app import build_hub_app, mount_hub_apps
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.core.config import (
     AnthropicSettings,
     ArtifactPagesSettings,
@@ -29,6 +30,7 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, lis
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.routing import Mount
 
 _HUB_TOOLS = {
     "list_daimons",
@@ -155,6 +157,53 @@ async def test_hub_app_lists_exactly_the_hub_tools(
     assert names == expected, f"hub surface drifted: {sorted(names)}"
 
 
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_every_hub_tool_has_annotations(
+    sessionmaker: async_sessionmaker[AsyncSession], platform: Literal["discord", "slack"]
+) -> None:
+    mcp = build_hub_app(
+        platform=platform,
+        runtime=_runtime(sessionmaker),
+        auth=StaticTokenVerifier(tokens={}),
+        billing_config=None,
+    )
+    tools = await mcp.local_provider.list_tools()
+    assert {tool.name for tool in tools} == _HUB_TOOLS
+
+    groups: dict[tuple[bool, bool, bool, bool], set[str]] = {}
+    for tool in tools:
+        hints = tool.annotations
+        assert hints is not None, tool.name
+        read = hints.readOnlyHint
+        destroy = hints.destructiveHint
+        repeat = hints.idempotentHint
+        outside = hints.openWorldHint
+        assert isinstance(read, bool) and isinstance(destroy, bool), tool.name
+        assert isinstance(repeat, bool) and isinstance(outside, bool), tool.name
+        groups.setdefault((read, destroy, repeat, outside), set()).add(tool.name)
+
+    assert groups == {
+        (True, False, True, False): {
+            "list_daimons",
+            "describe_daimon",
+            "get_session",
+            "list_events",
+            "list_my_sessions",
+            "artifact_list",
+            "artifact_source",
+            "artifact_db_query",
+        },
+        (False, False, True, False): {"await_turn"},
+        (False, False, False, True): {"ask", "start_turn", "continue_turn", "artifact_upload_url"},
+        (False, True, False, True): {
+            "artifact_publish",
+            "artifact_db_write",
+            "artifact_delete",
+            "artifact_transfer",
+        },
+    }
+
+
 async def test_unconfigured_hub_mounts_nothing(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -233,7 +282,8 @@ async def test_mount_hub_apps_adds_mount_and_root_well_known_routes(
 
     assert mounted == ["discord"], f"got {mounted!r}"
     paths = {getattr(r, "path", None) for r in app.router.routes}
-    assert "/discord" in paths, f"mount missing: {paths!r}"
+    route = next(r for r in app.router.routes if isinstance(r, Mount) and r.path == "/discord")
+    assert isinstance(route.app, StampArrival)
     assert "/.well-known/oauth-authorization-server/discord" in paths, (
         f"path-aware discovery route missing: {paths!r}"
     )

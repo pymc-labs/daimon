@@ -37,6 +37,7 @@ from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
 from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.adapters.mcp.tools.hub import register_hub_tools
 from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
@@ -278,7 +279,7 @@ def mount_hub_apps(
             # This address names no platform, so it would answer for whichever mounted first.
             if route.path != "/.well-known/openid-configuration":
                 app.router.routes.append(route)
-        app.router.routes.append(Mount(f"/{platform}", app=sub_app))
+        app.router.routes.append(Mount(f"/{platform}", app=StampArrival(sub_app)))
         sub_apps.append(sub_app)
         mounted.append(platform)
         log.info(
