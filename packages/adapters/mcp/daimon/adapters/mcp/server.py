@@ -829,6 +829,7 @@ def create_mcp_app(
         app.router.routes.append(relay_route)
         if identity.doors:
             if signer is not None:
+                from daimon.adapters.mcp.company_data_changes import ChangeDesk
                 from daimon.adapters.mcp.door_relay import build_door_handler
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.discord_admission import DiscordAdmission
@@ -854,8 +855,15 @@ def create_mcp_app(
                     register_agent_company_data_tools,
                 )
 
+                desk = ChangeDesk(
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    signer=signer,
+                    decide=app.state.decide_personal,
+                )
+                app.state.change_desk = desk
                 register_agent_company_data_tools(
-                    mcp, runtime, decide=app.state.decide_personal, signer=signer
+                    mcp, runtime, decide=app.state.decide_personal, signer=signer, desk=desk
                 )
             app.add_middleware(
                 DoorRefusalMiddleware,
@@ -1044,6 +1052,7 @@ def create_mcp_app(
         sessionmaker=effective_sessionmaker,
         billing_config=effective_billing_config,
         fernet=fernet,
+        desk=getattr(app.state, "change_desk", None),
     )
 
     # GitHub App clone-auth: App-clone boots with only app_id +

@@ -14,8 +14,11 @@ from daimon.core.place_decision import Operation, PlaceCalculation, restriction_
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: What an agent in a signed-in person's coding-tool conversation reads company data with.
-COMPANY_DATA_TOOLS: Final = frozenset({"find_company_data", "read_company_data"})
+#: What an agent in a signed-in person's coding-tool conversation reads company data with, and
+#: prepares a change to it with.
+COMPANY_DATA_TOOLS: Final = frozenset(
+    {"find_company_data", "read_company_data", "prepare_company_data_change"}
+)
 
 
 @dataclass(frozen=True, slots=True)

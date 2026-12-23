@@ -357,6 +357,8 @@ class AskResult(BaseModel):
     handle: str
     message: str
     chart_urls: tuple[ChartUrl, ...] = ()
+    # When a finished turn began: the changes it prepared are not older.
+    turn_began: SkipJsonSchema[dt.datetime | None] = Field(default=None, exclude=True, repr=False)
     # Excluded from dumps AND the JSON schema: image blocks travel as MCP
     # content, never inside structured content, and advertising the field
     # would point schema-reading clients at a value that never arrives.
@@ -1699,6 +1701,8 @@ class TurnNews(BaseModel):
     # The tool call running now and for how long, when one is.
     activity: str | None = None
     chart_urls: tuple[ChartUrl, ...] = ()
+    # When a finished turn began: the changes it prepared are not older.
+    turn_began: SkipJsonSchema[dt.datetime | None] = Field(default=None, exclude=True, repr=False)
     image_blocks: SkipJsonSchema[tuple[ImageContent, ...]] = Field(
         default=(), exclude=True, repr=False
     )
@@ -2005,6 +2009,7 @@ async def _await_turn(
                 status="idle",
                 messages=(*earlier, reply.message),
                 cursor=final_id,
+                turn_began=turn.started_at,
                 chart_urls=reply.chart_urls,
                 image_blocks=reply.image_blocks,
             )
@@ -2182,6 +2187,7 @@ async def _ask_impl(
                     return AskResult(
                         handle=handle,
                         message=delivery.message,
+                        turn_began=turn_started_at,
                         chart_urls=delivery.chart_urls,
                         image_blocks=delivery.image_blocks,
                     )

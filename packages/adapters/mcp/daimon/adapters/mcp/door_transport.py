@@ -604,6 +604,7 @@ async def buffer_door_reply(
     transport: httpx.AsyncBaseTransport | None = None,
     sign_by: float | None = None,
     listed_names: tuple[str, ...] | None = None,
+    app_changes: tuple[str, ...] = (),
     signed_arguments: str | None = None,
     on_write_exchange: Callable[[], None] | None = None,
 ) -> BufferedDoorReply:
@@ -705,7 +706,7 @@ async def buffer_door_reply(
                         or name in server.door.cards
                     )
                 )
-            _catalogue(result, names)
+            _catalogue(result, names.union(app_changes))
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
     return BufferedDoorReply(status, answer, call_digest, audience, catalogue)

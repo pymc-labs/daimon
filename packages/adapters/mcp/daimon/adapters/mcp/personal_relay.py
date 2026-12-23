@@ -32,6 +32,7 @@ async def exchange_personal(
     *,
     signer: IdentitySigner,
     transport: httpx.AsyncBaseTransport | None = None,
+    changes: bool = False,
 ) -> BufferedDoorReply:
     """Sign the admitted request and return only its public answer."""
     admitted = decision.admitted
@@ -52,6 +53,7 @@ async def exchange_personal(
         decision.document,
         transport=transport,
         sign_by=decision.deadline,
+        app_changes=decision.changes if changes else (),
     )
     if reply.status not in (200, 202, 204):
         return BufferedDoorReply(reply.status)
@@ -61,6 +63,7 @@ async def exchange_personal(
             reply,
             declaration=server.door,
             permitted_reads=decision.reads,
+            permitted_changes=decision.changes if changes else (),
         )
     except (ValueError, RecursionError):
         return BufferedDoorReply(502)

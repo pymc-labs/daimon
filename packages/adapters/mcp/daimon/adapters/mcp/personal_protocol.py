@@ -46,6 +46,7 @@ def public_personal_answer(
     *,
     declaration: DoorSettings,
     permitted_reads: tuple[str, ...],
+    permitted_changes: tuple[str, ...] = (),
 ) -> dict[str, JsonValue] | None:
     method = admitted.body.get("method")
     ordered_reads: tuple[str, ...] | None = None
@@ -53,9 +54,13 @@ def public_personal_answer(
         if not catalogue_agrees(declaration, reply.catalogue):
             raise ValueError("invalid receiver response")
         assert isinstance(reply.catalogue, tuple)
-        permitted = frozenset(permitted_reads) & {tool.name for tool in reply.catalogue}
+        advertised = {tool.name for tool in reply.catalogue}
+        reads = advertised.intersection(permitted_reads)
+        changes = advertised.intersection(permitted_changes)
         ordered_reads = tuple(
-            name for name, kind in declaration.tools if kind == "read" and name in permitted
+            name
+            for name, kind in declaration.tools
+            if (kind == "read" and name in reads) or name in changes
         )
     public = project_door_reply(admitted, reply, ordered_reads=ordered_reads)
     if public is None:

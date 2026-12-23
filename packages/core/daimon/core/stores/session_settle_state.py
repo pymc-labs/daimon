@@ -402,6 +402,15 @@ async def find_agent_chat_session(
     return None if row is None else AgentChatSession(managed_session_id=row[0], channel_id=row[1])
 
 
+async def conversation_grant_of(session: AsyncSession, *, managed_session_id: str) -> str | None:
+    """The grant of one agent chat's Daimon credential."""
+    return await session.scalar(
+        select(SessionSettleState.agent_chat_grant).where(
+            SessionSettleState.managed_session_id == managed_session_id
+        )
+    )
+
+
 async def mark_company_data_read(session: AsyncSession, *, managed_session_id: str) -> bool:
     """Record that this agent chat has read company data; the first time stands. False when
     the session has no row, so nothing was recorded. Nothing clears it."""

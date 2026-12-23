@@ -8,7 +8,11 @@ import typer
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
-from daimon.core.stores.company_data_changes import read_switch, set_switch
+from daimon.core.stores.company_data_changes import (
+    APP_CONFIRMATION_TOOLS_REGISTERED,
+    read_switch,
+    set_switch,
+)
 from rich.console import Console
 
 company_data_app = typer.Typer(help="Changes to company data from people's own apps.")
@@ -26,6 +30,9 @@ def app_changes_command(
     if state not in (None, "on", "off"):
         raise typer.BadParameter("say on or off")
     console = Console(highlight=False)
+    if state == "on" and not APP_CONFIRMATION_TOOLS_REGISTERED:
+        console.print("Apps can't confirm changes to company data yet.")
+        raise typer.Exit(1)
 
     async def _go() -> None:
         async with build_runtime(load_settings()) as rt:

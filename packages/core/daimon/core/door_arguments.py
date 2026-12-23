@@ -51,14 +51,21 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _quoted(value: str, *, key: bool = False) -> str:
+def validate_argument_text(value: str, *, multiline: bool = False) -> None:
+    """Refuse text that cannot safely appear in the exact values shown for approval."""
     rest = _EMOJI.sub("", value)
     if (
         len(value) > _MAX_VALUE_CHARS
         or _HIDDEN_UNICODE.search(rest)
-        or any((key or char not in "\n\t") and is_control_or_format(char) for char in rest)
+        or any(
+            (not multiline or char not in "\n\t") and is_control_or_format(char) for char in rest
+        )
     ):
         raise ValueError("unsafe argument text")
+
+
+def _quoted(value: str, *, key: bool = False) -> str:
+    validate_argument_text(value, multiline=not key)
     if key and (is_approval_secret_name(value) or any(char in value for char in "[]")):
         raise ValueError("unsafe argument key")
     return (

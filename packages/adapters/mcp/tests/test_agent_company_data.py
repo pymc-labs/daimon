@@ -32,15 +32,20 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key
+from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
+from daimon.core.stores.company_data_changes import set_switch
 from daimon.core.stores.session_settle_state import has_read_company_data
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workspace_members import replace_members
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.asgi import call_mcp_tool, mcp_session
-from daimon.testing.factories import make_ledger_entry
+from daimon.testing.factories import make_ledger_entry, make_platform_principal
+from daimon.testing.membership import FixtureMembershipResolver
+from daimon_door import Document, read_document
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
@@ -61,6 +66,39 @@ SECRET, GRANT, SESSION = b"company-data-secret-of-32-bytes!!!", str(uuid.uuid4()
 AGENT_NAME = "test-agent"
 
 
+def _card(*fields: tuple[str, str], question: str) -> dict[str, object]:
+    return {
+        "question": question,
+        "button": "Yes",
+        "done": "It was saved.",
+        "private": False,
+        "fields": [list(field) for field in fields],
+    }
+
+
+DOOR: dict[str, Any] = {
+    "personal_claims": True,
+    "tools": [
+        ["summary", "read"],
+        ["edit", "write"],
+        ["share", "write"],
+        ["chat", "write"],
+    ],
+    "cannot_undo": ["share"],
+    "cards": {
+        "edit": _card(("title", "Title"), question="Edit this page?"),
+        "share": _card(
+            ("team", "Team"),
+            ("people[]", "Person {n}"),
+            ("role", "Access"),
+            question="Share this file?",
+        ),
+        "chat": _card(("title", "Title"), question="Send this mail?"),
+    },
+    "from_apps": {"edit": "everyday", "share": "sensitive", "chat": "chat_only"},
+}
+
+
 @dataclass
 class Setup:
     room: Any
@@ -73,6 +111,13 @@ class Setup:
     seen: list[str]
     token: Callable[..., Awaitable[str]]
     metadata: dict[str, str]
+    hub: Any
+    team_queries: list[tuple[dict[str, str], Document]]
+    hub_events: list[dict[str, Any]]
+
+    async def ask_hub(self, name: str, *, bearer: str = "hub", **arguments: object) -> Any:
+        app = self.hub.http_app(path="/mcp", stateless_http=True, json_response=True)
+        return (await _call_tool(app, "/mcp", bearer, name=name, arguments=arguments))["result"]
 
     async def call(self, tool_name: str, bearer: str, **arguments: object) -> tuple[bool, str]:
         reply: Any = await call_mcp_tool(
@@ -88,6 +133,28 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
     room, person = certified_room, pinned_identity
     answer: dict[str, Any] = {"isError": False, "content": [{"type": "text", "text": "9 clicks"}]}
     seen: list[str] = []
+    team_queries: list[tuple[dict[str, str], Document]] = []
+    variation = getattr(request, "param", None)
+    door = DOOR
+    if variation == "connected-teams":
+        door = DOOR | {"tools": [*DOOR["tools"], ["connected_teams", "read"]]}
+    if variation == "cardless":
+        door = DOOR | {
+            "tools": [*DOOR["tools"], ["rename", "write"]],
+            "from_apps": {**DOOR["from_apps"], "rename": "everyday"},
+        }
+    tools = [
+        {
+            "name": name,
+            "description": "Clicks" if name == "summary" else f"What {name} does",
+            "inputSchema": {"type": "object"},
+            "annotations": {
+                "readOnlyHint": kind == "read",
+                "destructiveHint": name in DOOR["cannot_undo"],
+            },
+        }
+        for name, kind in door["tools"]
+    ]
     original = httpx.AsyncHTTPTransport.handle_async_request
 
     async def receiver(transport, request):
@@ -95,26 +162,12 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
             return await original(transport, request)
         rpc = json.loads(await request.aread())
         seen.append(rpc["method"])
-        result = (
-            answer
-            if rpc["method"] == "tools/call"
-            else {
-                "tools": [
-                    {
-                        "name": "summary",
-                        "description": "Clicks",
-                        "inputSchema": {"type": "object"},
-                        "annotations": {"readOnlyHint": True},
-                    },
-                    {
-                        "name": "edit",
-                        "description": "Edit clicks",
-                        "inputSchema": {"type": "object"},
-                        "annotations": {"readOnlyHint": False},
-                    },
-                ]
-            }
-        )
+        if rpc["method"] == "tools/call" and rpc["params"]["name"] == "connected_teams":
+            params = rpc["params"]
+            team_queries.append(
+                (params["arguments"], read_document(params["_meta"]["daimon/audience"]))
+            )
+        result = answer if rpc["method"] == "tools/call" else {"tools": tools}
         body = {"jsonrpc": "2.0", "id": rpc["id"], "result": result}
         return httpx.Response(200, headers={"content-type": "application/json"}, json=body)
 
@@ -125,16 +178,16 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
             "https://company.example/mcp",
             workspace=f"discord:{GUILD}",
             agents=[AGENT_NAME],
-            door={"personal_claims": True, "tools": [["summary", "read"], ["edit", "write"]]},
+            door=door,
         )
     ]
-    if other_agent := getattr(request, "param", None):
+    if variation not in (None, "connected-teams", "cardless", "hub-replies"):
         servers.append(
             _personal_receiver(
                 "other",
                 "https://other.example/mcp",
                 workspace=f"discord:{GUILD}",
-                agents=[other_agent],
+                agents=[variation],
             )
         )
     settings = _personal_registration_settings(servers, hub_configured=False)
@@ -160,6 +213,19 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
     }
     router = build_turn_router(str(room.tenant_id), send_events_data=[boundary])
     metadata: dict[str, str] = {}
+    hub_events: list[dict[str, Any]] = []
+    router.add(
+        "GET",
+        rf"/v1/sessions/{SESSION}$",
+        lambda _request, _match: session_response(
+            session_id=SESSION, status="idle", agent_id=AGENT_ID, metadata=dict(metadata)
+        ),
+    )
+    router.add(
+        "GET",
+        rf"/v1/sessions/{SESSION}/events$",
+        lambda _request, _match: httpx.Response(200, json={"data": hub_events, "next_page": None}),
+    )
 
     async def retrieve(*_a, **_k):
         return ma_session(
@@ -184,14 +250,56 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
             )
         ],
     )
-    hub = build_hub_app(
-        platform="discord",
-        runtime=dataclasses.replace(_runtime(client, room.sessions), settings=settings),
-        billing_config=None,
-        auth=StaticTokenVerifier(
-            tokens={"hub": {"sub": ASKER, "client_id": "c", "upstream_claims": claims}}
-        ),
-    )
+
+    tokens = {"hub": {"sub": ASKER, "client_id": "c", "upstream_claims": claims}}
+    members = FixtureMembershipResolver(ASKER) if variation == "hub-replies" else None
+    if members is not None:
+        async with room.sessions.begin() as db:
+            tenant = await get_tenant(db, room.tenant_id)
+            assert tenant is not None
+            roster = {ASKER: False}
+            for bearer, user, admin in (
+                ("member", "730000000000005001", False),
+                ("admin", "730000000000005002", True),
+            ):
+                principal = await make_platform_principal(
+                    db, platform="discord", external_id=user, tenant=tenant
+                )
+                roster[user] = admin
+                members.members[user] = Membership(is_member=True, is_admin=admin)
+                claims = encode_hub_claims(
+                    platform="discord",
+                    platform_user_id=user,
+                    tenants=[
+                        HubTenant(
+                            tenant_id=tenant.id,
+                            account_id=principal.account_id,
+                            workspace_id=GUILD,
+                            workspace_name="Acme",
+                        )
+                    ],
+                )
+                tokens[bearer] = {"sub": user, "client_id": "c", "upstream_claims": claims}
+            await replace_members(
+                db,
+                tenant_id=tenant.id,
+                members=roster,
+                workspace_name="Acme",
+                now=datetime.now(UTC),
+            )
+
+    def make_hub(**desk: Any) -> Any:
+        return build_hub_app(
+            platform="discord",
+            runtime=dataclasses.replace(
+                _runtime(client, room.sessions), settings=settings, membership_resolver=members
+            ),
+            billing_config=None,
+            auth=StaticTokenVerifier(tokens=tokens),
+            **desk,
+        )
+
+    hub = make_hub()
     agent = derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=AGENT_ID)
     stamp = {
         "daimon_agent_chat": "true",
@@ -237,7 +345,22 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
             )
         return minted[0]
 
-    return Setup(room, person, app, agent, stamp, created, answer, seen, token, metadata)
+    hub = make_hub(desk=app.state.change_desk)
+    return Setup(
+        room,
+        person,
+        app,
+        agent,
+        stamp,
+        created,
+        answer,
+        seen,
+        token,
+        metadata,
+        hub,
+        team_queries,
+        hub_events,
+    )
 
 
 async def test_the_agent_reads_as_the_person_who_asked(chat: Setup) -> None:
@@ -358,14 +481,17 @@ async def test_another_agent_reads_nothing(chat: Setup) -> None:
 async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setup) -> None:
     query = {"query": "company data"}
     seen: list[tuple[bool, list[str]]] = []
+    company_tools = {"find_company_data", "read_company_data", "prepare_company_data_change"}
     for bearer in (await chat.token(), await chat.token(grant=str(uuid.uuid4()))):
         found = (await chat.call("search_tools", bearer, **query))[1]
         reply: Any = await mcp_session(
             chat.app, token=bearer, method="tools/list", params={}, path="/mcp"
         )
-        seen.append(("read_company_data" in found, [t["name"] for t in reply["result"]["tools"]]))
+        discovered = {name for name in company_tools if name in found}
+        assert discovered in (company_tools, set())
+        seen.append((bool(discovered), [t["name"] for t in reply["result"]["tools"]]))
     assert [found for found, _ in seen] == [True, False]
-    assert seen[0][1] == seen[1][1] and "read_company_data" not in seen[0][1]
+    assert seen[0][1] == seen[1][1] and company_tools.isdisjoint(seen[0][1])
 
     bearer = await chat.token()
     for platform, workspace in (("slack", GUILD), ("discord", "832624952598019001")):
@@ -375,7 +501,7 @@ async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setu
             workspace=workspace,
         )
         refused, found = await chat.call("search_tools", bearer, **query)
-        assert not refused and "find_company_data" not in found and "read_company_data" not in found
+        assert not refused and not any(name in found for name in company_tools)
 
 
 async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_names(
@@ -406,6 +532,7 @@ async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_
     for name, arguments in (
         ("find_company_data", {}),
         ("read_company_data", {"tool": "summary"}),
+        ("prepare_company_data_change", {"tool": "edit", "arguments": {"title": "Plan"}}),
     ):
         assert name not in discovered
         assert (await chat.call(name, bearer, **arguments))[0]
@@ -413,15 +540,16 @@ async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_
     assert not chat.seen
 
 
-async def test_the_two_tools_ask_for_these_inputs(chat: Setup) -> None:
+async def test_the_tools_ask_for_these_inputs(chat: Setup) -> None:
     app = chat.app.state.mcp
     inputs = {
         name: sorted((await app.get_tool(name)).parameters["properties"])
-        for name in ("find_company_data", "read_company_data")
+        for name in ("find_company_data", "read_company_data", "prepare_company_data_change")
     }
     assert inputs == {
         "find_company_data": ["names", "server"],
         "read_company_data": ["arguments", "server", "tool"],
+        "prepare_company_data_change": ["arguments", "retry_of", "server", "tool"],
     }
 
 
@@ -473,3 +601,9 @@ async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setu
     assert all(refused and AFTER_COMPANY_DATA_REFUSAL in said for refused, said in await answers())
     assert not (await chat.call("now", bearer))[0]
     assert not (await chat.call("find_company_data", bearer))[0]
+    async with chat.room.sessions.begin() as db:
+        await set_switch(db, enabled=True)
+    refused, said = await chat.call(
+        "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
+    )
+    assert not refused and "waits" in said
