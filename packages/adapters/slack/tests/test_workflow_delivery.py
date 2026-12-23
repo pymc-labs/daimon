@@ -97,10 +97,10 @@ async def _world(db_session: AsyncSession, nodes: dict[str, Any]) -> World:
     return world
 
 
-def _client() -> ChannelClient:
+def _client(destination_id: str = "C0HOME") -> ChannelClient:
     recorder = SurfaceRecorder(
         evidence_id="wf",
-        destination_id="C0HOME",
+        destination_id=destination_id,
         thread_id=None,
         clock=time.monotonic,
         decode=decode,
@@ -109,7 +109,11 @@ def _client() -> ChannelClient:
 
 
 async def _deliver(
-    world: World, monkeypatch: pytest.MonkeyPatch, client: ChannelClient | None = None
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    client: ChannelClient | None = None,
+    *,
+    expected_claims: int = 1,
 ) -> SurfaceRecorder:
     client = client or _client()
 
@@ -132,7 +136,7 @@ async def _deliver(
         raise AssertionError("no routine is due")
 
     poster = JobPoster(no_routine, workflow_delivery.make_slack_workflow_poster(runtime))
-    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == 1
+    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == expected_claims
     return client.recorder
 
 
@@ -313,11 +317,21 @@ async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
     )
     await db_session.commit()
     await world.run(inputs={"n": 1})
-    client = _client()
+    client = _client(destination_id="D0OWNER")
     client.bot_is_member = case != "bot_not_in_channel"
-    assert not (await _deliver(world, monkeypatch, client)).surviving_messages()
-    expected = {"bad_id": "destination_invalid", "bot_not_in_channel": "bot_not_in_channel"}
-    assert await world.delivery_notes() == [expected[case]]
+    open_dm = AsyncMock(return_value={"channel": {"id": "D0OWNER"}})
+    monkeypatch.setattr(client, "conversations_open", open_dm)
+    recorder = await _deliver(world, monkeypatch, client, expected_claims=2)
+    [notice] = recorder.surviving_messages()
+    open_dm.assert_awaited_once_with(users="U1")
+    assert notice.destination_id == "D0OWNER"
+    expected = {
+        "bad_id": ("destination_invalid", "the place to post is not a valid channel id"),
+        "bot_not_in_channel": ("bot_not_in_channel", "Daimon is not in that channel"),
+    }
+    note, reason = expected[case]
+    assert await world.delivery_notes() == [note]
+    assert reason in " ".join(notice.card_texts)
 
 
 async def _with_big_file(db_session: AsyncSession) -> World:
