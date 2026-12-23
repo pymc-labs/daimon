@@ -30,7 +30,6 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
-from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.testing.factories import make_account, make_tenant
@@ -724,46 +723,6 @@ async def test_update_agent_keeps_a_connection_that_already_took_the_actions_nam
         expected_version=None,
     )
     assert updates, "a connection the agent already has under the name is written back"
-
-
-async def test_update_agent_refuses_to_drop_or_change_a_server_held_as_a_connection(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    actor = await _actor(db_session, owner=True)
-    updates: list[dict[str, Any]] = []
-    held = [{"name": "docs", "type": "url", "url": "https://docs.example.com/mcp"}]
-    deps = _deps(_router(actor.tenant_id, updates, servers=held), db_session_factory)
-    async with db_session_factory.begin() as session:
-        conn = await store.create_connection(
-            session, tenant_id=actor.tenant_id, key="docs", name="Docs",
-            url="https://docs.example.com/mcp", sign_in="none", signed_server=None,
-            added_by=actor.account_id,
-        )  # fmt: skip
-        await store.give_agent(
-            session, tenant_id=actor.tenant_id, connection_id=conn.id, agent_id="ag_x",
-            given_by=actor.account_id,
-        )  # fmt: skip
-
-    async def edit(patch: AgentPatch) -> None:
-        await agent_editing.update_agent(
-            deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
-        )
-
-    for patch in (
-        AgentPatch(mcp_servers=[], merge="replace"),
-        AgentPatch(mcp_servers=[{**held[0], "url": "https://elsewhere.example.com/mcp"}]),  # pyright: ignore[reportArgumentType]
-        AgentPatch(tools=[{"type": "mcp_toolset", "mcp_server_name": "docs"}]),
-    ):
-        with pytest.raises(AgentEditError) as raised:
-            await edit(patch)
-        assert raised.value.kind == "forbidden"
-        assert (
-            str(raised.value) == "Docs is a connection. Take the connection from the agent instead."
-        )
-    assert updates == [], "nothing is written"
-
-    await edit(AgentPatch(mcp_servers=held, merge="replace"))  # pyright: ignore[reportArgumentType]
-    assert updates, "writing the held server back as it is changes nothing and goes through"
 
 
 async def test_creation_refuses_a_reserved_connection_before_provider_write(

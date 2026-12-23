@@ -37,6 +37,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
+from daimon.core.stores import connections
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -321,6 +322,36 @@ async def test_archive_drops_rows_keyed_by_its_id(
     async with db_session_factory() as s:
         left = await s.scalar(select(func.count()).select_from(ThreadModelConsent))
         assert left == 0
+
+
+async def test_archive_takes_the_connections_given_to_the_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    conn = await connections.create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="docs",
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="none",
+        signed_server=None,
+        added_by=None,
+    )
+    for agent_id in ("ag_doomed", "ag_kept"):
+        await connections.give_agent(
+            db_session, tenant_id=tenant.id, connection_id=conn.id, agent_id=agent_id, given_by=None
+        )
+    await db_session.commit()
+    agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
+
+    await _archive_with_fake_provider(
+        db_session_factory, tenant_id=tenant.id, name="doomed", agent=agent
+    )
+
+    async with db_session_factory() as s:
+        held = await connections.list_agents(s, tenant_id=tenant.id, connection_id=conn.id)
+    assert [row.agent_id for row in held] == ["ag_kept"]
 
 
 async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outside_it(

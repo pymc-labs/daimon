@@ -21,7 +21,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.ops_events import OpsEvent, record_of
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
-from daimon.core.stores import agent_owners, ops_events, routines, thread_sessions
+from daimon.core.stores import agent_owners, connections, ops_events, routines, thread_sessions
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_rekey import (
     KEPT,
@@ -141,6 +141,34 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     assert kept_routine is not None and kept_routine.agent_id == "agent_other", "other stays"
     assert moved_thread is not None and moved_thread.ma_agent_id == "dm_x", "thread follows"
     assert owner == account.id, "owner follows"
+
+
+async def test_a_connection_given_to_the_agent_follows_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    conn = await connections.create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="docs",
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="none",
+        signed_server=None,
+        added_by=None,
+    )
+    for agent_id in ("agent_old", "agent_other"):
+        await connections.give_agent(
+            db_session, tenant_id=tenant.id, connection_id=conn.id, agent_id=agent_id, given_by=None
+        )
+    await db_session.commit()
+
+    async with db_session_factory() as session, session.begin():
+        await rekey_agent(session, tenant_id=tenant.id, old_id="agent_old", new_id="dm_x")
+
+    async with db_session_factory() as session:
+        held = await connections.list_agents(session, tenant_id=tenant.id, connection_id=conn.id)
+    assert [row.agent_id for row in held] == ["agent_other", "dm_x"]
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(
