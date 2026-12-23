@@ -280,6 +280,7 @@ class World:
         management=False,
         reads=("read",),
         writes=(),
+        cards=None,
         other_servers=(),
         dm=False,
         guest=False,
@@ -295,7 +296,7 @@ class World:
             ca=self.wire.ca,
             workspaces=[f"discord:{workspace}"],
             agents=list(agents),
-            door={"tools": declared_tools},
+            door={"tools": declared_tools} | ({"cards": cards} if cards else {}),
             other_servers=other_servers,
         )
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))

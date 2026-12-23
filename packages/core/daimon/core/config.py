@@ -2772,6 +2772,10 @@ class DoorSettings(BaseModel):
         card = self.cards.get(tool)
         return None if card is None or card.private else card
 
+    def card_in(self, tool: str, *, private: bool) -> DoorCard | None:
+        """The words this place may show. Only the asker's own chat may show a private card."""
+        return self.cards.get(tool) if private else self.public_card(tool)
+
 
 def valid_door_workspace(value: object) -> bool:
     return (

@@ -689,7 +689,8 @@ async def buffer_door_reply(
                     for name, kind in server.door.tools
                     if kind != "read"
                     and name in listed_names
-                    and (name == PRIVATE_DRAFT or server.door.public_card(name))
+                    # `listed_session_tools` already chose the cards this place may show.
+                    and (name == PRIVATE_DRAFT or name in server.door.cards)
                 )
             _catalogue(result, names)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):

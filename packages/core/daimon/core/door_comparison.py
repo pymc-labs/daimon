@@ -56,6 +56,7 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
@@ -367,6 +368,16 @@ def private_session_matches(
     )
 
 
+def _private_session(session: BetaManagedAgentsSession) -> bool:
+    """Which cards the session could have been offered. This grants nothing."""
+    metadata = session.metadata
+    return (
+        _string_metadata(metadata)
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and session_kind_for_thread(metadata.get(MA_METADATA_KEY_PRIVATE_DM, "")) == "private"
+    )
+
+
 def installed_session_door_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
@@ -379,7 +390,12 @@ def installed_session_door_choice(
     except ValueError:
         return None
     return installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
+        private=_private_session(session),
     )
 
 
@@ -593,7 +609,11 @@ def installed_door_pairs(
         if declaration is None or snapshot.agent_name not in declaration.agents:
             continue
         choice = installed_door_choice(
-            registration, declaration, servers=live_servers, tools=live_tools
+            registration,
+            declaration,
+            servers=live_servers,
+            tools=live_tools,
+            private=_private_session(session),
         )
         if choice is not None and not door_conflicts(
             registration,

@@ -1057,6 +1057,37 @@ def _selection_inputs(*, settings=None, native_id="ag_test"):
     }
 
 
+@pytest.mark.parametrize("private", [True, False], ids=["private-card", "room-card"])
+async def test_a_routine_in_a_private_chat_mounts_no_write(private):
+    from daimon.core.door_selection import DoorChoice, select_door_mount
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [["summary", "read"], ["revise", "write"]],
+                "cards": {"revise": REVISE | {"private": private}},
+            }
+        }
+    )
+    inputs = _selection_inputs(settings=settings)
+    request = inputs["request"]
+    (registration,) = request.candidates
+    caller = replace(
+        CALLER,
+        kind="dm",
+        room_id=None,
+        thread_id="dm:private",
+        public_thread=False,
+        attended=False,
+        routine_id=AGENT,
+    )
+    inputs["request"] = replace(request, caller=caller)
+    inputs["choices"] = (DoorChoice(registration, ("summary",), ("revise",)),)
+
+    async with build_fake_anthropic(_unexpected_io) as client:
+        assert await select_door_mount(_NoSessions(), client, **inputs) == ()
+
+
 async def _selection_account(
     session, *, platform="discord", workspace="400", asker="100", foreign=False
 ):

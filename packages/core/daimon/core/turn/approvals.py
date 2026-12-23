@@ -592,6 +592,7 @@ def installed_read_pause(
     tools: Sequence[MaTool],
     policy: ToolSafetyPolicy,
     private_draft: bool = False,
+    private: bool = False,
 ) -> ToolConfirmationResult:
     """Filter the provider pause for a bound receiver. The relay authorizes the call."""
     from daimon.core.door_selection import (
@@ -612,7 +613,12 @@ def installed_read_pause(
     ):
         return _DOOR_ACCESS
     choice = installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=call.tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=call.tool_name,
+        private=private,
     )
     if choice is None:
         return _DOOR_ACCESS
