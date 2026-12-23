@@ -91,6 +91,7 @@ from daimon.core.turn.admission import (
     dm_agent_subject,
     reauthorize,
 )
+from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, TURN_CEILING_S, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
@@ -909,6 +910,7 @@ async def _run_admitted_dm_turn(
     origin: TurnContext = "chat",
     watch_row: TaskContinuationRow | None = None,
     confirm_write: ConfirmationHook | None = None,
+    approval_host: RoomWriteHost | None = None,
     card_for: DmTurnCard | None = None,
     request_text: str | None = None,
     request_ref: str | None = None,
@@ -998,6 +1000,7 @@ async def _run_admitted_dm_turn(
                 attended=False if watch_row is not None else None,
                 watch_row=watch_row,
                 confirm_write=confirm_write,
+                room_write=approval_host,
             )
         except DmSourceSealedError:
             # Decided again during a dead-session recovery.
@@ -1082,6 +1085,7 @@ async def reply_to_dm_result(
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
     confirmation_for: Callable[[Admission], ConfirmationHook] | None = None,
+    approval_host_for: Callable[[DirectMessageRow], RoomWriteHost] | None = None,
     card_for: Callable[[DirectMessageRow], DmTurnCard] | None = None,
     platform_channel_id: str | None = None,
     groups: frozenset[str] | None = None,
@@ -1260,6 +1264,9 @@ async def reply_to_dm_result(
                 on_sealed=lambda: _quarantine(deps, conversation),
                 confirm_write=(
                     confirmation_for(prepared.admission) if confirmation_for is not None else None
+                ),
+                approval_host=(
+                    approval_host_for(conversation) if approval_host_for is not None else None
                 ),
                 card_for=card_for(conversation) if card_for is not None else None,
                 request_text=text,

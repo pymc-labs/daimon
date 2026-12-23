@@ -1,4 +1,4 @@
-"""Show and answer a committed write approval in the Discord thread that asked."""
+"""Show and answer a committed write approval in the Discord thread or private chat that asked."""
 
 from __future__ import annotations
 
@@ -21,12 +21,19 @@ from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_issue import ApplyCardEvent, IssuedApproval
 from daimon.core.door_registration import registration_digest
-from daimon.core.door_write_face import Card, Notice, Quote, ThreadApproval, write_notices
+from daimon.core.door_write_face import (
+    Card,
+    Notice,
+    PrivateApproval,
+    Quote,
+    ThreadApproval,
+    write_notices,
+)
 from daimon.core.posted_controls.lifecycle import edit_card_within, queue_card_edit
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.access_policy import PolicyBusyError
-from daimon.core.stores.domain import WriteProofRow
+from daimon.core.stores.domain import ProofSource, WriteProofRow
 from daimon.core.stores.mux_state import Clock, database_clock
 from daimon.core.turn.approvals import not_approved_message
 from daimon.core.turn.errors import SessionBusyError
@@ -59,7 +66,7 @@ class _Unshowable(ValueError):
 @dataclass(frozen=True)
 class _Press:
     user: str
-    guild: str
+    guild: str | None
     thread: str
     message: str
     answer: proofs.Answer
@@ -83,6 +90,35 @@ class _Waiter:
     message: str
     stopped: asyncio.Event
     receive: asyncio.Future[_Press]
+
+
+def _posts_to(
+    channel: discord.Thread | discord.DMChannel,
+    source: ProofSource,
+    approval: ThreadApproval | PrivateApproval | None,
+) -> bool:
+    """Whether `channel` is the one place this row and its card were issued for.
+
+    A gateway message's DMChannel has no recipient, so the channel id is the only route
+    fact. The press check then ties the answer to the person.
+    """
+    match approval:
+        case PrivateApproval():
+            return (
+                source.private
+                and isinstance(channel, discord.DMChannel)
+                and str(channel.id) == source.parent_channel_id == approval.channel_id
+            )
+        case ThreadApproval():
+            return (
+                not source.private
+                and not isinstance(channel, discord.DMChannel)
+                and (str(channel.guild.id), str(channel.parent_id), str(channel.id))
+                == (source.guild_id, source.parent_channel_id, source.thread_id)
+                and approval.thread_id == source.thread_id
+            )
+        case None:
+            return False
 
 
 def _literal(quote: Quote) -> str:
@@ -246,7 +282,11 @@ def _stored_notice(
         if row.status == "retired" or (after_restart and row.status == "claimed")
         else row.status
     )
-    words = server.door.public_card(row.tool) if server is not None else None
+    words = (
+        server.door.card_in(row.tool, private=row.evidence.source.private)
+        if server is not None
+        else None
+    )
     notices = write_notices(
         words.done if words is not None else "Change saved",
         int(row.expires_at.timestamp()),
@@ -586,11 +626,13 @@ class RoomWriteApprovals:
                 return
             source = candidate.evidence.source
             try:
-                thread_id = int(source.thread_id)
+                guild, place = proofs.press_route(source)
+                channel_id = int(place)
+                guild_id = int(guild) if guild is not None else None
                 message_id = int(candidate.card.message_ids[-1])
             except ValueError:
                 return
-            channel = client.get_partial_messageable(thread_id, guild_id=int(source.guild_id))
+            channel = client.get_partial_messageable(channel_id, guild_id=guild_id)
             message = await channel.fetch_message(message_id)
             if (
                 message.author.id != user.id
@@ -680,17 +722,15 @@ class RoomWriteApprovals:
 
         waiter = self._waiters.get(UUID(hex=match[1]))
         user = str(interaction.user.id)
-        guild, thread = str(interaction.guild_id), str(interaction.channel_id)
+        # Keep an absent server absent. str(None) would look like a server id.
+        guild = str(interaction.guild_id) if interaction.guild_id is not None else None
+        thread = str(interaction.channel_id)
         message = str(interaction.message.id) if interaction.message else ""
         if (
             waiter is None
             or waiter.stopped.is_set()
-            or (guild, thread, message)
-            != (
-                waiter.row.evidence.source.guild_id,
-                waiter.row.evidence.source.thread_id,
-                waiter.message,
-            )
+            or (guild, thread) != proofs.press_route(waiter.row.evidence.source)
+            or message != waiter.message
         ):
             await interaction.response.send_message(view=notice_card(_ENDED), ephemeral=True)
         elif user != waiter.row.platform_user_id:
@@ -708,7 +748,7 @@ class RoomWriteApprovals:
         issued: IssuedApproval,
         *,
         server: DoorServer,
-        thread: discord.Thread,
+        thread: discord.Thread | discord.DMChannel,
         sessions: Sessions,
         apply_live: ApplyCardEvent,
         stopped: asyncio.Event,
@@ -722,14 +762,11 @@ class RoomWriteApprovals:
         row, approval = issued.row, issued.approval
         source = row.evidence.source
         if (
-            # This card posts to a thread. A private chat's approval has another shape.
-            not isinstance(approval, ThreadApproval)
+            approval is None
             or row.id in self._running
             or row.status != "pending"
             or row.card.message_ids
-            or (str(thread.guild.id), str(thread.parent_id), str(thread.id))
-            != (source.guild_id, source.parent_channel_id, source.thread_id)
-            or approval.thread_id != source.thread_id
+            or not _posts_to(thread, source, approval)
         ):
             return _DENIED
 

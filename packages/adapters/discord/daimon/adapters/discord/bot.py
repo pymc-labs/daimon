@@ -1951,6 +1951,31 @@ class DaimonBot(commands.Bot):
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
 
+    def write_host(
+        self, place: discord.Thread | discord.DMChannel, author: discord.User | discord.Member
+    ) -> RoomWriteHost:
+        """Ask `author` about a data-server write with a card in the place they wrote in."""
+        from daimon.core.config import DoorServer
+        from daimon.core.door_issue import IssuedApproval
+        from daimon.core.turn.posture import ToolConfirmationResult
+
+        async def wait(
+            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
+        ) -> ToolConfirmationResult:
+            assert issued.apply_live is not None
+            return await self._room_write_cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=place,
+                sessions=self.runtime.sessionmaker,
+                apply_live=issued.apply_live,
+                stopped=stopped,
+            )
+
+        return RoomWriteHost(
+            self._room_write_admission, KnownName(author.display_name, author.name), wait
+        )
+
     async def _start_room_write_card_recovery(self) -> None:
         lease = self.runtime.gateway_lease
 
@@ -7194,23 +7219,6 @@ class DaimonBot(commands.Bot):
             mention_check=still_original,
         )
 
-        from daimon.core.config import DoorServer
-        from daimon.core.door_issue import IssuedApproval
-        from daimon.core.turn.posture import ToolConfirmationResult
-
-        async def wait_for_room_write(
-            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
-        ) -> ToolConfirmationResult:
-            assert issued.apply_live is not None
-            return await self._room_write_cards.wait_for_answer(
-                issued,
-                server=server,
-                thread=thread,
-                sessions=self.runtime.sessionmaker,
-                apply_live=issued.apply_live,
-                stopped=stopped,
-            )
-
         outcome: RunOutcome | None = None
         archive_after = False
         watch.phase = "running"
@@ -7266,11 +7274,7 @@ class DaimonBot(commands.Bot):
                     ),
                     active_turn_message_id=marked_message_id,
                     room_write=(
-                        RoomWriteHost(
-                            self._room_write_admission,
-                            KnownName(message.author.display_name, message.author.name),
-                            wait_for_room_write,
-                        )
+                        self.write_host(thread, message.author)
                         if direct_mention_message_id is not None
                         else None
                     ),
