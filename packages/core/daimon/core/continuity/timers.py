@@ -43,6 +43,7 @@ __all__ = [
     "list_timers",
     "parse_fire_at",
     "schedule_timer",
+    "set_by_person",
 ]
 
 #: Nearer than this is not a timer, it is the current turn.
@@ -135,6 +136,12 @@ async def schedule_timer(
             available_at=fire_at,
         )
     return timer_id
+
+
+def set_by_person(row: TaskContinuationRow) -> bool:
+    """Whether the wake is a timer its person set. Daimon queues its own notices about a machine
+    with the same reason, under a key made from the machine's (uuid5), never a random one."""
+    return row.reason == "timer" and row.idempotency_key.version == 4
 
 
 async def list_timers(

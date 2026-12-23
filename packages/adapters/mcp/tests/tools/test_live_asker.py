@@ -13,6 +13,7 @@ from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import AccountRow
 from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_routine
@@ -158,6 +159,42 @@ async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
 
     assert asking is not None and asking.turn.person is None, "nobody asks"
     assert asking.turn.signer == _person(turns, turns.ben, "u-ben"), "not the credential's account"
+
+
+@pytest.mark.parametrize(
+    ("key", "who", "agent", "signs"),
+    [
+        (uuid.uuid4(), "ben", AGENT, True),
+        (uuid.uuid5(uuid.uuid4(), "expires"), "ben", AGENT, False),
+        (uuid.uuid4(), "ana", AGENT, False),
+        (uuid.uuid4(), "ben", "agent_other", False),
+    ],
+    ids=["theirs", "a_machine_s_notice", "someone_else_s", "another_agent_s"],
+)
+async def test_a_timer_uses_the_own_sign_in_of_who_set_it(
+    turns: Turns, key: uuid.UUID, who: str, agent: str, signs: bool
+) -> None:
+    """The timer runs in a thread of its own; its turn has the id of the claim that began it."""
+    origin = await turns.turn(turns.ben, dm=False, attended=False)
+    async with turns.runtime.session_factory.begin() as session:
+        await record_continuation(
+            session, tenant_id=turns.tenant.id, platform="discord", parent_channel_id="C1",
+            thread_id="ch:1", requester_account_id=getattr(turns, who).id,
+            requester_external_user_id="u-ben", target_ma_agent_id=agent, target_name="Analyst",
+            reason="timer", idempotency_key=key, requested_work="look at the inbox",
+        )  # fmt: skip
+        await session.execute(
+            text(
+                "UPDATE task_continuations SET status = 'claimed', lease_owner = :owner,"
+                " started_at = now(), lease_expires_at = now() + interval '1 hour'"
+            ),
+            {"owner": origin.id.hex},
+        )
+
+    asking = await live_asker(turns.runtime, turns.auth(turns.ben.id))
+
+    assert asking is not None and asking.turn.person is None, "nobody asks"
+    assert asking.turn.signer == (_person(turns, turns.ben, "u-ben") if signs else None)
 
 
 @pytest.mark.parametrize(

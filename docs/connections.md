@@ -85,7 +85,7 @@ The person who added a connection, or an admin, gives it to an agent they may ch
 
 The agent uses the tools an admin approved. Whoever gave the connection can also try the tools that wait, when they ask the agent themselves.
 
-Where each person signs in, the agent uses the sign-in of the person it answers, once they signed in from the agent's card. A routine uses its owner's. A task from another agent uses nobody's.
+Where each person signs in, the agent uses the sign-in of the person it answers, once they signed in from the agent's card. A routine or a timer uses its owner's. A task from another agent uses nobody's.
 
 Anyone who may change the agent takes a connection from it in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
 

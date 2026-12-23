@@ -22,6 +22,7 @@ from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.model import Person, Reach, Refused
+from daimon.core.continuity.timers import set_by_person
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
 from daimon.core.host_calls import OWN_TURN, card_behind
@@ -42,6 +43,7 @@ from daimon.core.stores.connections import SignIn
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
+from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -123,7 +125,7 @@ class AgentTurn:
     `person` is who asks now; None in a routine or any run nobody attends. `own` is `own_turn`:
     only then does On count, so text another agent wrote never uses it. `signer` is the one
     person whose own sign-in a given connection may use, if they let this agent: who asks, also
-    where people from outside read, or a routine's owner."""
+    where people from outside read, or a routine's or timer's owner."""
 
     place: CallPlace
     agent_id: str
@@ -200,6 +202,28 @@ async def routine_turn(session: AsyncSession, place: CallPlace, agent_id: str) -
     return AgentTurn(place, agent_id, signer=signer)
 
 
+async def _timer_s_owner(
+    session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
+) -> Person | None:
+    """Who set the timer whose turn this is; None for any other turn nobody attends."""
+    row = await get_running_wake_row(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=None,  # a timer of a private chat or a channel runs in a new thread
+        owner=origin.id.hex,
+        now=now,
+    )
+    if (
+        row is None
+        or not set_by_person(row)
+        or row.requester_account_id != place.person
+        or row.target_ma_agent_id != origin.responder_ma_agent_id
+    ):
+        return None
+    return await _member(session, place)
+
+
 async def turn_of(
     session: AsyncSession,
     origin: TurnOriginRow,
@@ -212,18 +236,15 @@ async def turn_of(
     session's or the credential's owner. Nobody asks in a turn that no person's message or
     press on this conversation's card started (a page's question is none), in a helper's turn
     (its person asked another agent), in one held for outsiders or when the sender is one.
-    In a held one a member's own sign-in may still be used; in a task another agent handed over,
-    or a hosted thread people share (`shared`), nobody's."""
-    member = None
-    if (
-        place.entry == "turn"
-        and place.attended
-        and origin.helper_of is None
-        and not origin.sender_foreign
-        and (
-            origin.human_invocation is True
-            or await card_behind(session, origin, now=now) is not None
-        )
+    In a held one a member's own sign-in may still be used, and in a timer that of who set it; in
+    a task another agent handed over, or a hosted thread people share (`shared`), nobody's."""
+    member = owner = None
+    if place.entry != "turn" or origin.helper_of is not None or origin.sender_foreign:
+        pass
+    elif not place.attended:
+        owner = await _timer_s_owner(session, origin, place, now=now)
+    elif (
+        origin.human_invocation is True or await card_behind(session, origin, now=now) is not None
     ):
         member = await _member(session, place)
     person = member if place.held is None else None
@@ -234,7 +255,7 @@ async def turn_of(
         person,
         origin.session_thread_id,
         own=own and person is not None,
-        signer=member if own and not shared else None,
+        signer=None if shared else member if own else owner,
     )
 
 
