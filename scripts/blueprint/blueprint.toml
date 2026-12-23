@@ -1,0 +1,380 @@
+# The words of the blueprint: areas, their concepts, and which files belong to which.
+# A `Concept: billing` line in a docstring wins over the paths below.
+
+# Read downwards: the first pattern found in a file's short path (slack/app, core/turn/run)
+# decides its concept.
+paths = [
+  ["claude", "^mux/(testing/)?drivers/anthropic"],
+  ["openai", "^mux/(testing/)?drivers/openai"],
+  ["gemini", "^mux/(testing/)?drivers/gemini"],
+  ["selfhosted", "selfhosted", "^harness/", "harness_conformance", "harness_call"],
+  ["contract", "^mux/"],
+  ["github", "github"],
+  ["evals", "(^|/)_?eval"],
+  ["workflows", "workflow"],
+  ["privacy", "erasure", "privacy", "purge", "retention", "my_data"],
+  ["defaults", "^core/defaults/", "seeded_skills", "commands/defaults", "commands/cutover"],
+  ["wizard", "wizard", "setup_target", "company_setup", "setup_conversation", "setup_card",
+   "provisioning", "_install"],
+  ["monitoring", "monitor", "ops_", "admin_ops", "observability", "runtime_health",
+   "infrastructure_cost", "smoke", "commands/issues"],
+  ["features", "(^|/)features?(/|$)", "feature_values", "(^|/)staged"],
+  ["away", "away"],
+  ["leads", "lead"],
+  ["watches", "watch"],
+  ["longjobs", "long_job"],
+  ["support", "support", "feedback"],
+  ["billing", "billing", "credit(?!ential)", "promo", "payment", "clawback", "checkout",
+   "commands/crypto", "tenant_ledger", "tenant_balance"],
+  ["usage", "usage", "spend", "budget", "allowance", "pricing", "cost", "accounting"],
+  ["memory", "memory"],
+  ["skills", "skill"],
+  ["routines", "routine", "cron", "timer", "schedule"],
+  ["data", "door", "company_data", "connector_relay", "data_server",
+   "personal_(access|auth|decision|protocol|relay|evidence|tools)",
+   "signed_(contents|evidence|room)", "hub/personal", "identity_relay", "write_proofs", "withheld"],
+  ["office", "google", "microsoft", "sharepoint", "teams_graph"],
+  ["compute", "compute", "sandbox", "environment"],
+  ["codingtools", "coding", "/hub/", "tools/hub", "hub_oauth", "hub_identity", "operator_token",
+   "cli_token", "agent_chat"],
+  ["helpers", "helper", "handoff", "host_call", "(^|/|_)missions?(_|/|$)", "continuation"],
+  ["approvals", "approv", "confirm", "proposal", "posted_control", "own_card", "qa_auto"],
+  ["workspaces", "workspace", "tenant"],
+  ["dms", "(^|/|_)dms?(_|/|$)", "direct_", "cold_dm", "personal_chat", "private_(answer|repl)"],
+  ["outsiders", "outside", "external_access", "requester_org", "shared_channel", "team_room"],
+  ["credentials", "credential", "secret", "vault", "key_home", "provider_key", "agent_keys",
+   "personal_keys", "env_file", "env_crypto"],
+  ["artifacts", "artifact", "notebook", "report", "attachment", "upload", "(^|/)files?$",
+   "_files?$", "file_", "media", "vision", "image_", "bundle", "youtube", "output_"],
+  ["mcp", "(^|/)mcp_", "commands/mcp", "integration", "server_url", "mcp_auth", "nodes/",
+   "node_exchange", "token_exchange", "oauth_mcp", "outbound"],
+  ["turns", "^core/turn/", "turn", "admission", "answering", "termination", "dispatch_timeout",
+   "auxiliary", "headless_runner", "^core/fire/"],
+  ["sessions", "session", "carry_over", "continuity", "ma_resolver"],
+  ["channels", "channel", "thread", "participation", "(^|/|_)spaces?(_|$)", "scope", "(^|/)place",
+   "place_", "here", "never_tag", "tag_opt"],
+  ["context", "context", "history", "untrusted", "self_knowledge", "agent_knowledge", "checkpoint"],
+  ["cards", "card", "notice", "message_split", "text_layout", "tables", "platform_words",
+   "face_layers", "fonts", "delivery", "reaction", "footer", "(^|/)ui$", "ui_", "mrkdwn",
+   "markdown", "progress_plans"],
+  ["agents", "agent", "roster", "avatar", "faces", "reader_agent", "self_edit", "propagation",
+   "specs", "bot_access"],
+  ["models", "model", "switch"],
+  ["permissions", "authz", "access", "permission", "admin", "audience", "gating", "gate", "rule",
+   "owner", "policy", "membership", "member_", "visibility", "reach", "invoker", "refusal"],
+  ["identity", "identity", "account", "sign_in", "login", "oauth", "(^|/)auth", "user_token",
+   "people", "profile$", "caller", "principal", "user_groups", "platform_names", "names?$"],
+  ["workspaces", "tenant", "workspace", "settings", "deployment"],
+  ["audit", "audit"],
+  ["contract", "mux_", "provider", "neutral", "native", "backend"],
+  ["claude", "anthropic", "(^|/)ma(_|$)"],
+  ["openai", "openai"],
+  ["gemini", "gemini"],
+  ["slack", "^slack/", "^core/(stores/)?slack", "/slack", "oauth_slack"],
+  ["discord", "^discord/", "^core/(stores/)?discord", "/discord"],
+  ["teams", "^teams/", "^core/(stores/)?teams", "tools/teams"],
+  ["web", "^web/", "^core/(stores/)?web_", "branded_pages",
+   "web_(shell|icons|admin|url|invites|people)"],
+  ["cli", "^cli/"],
+  ["owntools", "^mcp/", "tool", "host_web_fetch"],
+  ["scheduler", "^scheduler/", "^sidecar/", "scheduler", "sweep", "janitor"],
+  ["workflows", "daimon_actions"],
+  ["owntools", "call_place"],
+  ["artifacts", "document_versions"],
+  ["contract", "finer_drops"],
+  ["channels", "mentions", "routing_facts"],
+  ["permissions", "platform_groups"],
+  ["context", "platform_system"],
+  ["credentials", "^core/broker/", "connector_tokens"],
+  ["identity", "external_ids"],
+  ["agents", "prompt_backups"],
+  ["foundations", "^core/(stores/)?$", "config$", "constants", "cursor", "(^|/)db(_|$)", "domain$",
+   "errors$", "health", "(^|/)ids$", "logging_setup", "release$", "windows$"],
+]
+
+[areas.platforms]
+name = "Where people reach Daimon"
+desc = "Chat apps, web app and coding tools."
+
+[areas.platforms.concepts.slack]
+name = "Slack"
+desc = "Slack events, messages and sign-in."
+
+[areas.platforms.concepts.discord]
+name = "Discord"
+desc = "Discord events, cards and slash commands."
+
+[areas.platforms.concepts.teams]
+name = "Microsoft Teams"
+desc = "Teams messages, cards and installs."
+
+[areas.platforms.concepts.web]
+name = "Web app"
+desc = "Sign-in, pages and chat in the browser."
+
+[areas.platforms.concepts.cli]
+name = "Command line"
+desc = "The daimon command that operators run."
+
+[areas.platforms.concepts.codingtools]
+name = "Coding tools"
+desc = "Reaching agents from Claude Code and other MCP clients."
+
+[areas.conversation]
+name = "Conversations"
+desc = "What happens between a message and its answer."
+
+[areas.conversation.concepts.turns]
+name = "Turns"
+desc = "One message in, one answer out."
+
+[areas.conversation.concepts.sessions]
+name = "Sessions"
+desc = "A running conversation with an agent, and when it is reused or replaced."
+
+[areas.conversation.concepts.channels]
+name = "Channels and threads"
+desc = "Where a conversation lives and which rules the place sets."
+
+[areas.conversation.concepts.context]
+name = "Context"
+desc = "What an agent is told besides the message."
+
+[areas.conversation.concepts.away]
+name = "Away status"
+desc = "Telling others that someone is away or has limited time."
+
+[areas.conversation.concepts.cards]
+name = "Cards and notices"
+desc = "How answers, progress and problems look in chat."
+
+[areas.agents]
+name = "Agents"
+desc = "What an agent is and what it knows how to do."
+
+[areas.agents.concepts.agents]
+name = "Agent setup"
+desc = "Creating, editing, sharing and retiring agents."
+
+[areas.agents.concepts.skills]
+name = "Skills"
+desc = "Instructions and files an agent loads for a task."
+
+[areas.agents.concepts.memory]
+name = "Memory"
+desc = "What agents remember between conversations."
+
+[areas.agents.concepts.helpers]
+name = "Helpers and handoffs"
+desc = "One agent asking or handing over to another."
+
+[areas.agents.concepts.models]
+name = "Models"
+desc = "Which model an agent uses."
+
+[areas.agents.concepts.defaults]
+name = "Seeded defaults"
+desc = "What a new workspace starts with."
+
+[areas.tools]
+name = "Tools and data"
+desc = "What agents can reach outside the conversation."
+
+[areas.tools.concepts.mcp]
+name = "MCP servers"
+desc = "Connecting outside tool servers to agents."
+
+[areas.tools.concepts.data]
+name = "Company data"
+desc = "Reading and writing company data with the asker's own access."
+
+[areas.tools.concepts.github]
+name = "GitHub"
+desc = "Repositories, access requests and tokens."
+
+[areas.tools.concepts.office]
+name = "Google and Microsoft 365"
+desc = "A person's own mail, files and calendar."
+
+[areas.tools.concepts.artifacts]
+name = "Files and artifacts"
+desc = "Uploads, published pages, notebooks and reports."
+
+[areas.tools.concepts.compute]
+name = "Cloud computers"
+desc = "Where agents run code."
+
+[areas.tools.concepts.owntools]
+name = "Daimon's own tools"
+desc = "The tool server agents call to act through Daimon."
+
+[areas.unattended]
+name = "Working on its own"
+desc = "Work that runs without someone waiting for it."
+
+[areas.unattended.concepts.routines]
+name = "Routines and timers"
+desc = "Work on a schedule."
+
+[areas.unattended.concepts.watches]
+name = "Watches"
+desc = "Acting when something changes."
+
+[areas.unattended.concepts.workflows]
+name = "Workflows"
+desc = "Fixed steps with approvals and triggers."
+
+[areas.unattended.concepts.longjobs]
+name = "Long jobs"
+desc = "Work that outlives one turn."
+
+[areas.unattended.concepts.leads]
+name = "Lead intake"
+desc = "Answering and routing new leads."
+
+[areas.unattended.concepts.scheduler]
+name = "Scheduler"
+desc = "The process that runs due work and clean-up."
+
+[areas.rules]
+name = "Rules and safety"
+desc = "Who may do what, and where data may go."
+
+[areas.rules.concepts.permissions]
+name = "Permissions"
+desc = "Who may use, change or see something."
+
+[areas.rules.concepts.approvals]
+name = "Approvals"
+desc = "Asking a person before an agent acts."
+
+[areas.rules.concepts.identity]
+name = "People and sign-in"
+desc = "Matching platform users to accounts."
+
+[areas.rules.concepts.workspaces]
+name = "Workspaces"
+desc = "One team's agents, settings and data, kept apart from others."
+
+[areas.rules.concepts.outsiders]
+name = "Outside people"
+desc = "Rooms shared with people from other companies."
+
+[areas.rules.concepts.dms]
+name = "Direct messages"
+desc = "Private conversations and who may start one."
+
+[areas.rules.concepts.credentials]
+name = "Credentials"
+desc = "How agents receive keys and secrets."
+
+[areas.rules.concepts.privacy]
+name = "Privacy"
+desc = "Showing, deleting and expiring a person's data."
+
+[areas.rules.concepts.audit]
+name = "Audit"
+desc = "The record of who changed what."
+
+[areas.money]
+name = "Money"
+desc = "What work costs and who pays."
+
+[areas.money.concepts.billing]
+name = "Billing"
+desc = "Credit, payments and promo codes."
+
+[areas.money.concepts.usage]
+name = "Usage and budgets"
+desc = "Metering, prices and spending limits."
+
+[areas.providers]
+name = "Model providers"
+desc = "The AI services that run agents."
+
+[areas.providers.concepts.contract]
+name = "Provider contract"
+desc = "The one interface every provider follows."
+
+[areas.providers.concepts.claude]
+name = "Claude"
+desc = "The Anthropic driver."
+
+[areas.providers.concepts.openai]
+name = "OpenAI"
+desc = "The OpenAI driver."
+
+[areas.providers.concepts.gemini]
+name = "Gemini"
+desc = "The Gemini driver."
+
+[areas.providers.concepts.selfhosted]
+name = "Self-hosted harness"
+desc = "Running agents on your own machine."
+
+[areas.running]
+name = "Running Daimon"
+desc = "Setting it up, checking it and keeping it healthy."
+
+[areas.running.concepts.wizard]
+name = "Setup"
+desc = "Installing Daimon and first steps."
+
+[areas.running.concepts.features]
+name = "Features"
+desc = "Everything an admin can turn on, off or to dynamic."
+
+[areas.running.concepts.evals]
+name = "Evals"
+desc = "Testing agents on suites of cases."
+
+[areas.running.concepts.monitoring]
+name = "Monitoring"
+desc = "Health, alerts and operating costs."
+
+[areas.running.concepts.support]
+name = "Support and feedback"
+desc = "Reaching a person or rating answers."
+
+[areas.running.concepts.foundations]
+name = "Shared foundations"
+desc = "Database, configuration, errors and other code everything uses."
+shared = true
+
+# What folders hold, where no `__init__.py` docstring says it in one short sentence.
+[folders]
+"apps" = "Small services beside the main one."
+"packages" = "The Python packages Daimon is built from."
+"packages/adapters" = "One package per way in: chat platforms, web, command line, tools and scheduler."
+"packages/adapters/cli/daimon/adapters/cli/commands/cutover" = "Moving a workspace off another system's tools."
+"packages/adapters/mcp/daimon/adapters/mcp/tools/discord" = "Reading, searching and posting in Discord."
+"packages/door/daimon_door" = "The checks a server makes when Daimon calls it with a signed identity."
+"web/src" = "The web app people sign in to."
+"web/src/components" = "Building blocks shared by every page."
+"web/src/components/shell" = "The frame around every page: sidebar, command palette and dialogs."
+"web/src/components/ui" = "Basic controls such as buttons, dialogs and menus."
+"web/src/lib" = "The API client, formatting, themes and shared hooks."
+"web/src/mock" = "Made-up data for running offline."
+"web/src/modules" = "One folder per section of the app."
+"web/src/modules/admin" = "People, access, audit, monitoring and workspace settings."
+"web/src/modules/admin/support" = "Setting up how people reach a human."
+"web/src/modules/agents" = "The agent list, and each agent on an editable canvas."
+"web/src/modules/agents/inspector" = "Side panels that edit an agent's instructions, model, tools and skills."
+"web/src/modules/agents/library" = "Skills and environments that agents share."
+"web/src/modules/agents/nodes" = "Connected servers as cards on the agent canvas."
+"web/src/modules/agents/setup" = "An agent's keys, GitHub, people, tool rules and coding tools."
+"web/src/modules/artifacts" = "Pages and files agents published: preview, versions and sharing."
+"web/src/modules/channels" = "Each channel's agent, budget and rules."
+"web/src/modules/chat" = "Talking to an agent in the browser."
+"web/src/modules/credits" = "Balance, spending, top-ups and allowances."
+"web/src/modules/evals" = "Suites, runs, reviews and comparisons of agent answers."
+"web/src/modules/evals/previews" = "An answer as Slack, Discord, Teams or the web would show it."
+"web/src/modules/evals/viewers" = "Viewers and diffs for the files an agent produced."
+"web/src/modules/features" = "Turning features on or off, for the workspace or one thread."
+"web/src/modules/integrations" = "GitHub, tool servers, tokens and chat workspaces."
+"web/src/modules/routines" = "Scheduled work: list, editor and run now."
+"web/src/modules/workflows" = "Designing workflows, their triggers and versions, and the approval inbox."
+"web/src/modules/workflows/inspector" = "Side panels that edit one workflow step."
+"web/src/modules/workflows/run" = "Following a run: board, steps and ledger."
+"web/src/pages" = "Pages outside the sections: sign-in, invites, profile and links from chat."
+"web/src/pages/github" = "Connecting a GitHub account and choosing repositories."

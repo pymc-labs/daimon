@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Daimon Blueprint</title>
+    <style>
+      /*STYLE*/
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <img width="36" height="36" src="/*LOGO*/" alt="" />
+        <span>Daimon <b>Blueprint</b></span>
+      </div>
+      <button id="branch"></button>
+      <nav>
+        <button data-mode="concept" data-icon="concept">Concepts</button
+        ><button data-mode="folder" data-icon="tree">Structure</button>
+      </nav>
+      <button id="searchBtn" data-icon="search" aria-label="Search">
+        <span>Search concepts or code</span><kbd>/</kbd>
+      </button>
+      <button id="help" class="square" data-icon="help" title="Help and shortcuts"></button>
+    </header>
+    <main>
+      <aside id="left" hidden></aside>
+      <section id="stage">
+        <div id="canvas">
+          <div id="world">
+            <svg id="lines"></svg>
+            <div id="cards"></div>
+          </div>
+        </div>
+        <div id="ribbon">
+          <div class="island">
+            <button
+              id="explore"
+              class="square"
+              data-icon="panel"
+              title="Toggle explorer (E)"
+            ></button>
+            <button id="back" class="square" data-icon="back" title="Back (Esc)" hidden></button>
+            <button id="lens" title="Clear selection filter" hidden></button>
+            <div id="crumbs"></div>
+          </div>
+          <div class="island options">
+            <button id="filter" hidden></button
+            ><button id="wires" aria-label="Link visibility"></button>
+          </div>
+        </div>
+        <div id="foot">
+          <canvas
+            id="mini"
+            class="island"
+            width="320"
+            height="220"
+            hidden
+            title="Drag to navigate"
+          ></canvas>
+          <div id="hint"></div>
+          <div class="island" id="zoom">
+            <button data-icon="minus" class="square" title="Zoom out (−)" id="out"></button>
+            <span id="percent"></span>
+            <button data-icon="plus" class="square" title="Zoom in (+)" id="in"></button>
+            <button data-icon="fit" class="square" title="Fit diagram (F)" id="fit"></button>
+          </div>
+        </div>
+      </section>
+      <aside id="right" hidden></aside>
+    </main>
+    <div id="pop" hidden></div>
+    <div id="tip" hidden></div>
+    <dialog id="dialog"></dialog>
+    <script type="text/plain" id="data">
+      /*DATA*/
+    </script>
+    <script type="module">
+      /*SCRIPT*/
+    </script>
+  </body>
+</html>
