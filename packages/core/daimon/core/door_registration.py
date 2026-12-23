@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from daimon.core.config import DoorServer, Settings, SignedIdentityServer, SignedServerName
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    Settings,
+    SignedIdentityServer,
+    SignedServerName,
+)
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint, valid_door_url
@@ -67,6 +73,14 @@ def registration_digest(door: DoorServer) -> str:
             del declared[key]
 
     return digest(json.dumps(fields, sort_keys=True, separators=(",", ":")))
+
+
+def door_declaration_digests(identity: McpIdentitySettings) -> dict[str, str]:
+    """Return each declared receiver's digest for startup logs."""
+    return {
+        door.name: registration_digest(door)
+        for door in sorted(identity.doors, key=lambda door: door.name)
+    }
 
 
 def _ordinary_addresses(

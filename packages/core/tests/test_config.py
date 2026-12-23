@@ -1602,6 +1602,37 @@ def test_declared_door_refuses_ordinary_collision_in_either_order(collision: str
             McpIdentitySettings.model_validate({"servers": items})
 
 
+def test_door_declaration_log_fields() -> None:
+    from daimon.core.door_registration import door_declaration_digests, registration_digest
+
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                _door_input(),
+                {
+                    "name": "billing",
+                    "url": "https://billing.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "billing",
+                },
+                _door_input()
+                | {
+                    "name": "archive",
+                    "url": "https://archive.example/mcp",
+                    "audience": "archive",
+                },
+            ]
+        }
+    )
+    orchard, archive = identity.doors
+
+    assert door_declaration_digests(identity) == {
+        "archive": registration_digest(archive),
+        "orchard-ledger": registration_digest(orchard),
+    }
+    assert door_declaration_digests(McpIdentitySettings()) == {}
+
+
 def test_registration_digest_tracks_scope_but_ignores_set_order() -> None:
     from daimon.core.door_registration import DoorRegistration, registration_digest
 

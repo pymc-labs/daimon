@@ -281,11 +281,18 @@ link to make the totals match.
 <!-- step start -->
 ### 15. Start for acceptance
 
-Apply the reviewed configuration with both registrations to the deployment.
-Start the new server and confirm that it is ready. Then start the services
-needed for interactive checks. Point incoming events at the new server where
-needed. Keep the scheduler stopped until the controlled run in step 16.
-Keep the outage in effect.
+Keep the outage and deploy holds in place. Record the deployed images and
+save the current configuration privately for rollback. With services stopped,
+apply the reviewed configuration with both registrations. Refresh the worker
+settings while stopped. If interrupted, restore the saved configuration before
+retrying.
+
+Start the new server and confirm readiness, then start MCP. On the recorded
+image, recreate only the worker containers needed for interactive checks.
+Skip the deployment refresh to keep the scheduler stopped until step 16.
+Compare receiver names and digests in the MCP and Discord `door.declaration`
+startup logs. Require a match. Point incoming events at the new server where
+needed.
 
 When company data becomes available, the next eligible message in an open
 Discord thread or private chat replaces the session once. The first reply can
