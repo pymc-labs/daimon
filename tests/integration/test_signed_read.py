@@ -1446,8 +1446,10 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         if case == "foreign":
             http.bot_user_id = int(NONVIEWER)
 
-        # The REST creation succeeds before the gateway's THREAD_CREATE.
+        # The REST creation succeeds before the gateway's THREAD_CREATE. Discord also
+        # sends the opening message again, with its "has thread" flag and no edit time.
         def created(data):
+            state.parse_message_update({**event, "flags": 32, "edited_timestamp": None})
             if case == "found":
                 guild._add_thread(discord.Thread(guild=guild, state=state, data=data))
             if case == "edit-before":
