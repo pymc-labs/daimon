@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from math import isfinite
+from typing import Any
 from uuid import UUID
 
 import structlog
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import of_turn
-from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON, CallerProof, CallerRefused
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -24,6 +26,10 @@ from daimon.core.door_comparison import (
     installed_door_registration,
     memory_access_permitted,
     ordinary_connections_clear,
+    private_memory_access_permitted,
+    private_pin,
+    private_session_matches,
+    read_document_for,
     relay_scope_clear,
     require_current_permission,
     same_installation,
@@ -40,8 +46,23 @@ from daimon.core.door_execution import (
     identify_read,
     run_proof_transaction,
 )
+from daimon.core.door_private import (
+    PrivateReadScope,
+    confirm_private_scope,
+    private_document_person,
+    private_read_document,
+    private_scope_in,
+    require_private_reader,
+)
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_selection import declared_door_choice, door_connections, door_declaration
+from daimon.core.door_routine import live_private_proof
+from daimon.core.door_selection import (
+    PRIVATE_DRAFT,
+    declared_door_choice,
+    door_connections,
+    door_declaration,
+    write_may_be_asked,
+)
 from daimon.core.door_write_face import (
     Facts,
     PrivateApproval,
@@ -62,12 +83,12 @@ from daimon.core.session_snapshot import SessionSnapshot, canonical_json
 from daimon.core.signed_evidence import (
     EvidenceCandidate,
     EvidenceRefused,
-    SignedEvidence,
     confirm_signed_evidence,
     signed_write_evidence_in,
 )
 from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
+from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import (
     INDISTINGUISHABLE_DESTINATION,
     ProofAttachment,
@@ -81,7 +102,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.platform_names import KnownName, get_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import JsonValue, digest
+from daimon_door import CardWrite, Document, JsonValue, digest
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease
 from sqlalchemy.exc import MultipleResultsFound
@@ -107,6 +128,15 @@ class IssuedApproval:
     apply_live: ApplyCardEvent | None = None
 
 
+#: Private writes stay shut until the offer ships. Issue, claim and the relay all read this,
+#: so a session that already holds the tools gets a refusal and no row.
+PRIVATE_WRITES_OPEN: bool = False
+
+
+#: Build the audience document of the confirmed evidence around the approved card.
+type WriteDocument = Callable[[CardWrite], Document]
+
+
 class WriteAuthorityRefused(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
@@ -128,22 +158,28 @@ def session_write_execution(
     p, origin, mapping = current.pin, current.origin, current.mapping
     place = mapping.place
     snapshot = mapping.effective_config
+    in_place = place is not None and (
+        # A sourced chat records the channel it came from as the session's room.
+        (place.thread_id == p.thread_id and not place.public_thread)
+        and (origin.own_dm_reach and not origin.public_thread)
+        and credential.session_kind == "private"
+        if p.private
+        else place.channel_id == p.parent_id
+        and (place.thread_id is None or (place.thread_id == p.thread_id and place.public_thread))
+        and (origin.public_thread and not origin.own_dm_reach)
+        and credential.session_kind == "room"
+    )
     if (
         place is None
         or snapshot is None
         or mapping.seal_ids is None
         or place.platform != "discord"
-        or place.channel_id != p.parent_id
-        or (
-            place.thread_id is not None
-            and (place.thread_id != p.thread_id or not place.public_thread)
-        )
+        or not in_place
         or snapshot.agent_name != p.agent_name
-        or not (origin.attended and origin.human_invocation and origin.public_thread)
+        or not (origin.attended and origin.human_invocation)
         or origin.helper_of is not None
-        or origin.own_dm_reach
         or credential.hold is not None
-        or credential.session_kind != "room"
+        or credential.routine_execution is not None
         or (credential.tenant_id, credential.account_id, credential.agent_id, credential.grant)
         != (p.tenant_id, p.account_id, p.agent_id, p.grant)
     ):
@@ -240,12 +276,17 @@ def _showable_facts(
     tool: str,
     arguments: ExactArguments,
     expires_at: int,
+    private: bool,
 ) -> Facts | None:
     for label in (name.display_name, name.handle):
         if label:
             facts = Facts(Requester(author_id, label), "pending", expires_at)
             face = render_write_face(
-                server=server, tool=tool, arguments=arguments.ordered, facts=facts
+                server=server,
+                tool=tool,
+                arguments=arguments.ordered,
+                facts=facts,
+                private=private,
             )
             if not isinstance(face, Refusal):
                 return facts
@@ -355,6 +396,7 @@ async def _issue(
             tool=tool,
             arguments=arguments,
             expires_at=expires_at,
+            private=p.private,
         )
         if display is None:
             names = await get_user_names(
@@ -367,6 +409,7 @@ async def _issue(
                 tool=tool,
                 arguments=arguments,
                 expires_at=expires_at,
+                private=p.private,
             )
     if display is None:
         return _refuse("card_unshowable")
@@ -463,6 +506,12 @@ async def _issue(
     return IssuedApproval(row, approval, apply_live)
 
 
+# The two callbacks share one candidate type, a room's evidence or a private scope.
+type WriteComparison = tuple[
+    Callable[[AsyncSession, ExecutionFacts], Awaitable[Any]], ProofComparison[Any]
+]
+
+
 @dataclass(frozen=True, repr=False)
 class WriteIdentity:
     pin: ReadPin
@@ -496,7 +545,7 @@ async def identify_write(
     if (
         server is None
         or server.channel_scoped is not False
-        or tool not in declared_door_choice(registration, server).writes
+        or tool == PRIVATE_DRAFT
         or server.workspaces is None
         or len(server.workspaces) != 1
         or not (workspace := next(iter(server.workspaces))).startswith("discord:")
@@ -505,6 +554,10 @@ async def identify_write(
     guild_id = workspace.removeprefix("discord:")
     pin, original = await identify_read(db, facts=credential)
     p = pin.execution
+    if p.private and not PRIVATE_WRITES_OPEN:
+        raise WriteAuthorityRefused("policy_denied")
+    if tool not in declared_door_choice(registration, server, private=p.private).writes:
+        raise WriteAuthorityRefused("policy_denied")
     if p.agent_name not in server.agents:
         raise WriteAuthorityRefused("access")
     if origin_id is not None and p.origin_id != origin_id:
@@ -548,11 +601,8 @@ async def write_comparison(
     policy: ToolSafetyPolicy,
     deadline: float,
     turn_ends_at: float,
-    on_confirm: Callable[[SignedEvidence, float, ExecutionFacts], None] | None = None,
-) -> tuple[
-    Callable[[AsyncSession, ExecutionFacts], Awaitable[EvidenceCandidate]],
-    ProofComparison[EvidenceCandidate],
-]:
+    on_confirm: Callable[[WriteDocument, float, ExecutionFacts], None] | None = None,
+) -> WriteComparison:
     """Collect live inputs once and compare them again inside Issue or Claim."""
     pin, original, credential = target.pin, target.original, target.credential
     server, registration, installed = target.server, target.registration, target.installed
@@ -561,12 +611,24 @@ async def write_comparison(
     guild_id = subject.evidence.source.guild_id
     tool, p = subject.tool, pin.execution
     loop = asyncio.get_running_loop()
-    choice = declared_door_choice(installed, server)
+    choice = declared_door_choice(installed, server, private=p.private)
     saved, provider_session = await fetch_provider_records(
         client, pin, server, installed, tool, original, write=True
     )
     if turn_ends_at <= loop.time():
         raise ExecutionRefused("expired")
+    if p.private:
+        return await _private_write_comparison(
+            target,
+            settings=settings,
+            discord=discord,
+            policy=policy,
+            deadline=deadline,
+            turn_ends_at=turn_ends_at,
+            saved=saved,
+            provider_session=provider_session,
+            on_confirm=on_confirm,
+        )
     live = await discord.read_for_room(
         tenant_id=p.tenant_id,
         guild_id=guild_id,
@@ -643,7 +705,138 @@ async def write_comparison(
         matching = {key: authority for key, stored in records.items() if stored == subject}
         cutoff = min(credential_deadline, evidence.deadline, turn_ends_at)
         if on_confirm is not None:
-            on_confirm(evidence, cutoff, current)
+            on_confirm(
+                lambda card: replace(read_document_for(evidence), operation=card), cutoff, current
+            )
+        return write_proofs.LockedAuthority(authority, matching), cutoff
+
+    return observe, confirm
+
+
+async def _private_write_comparison(
+    target: WriteIdentity,
+    *,
+    settings: Settings,
+    discord: DiscordAdmission,
+    policy: ToolSafetyPolicy,
+    deadline: float,
+    turn_ends_at: float,
+    saved: BetaManagedAgentsAgent,
+    provider_session: BetaManagedAgentsSession,
+    on_confirm: Callable[[WriteDocument, float, ExecutionFacts], None] | None,
+) -> WriteComparison:
+    """The private read's own evidence, compared inside Issue, a press or Claim.
+
+    A private chat has no room to read, no room seals and no room readers. What takes their
+    place is the live conversation, the person's member Spaces and the session's own stamp.
+    """
+    pin, original, credential = target.pin, target.original, target.credential
+    server, registration, installed = target.server, target.registration, target.installed
+    snapshot, facts, subject = target.snapshot, target.facts, target.subject
+    execution = subject.evidence.execution
+    guild_id = subject.evidence.source.guild_id
+    tool, p = subject.tool, pin.execution
+    loop = asyncio.get_running_loop()
+    choice = declared_door_choice(installed, server, private=True)
+    operation = Operation(p.ma_agent_id, registration.name, registration.local_url, tool)
+
+    async def prove(
+        db: AsyncSession, current: ExecutionFacts
+    ) -> tuple[CallerProof, DirectMessageRow]:
+        return await live_private_proof(
+            db,
+            credential=credential,
+            origin=current.origin,
+            guild_id=guild_id,
+            tool_name=tool,
+            now=await mux_state.database_clock(db),
+        )
+
+    live = await discord.read(tenant_id=p.tenant_id, guild_id=guild_id, ready_by=deadline)
+    if isinstance(live, str):
+        raise WriteAuthorityRefused(live)
+    if turn_ends_at <= loop.time():
+        raise ExecutionRefused("expired")
+
+    async def observe(db: AsyncSession, current: ExecutionFacts) -> PrivateReadScope:
+        if (
+            not same_installation(original.mapping, current.mapping)
+            or original.origin.role != current.origin.role
+            or original.origin.memory_read_only != current.origin.memory_read_only
+        ):
+            raise ExecutionRefused("changed")
+        proof, _ = await prove(db, current)
+        scope = await private_scope_in(
+            db, live=live, proof=proof, server=registration.name, keep_rules=True
+        )
+        if isinstance(scope, CallerRefused):
+            passing = scope.code == "discord_access_unavailable"
+            raise WriteAuthorityRefused("unavailable" if passing else scope.code)
+        connections = await door_connections(
+            db, tenant_id=p.tenant_id, agent_id=p.agent_id, account_id=p.account_id
+        )
+        if not ordinary_connections_clear(provider_session, saved, choice, tool, connections):
+            raise ExecutionRefused("changed")
+        return scope
+
+    async def confirm(
+        db: AsyncSession,
+        current: ExecutionFacts,
+        candidate: PrivateReadScope,
+        _reference: write_proofs.Subject,
+        records: Mapping[UUID, write_proofs.Subject],
+    ) -> tuple[write_proofs.LockedAuthority, float]:
+        scope = candidate
+        credential_deadline = await confirm_door_token_in(db, settings=settings, facts=facts)
+        if credential_deadline is None or turn_ends_at <= loop.time():
+            raise ExecutionRefused("expired")
+        cutoff = min(credential_deadline, scope.live.ready_by, turn_ends_at)
+        access = await confirm_private_scope(db, scope=scope, deadline=cutoff)
+        if access is None:
+            raise WriteAuthorityRefused("unavailable")
+        if session_write_execution(current, credential) != execution:
+            raise ExecutionRefused("changed")
+        proof, conversation = await prove(db, current)
+        person = await private_document_person(
+            db,
+            tenant_id=p.tenant_id,
+            account_id=p.account_id,
+            asker_user_id=conversation.external_user_id,
+            guild_id=guild_id,
+        )
+        if proof != scope.proof or person != scope.person:
+            raise ExecutionRefused("changed")
+        # The audience calculation omits the private thread. The write check
+        # also needs the dm: stamp from the confirmed execution.
+        assert scope.calculation is not None
+        if not write_may_be_asked(
+            server,
+            caller=replace(proof.call_place, thread_id=current.pin.thread_id),
+            tool=tool,
+            policy=policy,
+            restrictions=await scope.calculation.restrictions_in(db, operation),
+        ):
+            raise WriteAuthorityRefused("policy_denied")
+        require_private_reader(
+            access,
+            scope=scope,
+            origin=current.origin,
+            agent=build_agent_ref(saved.name, saved.metadata, p.agent_name),
+            cold_dm=conversation.is_cold,
+        )
+        read_pin = private_pin(current)
+        if (
+            not relay_scope_clear(settings, snapshot, saved, provider_session)
+            or not private_session_matches(provider_session, read_pin, current.mapping)
+            or not private_memory_access_permitted(
+                provider_session, read_pin, current.mapping, current.origin
+            )
+        ):
+            raise ExecutionRefused("changed")
+        authority = write_proofs.Live(current.origin.expires_at, current.lease.expires_at)
+        matching = {key: authority for key, stored in records.items() if stored == subject}
+        if on_confirm is not None:
+            on_confirm(lambda card: private_read_document(scope, card), cutoff, current)
         return write_proofs.LockedAuthority(authority, matching), cutoff
 
     return observe, confirm

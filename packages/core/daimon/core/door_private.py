@@ -46,6 +46,7 @@ from daimon.core.stores.spaces import named_space_id
 from daimon.core.turn.admission import AdmissionGrant, require_run_agent
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import (
+    CardWrite,
     Document,
     GateOff,
     History,
@@ -198,6 +199,24 @@ async def private_read_scope(
     check_draft_rules: bool = False,
 ) -> PrivateReadScope | CallerRefused:
     """Resolve the member Spaces and history of a classified private caller."""
+    live = await private_live(discord, proof=proof, guild_id=guild_id, ready_by=ready_by)
+    if isinstance(live, CallerRefused):
+        return live
+    timeout = asyncio.timeout_at(live.ready_by)
+    try:
+        async with timeout, read_only_snapshot(sessions) as session:
+            return await private_scope_in(
+                session, live=live, proof=proof, server=server, keep_rules=check_draft_rules
+            )
+    except TimeoutError:
+        if not timeout.expired():
+            raise
+        return _UNAVAILABLE
+
+
+async def private_live(
+    discord: DiscordAdmission, *, proof: CallerProof, guild_id: str, ready_by: float
+) -> LiveGuild | CallerRefused:
     place = proof.call_place
     if proof.place != "private" or proof.person is None:
         return _NO_SPACE
@@ -207,81 +226,85 @@ async def private_read_scope(
     live = await discord.read(tenant_id=place.tenant_id, guild_id=guild_id, ready_by=ready_by)
     if isinstance(live, str) or not evidence_window_live(live.ready_by):
         return _UNAVAILABLE
+    return live
 
-    timeout = asyncio.timeout_at(live.ready_by)
-    try:
-        async with timeout, read_only_snapshot(sessions) as session:
-            base = await evidence_base_in(session, tenant_id=place.tenant_id, live=live)
-            if isinstance(base, EvidenceRefused):
-                return _NO_SPACE if base.reason == "space_denied" else _UNAVAILABLE
-            checked_at = base.checked_at
-            publication = await evidence_publication_in(session, base=base)
-            if isinstance(publication, EvidenceRefused):
-                return _UNAVAILABLE
-            if live.scan.preview_features:
-                return _UNAVAILABLE
 
-            asker = next(
-                (member for member in publication.members if member.id == place.asker_user_id), None
-            )
-            if asker is None or asker.is_bot is not False:
-                return _NO_SPACE
-            bot = next(
-                (member for member in publication.members if member.id == live.bot_user_id), None
-            )
-            if bot is None or bot.is_bot is not True:
-                return _UNAVAILABLE
-
-            asker_platform_admin = proof.caller_kind == "live" and certified_platform_admin(
-                asker, raw=publication.raw.facts
-            )
-            room_facts, public_threads = room_maps(publication.rows)
-            try:
-                calculation = await calculate_place_in(
-                    session,
-                    place,
-                    now=checked_at,
-                    raw=publication.raw,
-                    policy=base.policy,
-                    mode="on",
-                    room_facts=room_facts,
-                    public_threads=public_threads,
-                )
-                if calculation.found.reason == spaces.STALE:
-                    return _UNAVAILABLE
-                if calculation.found.place != "private":
-                    return _NO_SPACE
-                attached = tuple(
-                    member_space(space.name, space.settings)
-                    for space in calculation.open_spaces(server)
-                    if server in space.servers and space.settings is not None
-                )
-                if not attached:
-                    return _NO_SPACE
-                stored = calculation.workspace.named
-                if any(
-                    stored.get(space.name) != named_space_id(place.tenant_id, space.name)
-                    for space in attached
-                ):
-                    return _UNAVAILABLE
-                history = private_history(calculation, publication, bot, checked_at)
-                if isinstance(history, str):
-                    return _UNAVAILABLE
-            except (AccessPolicyUnreadable, LookupError, ValueError):
-                return _UNAVAILABLE
-
-            person = await private_document_person(
-                session,
-                tenant_id=place.tenant_id,
-                account_id=proof.person,
-                asker_user_id=asker.id,
-                guild_id=base.guild_id,
-            )
-    except TimeoutError:
-        if not timeout.expired():
-            raise
+async def private_scope_in(
+    session: AsyncSession,
+    *,
+    live: LiveGuild,
+    proof: CallerProof,
+    server: str,
+    keep_rules: bool = False,
+) -> PrivateReadScope | CallerRefused:
+    """Resolve the scope in the caller's own fresh read-only snapshot."""
+    place = proof.call_place
+    if proof.place != "private" or proof.person is None:
+        return _NO_SPACE
+    base = await evidence_base_in(session, tenant_id=place.tenant_id, live=live)
+    if isinstance(base, EvidenceRefused):
+        return _NO_SPACE if base.reason == "space_denied" else _UNAVAILABLE
+    checked_at = base.checked_at
+    publication = await evidence_publication_in(session, base=base)
+    if isinstance(publication, EvidenceRefused):
+        return _UNAVAILABLE
+    if live.scan.preview_features:
         return _UNAVAILABLE
 
+    asker = next(
+        (member for member in publication.members if member.id == place.asker_user_id), None
+    )
+    if asker is None or asker.is_bot is not False:
+        return _NO_SPACE
+    bot = next((member for member in publication.members if member.id == live.bot_user_id), None)
+    if bot is None or bot.is_bot is not True:
+        return _UNAVAILABLE
+
+    asker_platform_admin = proof.caller_kind == "live" and certified_platform_admin(
+        asker, raw=publication.raw.facts
+    )
+    room_facts, public_threads = room_maps(publication.rows)
+    try:
+        calculation = await calculate_place_in(
+            session,
+            place,
+            now=checked_at,
+            raw=publication.raw,
+            policy=base.policy,
+            mode="on",
+            room_facts=room_facts,
+            public_threads=public_threads,
+        )
+        if calculation.found.reason == spaces.STALE:
+            return _UNAVAILABLE
+        if calculation.found.place != "private":
+            return _NO_SPACE
+        attached = tuple(
+            member_space(space.name, space.settings)
+            for space in calculation.open_spaces(server)
+            if server in space.servers and space.settings is not None
+        )
+        if not attached:
+            return _NO_SPACE
+        stored = calculation.workspace.named
+        if any(
+            stored.get(space.name) != named_space_id(place.tenant_id, space.name)
+            for space in attached
+        ):
+            return _UNAVAILABLE
+        history = private_history(calculation, publication, bot, checked_at)
+        if isinstance(history, str):
+            return _UNAVAILABLE
+    except (AccessPolicyUnreadable, LookupError, ValueError):
+        return _UNAVAILABLE
+
+    person = await private_document_person(
+        session,
+        tenant_id=place.tenant_id,
+        account_id=proof.person,
+        asker_user_id=asker.id,
+        guild_id=base.guild_id,
+    )
     if not evidence_window_live(live.ready_by):
         return _UNAVAILABLE
     return PrivateReadScope(
@@ -293,7 +316,7 @@ async def private_read_scope(
         history[0],
         live,
         asker_platform_admin=asker_platform_admin,
-        calculation=calculation if check_draft_rules else None,
+        calculation=calculation if keep_rules else None,
     )
 
 
@@ -316,8 +339,10 @@ def has_verified_company_email(person: Person) -> bool:
 _READ = Read()
 
 
-def private_read_document(scope: PrivateReadScope, operation: Read | GateOff = _READ) -> Document:
-    """Describe a private caller's read to the attached data server."""
+def private_read_document(
+    scope: PrivateReadScope, operation: Read | GateOff | CardWrite = _READ
+) -> Document:
+    """Describe a private caller's call to the attached data server."""
     caller = (
         UnattendedCaller("routine", scope.person)
         if scope.proof.caller_kind == "routine"

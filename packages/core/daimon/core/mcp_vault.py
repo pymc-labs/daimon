@@ -1057,6 +1057,7 @@ async def mounted_room_credential(
     sessions: async_sessionmaker[AsyncSession],
     scope: Scope,
     now: dt.datetime,
+    session_kind: SessionKind = "room",
 ) -> SessionCredential | None:
     """Identify the actual receiver credential without minting a twin."""
     _require_door_scope(scope, account_id, tenant_id)
@@ -1072,7 +1073,7 @@ async def mounted_room_credential(
     if (
         metadata.get("daimon_chat_identity") != str(agent_id)
         or metadata.get("daimon_chat_session") != grant
-        or metadata.get("daimon_session_kind") != "room"
+        or metadata.get("daimon_session_kind") != session_kind
         or metadata.get(_SESSION_RECEIVER, receiver) != receiver
         or HOLD_METADATA_KEY in metadata
         or execution_from_metadata(metadata) is not None
@@ -1107,7 +1108,7 @@ async def mounted_room_credential(
         jti,
         dt.datetime.fromtimestamp(int(row.expires_at.timestamp()), dt.UTC),
         asker_user_id,
-        "room",
+        session_kind,
     )
 
 

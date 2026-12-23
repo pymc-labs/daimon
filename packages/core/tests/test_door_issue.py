@@ -442,6 +442,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
     import httpx
     from anthropic import APIStatusError
     from daimon.core import mcp_vault
+    from daimon.core.door_execution import identify_read
     from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
 
     async def fail(*args, **kwargs):
@@ -453,6 +454,8 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
 
     monkeypatch.setattr(mcp_vault, "mounted_room_credential", fail)
     credential = issuer["credential"]
+    async with read_setup.sessions() as db:
+        pin, _ = await identify_read(db, facts=credential)
     (declaration,) = issuer["settings"].mcp_identity.doors
     result = await decide_room_write(
         issuer["call"],
@@ -467,7 +470,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
             account_id=str(credential.account_id),
             authorization_id="approval",
         ),
-        pin=credential,
+        pin=pin.execution,
         asker_user_id=ASKER,
         owner=issuer["owner"],
         snapshot=read_setup.snapshot,
