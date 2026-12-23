@@ -488,6 +488,22 @@ async def apply_update_ops(
                     }
                 )
                 kept = {server.name for server, _ in pairs}
+                dropped = {
+                    (slot.name, slot.digest)
+                    for slot in recorded.receiver_bindings
+                    if slot.name not in kept
+                }
+                if dropped:
+                    # A dropped receiver can be offered again when its configuration returns.
+                    snapshot = snapshot.model_copy(
+                        update={
+                            "receiver_offered": tuple(
+                                marker
+                                for marker in snapshot.receiver_offered
+                                if marker[:2] not in dropped
+                            )
+                        }
+                    )
                 if door_mount is not None:
                     old_slots = recorded.active_legacy_receiver_slots
                     active = tuple(slot.name for slot in old_slots if slot.name in kept)

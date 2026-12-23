@@ -135,6 +135,10 @@ async def gather_routine_evidence(
         else None
     )
     active = execution is not None and execution.expires_at > now
+    unedited: bool | None = False
+    if routine.enabled and active and execution is not None:
+        revision = execution.revision
+        unedited = None if revision is None else revision == await revision_now(session, routine)
     return RoutineEvidence(
         routine=routine,
         execution=routine_execution,
@@ -143,11 +147,7 @@ async def gather_routine_evidence(
         run_account=account_id,
         origin=origin,
         execution_active=active,
-        unedited=routine.enabled
-        and active
-        and execution is not None
-        and execution.revision is not None
-        and execution.revision == await revision_now(session, routine),
+        unedited=unedited,
         thread_parent=thread_parent,
         held=credential.hold.channel_id if credential.hold else None,
     )
