@@ -1,6 +1,6 @@
 """What a bind does to a caller's session when their configuration moved.
 
-Every test drives the real `prepare_session_for_turn` against real Postgres and
+Integration tests drive the real `prepare_session_for_turn` against real Postgres and
 the stateful MA sessions fake, with `turn.prepare`'s own primitives injected —
 the same wiring `bind_session` builds. Nothing is stubbed at a seam daimon owns.
 """
@@ -6900,7 +6900,15 @@ async def test_failed_receiver_setup_retries_with_signed_relays(
 
 
 @pytest.mark.parametrize(
-    "way", ["first-pack", "switch-back", "switch-back-receiver-only", "already-refreshed"]
+    "way",
+    [
+        "first-pack",
+        "switch-back",
+        "switch-back-receiver-only",
+        "already-refreshed",
+        "no-vault",
+        "receiver-offer",
+    ],
 )
 async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
     committing_sessionmaker, monkeypatch, way
@@ -6929,7 +6937,7 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
     deps, create, transport, vaults, _ = await _receiver_creation_world(
         committing_sessionmaker,
         monkeypatch,
-        management=way != "switch-back-receiver-only",
+        management=way not in ("no-vault", "switch-back-receiver-only"),
         request_observer=provider,
         now=now,
     )
@@ -6956,13 +6964,25 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
     )
     switched = replace(deps, settings=without_doors)
     carried: list[str] = []
+    offer = AsyncMock(
+        side_effect=(
+            ReceiverOffers(),
+            ReceiverOffers(pending=(("reports", "digest", "summary"),)),
+            ReceiverOffers(),
+        )
+    )
 
     async def transfer(**kwargs: Any) -> PreparedReplacement:
         carried.append(kwargs["old_session_id"])
         return _prepared_replacement(user_prefix="Earlier work")
 
     async def bind(admission: Admission) -> PreparedTurn:
-        return await bind_session(
+        prepare = (
+            partial(prepare_session_for_turn, ops=_OPS, receiver_offer=offer)
+            if way == "receiver-offer"
+            else bind_session
+        )
+        prepared = await prepare(
             switched,
             admission,
             tenant_id=create.keywords["tenant_id"],
@@ -6974,6 +6994,8 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
             transfer=transfer,
             now=lambda: now,
         )
+        assert isinstance(prepared, PreparedTurn)
+        return prepared
 
     async def call_pack(turn: PreparedTurn) -> int:
         """What the provider does: send the mounted credential kept for this exact URL."""
@@ -7005,7 +7027,13 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
     try:
         if not way.startswith("switch-back"):
             create.keywords["door_candidates"] = ()
-        opened = await create()
+        if way == "no-vault":
+            before_mcp = replace(deps, mcp=McpSettings(), public_url=None)
+            opened = await create.func(before_mcp, before, **create.keywords)
+            assert opened.snapshot.vault_id is None
+            assert not transport.state.sessions[opened.ma_session_id].vault_ids
+        else:
+            opened = await create()
         assert bool(opened.snapshot.receiver_bindings) is way.startswith("switch-back")
         _register(transport.state, agent)
         if way == "already-refreshed":
@@ -7026,7 +7054,14 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
                     mutable_fingerprint=fingerprint_mutable(snapshot),
                 )
 
-        moved = await bind(after)
+        with capture_logs() as logs:
+            moved = await bind(after)
+        if way == "receiver-offer":
+            assert [
+                event["trigger"]
+                for event in logs
+                if event["event"] == "session_preparation.replaced"
+            ] == ["relay_vault_missing"]
         status = await call_pack(moved)
         assert status == 200, f"the open thread's call to the new server answered {status}"
         assert moved.ma_session_id != opened.ma_session_id
@@ -7037,6 +7072,46 @@ async def test_a_live_session_that_cannot_reach_a_new_signed_server_is_replaced(
         kept = await bind(after)
         assert kept.reused and kept.ma_session_id == moved.ma_session_id, "replaced once only"
         assert await call_pack(kept) == 200
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    ("sessions", "retries", "succeeds"),
+    [
+        pytest.param(("old", "new"), (None, "old", "new"), True, id="session-changed"),
+        pytest.param(("old", "old"), (None, "old"), False, id="same-session"),
+        pytest.param(("old", "new", "newer"), (None, "old", "new"), False, id="retry-limit"),
+    ],
+)
+async def test_missing_relay_vault_retries_are_bounded_by_session(
+    db_session, db_session_factory, monkeypatch, sessions, retries, succeeds
+):
+    from daimon.core import session_preparation
+    from daimon.core.session_update_ops import RelayVaultMissing
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    deps = _deps(db_session_factory, _Transport())
+    busy = PreparationBusy(pending_reasons=("mcp_servers",), retry_after=_NOW)
+    locked_prepare = AsyncMock(
+        side_effect=[*(RelayVaultMissing(session_id=session_id) for session_id in sessions), busy]
+    )
+    monkeypatch.setattr(session_preparation, "_prepare_session_for_turn_locked", locked_prepare)
+
+    try:
+        admission = _admission(account=account)
+        if succeeds:
+            assert await _prepare(deps, admission, tenant=tenant, account=account) is busy
+        else:
+            with pytest.raises(RelayVaultMissing) as error:
+                await _prepare(deps, admission, tenant=tenant, account=account)
+            assert error.value.session_id == sessions[-1]
+        assert (
+            tuple(call.kwargs.get("without_relay_vault") for call in locked_prepare.await_args_list)
+            == retries
+        )
     finally:
         await deps.anthropic.close()
 

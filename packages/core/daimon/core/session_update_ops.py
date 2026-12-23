@@ -329,15 +329,21 @@ async def apply_update_ops(
     # Shared workspaces must never acquire a caller's MCP identity. App mode
     # can mount both a caller and a repository vault; refresh every actual slot
     # rather than relying on undocumented provider credential precedence.
+    relay_urls = (
+        identity_relay_urls(
+            (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
+        )
+        if shared_owner is None and mcp.public_url is not None and mcp.jwt_secret is not None
+        else ()
+    )
+    if relay_urls and snapshot.vault_id is None:
+        raise RelayVaultMissing(session_id=session_id)
     if (
         shared_owner is None
         and snapshot.vault_id is not None
         and mcp.public_url is not None
         and mcp.jwt_secret is not None
     ):
-        relay_urls = identity_relay_urls(
-            (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
-        )
         mounted_vaults = (snapshot.vault_id,)
         # Discover ordinary relay vaults from the live session. A receiver
         # installation records its own vault and original addresses.

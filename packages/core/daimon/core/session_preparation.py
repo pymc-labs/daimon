@@ -505,6 +505,7 @@ async def _run_replacement(
             target_fingerprint = hashlib.sha256(
                 f"{target_fingerprint}:receiver".encode()
             ).hexdigest()
+        # A combined replacement has its own backoff, separate from either cause alone.
         if relay_replacement:
             target_fingerprint = hashlib.sha256(f"{target_fingerprint}:relay".encode()).hexdigest()
         if "budget_channel" in reasons:
@@ -620,14 +621,18 @@ async def _run_replacement(
         await _close_out(session, row=row, new_mapping_id=fresh.mapping_id, fresh_start=fresh_start)
         await advance_stage(session, id=preparation.id, stage="completed", now=now)
 
+    trigger = None
+    if relay_replacement:
+        trigger = "relay_vault_missing"
+    elif receiver_replacement:
+        trigger = "untried_receiver_offer"
     log.info(
         "session_preparation.replaced",
         reasons=list(reasons),
         old_session_id=row.ma_session_id,
         new_session_id=fresh.ma_session_id,
         transfer_kind=None if replacement is None else replacement.transfer_kind,
-        **({"trigger": "untried_receiver_offer"} if receiver_replacement else {}),
-        **({"trigger": "relay_vault_missing"} if relay_replacement else {}),
+        **({"trigger": trigger} if trigger is not None else {}),
     )
     return _Replaced(
         fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
@@ -740,16 +745,23 @@ async def prepare_session_for_turn(
         find_carry_over=find_carry_over,
         receiver_offer=receiver_offer,
     )
+    missing_sessions: set[str] = set()
+    without_relay_vault: str | None = None
 
     async def attempt():
+        nonlocal without_relay_vault
         async with deps.preparation_gate.hold(), pool_headroom(deps.sessionmaker, preparation=True):
-            try:
-                return await prepare()
-            except RelayVaultMissing as missing:
-                # The refresh changed nothing. Decide again from the start, under the lock,
-                # so a running turn, a checkpoint and a retry are handled as for any other
-                # replacement.
-                return await prepare(without_relay_vault=missing.session_id)
+            # Decide again under the lock so replacement still respects running turns.
+            # Allow for one change of session between passes, with one retry for each ID.
+            while len(missing_sessions) < 2:
+                try:
+                    return await prepare(without_relay_vault=without_relay_vault)
+                except RelayVaultMissing as missing:
+                    if missing.session_id in missing_sessions:
+                        raise
+                    missing_sessions.add(missing.session_id)
+                    without_relay_vault = missing.session_id
+            return await prepare(without_relay_vault=without_relay_vault)
 
     return await retry_fences(attempt)
 

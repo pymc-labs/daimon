@@ -1258,7 +1258,9 @@ async def refresh_relay_vault(
     """Renew a session's relay credentials and add any relay URL attached since.
 
     Returns the relay URLs this vault serves: those with a relay slot, and those that
-    are a mounted receiver's own address. Empty for a vault that is no relay vault.
+    match a mounted receiver's own address, counting uncertain matches as reachable
+    to avoid an unnecessary billed replacement.
+    Empty for a vault that is no relay vault.
 
     Use an ordinary slot's binding, hold and Slack context when one exists. A
     receiver-only vault can gain an ordinary relay from a trusted ordinary seed.

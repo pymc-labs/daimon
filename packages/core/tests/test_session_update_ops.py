@@ -903,14 +903,16 @@ async def test_a_routed_session_keeps_the_router_and_renews_its_record(
 
 
 @pytest.mark.parametrize(
-    ("vault_id", "server_url", "synced"),
+    ("vault_id", "server_url", "shared", "synced"),
     [
-        (None, "https://notion.example/mcp", False),
-        ("vlt_mine", "https://daimon.example/mcp", False),
-        ("vlt_mine", "https://daimon.example/mcp-identity/crm", False),
-        ("vlt_mine", "https://notion.example/mcp", True),
+        (None, "https://notion.example/mcp", False, False),
+        # A shared thread never gets a vault for signed servers, so it is not replaced for one.
+        (None, "https://daimon.example/mcp-identity/crm", True, False),
+        ("vlt_mine", "https://daimon.example/mcp", False, False),
+        ("vlt_mine", "https://daimon.example/mcp-identity/crm", False, False),
+        ("vlt_mine", "https://notion.example/mcp", False, True),
     ],
-    ids=["no-vault", "own-mcp-only", "relay-only", "external-connector"],
+    ids=["no-vault", "shared-no-vault", "own-mcp-only", "relay-only", "external-connector"],
 )
 async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     db_session: AsyncSession,
@@ -918,6 +920,7 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     monkeypatch: pytest.MonkeyPatch,
     vault_id: str | None,
     server_url: str,
+    shared: bool,
     synced: bool,
 ) -> None:
     """A reused session with nothing external to mirror makes no Anthropic vault calls."""
@@ -967,6 +970,7 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
         github_app_id=None,
         github_app_private_key=None,
         now=_NOW,
+        shared_owner=uuid.uuid4() if shared else None,
     )
 
     assert ("sync" in calls) is synced
