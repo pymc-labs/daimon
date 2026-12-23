@@ -3,11 +3,15 @@
 import ast
 import functools
 import importlib.util
+import io
 import itertools
 import json
 import os
+import re
 import shlex
 import subprocess
+import tokenize
+import tomllib
 from pathlib import Path
 from typing import Any, cast
 
@@ -690,4 +694,242 @@ def test_every_test_folder_has_a_destination() -> None:
     unrun = sorted(path for path in units - set(_NOT_IN_CI) if not _run(path, destinations))
     assert not unrun, f"no CI job runs {unrun}"
     named = sorted(p for p in _NOT_IN_CI if p not in units or _run(p, destinations))
+    assert not named, f"named as not run, but gone or run: {named}"
+
+
+#: Test files no pytest run in ci.yml reaches, and why. Tests marked `contract` are
+#: contract.yml's, which a person starts.
+_FILES_NOT_IN_CI: dict[str, str] = {
+    "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py": (
+        "a script, not pytest: the lint job runs it"
+    ),
+    "tests/judge/test_manual.py": "replays recorded transcripts through a paid judge, by hand",
+    "tests/platform_contract/test_platform_validators.py": (
+        "sends payloads to the real Slack and Discord with QA bot tokens, by hand"
+    ),
+}
+
+
+def _decorator(node: ast.expr) -> ast.expr:
+    return node.func if isinstance(node, ast.Call) else node
+
+
+def _marks(node: ast.expr) -> set[str]:
+    """Read the mark itself, leaving decorator arguments to pytest."""
+    if isinstance(node, ast.List | ast.Tuple):
+        return set().union(*(_marks(item) for item in node.elts))
+    mark = _decorator(node)
+    if (
+        isinstance(mark, ast.Attribute)
+        and isinstance(mark.value, ast.Attribute)
+        and mark.value.attr == "mark"
+    ):
+        return {mark.attr}
+    return set()
+
+
+def _scope_marks(body: list[ast.stmt]) -> set[str]:
+    marks: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if node.value is not None and any(
+            isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets
+        ):
+            marks = _marks(node.value)
+    return marks
+
+
+def _is_fixture(node: ast.expr) -> bool:
+    decorator = _decorator(node)
+    if isinstance(decorator, ast.Name):
+        return decorator.id == "fixture"
+    return isinstance(decorator, ast.Attribute) and decorator.attr == "fixture"
+
+
+def _test_marks(body: list[ast.stmt], inherited: set[str]) -> list[set[str]]:
+    return [
+        inherited.union(*(_marks(d) for d in node.decorator_list))
+        for node in body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test")
+        and not any(_is_fixture(d) for d in node.decorator_list)
+    ]
+
+
+@functools.cache
+def _deselected_marks() -> set[str]:
+    """The marks the default pytest options leave out, bar `contract`: contract.yml runs those."""
+    options = tomllib.loads((_ROOT / "pyproject.toml").read_text())
+    addopts = options["tool"]["pytest"]["ini_options"]["addopts"]
+    return set(re.findall(r"\bnot (\w+)", addopts)) - {"contract"}
+
+
+def _why_not_run(path: str, text: str, destinations: set[str], slow: set[str]) -> str | None:
+    """Why no CI job runs a test of this file; None when one does."""
+    unlisted = None if _run(path, destinations) else "no ci.yml job names its folder"
+    if "pytestmark" not in text and _has_undecorated_test(text):
+        return unlisted
+
+    hidden = _deselected_marks() - ({"slow"} if _run(path, slow) else set())
+    tree = ast.parse(text)
+    whole = _scope_marks(tree.body)
+    tests = _test_marks(tree.body, whole)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            class_marks = whole.union(
+                _scope_marks(node.body), *(_marks(d) for d in node.decorator_list)
+            )
+            tests.extend(_test_marks(node.body, class_marks))
+    if not tests:
+        return "holds no test"
+    if unlisted:
+        return unlisted
+    if all(marks & hidden for marks in tests):
+        return _DESELECTED
+    return None
+
+
+def _has_undecorated_test(text: str) -> bool:
+    """Fast path for a top-level test with no decorators."""
+    decorated = False
+    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+    for token in tokens:
+        if token.start[1] != 0:
+            continue
+        word = token.string
+        if word == "async":
+            word = next(tokens).string
+        if word == "def":
+            if next(tokens).string.startswith("test") and not decorated:
+                return True
+            decorated = False
+        elif word == "class":
+            decorated = False
+        elif word == "@":
+            decorated = True
+    return False
+
+
+def _slow_targets(jobs: dict[str, Any]) -> set[str]:
+    return {
+        Path(target).as_posix()
+        for job in jobs.values()
+        for step in job.get("steps", [])
+        for command in pytest_runs(step.get("run", ""))
+        if _selects_slow(command)
+        for target in pytest_targets(command)
+    }
+
+
+def _selects_slow(command: str) -> bool:
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        # The pytest fragment can end with the closing quote of a shell script.
+        words = shlex.split(command.rstrip().removesuffix("'").removesuffix('"'))
+    return any(word in {"-mslow", "-m=slow"} for word in words) or any(
+        option == "-m" and value.strip() == "slow" for option, value in itertools.pairwise(words)
+    )
+
+
+_DESELECTED = "every test has a mark the default options leave out, and no ci.yml run asks for it"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            '@pytest.mark.parametrize("n", [1, pytest.param(100, marks=pytest.mark.slow)])\n'
+            "def test_sizes(n): ...",
+            None,
+            id="parameter-mark",
+        ),
+        pytest.param(
+            "@pytest.mark.slow()\nclass TestGroup:\n    async def test_case(self): ...",
+            _DESELECTED,
+            id="class-mark",
+        ),
+        pytest.param(
+            "pytestmark: list[pytest.MarkDecorator] = [pytest.mark.slow]\ndef test_case(): ...",
+            _DESELECTED,
+            id="annotated-list",
+        ),
+        pytest.param(
+            "pytestmark: pytest.MarkDecorator = pytest.mark.slow\ndef test_case(): ...",
+            _DESELECTED,
+            id="annotated-single",
+        ),
+        pytest.param(
+            "@pytest.fixture()\ndef test_client(): ...\n@pytest.mark.slow\ndef test_actual(): ...",
+            _DESELECTED,
+            id="fixture",
+        ),
+        pytest.param(
+            "@pytest.mark.slow\ndef test_actual():\n    def test_helper(): ...",
+            _DESELECTED,
+            id="nested-helper",
+        ),
+        pytest.param(
+            "class Helper:\n    def test_helper(self): ...\n"
+            "@pytest.mark.slow\ndef test_actual(): ...",
+            _DESELECTED,
+            id="non-test-class",
+        ),
+        pytest.param("# def test_old(): ...", "holds no test", id="comment-only"),
+        pytest.param('"""\ndef test_example(): ...\n"""', "holds no test", id="docstring-only"),
+    ],
+)
+def test_why_not_run_uses_collected_functions_and_their_marks(
+    source: str, expected: str | None
+) -> None:
+    assert _why_not_run("tests/unit/test_sample.py", source, {"tests/unit"}, set()) == expected
+
+
+@pytest.mark.parametrize("option", ["-m 'slow'", '-m "slow"', "-mslow", "-m=slow"])
+def test_slow_target_understands_shell_spellings(option: str) -> None:
+    jobs = {"tests": {"steps": [{"run": f"uv run pytest {option} tests/unit"}]}}
+    assert _slow_targets(jobs) == {"tests/unit"}
+
+
+def test_a_slow_run_of_a_folder_covers_its_files() -> None:
+    path = "tests/unit/test_sample.py"
+    source = "pytestmark = pytest.mark.slow\ndef test_case(): ..."
+    assert _why_not_run(path, source, {"tests"}, {"tests/unit"}) is None
+
+
+def test_lint_job_runs_the_artifact_self_test() -> None:
+    path = "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py"
+    assert path in _FILES_NOT_IN_CI
+    assert any(path in step.get("run", "").split() for step in _ci()["lint"]["steps"])
+
+
+def test_every_test_file_is_run_or_named() -> None:
+    """The folder test above cannot see an empty file or one whose tests are all deselected.
+    Delete the file, name it in a run, or name it above with its reason."""
+    listed = subprocess.run(
+        ["git", "-C", str(_ROOT), "ls-files", "-co", "--exclude-standard", "*test_*.py"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    files = {p for p in listed if Path(p).name.startswith("test_") and (_ROOT / p).is_file()}
+    slow = _slow_targets(_ci())
+    destinations = _destinations()
+    unrun = {
+        path: why
+        for path in sorted(files - set(_FILES_NOT_IN_CI))
+        if (why := _why_not_run(path, (_ROOT / path).read_text(), destinations, slow))
+    }
+    assert not unrun, "no CI job runs these:\n" + "\n".join(f"{p}: {w}" for p, w in unrun.items())
+    named = sorted(
+        path
+        for path in _FILES_NOT_IN_CI
+        if path not in files
+        or not _why_not_run(path, (_ROOT / path).read_text(), destinations, slow)
+    )
     assert not named, f"named as not run, but gone or run: {named}"
