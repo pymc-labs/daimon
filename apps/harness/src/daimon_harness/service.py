@@ -635,6 +635,9 @@ class Supervisor:
                 )
         self.changed.set()
 
+    def turn_timeout(self, request: TurnRequest) -> asyncio.Timeout:
+        return asyncio.timeout(request.limits.deadline_s)
+
     async def watchdog_delay(self, request: TurnRequest) -> None:
         await asyncio.sleep(request.limits.deadline_s)
         pending = await self.io(self.journal.pending_requests, request)
@@ -1161,7 +1164,7 @@ class Supervisor:
             watchdog = asyncio.create_task(self.watch_turn(request))
             self.watchdogs.add(watchdog)
             watchdog.add_done_callback(self.watchdogs.discard)
-            async with asyncio.timeout(request.limits.deadline_s):
+            async with self.turn_timeout(request):
                 if resume is None:
                     context.request = await prepare_workspace(context, self.repositories)
                 else:
