@@ -38,7 +38,8 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import SignIn
-from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
+from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.web_roles_rules import is_admin, role_of_account
@@ -419,6 +420,24 @@ async def owners_are_admins(sessions: Sessions, *, tenant_id: uuid.UUID, agent_i
         return False
 
 
+async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> None:
+    """Before an owner's account goes: an agent they own asks first again. Their going would
+    make On count, for an agent with no owner is only admins' to change."""
+    account = await get_account_with_tenant(session, account_id=account_id)
+    if account is None:
+        return
+    tenant_id = account.tenant_id
+    owned = await agent_owners.owned_by(session, tenant_id, account_id)
+    for row in await list_agent_rows_with_value(
+        session, key="agent_connections", value="on", tenant_ids=[tenant_id]
+    ):
+        if derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) in owned:
+            target = FeatureTarget("agent", agent_id=row.agent_id)
+            await clear_feature_value(
+                session, tenant_id=tenant_id, target=target, key="agent_connections"
+            )
+
+
 __all__ = [
     "ASK_FIRST",
     "ROOM_RULE",
@@ -428,6 +447,7 @@ __all__ = [
     "Room",
     "Named",
     "agent_use",
+    "end_on_for_owner",
     "own_turn",
     "owners_are_admins",
     "pick",

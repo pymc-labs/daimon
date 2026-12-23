@@ -127,6 +127,7 @@ from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import DoorServer
+from daimon.core.connections.agent_use import end_on_for_owner
 from daimon.core.erasure import (
     ERASABLE,
     ErasureMembershipChanged,
@@ -676,6 +677,8 @@ async def _purge_account_transaction(
     await github_issued_tokens_store.erase_requester_identity(session, account_id=account_id)
     # Revoke the person's GitHub router bearers before SET NULL detaches them.
     await github_router_sessions_store.close_for_account(session, account_id=account_id)
+    # An agent they own does not gain their connections setting by losing them.
+    await end_on_for_owner(session, account_id=account_id)
     account_count = await accounts_store.delete_account(session, account_id=account_id)
     if current_home is not None and account_count != 1:
         raise StoreError("The verified account could not be deleted.")

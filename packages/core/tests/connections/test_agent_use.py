@@ -13,6 +13,7 @@ from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
 from daimon.core.connections.model import Person, Reach, Refused
+from daimon.core.connections.requests import forget_left
 from daimon.core.door_selection import door_space_allows
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.place_decision import (
@@ -28,6 +29,7 @@ from daimon.core.place_decision import (
     Unplaced,
     Unreadable,
 )
+from daimon.core.purge import purge_account
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_owners, connection_consents, web_roles
 from daimon.core.stores import connections as store
@@ -372,6 +374,21 @@ async def test_on_acts_as_ask_first_in_a_turn_another_agent_s_text_began(world: 
     assert (await world.ready(handed)).note == rule.ASK_FIRST
     await world.allow()
     assert (await world.ready(handed)).allowed
+
+
+@pytest.mark.parametrize("how", ["owner", "co-owner"])
+async def test_on_set_for_a_members_agent_never_counts_for_their_going(
+    world: World, how: str
+) -> None:
+    """Claim 9: with the owner erased, or gone from the workspace, it still asks first."""
+    await world.set("agent_connections", "on")
+    who = await _own(world, how, Role.USER)
+    async with world.sessions.begin() as s:
+        await forget_left(s, tenant_id=world.tenant.id, platform="discord", user_ids=["u2"])
+    assert not (await world.ready()).allowed, "who left is its owner still, and no admin"
+    await purge_account(sm=world.sessions, account_id=who, doors=(), confirmation=None)
+    use = await world.ready()
+    assert (use.allowed, use.note) == (False, rule.ASK_FIRST)
 
 
 async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(
