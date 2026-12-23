@@ -725,17 +725,25 @@ async def test_restart_replays_same_claim_without_second_post(composed):
     assert all(source.closed for source in wire.sources)
 
 
-async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(composed):
+@pytest.mark.parametrize("reuse_existing", [True, False], ids=["paused", "concurrent-replacement"])
+async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(
+    composed, reuse_existing
+):
     from daimon.core.turn.run import run_prepared_turn
 
     request, wire, _, _, runtime = composed
     first = await prepare_openai(request)
     original = wire.handle
+    retirement_reads = 0
 
     def serve(req: httpx.Request) -> httpx.Response:
+        nonlocal retirement_reads
         path = req.url.path.removeprefix("/v1")
         if path == f"/agents/sessions/{SESSION_ID}":
-            assert req.method == "GET", "retirement cannot wait for the paused session"
+            assert req.method == "GET", "an unanswered action prevents deletion"
+            if wire.session_id == "successor":
+                retirement_reads += 1
+                assert retirement_reads == 1, "retirement must not poll the paused session"
             value = wire.session()
             value.update(
                 id=SESSION_ID,
@@ -786,7 +794,7 @@ async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(c
         next_request = replace(
             request, deps=replace(request.deps, turn_runtimes={PROFILE: runtime})
         )
-        successor = await prepare_openai(next_request)
+        successor = await prepare_openai(replace(next_request, reuse_existing=reuse_existing))
         assert not successor.reused and successor.ma_session_id != first.ma_session_id
 
         async def reseed() -> str:
@@ -810,6 +818,7 @@ async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(c
         assert "answer turn-1" in str(outcome.state.content)
         again = await prepare_openai(next_request)
         assert again.reused and again.session_ref == successor.session_ref
+        assert retirement_reads == 1
 
 
 async def test_actual_cancel_ack_waits_and_completes_claim(composed):

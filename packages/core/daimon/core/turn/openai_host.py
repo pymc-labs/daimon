@@ -732,9 +732,6 @@ async def _prepare_with_runtime(
             agent_name=current.agent.name,
             target_artifacts=target.artifacts if revision.profile in _MOUNTING_PROFILES else None,
             clock=request.now,
-            # The delete API waits for idle. A paused root could hold up this
-            # question again while deletion waits for an answer nobody can give.
-            retire_old="provider_turn_paused" not in decision.reasons,
             abandon=lambda lost: retire_session(
                 request.scope,
                 target,

@@ -57,6 +57,7 @@ from mux.contracts.events import (
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, StopObservation
+from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
@@ -573,6 +574,9 @@ class HostedTurnIO:
             source = await self._open_source()
         return _HostedStream(source, self, await self._initial_frames())
 
+    def _observe_replay(self, snapshot: ProjectionSnapshot) -> None:
+        """Observe the reconciled state after identifying this invocation's root."""
+
     async def replay(
         self, *, timeout_s: float = REPLAY_TIMEOUT_S
     ) -> list[BetaManagedAgentsSessionEvent]:
@@ -597,6 +601,7 @@ class HostedTurnIO:
                     )
                 if candidates:
                     self._root = next(iter(candidates))
+            self._observe_replay(snapshot)
             # Commit native order; reorder only display records. Saved turn
             # pages precede saved item pages, including their own terminal.
             outcomes = {
@@ -829,14 +834,32 @@ class OpenAITurnIO(HostedTurnIO):
         """Stop an unanswered root before releasing its admitted turn lease."""
         if (
             not self._awaiting_action
+            or self._root is None
             or self._terminal is not None
             or self._terminated
             or self._stop_asked
         ):
             return
         try:
-            await self.interrupt(timeout_s=timeout_s)
-        except (ProviderError, TurnConnectionLost, TurnError, UnsupportedCapability) as error:
+            async with asyncio.timeout(timeout_s):
+                current = await self._edge(
+                    self._backend.sessions.retrieve(self._scope, self._session)
+                )
+                if (
+                    current.ref == self._session
+                    and current.state == "requires_action"
+                    and current.active_root_turn == self._root
+                    and self._has_unanswered_actions(current.required_actions)
+                ):
+                    await self.interrupt(timeout_s=timeout_s)
+        except (
+            ProviderError,
+            ScopeViolation,
+            TimeoutError,
+            TurnConnectionLost,
+            TurnError,
+            UnsupportedCapability,
+        ) as error:
             log.warning(
                 "turn.openai_pause_stop_unconfirmed",
                 session_id=self._session.id,
@@ -859,18 +882,49 @@ class OpenAITurnIO(HostedTurnIO):
             await self._connect_pending(payload.actions)
         return frames
 
+    def _has_unanswered_actions(self, actions: Sequence[RequiredAction]) -> bool:
+        return any(
+            action.payload.get("turn_id") in (None, self._root)
+            and (action.kind != "environment_connection" or self._connect is None)
+            for action in actions
+        )
+
+    def _observe_replay(self, snapshot: ProjectionSnapshot) -> None:
+        self._awaiting_action = (
+            self._root is not None
+            and snapshot.active_root_turn == self._root
+            and snapshot.state == "requires_action"
+            and self._has_unanswered_actions(snapshot.required_actions)
+        )
+
+    async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
+        await super().send(events)
+        if any(
+            event["type"] in ("user.tool_confirmation", "user.custom_tool_result")
+            for event in events
+        ):
+            self._awaiting_action = False
+
+    def _frames(self, event: Event) -> list[TurnEvent]:
+        if (
+            event.type == "session.requires_action"
+            and event.turn_id == self._root
+            and event.thread_id is None
+        ):
+            payload = RequiresActionPayload.model_validate(event.payload)
+            self._awaiting_action = self._has_unanswered_actions(payload.actions)
+        return super()._frames(event)
+
     def _display(self, event: Event) -> tuple[DisplayEvent, ...]:
-        if event.type == "session.requires_action":
-            if self._connect is not None:
-                payload = RequiresActionPayload.model_validate(event.payload)
-                # A connection request is the executor's to answer, not a pause to show.
-                kept = tuple(a for a in payload.actions if a.kind != "environment_connection")
-                if not kept:
-                    return ()
-                event = event.model_copy(
-                    update={"payload": RequiresActionPayload(actions=kept).model_dump(mode="json")}
-                )
-            self._awaiting_action = True
+        if event.type == "session.requires_action" and self._connect is not None:
+            payload = RequiresActionPayload.model_validate(event.payload)
+            # A connection request is the executor's to answer, not a pause to show.
+            kept = tuple(a for a in payload.actions if a.kind != "environment_connection")
+            if not kept:
+                return ()
+            event = event.model_copy(
+                update={"payload": RequiresActionPayload(actions=kept).model_dump(mode="json")}
+            )
         return super()._display(event)
 
     async def status(self) -> str:

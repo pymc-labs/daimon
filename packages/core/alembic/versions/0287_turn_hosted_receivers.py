@@ -1,4 +1,4 @@
-"""Remember the receiver addresses offered to a hosted turn.
+"""Remember the receiver names offered to a hosted turn.
 
 A removed receiver can answer with empty discovery while that turn is still
 running. The nullable list is advisory and never grants receiver access.
