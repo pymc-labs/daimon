@@ -38,6 +38,7 @@ from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.turn_fakes import deps_for
+from discord.ext import commands
 from sqlalchemy import Engine, text
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
@@ -512,3 +513,35 @@ async def test_only_the_drains_cancel_keeps_a_turns_marker_for_recovery(
     with contextlib.suppress(asyncio.CancelledError):
         await asyncio.wait_for(task, 5)
     assert seen == [by_drain]
+
+
+async def test_drain_keeps_live_approval_edits_until_close(drain_poll) -> None:
+    bot = make_bot(replace(_make_runtime(), gateway_lease=MagicMock(spec=GatewayLease, held=True)))
+    unloading, finish = asyncio.Event(), asyncio.Event()
+
+    class ClosingCog(commands.Cog):
+        async def cog_unload(self) -> None:
+            unloading.set()
+            await finish.wait()
+
+    await bot.add_cog(ClosingCog())
+    bot._processing.add(789)
+    drain = asyncio.create_task(bot._drain_and_close())
+    try:
+        async with asyncio.timeout(2):
+            await drain_poll.entered.wait()
+            assert bot.draining
+            assert bot._may_edit_write_cards()
+            assert bot._room_write_cards._may_edit()
+            bot._processing.clear()
+            drain_poll.release.set()
+            await unloading.wait()
+            assert not bot.is_closed()  # The Discord client closes after unloading its cogs.
+            assert not bot._may_edit_write_cards()
+            assert not bot._room_write_cards._may_edit()
+    finally:
+        bot._processing.clear()
+        drain_poll.release.set()
+        finish.set()
+        await drain
+    assert bot.is_closed()

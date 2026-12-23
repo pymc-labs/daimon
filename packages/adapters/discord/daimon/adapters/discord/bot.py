@@ -842,8 +842,10 @@ class DaimonBot(commands.Bot):
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
+        self._write_cards_closed = False
         self._room_write_cards = RoomWriteApprovals(may_edit=self._may_edit_write_cards)
         self._room_write_recovery_started = False
+        self._room_write_recovery_task: asyncio.Task[None] | None = None
         self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
@@ -1318,8 +1320,14 @@ class DaimonBot(commands.Bot):
             tasks.discard(current)
         return tasks
 
-    async def close(self) -> None:
+    def _stop_write_card_refreshes(self) -> None:
         self._room_write_cards.stop_refreshes()
+        if self._room_write_recovery_task is not None:
+            self._room_write_recovery_task.cancel()
+
+    async def close(self) -> None:
+        self._write_cards_closed = True
+        self._stop_write_card_refreshes()
         await super().close()
 
     async def _drain_and_close(self) -> None:
@@ -1334,7 +1342,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
-        self._room_write_cards.stop_refreshes()
+        self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
         # Pending auto batches are unasked-for turns that have not started;
@@ -1987,12 +1995,12 @@ class DaimonBot(commands.Bot):
             lease is not None
             and lease.held
             and not self.runtime.ownership_lost.is_set()
-            and not self.draining
+            and not self._write_cards_closed
             and not self.is_closed()
         )
 
     async def _start_room_write_card_recovery(self) -> None:
-        if self._room_write_recovery_started or not self._may_edit_write_cards():
+        if self.draining or self._room_write_recovery_started or not self._may_edit_write_cards():
             return
         discord_settings = self.runtime.settings.discord
         guild_ids = None
@@ -2009,11 +2017,11 @@ class DaimonBot(commands.Bot):
         except Exception as error:
             log.warning("door.approval_startup_read_failed", error_type=type(error).__name__)
             return
-        if self._room_write_recovery_started or not self._may_edit_write_cards():
+        if self.draining or self._room_write_recovery_started or not self._may_edit_write_cards():
             return
         self._room_write_recovery_started = True
         if rows:
-            self._spawn(
+            self._room_write_recovery_task = self._spawn(
                 self._room_write_cards.reconcile_startup(
                     [
                         row
