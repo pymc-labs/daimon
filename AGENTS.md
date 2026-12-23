@@ -204,10 +204,10 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    goes. When a live call shows a refusal or a limit, the same PR teaches the
    shared stand-in to refuse.
 3. A claim about a platform needs a real call. If your PR changes what we send
-   to a platform or what we expect back, make that call and name it on the PR's
-   `Probe:` line. Say in a comment or the fixture's own note whether each value
-   is `observed`, `documented` or `synthetic`. A new or changed value is
-   `observed`, or the PR says why it cannot be.
+   to a platform or what we expect back, run or write a probe in `probes/` and
+   name it on the PR's `Probe:` line. Say in a comment or the fixture's own note
+   whether each value is `observed`, `documented` or `synthetic`. A new or changed
+   value is `observed`, or the PR says why it cannot be.
 4. A fix shows the failure first. Show the test failing on the old code and
    passing on the new. When your change makes an old test fail, first decide
    which it is: the behaviour changed on purpose, only names or setup changed,
@@ -220,6 +220,9 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    if another shard of their suite ran a test. A deploy check that is missing
    its key or its service fails, and so does a scheduled one, unless the
    environment was never set up for it.
+
+Probes make real calls, so they never run in PR CI. A probe is one file for one
+question, checks shapes, statuses and published constants only, and deletes what it creates.
 
 Do not start CI by hand on a branch. Open the pull request and let it choose the
 jobs its files need.

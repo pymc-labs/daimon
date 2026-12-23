@@ -26,7 +26,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 # This script is excluded from its own scan (it names the patterns).
 readonly SELF="scripts/lint_designators.sh"
 # Code, config, tests and seeded defaults.
-readonly CODE_TREES=(packages apps scripts .github qa defaults tests)
+readonly CODE_TREES=(packages apps scripts .github qa defaults tests probes)
 # Everything that ships in the repo, prose included.
 readonly ALL_TREES=("${CODE_TREES[@]}" docs deploy formal web README.md AGENTS.md CONTRIBUTING.md CHANGELOG.md)
 # Generic account names that may appear in /home/<name>/ examples.
