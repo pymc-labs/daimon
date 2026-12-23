@@ -91,6 +91,10 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/adapters/discord/daimon/adapters/discord/agent_setup/mcp_access.py",
         "claude mcp add",
     ): "a shell command the person pastes",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py",
+        "Authentication failed. The provided bearer token",
+    ): "the bearer challenge a model provider's client reads; same words as the main route",
     ("packages/core/daimon/core/chat_history.py", "a turn starts when"): (
         "a hint to the model; never shown"
     ),

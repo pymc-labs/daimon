@@ -24,6 +24,7 @@ import structlog
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
     TOKEN_JTI_CLAIM,
+    TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
 from daimon.adapters.mcp.door_relay import (
@@ -51,7 +52,7 @@ from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import SessionCredential
+from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
 from daimon.core.mcp_identity import PRIVATE_DRAFT, SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
@@ -96,6 +97,12 @@ log = structlog.get_logger(__name__)
 
 CONNECTOR_ROUTE: Final = RELAY_PATH + "/{server_key}"
 FEATURE: Final = "mcp_connector_relay"
+# The FastMCP bearer challenge OpenAI sees on the main MCP route.
+_INVALID_TOKEN_DESCRIPTION: Final = (
+    "Authentication failed. The provided bearer token is invalid, expired, or no longer "
+    "recognized by the server. To resolve: clear authentication tokens in your MCP client "
+    "and reconnect. Your client should automatically re-register and obtain new tokens."
+)
 RECONNECT_TEXT: Final = "This connector needs signing in again: the person can press Reconnect."
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
 REFUSED_TEXT: Final = "This connector tool can't run here."
@@ -262,6 +269,18 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
         )
     except ValueError:
         return None
+
+
+def _awaits_turn(
+    claims: Mapping[str, object], turn: RelayTurn | None, credential: SessionCredential | None
+) -> bool:
+    return (
+        claims.get("no_confirmation_surface") is True
+        and turn is None
+        and credential is None
+        and claims.get(TOKEN_LABEL_CLAIM) == OPENAI_TEMPLATE_MCP_LABEL
+        and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID
+    )
 
 
 def _reply(request_id: JsonValue, result: Mapping[str, JsonValue]) -> Response:
@@ -441,6 +460,20 @@ class ConnectorRelay:
             return parsed
         message, raw_body = parsed
         method = str(message["method"])
+        if method == "initialize" and "id" in message and _awaits_turn(claims, turn, credential):
+            # OpenAI discovers servers on session creation and retries a refused
+            # initialize at turn start, when its vault holds the bound credential.
+            log_hosted_refusal(key, method, "turn_unbound")
+            return JSONResponse(
+                {"error": "invalid_token", "error_description": _INVALID_TOKEN_DESCRIPTION},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Bearer error="invalid_token", '
+                        f'error_description="{_INVALID_TOKEN_DESCRIPTION}"'
+                    )
+                },
+            )
         hosted_request = provider_turn and "id" in message
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (

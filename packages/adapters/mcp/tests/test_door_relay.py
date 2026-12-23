@@ -1094,23 +1094,22 @@ async def test_hosted_company_reads_through_the_connector_relay(
             return response.json()["result"]
 
         eligible = case in ("room", "private", "stopped", "parallel")
+        catalogue = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "result": {
+                    "tools": [
+                        {"name": name, "inputSchema": {"type": "object"}}
+                        for name in ("read", "google_mail_draft", "revise")
+                    ],
+                },
+            }
+        )
         if eligible:
             wire.replies.extend(
                 (
-                    _json_reply(
-                        json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": 9,
-                                "result": {
-                                    "tools": [
-                                        {"name": name, "inputSchema": {"type": "object"}}
-                                        for name in ("read", "google_mail_draft", "revise")
-                                    ]
-                                },
-                            }
-                        )
-                    ),
+                    _json_reply(catalogue),
                     stop_after_send
                     if case == "stopped"
                     else parallel_tool
@@ -1243,14 +1242,15 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     ),
                 )
             token = await turn_token(origin, lease)
-            wire.replies.append(_json_reply(RESULT))
+            wire.replies.extend((_json_reply(catalogue), _json_reply(RESULT)))
+            assert [tool["name"] for tool in (await send(LIST))["tools"]] == ["read"]
             stop_reads.clear()
             assert await send(CALL) == json.loads(RESULT)["result"]
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
 
     if case == "source-unavailable":
         assert loads == 4, "a failed source read is never cached"
-    assert len(wire.calls) == (2 if eligible else 0) + (1 if case == "private" else 0)
+    assert len(wire.calls) == (2 if eligible else 0) + (2 if case == "private" else 0)
     assert setup.script.requests == claude_requests
 
 
