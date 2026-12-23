@@ -32,8 +32,6 @@ from .test_private_write import (
 )
 from .test_private_write import db_committing_engine as db_committing_engine
 from .test_private_write import db_committing_pool as db_committing_pool
-from .test_private_write import offered as offered
-from .test_private_write import opened as opened
 from .test_private_write import wire as wire
 from .test_private_write import world as world
 
@@ -61,7 +59,7 @@ async def _begin(world, monkeypatch, *reads, file_edits=(), chat=True):
 
 
 @pytest.fixture
-async def chat(world, opened, monkeypatch):
+async def chat(world, monkeypatch):
     """A person in two teams, in their own chat with an agent that may ask to save a note."""
     return await _begin(world, monkeypatch, "read", TEAMS)
 
@@ -245,7 +243,7 @@ async def test_a_change_daimon_stops_keeps_the_answer(world, chat):
     await _approve(world, chat, NOTE, send_changed, suffix=2, arguments=arguments)
 
 
-async def test_a_file_and_a_team_answer_are_kept_side_by_side(world, opened, monkeypatch):
+async def test_a_file_and_a_team_answer_are_kept_side_by_side(world, monkeypatch):
     chat = await _begin(world, monkeypatch, "read", TEAMS, file_edits=("doc_edit",))
     facts = FileFacts("1AbCdEf", "document", "Q4 plan", True)
 
@@ -262,7 +260,7 @@ async def test_a_file_and_a_team_answer_are_kept_side_by_side(world, opened, mon
     await _during_a_turn(world, chat, work)
 
 
-async def test_a_routine_leaves_no_answer(world, opened, monkeypatch):
+async def test_a_routine_leaves_no_answer(world, monkeypatch):
     await _begin(world, monkeypatch, "read", TEAMS, chat=False)
 
     async def during_the_fire():
@@ -278,7 +276,7 @@ async def test_a_routine_leaves_no_answer(world, opened, monkeypatch):
     await _run_private_routine(world, during_the_fire, _asks(NOTE))
 
 
-async def test_a_server_that_does_not_settle_teams_keeps_its_own_rule(world, opened, monkeypatch):
+async def test_a_server_that_does_not_settle_teams_keeps_its_own_rule(world, monkeypatch):
     """A receiver without the read asks for the change as before, with no team required."""
     chat = await _begin(world, monkeypatch, "read")
 

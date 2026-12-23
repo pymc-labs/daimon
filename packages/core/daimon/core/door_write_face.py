@@ -133,9 +133,15 @@ WAITING_APPROVAL_NOTICE = Notice(
 )
 
 
-def write_notices(done: str, expires_at: int, finished_at: int) -> dict[WriteProofStatus, Notice]:
+def write_notices(
+    done: str, expires_at: int, finished_at: int, *, private: bool = False
+) -> dict[WriteProofStatus, Notice]:
     return {
-        "pending": Notice("", "Only the person who asked can answer. Expires", expires_at),
+        "pending": Notice(
+            "",
+            "Expires" if private else "Only the person who asked can answer. Expires",
+            expires_at,
+        ),
         "approved": Notice("Approved.", "The change will start in a moment."),
         "claimed": Notice("Making the change…"),
         "done": Notice(_quote(done), "at", finished_at),
@@ -295,7 +301,7 @@ def render_write_face(
 ) -> Card | Refusal:
     """Show the recorded `arguments` on a card this place may show, whole or not at all.
 
-    Later states need the same requester's name as the first one.
+    A room keeps the same requester's name across card states.
     """
     words = server.door.card_in(tool, private=private)
     if words is None:
@@ -312,7 +318,9 @@ def render_write_face(
         exact = False
     try:
         _require(exact, "The recorded arguments can’t be read back exactly.")
-        notices = write_notices(words.done, facts.expires_at, facts.finished_at or 0)
+        notices = write_notices(
+            words.done, facts.expires_at, facts.finished_at or 0, private=private
+        )
         decision = notices[facts.status]
         _require(
             decision.when is None or 0 < decision.when <= _LAST_INSTANT,
@@ -320,9 +328,12 @@ def render_write_face(
         )
         irreversible = tool in server.door.cannot_undo
         accept = Button(_quote(words.button), "danger" if irreversible else "primary")
+        lines = tuple(_lines(words, arguments))
+        if not private:
+            lines = (*lines, Line("Requester", _requester_name(facts)))
         card = Card(
             _quote(words.question),
-            (*_lines(words, arguments), Line("Requester", _requester_name(facts))),
+            lines,
             "You can't undo this change." if irreversible else "",
             decision,
             (accept, Button("Cancel", "secondary")),

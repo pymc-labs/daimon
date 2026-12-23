@@ -2122,6 +2122,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
     from daimon.adapters.mcp import door_send, door_write_protocol
     from daimon.core import door_execution
     from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_approval import APPROVAL_ACCESS_CHANGED
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.stores.turn_origins import revoke_origin_read_stamp
     from daimon_door import CardWrite
@@ -2407,7 +2408,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         result = json.loads(response.body)["result"]
         (row,) = await _rows(read_setup)
         assert ended[-1] == {
-            "private": ("refused", "ineligible_session"),
+            "private": ("refused", "changed"),
             "held": ("refused", "ineligible_session"),
             "invalid_number": ("refused", "invalid"),
             "removed_agent": ("refused", "access"),
@@ -2424,10 +2425,16 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         }.get(case, ("answered", None))
         if case in {"private", "held", "invalid_number"}:
             assert row.status == "approved" and calls == []
-            assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+            # A private credential reaches the claim, where a room's row is not its own.
+            assert result["content"][0]["text"] == (
+                "A person needs to request and confirm this in chat."
+                if case == "private"
+                else REFUSE_WRITE_NEEDS_PERSON
+            )
         elif case == "removed_agent":
             assert row.status == "approved" and row.claimed_at is None and calls == []
             assert result["isError"]
+            assert result["content"][0]["text"] == APPROVAL_ACCESS_CHANGED
         elif case == "lost_commit":
             assert row.status == "claimed" and calls == []
             assert result["isError"]

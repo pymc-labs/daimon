@@ -2419,6 +2419,7 @@ async def run_prepared_turn_impl(
                             registration,
                             agent_id=admission.agent.id,
                             tool=call.tool_name,
+                            clock=now,
                         )
                         if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
                             return DOOR_CHECK_UNAVAILABLE

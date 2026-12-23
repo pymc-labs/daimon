@@ -1,16 +1,34 @@
 """A receiver supplies the words. Only the recorded values can fill them."""
 
+import ast
 import re
 from dataclasses import replace
+from inspect import getsource
 from itertools import product
 from typing import get_args
 from uuid import uuid4
 
 import pytest
-from daimon.core import door_write_face
+from daimon.core import door_comparison, door_issue, door_private, door_routine, door_write_face
+from daimon.core.authz import DenyReason
+from daimon.core.caller_proof import REFUSE_UNVERIFIED_COMPANY_EMAIL
 from daimon.core.config import DoorServer, McpIdentitySettings
+from daimon.core.discord_admission import DiscordFailure
+from daimon.core.dm_access import private_chat_refusal, private_turn_hold_refusal
+from daimon.core.door_approval import (
+    APPROVAL_ACCESS_CHANGED,
+    APPROVAL_ENDED,
+    APPROVAL_EXPIRED,
+    APPROVAL_UNAVAILABLE,
+    NO_COMPANY_EMAIL,
+    REFUSE_WRITE_RETRY,
+    approval_refusal_message,
+)
 from daimon.core.door_arguments import prepare_arguments
+from daimon.core.door_decision import ReadRefusalReason
+from daimon.core.door_execution import RefusalReason
 from daimon.core.door_registration import registration_digest
+from daimon.core.door_teams import TEAM_LEFT
 from daimon.core.door_write_face import (
     Button,
     Card,
@@ -25,8 +43,11 @@ from daimon.core.door_write_face import (
     render_stored_approval,
     render_write_face,
 )
+from daimon.core.signed_evidence import EvidenceReason
+from daimon.core.stores import write_proofs
 from daimon.core.stores.domain import WriteProofRow, WriteProofStatus
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from .factories.write_proofs import proof_values
 
@@ -410,6 +431,17 @@ def test_record_and_requester_must_be_displayable() -> None:
     for name in ("", " ", "\u200b\u3164", "A\u202e", "A\nB", "A (me@example.org)"):
         assert _render({}, replace(_FACTS, requester=Requester("requester", name))) == _NO_NAME
 
+    private = render_write_face(
+        server=_server(cards={"change": _WORDS | {"private": True}}),
+        tool="change",
+        arguments="{}",
+        facts=replace(_FACTS, requester=Requester("requester", "")),
+        private=True,
+    )
+    assert isinstance(private, Card)
+    assert private.lines == ()
+    assert private.decision == Notice("", "Expires", 100)
+
 
 def test_status_is_distinct_from_success() -> None:
     states: dict[WriteProofStatus, Notice] = {
@@ -431,6 +463,86 @@ def test_status_is_distinct_from_success() -> None:
         assert face.lines == (_REQUESTER,)
     assert _render({}, replace(_FACTS, status="done")) == _NO_TIME
     assert _render({}, replace(_FACTS, expires_at=0)) == _NO_TIME
+
+
+def test_every_approval_refusal_has_words() -> None:
+    reasons = {
+        *get_args(RefusalReason.__value__),
+        *get_args(ReadRefusalReason.__value__),
+        *get_args(DiscordFailure.__value__),
+        *get_args(EvidenceReason.__value__),
+        *(f"delivery_{reason}" for reason in get_args(DenyReason)),
+        # The adapter's local end state and a stale evidence check.
+        "ended",
+        "stale",
+        # Permission failures from require_public_discord_permission.
+        "writers_none",
+        "own_agents_only",
+        "runs_elsewhere",
+        NO_COMPANY_EMAIL,
+    }
+    # The write path also forwards literal reasons from these shared checks.
+    for source in (door_issue, door_private, door_comparison, door_routine.live_private_proof):
+        for node in ast.walk(ast.parse(getsource(source))):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id in ("WriteAuthorityRefused", "CallerRefused") and node.args:
+                reason = node.args[0]
+                if isinstance(reason, ast.Constant) and isinstance(reason.value, str):
+                    reasons.add(reason.value)
+            if node.func.id == "AdmissionDenied":
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg == "reason"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        reasons.add(keyword.value.value)
+    for check in (private_chat_refusal, private_turn_hold_refusal):
+        for node in ast.walk(ast.parse(getsource(check))):
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant):
+                if isinstance(node.value.value, str):
+                    reasons.add(node.value.value)
+            elif isinstance(node, ast.IfExp):
+                for answer in (node.body, node.orelse):
+                    if isinstance(answer, ast.Constant) and isinstance(answer.value, str):
+                        reasons.add(answer.value)
+
+    claim_outcomes = {
+        write_proofs.Outcome[node.attr].value
+        for node in ast.walk(ast.parse(getsource(write_proofs._claim)))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "Outcome"
+    }
+    # These outcomes have their own route in claim_write.
+    reasons.update(claim_outcomes - {"already_done", "claimed", "unconfirmed", "wait"})
+
+    with capture_logs() as logs:
+        for reason in sorted(reasons):
+            assert approval_refusal_message(reason)
+    assert logs == []
+
+    expected = {
+        "no_eligible_space": APPROVAL_ACCESS_CHANGED,
+        "not_internal": APPROVAL_ACCESS_CHANGED,
+        "delivery_invoker_not_allowed": APPROVAL_ACCESS_CHANGED,
+        "changed": APPROVAL_ACCESS_CHANGED,
+        "cancelled": APPROVAL_ENDED,
+        "invocation": APPROVAL_ENDED,
+        "expired": APPROVAL_EXPIRED,
+        "unavailable": REFUSE_WRITE_RETRY,
+        "synchronizing": REFUSE_WRITE_RETRY,
+        "stale": REFUSE_WRITE_RETRY,
+        NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+        "team_left": TEAM_LEFT,
+    }
+    assert {reason: approval_refusal_message(reason) for reason in expected} == expected
+    with capture_logs() as logs:
+        assert approval_refusal_message("unknown_reason") == APPROVAL_UNAVAILABLE
+    assert [(entry["event"], entry["reason"]) for entry in logs] == [
+        ("door.unknown_approval_refusal", "unknown_reason")
+    ]
 
 
 def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:

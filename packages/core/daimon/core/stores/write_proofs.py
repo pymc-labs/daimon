@@ -552,6 +552,11 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             if ended is not None:
                 return Result(ended, row)
             if row.status == "approved" and isinstance(authority, Live):
+                group = _repeat_group(facts.rows, _subject(row), _stored_arguments(row))
+                if any(peer.status == "done" for peer in group):
+                    return Result(
+                        Outcome.RETIRED, await _finish(session, row, "retired", facts.now)
+                    )
                 return Result(Outcome.UNCHANGED, row)
             return Result(Outcome.REFUSED)
         case _RecoverApproved():
@@ -866,6 +871,8 @@ async def _answer(session: AsyncSession, event: Press, facts: _Facts, row: Write
         retired = await _finish(session, row, "retired", facts.now)
         await _retire_unused(session, [peer for peer in group if peer.id != row.id], facts.now)
         return Result(Outcome.RETIRED, retired)
+    if event.answer == Answer.APPROVE and any(peer.status == "done" for peer in group):
+        return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
     # Press before complete posting, or without established live authority.
     if not row.card.posted or not isinstance(authority, Live):
         return Result(Outcome.UNCHANGED)
@@ -916,6 +923,49 @@ async def _confirm_failed(session: AsyncSession, facts: _Facts, row: WriteProofR
     if row.status in _UNUSED:
         return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
     return Result(Outcome.UNCHANGED)
+
+
+async def prior_send_approval(
+    session: AsyncSession,
+    *,
+    tenant: UUID,
+    account: UUID,
+    agent: UUID,
+    origin: UUID,
+    token: UUID,
+    server: str,
+    tool: str,
+    arguments: ExactArguments,
+) -> WriteProofStatus | None:
+    """Recover wording context for a failed send. This never grants authority."""
+    states: tuple[WriteProofStatus, ...] = (
+        "unconfirmed",
+        "claimed",
+        "done",
+        "approved",
+        "expired",
+        "retired",
+        "failed",
+    )
+    rows = await session.scalars(
+        select(WriteProof).where(
+            WriteProof.tenant_id == tenant,
+            WriteProof.account_id == account,
+            WriteProof.agent_id == agent,
+            WriteProof.server == server,
+            WriteProof.tool == tool,
+            WriteProof.evidence["execution"]["origin_id"].astext == str(origin),
+            WriteProof.evidence["execution"]["token_id"].astext == str(token),
+            WriteProof.answered_at.is_not(None),
+            WriteProof.status.in_(states),
+        )
+    )
+    matches = {
+        row.status
+        for stored in rows
+        if arguments.matches(_stored_arguments(row := WriteProofRow.model_validate(stored)))
+    }
+    return next((state for state in states if state in matches), None)
 
 
 async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
