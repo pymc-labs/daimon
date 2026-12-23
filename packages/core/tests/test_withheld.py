@@ -143,7 +143,7 @@ def test_existing_valid_documents_have_the_expected_withholding_eligibility(
         if withheld_on_read(read_document(text), positive_answer):
             eligible.add(path.name)
 
-    assert document_count == 32, "all qualifying recorded documents were checked"
+    assert document_count == 35, "all qualifying recorded documents were checked"
     assert eligible == {"room-search.json", "room-with-own.json", "outside-with-own.json"}, (
         "only the recorded comparisons qualify"
     )

@@ -227,9 +227,10 @@ class LiveCaller:
 
 @dataclass(frozen=True, slots=True)
 class PersonalCaller:
-    """A person's own client, signed in with their own key or sign-in: it only reads, and only
-    in their own private place when it is placed. A credential held to a room is an
-    `ObserverCaller` instead."""
+    """A person's own client, signed in with their own key or sign-in: it reads, or makes one
+    write that person approved (`CardWrite`), and only in their own private place when it is
+    placed; a write is always placed. A credential held to a room is an `ObserverCaller`
+    instead."""
 
     person: Person
 
@@ -310,8 +311,10 @@ class Read:
 
 @dataclass(frozen=True, slots=True)
 class CardWrite:
-    """The person approved exactly this write on a card. `id` names the approval; `op` is the
-    digest of the server, the tool and the signed arguments string (CONTRACT section 5)."""
+    """The person approved exactly this write. From a live caller: on a card Daimon showed. From
+    a person's own client: that client, signed in as the person, sent back exactly this change.
+    Daimon did not see a person approve it. `id` names the approval; `op` is the digest of the
+    server, the tool and the signed arguments string (CONTRACT section 5)."""
 
     id: str
     op: str
@@ -335,7 +338,32 @@ class GateOff:
         _digest(self.op, "operation.op")
 
 
-Operation = Read | CardWrite | GateOff
+FILE_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
+"""One Google file id. Narrower than the general identifier rule: it goes into a request path."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileGrantWrite:
+    """The person let Daimon edit one file for a while. `id` names that permission, for logs;
+    `op` is the digest of the server, the tool and the signed arguments string, as a card's is;
+    `file` is the one file; `until` is when the permission ends, in whole Unix seconds. No person
+    read these exact arguments."""
+
+    id: str
+    op: str
+    file: str
+    until: int
+
+    def __post_init__(self) -> None:
+        _identifier(self.id, "operation.id")
+        _digest(self.op, "operation.op")
+        if type(self.file) is not str or FILE_ID.fullmatch(self.file) is None:
+            raise ValueError("operation.file must be one file id")
+        if type(self.until) is not int or self.until <= 0:
+            raise ValueError("operation.until must be a positive whole number of seconds")
+
+
+Operation = Read | CardWrite | GateOff | FileGrantWrite
 """What Daimon authorized this call to do."""
 
 
@@ -537,7 +565,7 @@ class Document:
     def __post_init__(self) -> None:
         _identifier(self.server, "server")
         _instance(self.caller, _CALLERS, "caller")
-        _instance(self.operation, (Read, CardWrite, GateOff), "operation")
+        _instance(self.operation, (Read, CardWrite, GateOff, FileGrantWrite), "operation")
         _instance(self.place, (Off, Unreadable, Unplaced, Placed), "place")
         _caller_fits(self.caller, self.operation, self.place)
 
@@ -546,14 +574,21 @@ def _caller_fits(caller: Caller, operation: Operation, place: Place) -> None:
     """CONTRACT section 3's rules on who may be authorized for what, where."""
     placed = place if isinstance(place, Placed) else None
     reads = isinstance(operation, Read)
-    private_read = reads and placed is not None and placed.kind == "private"
+    private = placed is not None and placed.kind == "private"
+    private_read = reads and private
+    if isinstance(operation, FileGrantWrite) and not (
+        private and isinstance(caller, LiveCaller | PersonalCaller)
+    ):
+        raise ValueError("only a person in their private place edits a file they allowed")
     match caller:
         case LiveCaller():
             if isinstance(operation, GateOff) and operation.by == "routine":
                 raise ValueError("a person asking now is never approved as a routine")
         case PersonalCaller():
-            if not reads:
-                raise ValueError("a person's own client only reads")
+            if isinstance(operation, GateOff):
+                raise ValueError("a person's own client never writes without an approval")
+            if not reads and placed is None:
+                raise ValueError("a person's own client writes only in their private place")
             if placed is not None and placed.kind != "private":
                 raise ValueError("a person's own client is placed only in their private place")
         case UnattendedCaller() | ObserverCaller():
@@ -651,13 +686,21 @@ def _person(value: JsonValue) -> Person:
 
 
 def _operation(value: JsonValue) -> Operation:
-    kind = _tag(value, "operation", "kind", ("read", "card_write", "gate_off"))
+    kind = _tag(value, "operation", "kind", ("read", "card_write", "gate_off", "file_grant"))
     if kind == "read":
         _exactly(value, "a read", "kind")
         return Read()
     if kind == "card_write":
         fields = _exactly(value, "a card write", "kind", "id", "op")
         return CardWrite(_text(fields["id"], "operation.id"), _text(fields["op"], "operation.op"))
+    if kind == "file_grant":
+        fields = _exactly(value, "a file permission", "kind", "id", "op", "file", "until")
+        return FileGrantWrite(
+            _text(fields["id"], "operation.id"),
+            _text(fields["op"], "operation.op"),
+            _text(fields["file"], "operation.file"),
+            _count(fields["until"], "operation.until"),
+        )
     fields = _exactly(value, "a write without a card", "kind", "by", "op")
     return GateOff(
         _choice(fields["by"], "operation.by", get_args(_By)), _text(fields["op"], "operation.op")
@@ -828,6 +871,8 @@ def _wire_operation(operation: Operation) -> dict[str, JsonValue]:
             return {"kind": "card_write", "id": card, "op": op}
         case GateOff(by=by, op=op):
             return {"kind": "gate_off", "by": by, "op": op}
+        case FileGrantWrite(id=grant, op=op, file=file, until=until):
+            return {"kind": "file_grant", "id": grant, "op": op, "file": file, "until": until}
 
 
 def _wire_place(place: Place) -> dict[str, JsonValue]:

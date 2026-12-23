@@ -33,6 +33,8 @@ Code = Literal[
     # stage `approval`: a write without an approval for exactly this call
     "needs_a_card",
     "different_call",
+    "other_file",
+    "grant_ended",
 ]
 """Why a request is refused. A code never changes meaning: key your own answers by it."""
 
@@ -82,6 +84,10 @@ def _said(code: Code) -> tuple[Stage, str]:
             return "approval", "nobody approved this change: it needs a card"
         case "different_call":
             return "approval", "the approval that came with this was given for a different call"
+        case "other_file":
+            return "approval", "the permission was given for another file"
+        case "grant_ended":
+            return "approval", "the permission to edit this file is over, or lasts too long"
         case _:
             assert_never(code)
 
