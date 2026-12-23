@@ -52,6 +52,7 @@ KEPT_AS_HISTORY: frozenset[str] = frozenset(
         "workflow_run_events",
         "security_audit_events",
         "write_proofs",
+        "company_data_changes",
     }
 )
 

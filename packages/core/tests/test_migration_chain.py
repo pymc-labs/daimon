@@ -9,6 +9,7 @@ preview branch is compared without the objects main's branch changes.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -26,7 +27,17 @@ from daimon.core._models import Base, WriteProof
 from daimon.testing.db import DatabasePreflight, build_test_engine, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.migrations import load_migration
-from sqlalchemy import JSON, Connection, Text, insert, inspect, select, text, update
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Connection,
+    Text,
+    insert,
+    inspect,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -391,6 +402,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             "discord_signed_evidence",
             "erasure_work",
             "door_offers",
+            "company_data_changes",
+            "company_data_switch",
         }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}
@@ -585,6 +598,18 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             if c["name"] == "ck_door_offers_kind"
         ]
         assert all(f"'{name}'" in offer_kind["sqltext"] for name in ("file", "teams"))
+        # `compare_metadata` ignores checks: compare their names and the values they allow.
+        for table in ("company_data_changes", "company_data_switch"):
+            mapped = {
+                str(c.name): set(re.findall(r"'(\w+)'", str(c.sqltext)))
+                for c in Base.metadata.tables[table].constraints
+                if isinstance(c, CheckConstraint)
+            }
+            stored = {
+                str(c["name"]): set(re.findall(r"'(\w+)'", c["sqltext"]))
+                for c in inspector.get_check_constraints(table)
+            }
+            assert mapped == stored and mapped, table
     # The usage table retains legacy repair columns intentionally absent from
     # the ORM. Compare only the two columns introduced by this chain.
     usage_columns = {c["name"]: c for c in inspector.get_columns("usage_reconcile_progress")}

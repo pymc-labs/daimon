@@ -31,6 +31,7 @@ from daimon.core.stores import (
     agent_posts,
     artifact_pages,
     away,
+    company_data_changes,
     credential_requests,
     direct_messages,
     dm_access,
@@ -763,6 +764,13 @@ ERASABLE: tuple[Erasable, ...] = (
     replace(
         by_account("door_offers", (door_offers.count_for_account, door_offers.delete_for_account)),
         tables=("door_offers",),
+    ),
+    by_account(
+        "company_data_changes",
+        (
+            company_data_changes.count_changes_for_account,
+            company_data_changes.delete_changes_for_account,
+        ),
     ),
     # The person's agent picks, personal routing rules and listed-grant entries.
     by_account("dm_picks", (dm_access.count_picks_for_account, dm_access.delete_picks_for_account)),

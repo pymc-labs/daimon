@@ -89,6 +89,10 @@ def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
         summary_line(preview.model_copy(update={"watches": PurgePreviewRow(count=2, example=None)}))
         == "1 linked account, 2 routines, 2 page watches, saved settings"
     )
+    changes = {"company_data_changes": PurgePreviewRow(count=2, example=None)}
+    assert "2 company data changes from your app" in summary_line(
+        preview.model_copy(update=changes)
+    )
     assert summary_line(PurgePreview(**{name: empty for name in values})) == "nothing listed here"
     assert DELETE_PAUSED == (
         "Deleting your account is paused during the event.\n\n"
@@ -1085,6 +1089,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mcp_tokens": "mcp_tokens",
         "tag_opt_outs": "tag_opt_outs",
         "door_offers": "door_offers",
+        "company_data_changes": "company_data_changes",
         "dm_picks": "dm_picks",
         "dm_rules": "dm_rules",
         "dm_grant_users": "dm_grant_users",
@@ -1227,6 +1232,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             ),
             "accounts.id FKs; workflows.erase_for_account",
         ),
+        "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
         "workspace_admins": "account_id FK -> accounts.id",

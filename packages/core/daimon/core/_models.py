@@ -2941,6 +2941,89 @@ class DeploymentIdentity(Base):
     created_at: Mapped[TsNow]
 
 
+class CompanyDataSwitch(Base):
+    """Whether people's own apps may change company data. One row; turning it off adds one to
+    `generation`, which voids every change prepared under an earlier number."""
+
+    __tablename__ = "company_data_switch"
+    __table_args__ = (CheckConstraint("singleton", name="ck_company_data_switch_singleton"),)
+
+    singleton: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    enabled: Mapped[bool]
+    generation: Mapped[int]
+    changed_at: Mapped[TsNow]
+
+
+class CompanyDataChange(Base):
+    """One change an agent prepared, which only the same person's own app can confirm.
+
+    `conversation` is the agent chat's grant. `arguments` is what is sent; `change` and
+    `details` are the words the person saw. `dispatch_started_at` is committed before the first
+    byte leaves. The values go a day after the change ended; the row goes after 30 days.
+    """
+
+    __tablename__ = "company_data_changes"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_company_data_changes_code"),
+        CheckConstraint(
+            "status IN ('waiting','expired','claimed','changed','unchanged','needs_input',"
+            "'partial','refused','not_sent','unknown')",
+            name="ck_company_data_changes_status",
+        ),
+        CheckConstraint(
+            "kind IN ('everyday','sensitive','file')", name="ck_company_data_changes_kind"
+        ),
+        CheckConstraint(
+            "(claimed_at IS NULL) = (claim_id IS NULL)"
+            " AND (dispatch_started_at IS NULL OR claimed_at IS NOT NULL)",
+            name="ck_company_data_changes_claim",
+        ),
+        Index(
+            "uq_company_data_changes_waiting",
+            "platform_user_id",
+            "tenant_id",
+            "agent_id",
+            "conversation",
+            "server",
+            "tool",
+            "match_hash",
+            unique=True,
+            postgresql_where=text("status = 'waiting'"),
+        ),
+        Index("ix_company_data_changes_person", "platform_user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+    platform_user_id: Mapped[str]
+    agent_id: Mapped[uuid.UUID]
+    conversation: Mapped[str]
+    server: Mapped[str]
+    registration: Mapped[str]
+    tool: Mapped[str]
+    kind: Mapped[str]
+    arguments: Mapped[str]
+    match_hash: Mapped[str]
+    change: Mapped[str]
+    details: Mapped[str | None]
+    code: Mapped[str]
+    generation: Mapped[int]
+    status: Mapped[str]
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+    claimed_at: Mapped[datetime | None]
+    claim_id: Mapped[uuid.UUID | None]
+    dispatch_started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    result: Mapped[str | None]
+    data: Mapped[str | None]
+
+
 class HubOAuthKv(Base):
     """Backing table for the hub login proxies' key-value store.
 
