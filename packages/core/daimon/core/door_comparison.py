@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeGuard, cast
-from uuid import UUID
 
 import structlog
 from anthropic.types.beta import (
@@ -24,7 +23,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource imp
 )
 from daimon.core.access_policy import TenantAccessPolicy, with_public_thread_room
 from daimon.core.authz import AgentRef, build_agent_ref, build_subject, build_turn_place
-from daimon.core.config import DoorServer, Settings, SignedServerName
+from daimon.core.config import DoorServer, Settings
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_AGENT_CHAT,
     MA_METADATA_KEY_CHANNEL,
@@ -43,7 +42,6 @@ from daimon.core.door_selection import (
     DoorConnections,
     agent_arrays,
     checked_door_arrays,
-    declared_door_choice,
     door_conflicts,
     door_declaration,
     door_pair,
@@ -56,20 +54,17 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts
+from daimon.core.mcp_auth import DoorAuthority
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
-    DoorMount,
-    DoorSlot,
     MaTool,
     SessionSnapshot,
 )
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
-    ProofDigest,
     Role,
     ThreadSessionRow,
     TurnOriginRow,
@@ -81,7 +76,7 @@ from daimon.core.turn.admission import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import Document, History, LiveCaller, Placed, Read
-from pydantic import HttpUrl, TypeAdapter
+from pydantic import HttpUrl
 
 log = structlog.get_logger(__name__)
 
@@ -99,25 +94,6 @@ def _known_seals(value: object) -> TypeGuard[tuple[str, ...]]:
         return False
     items = cast("tuple[object, ...]", value)
     return all(_seal_id(item) for item in items) and len(set(items)) == len(items)
-
-
-def _validated_mount(snapshot: SessionSnapshot) -> DoorMount | None:
-    try:
-        if (
-            snapshot.door_mount is None
-            or not _nonblank(snapshot.vault_id)
-            or not _nonblank(snapshot.chat_session_id)
-        ):
-            return None
-        mount = DoorMount.model_validate(snapshot.door_mount)
-        fields: dict[str, object] = {
-            name: getattr(snapshot, name) for name in SessionSnapshot.model_fields
-        }
-        fields["door_mount"] = mount
-        SessionSnapshot.model_validate(fields)
-        return mount
-    except (AttributeError, RecursionError, TypeError, ValueError):
-        return None
 
 
 def _slot_matches(
@@ -140,8 +116,9 @@ def recorded_door_registration(
 ) -> DoorRegistration | None:
     """Resolve the live address from the exact receiver binding recorded at creation."""
     root = settings.mcp.public_url
-    if snapshot.declared_receivers and root is not None:
-        registration = registration.for_session(str(root))
+    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+        return None
+    registration = registration.for_session(str(root))
     declaration = door_declaration(settings, registration)
     if declaration is not None and any(
         slot.name == registration.name and _slot_matches(slot, registration, declaration)
@@ -149,36 +126,6 @@ def recorded_door_registration(
     ):
         return registration
     return None
-
-
-def installed_slot(
-    settings: Settings,
-    facts: DoorTokenFacts,
-    snapshot: SessionSnapshot,
-) -> DoorSlot | None:
-    registration = facts.authority.registration
-    try:
-        declaration = door_declaration(settings, registration)
-        if declaration is None or facts.authority.relay.agent_name not in declaration.agents:
-            return None
-    except (AttributeError, RecursionError, TypeError, ValueError):
-        return None
-    mount = _validated_mount(snapshot)
-    if mount is None:
-        return None
-    slots = [
-        slot for slot in snapshot.active_legacy_receiver_slots if slot.name == registration.name
-    ]
-    if len(slots) != 1:
-        return None
-    (slot,) = slots
-    if not _slot_matches(slot, registration, declaration) or facts.jti != UUID(slot.first_jti):
-        return None
-    return slot
-
-
-_PROOF_DIGEST: TypeAdapter[str] = TypeAdapter(ProofDigest)
-_PROOF_SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:
@@ -220,13 +167,9 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
         elif not _nonblank(place.thread_id):
             return False
 
-    first_mount = _validated_mount(first)
-    latest_mount = _validated_mount(latest)
     return (
-        # A session has no mount, or the same valid one both times.
-        (first_mount is None) == (first.door_mount is None)
-        and (latest_mount is None) == (latest.door_mount is None)
-        and first_mount == latest_mount
+        first.door_mount is None
+        and latest.door_mount is None
         and first.receiver_bindings == latest.receiver_bindings
         and first.receiver_vault_id == latest.receiver_vault_id
         and first.receiver_only == latest.receiver_only
@@ -281,8 +224,7 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
 
 
 def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> bool:
-    mount = _validated_mount(snapshot)
-    if (mount is None and snapshot.door_mount is not None) or type(vault_ids) is not list:
+    if snapshot.door_mount is not None or type(vault_ids) is not list:
         return False
     ids = cast("list[object]", vault_ids)
     if not all(_nonblank(value) for value in ids):
@@ -292,13 +234,6 @@ def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> boo
         len(members) == len(ids)
         and snapshot.vault_id in members
         and (snapshot.receiver_vault_id is None or snapshot.receiver_vault_id in members)
-        and (
-            mount is None
-            or (
-                mount.relay_vault_id in members
-                and (mount.execution_vault_id is None or mount.execution_vault_id in members)
-            )
-        )
     )
 
 
@@ -559,57 +494,15 @@ def relay_scope_clear(
     try:
         if not isinstance(settings.mcp.public_url, HttpUrl):
             return False
-        mount = _validated_mount(snapshot)
-        if mount is None and snapshot.door_mount is not None:
+        if snapshot.door_mount is not None:
             return False
         saved_servers, _ = agent_arrays(saved)
-        servers, tools = _effective_arrays(session)
-        unscoped = settings.mcp_identity.unscoped_names
-        eligible = eligible_door_registrations(settings)
-        public_url = str(settings.mcp.public_url)
-        proved_indices: set[int] = set()
-        for registration in eligible:
-            if snapshot.declared_receivers:
-                recorded = recorded_door_registration(settings, snapshot, registration)
-                if recorded is None:
-                    continue
-                registration = recorded
-            name = registration.name
-            declaration = door_declaration(settings, registration)
-            if (
-                declaration is None
-                or declaration.channel_scoped is not False
-                or (
-                    mount is not None
-                    and not any(
-                        slot.name == name and _slot_matches(slot, registration, declaration)
-                        for slot in snapshot.active_legacy_receiver_slots
-                    )
-                )
-                or saved.name != snapshot.agent_name
-                or saved.name not in declaration.agents
-            ):
-                continue
-            indices = [index for index, server in enumerate(servers) if server.name == name]
-            toolsets = [
-                tool
-                for tool in tools
-                if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == name
-            ]
-            if len(indices) != 1 or len(toolsets) != 1 or not toolsets[0].configs:
-                continue
-            if door_pair_present(
-                declared_door_choice(registration, declaration),
-                servers=servers,
-                tools=tools,
-                tool_name=toolsets[0].configs[0].name,
-            ):
-                proved_indices.add(indices[0])
-        urls = (
-            *(server.url for server in saved_servers),
-            *(server.url for index, server in enumerate(servers) if index not in proved_indices),
+        servers, _ = _effective_arrays(session)
+        return not agent_has_identity_relay(
+            (server.url for server in (*saved_servers, *servers)),
+            public_url=str(settings.mcp.public_url),
+            unscoped=settings.mcp_identity.unscoped_names,
         )
-        return not agent_has_identity_relay(urls, public_url=public_url, unscoped=unscoped)
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False
 
@@ -630,9 +523,7 @@ def installed_door_pairs(
     matches the current registration. A server the agent has under that name or address
     takes its place. Nothing is ever installed here.
     """
-    if (snapshot.door_mount is not None and _validated_mount(snapshot) is None) or (
-        not snapshot.receiver_bindings
-    ):
+    if snapshot.door_mount is not None or not snapshot.receiver_bindings:
         return ()
     try:
         live_servers, live_tools = _effective_arrays(session)

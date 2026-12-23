@@ -34,7 +34,7 @@ from mux.contracts.ids import Provider
 from mux.contracts.resources import Agent, MCPConnection
 from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, MCPToolset, agent_tools
 from mux.drivers.selfhosted import agent_tool_policy
-from mux.profiles import MANAGED_AGENTS, backend_profile, get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS, backend_profile, get_profile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .names import Hit, Name, Table, tool_name
@@ -595,7 +595,10 @@ def _plan_agent(
         lines.append(f"{who} blocked. {door.name} does not list this agent")
         review = True
     if source and record is not None:
-        lines.append(f"{who} blocked. {door.name} cannot serve an agent Daimon holds itself")
+        if record.spec.model.provider in DAIMON_RECORD_PROVIDERS:
+            lines.append(f"{who} blocked. This command can only move Claude agents")
+        else:
+            lines.append(f"{who} blocked. {door.name} cannot serve an agent Daimon holds itself")
         review = True
     staying = (url for name, url in bindings.items() if name not in saved.source_names)
     relays = identity_relay_urls(staying, public_url=public_url)

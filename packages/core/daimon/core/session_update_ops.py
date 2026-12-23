@@ -110,8 +110,6 @@ _RUNNING_MARKER = "while session is running"
 
 
 class _ReceiverRefreshArgs(TypedDict, total=False):
-    receiver_vault_id: str
-    receiver_urls: tuple[str, ...]
     receiver_session_vault_id: str
     receiver_session_urls: tuple[str, ...]
 
@@ -296,7 +294,6 @@ async def apply_update_ops(
     )
     snapshot = recorded
     receiver_only = recorded.receiver_only
-    door_mount = recorded.door_mount
     receiver_vault_id = recorded.receiver_vault_id
     chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
@@ -352,11 +349,6 @@ async def apply_update_ops(
             mounted_vaults = tuple(
                 vault_id for vault_id in mounted_vaults if vault_id != scoped_vault
             )
-        elif door_mount is not None:
-            receiver = {
-                "receiver_vault_id": door_mount.relay_vault_id,
-                "receiver_urls": door_mount.receiver_urls,
-            }
         elif receiver_vault_id is not None:
             receiver = {
                 "receiver_session_vault_id": receiver_vault_id,
@@ -504,16 +496,6 @@ async def apply_update_ops(
                             )
                         }
                     )
-                if door_mount is not None:
-                    old_slots = recorded.active_legacy_receiver_slots
-                    active = tuple(slot.name for slot in old_slots if slot.name in kept)
-                    if len(active) != len(old_slots):
-                        snapshot = snapshot.model_copy(
-                            update={
-                                "legacy_receiver_names": active,
-                                "has_declared_receiver": True,
-                            }
-                        )
                 declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
                 if scoped_vault is not None and promotes_receiver:
                     assert mcp.public_url is not None and mcp.jwt_secret is not None

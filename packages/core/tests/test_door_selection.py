@@ -194,6 +194,42 @@ def test_selection_requires_explicit_current_registrations() -> None:
 
 
 @pytest.mark.parametrize(
+    ("agent_id", "saved_provider", "caller_provider", "allowed"),
+    [
+        ("dm_agent_reader", "openai", "openai", True),
+        ("dm_agent_reader", "gemini", "gemini", True),
+        ("dm_agent_reader", "openai", "anthropic", False),
+        ("dm_agent_reader", "anthropic", "gemini", False),
+        ("sh_agent_reader", "openai", "gemini", False),
+    ],
+)
+def test_receiver_record_kind_requires_the_callers_provider(
+    agent_id, saved_provider, caller_provider, allowed
+) -> None:
+    from daimon.core.door_selection import eligible_agent_doors, saved_agent_matches
+
+    saved = ma_agent(id=agent_id, tenant_id=TENANT, name="reader")
+    saved = saved.model_copy(
+        update={"model": saved.model.model_copy(update={"provider": saved_provider})}
+    )
+    for agent, expected in (
+        (saved, allowed),
+        (saved.model_copy(update={"archived_at": NOW}), False),
+    ):
+        assert bool(eligible_agent_doors(_settings(), agent, provider=caller_provider)) is expected
+        assert (
+            saved_agent_matches(
+                agent,
+                tenant_id=TENANT,
+                ma_agent_id=agent_id,
+                agent_name="reader",
+                provider=caller_provider,
+            )
+            is expected
+        )
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"entry": "handle"},
@@ -467,7 +503,9 @@ async def test_selection_checks_applicable_database_connections(
 
     def connection_url(name):
         registration = registrations[name]
-        return registration.local_url if endpoint == "local" else registration.upstream_url
+        if endpoint == "local":
+            return registration.for_session(str(settings.mcp.public_url)).local_url
+        return registration.upstream_url
 
     tenant = await make_tenant(db_session, workspace_id="400", id=TENANT)
     account = await make_account(db_session, tenant=tenant, id=ACCOUNT)
@@ -570,6 +608,9 @@ async def test_selection_checks_applicable_database_connections(
     expected_clear = {"pending", "other-person", "other-agent"}
     saved = ma_agent(name="reader", tenant_id=TENANT)
     for choice in inputs["choices"]:
+        choice = replace(
+            choice, registration=choice.registration.for_session(str(settings.mcp.public_url))
+        )
         server, toolset = door_pair(choice)
         effective = ma_session(agent=ma_session_agent(mcp_servers=[server], tools=[toolset]))
         assert ordinary_connections_clear(effective, saved, choice, "summary", connections) is (

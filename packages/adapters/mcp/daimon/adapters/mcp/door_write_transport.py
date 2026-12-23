@@ -325,7 +325,18 @@ class _Reader:
         return value
 
     async def end(self) -> None:
-        if self.buffer or await self.receive():
+        """Check that nothing follows a complete answer.
+
+        Its length or last chunk already proved that it is whole, so a peer may close
+        without a TLS goodbye, as Google's front end does.
+        """
+        if self.buffer:
+            raise ValueError(_INVALID)
+        try:
+            surplus = await self.receive()
+        except ssl.SSLEOFError:
+            return
+        if surplus:
             raise ValueError(_INVALID)
 
 

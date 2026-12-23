@@ -1264,6 +1264,38 @@ async def test_receiver_discovery_keeps_rejected_credential_responses(
         assert (response.status_code, response.content) == (401, b"")
 
 
+@pytest.mark.parametrize("case", ["valid", "malformed", "declared-size", "streamed-size"])
+async def test_receiver_request_body_is_bounded(discovery_app: Starlette, case: str) -> None:
+    received = []
+    headers = {}
+    chunks = [b'{"jsonrpc":"2.0",', b'"id":9,"method":"tools/list"}']
+    if case == "malformed":
+        chunks = [b'{"method":"tools/list","method":"tools/call"}']
+    elif case == "declared-size":
+        headers["Content-Length"] = str(MAX_BODY_BYTES + 1)
+    elif case == "streamed-size":
+        chunks = [b" " * MAX_BODY_BYTES, b"x"]
+
+    async def stream():
+        for chunk in chunks:
+            received.append(len(chunk))
+            yield chunk
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app),
+        base_url="https://daimon.example.com",
+    ) as client:
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, content=stream())
+
+    if case == "valid":
+        assert response.json() == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
+    elif case == "malformed":
+        assert response.json()["error"]["code"] == -32700
+    else:
+        assert (response.status_code, response.content) == (413, b"")
+    assert received == ([] if case == "declared-size" else list(map(len, chunks)))
+
+
 def _signed_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
     return rig.claims(
         external_id="guild-1",
@@ -1311,6 +1343,11 @@ async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
     assert seen[0] == seen[1] and not rig.signed
 
 
+HOSTED_WRITE_REFUSAL = (
+    "I can read company data, but I can’t make changes or save Gmail drafts here."
+)
+
+
 async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_sessionmaker):
     rig = await _make_rig(committing_sessionmaker, attended=True, private=True)
     rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
@@ -1323,7 +1360,7 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
             claims=_signed_claims(rig),
         )
     )
-    assert result["isError"] is True and _text(result) == REFUSE_WRITE_NEEDS_PERSON
+    assert result["isError"] is True and _text(result) == HOSTED_WRITE_REFUSAL
     assert not rig.signed and not rig.upstream.calls and not rig.posted
 
 
@@ -1356,7 +1393,7 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     refused = _result(
         await rig.send("tools/call", {"name": "write"}, claims=claims, key="data", relay=relay)
     )
-    assert refused["isError"] and _text(refused) == REFUSE_WRITE_NEEDS_PERSON
+    assert refused["isError"] and _text(refused) == HOSTED_WRITE_REFUSAL
     assert not rig.signed and not rig.upstream.raw_requests
 
     assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405

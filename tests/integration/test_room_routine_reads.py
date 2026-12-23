@@ -93,9 +93,7 @@ _ROOM_SPACE = {
 
 async def _start(world: World, *, declared: bool = True) -> None:
     world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
-    await world.start(
-        management=True, legacy=False, dm=True, declared=declared, reads=("read", _PERSONAL)
-    )
+    await world.start(management=True, dm=True, declared=declared, reads=("read", _PERSONAL))
     world.deps.settings.anthropic.api_key = SecretStr("sk-test")
     world.catalogue = json.dumps(
         {

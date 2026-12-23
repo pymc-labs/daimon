@@ -82,7 +82,6 @@ from daimon.core.door_creation import (
     install_session_doors,
     owned_door_session_id,
     revoke_app_chat,
-    revoke_session_doors,
     verify_session_mount,
 )
 from daimon.core.errors import StoreError
@@ -810,9 +809,6 @@ async def _cleanup_door_attempt(
     *,
     session_factory: Sessions,
     scope: Scope,
-    account_id: uuid.UUID,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
     attempt: DoorAttempt,
     router_session_id: uuid.UUID | None,
     app_access: AppSessionAccess | None,
@@ -826,20 +822,6 @@ async def _cleanup_door_attempt(
             session_factory,
             "router",
             lambda: _close_github_router_session(session_factory, router_session_id),
-        )
-
-    if attempt.issued_door_jtis:
-        await door_cleanup_step(
-            session_factory,
-            "revoke",
-            lambda: revoke_session_doors(
-                session_factory,
-                jtis=attempt.issued_door_jtis,
-                now=_door_now(),
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                uncertain_mint=attempt.mint_commit_uncertain,
-            ),
         )
 
     owned_id = attempt.owned_session_id
@@ -1262,7 +1244,7 @@ async def create_session(
         )
 
     if door_request is not None:
-        eligible = receiver_eligible(door_request)
+        eligible = session_kind is not None and receiver_eligible(door_request)
 
     door_attempt: DoorAttempt | None = None
     with (
@@ -1298,7 +1280,7 @@ async def create_session(
         )
         vault_id: str | None = None
         caller_vault_id: str | None = None
-        use_session_credential = eligible and session_kind is not None
+        use_session_credential = eligible
         chat_session_id = (
             str(uuid.uuid4())
             if caller_vault
@@ -1921,6 +1903,7 @@ async def create_session(
                         assert relay_session_key is not None
                         assert mcp_settings is not None and mcp_settings.jwt_secret is not None
                         door_attempt = DoorAttempt()
+                        assert session_kind is not None
                         installation = await install_session_doors(
                             anthropic,
                             sessions=session_factory,
@@ -1930,7 +1913,6 @@ async def create_session(
                             account_id=account_id,
                             tenant_id=tenant_id,
                             scope=scope,
-                            mapping_id=relay_session_key,
                             management_grant=chat_session_id,
                             execution_vault_id=execution_vault_id,
                             ordinary_vault_ids=ordinary_vault_ids,
@@ -1939,7 +1921,6 @@ async def create_session(
                             hidden=hidden,
                             policy=door_request.settings.tool_safety,
                             hold=hold,
-                            seal_ids=frozenset(origin_seal_ids),
                             credential_seal_ids=credential_seal_ids,
                             secret=mcp_settings.jwt_secret.get_secret_value().encode(),
                             attempt=door_attempt,
@@ -2017,9 +1998,7 @@ async def create_session(
                         ]
                         agent_argument = mounted_overrides
                         mounted_vault_ids = list(ordinary_vault_ids)
-                        if installation.mount is not None:
-                            mounted_vault_ids.insert(0, installation.mount.relay_vault_id)
-                        elif installation.receiver_only:
+                        if installation.receiver_only:
                             assert installation.receiver_vault_id is not None
                             mounted_vault_ids.insert(0, installation.receiver_vault_id)
 
@@ -2043,14 +2022,6 @@ async def create_session(
                         check_forward(session_factory)
                         await before_door_create()
                         check_forward(session_factory)
-                        if (
-                            installation.expires_at is not None
-                            and _door_now() >= installation.expires_at
-                        ):
-                            raise DoorFallback(
-                                "receiver installation failed", stage="registry"
-                            ) from None
-
                     try:
                         with single_attempt_mutation() if installation is not None else mutation:
                             created = await create()
@@ -2208,9 +2179,6 @@ async def create_session(
                             anthropic,
                             session_factory=session_factory,
                             scope=scope,
-                            account_id=account_id,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
                             attempt=door_attempt,
                             router_session_id=router_session_id,
                             app_access=app_access,

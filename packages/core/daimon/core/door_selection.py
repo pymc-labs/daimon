@@ -50,6 +50,7 @@ from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
+from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -378,12 +379,25 @@ def _receiver_declared_for(
     )
 
 
+def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> bool:
+    """Keep local records off Claude's lookup and allow hosted agent records on hosted turns."""
+    if not agent.id.startswith(DAIMON_ID_PREFIXES):
+        return True
+    return (
+        provider in DAIMON_RECORD_PROVIDERS
+        and agent.id.startswith("dm_agent_")
+        and "model" in agent.model_fields_set
+        and (agent.model.model_extra or {}).get("provider") in DAIMON_RECORD_PROVIDERS
+    )
+
+
 def eligible_agent_doors(
     settings: Settings,
     agent: BetaManagedAgentsAgent,
     *,
     candidates: Collection[DoorRegistration] | None = None,
     workspace: str | None = None,
+    provider: str = MANAGED_AGENTS.provider,
 ) -> list[tuple[DoorRegistration, DoorServer]]:
     """The eligible registrations this agent may read, before checking the room."""
     eligible = eligible_door_registrations(settings)
@@ -393,9 +407,10 @@ def eligible_agent_doors(
         public_url is None
         or not {"id", "name", "version"} <= agent.model_fields_set
         or not _nonblank(agent.id)
-        or agent.id.startswith(DAIMON_ID_PREFIXES)
+        or not receiver_record_allowed(agent, provider=provider)
         or not _nonblank(agent.name)
         or type(agent.version) is not int
+        or agent.archived_at is not None
     ):
         return []
     try:
@@ -833,6 +848,7 @@ def saved_agent_matches(
     tenant_id: uuid.UUID,
     ma_agent_id: str,
     agent_name: str,
+    provider: str = MANAGED_AGENTS.provider,
 ) -> bool:
     try:
         if (
@@ -843,7 +859,7 @@ def saved_agent_matches(
         metadata = cast("Mapping[object, object]", saved.metadata)
         return (
             _nonblank(saved.id)
-            and not saved.id.startswith(DAIMON_ID_PREFIXES)
+            and receiver_record_allowed(saved, provider=provider)
             and saved.id == ma_agent_id
             and _nonblank(saved.name)
             and saved.name == agent_name
@@ -951,7 +967,6 @@ async def select_door_mount(
     tools: Sequence[MaTool],
     hidden: frozenset[str],
     vault_ids: tuple[str, ...],
-    use_session_credential: bool = False,
     on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[DoorChoice, ...]:
     """Verify placed operations while the caller holds the agent writer transaction."""
@@ -960,16 +975,12 @@ async def select_door_mount(
 
     public_url = request.settings.mcp.public_url
     caller = request.caller
-    room_routine = use_session_credential and is_room_routine(caller)
+    room_routine = is_room_routine(caller)
     tenant_id = caller.tenant_id
     account_id = request.run_account if room_routine else caller.person
     if (
         public_url is None
-        or not (
-            _personal_caller(caller)
-            or room_routine
-            or (use_session_credential and _private_catalogue_caller(caller))
-        )
+        or not (_personal_caller(caller) or room_routine or _private_catalogue_caller(caller))
         or not isinstance(cast(object, tenant_id), uuid.UUID)
         or not isinstance(account_id, uuid.UUID)
         or not isinstance(cast(object, agent_id), uuid.UUID)
@@ -1087,9 +1098,7 @@ async def select_door_mount(
         choice
         for choice in applicable
         if not door_conflicts(
-            choice.registration.for_session(str(public_url))
-            if use_session_credential
-            else choice.registration,
+            choice.registration.for_session(str(public_url)),
             saved=saved,
             servers=effective_servers,
             tools=effective_tools,

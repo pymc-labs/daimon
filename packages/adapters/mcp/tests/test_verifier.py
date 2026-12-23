@@ -1406,8 +1406,10 @@ async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
 ) -> None:
     from daimon.core.config import Settings
     from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import DOOR_CLAIM, RelayBinding
+
+    from packages.core.tests.test_mcp_auth import historical_receiver_credential
 
     now = dt.datetime.now(dt.UTC)
     settings = Settings.model_validate(
@@ -1444,20 +1446,17 @@ async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
             None,
             frozenset(),
         )
-        issue = await mint_door_mcp_token(
+        token, jti, expiry = await historical_receiver_credential(
             session,
-            settings=settings,
             authority=authority,
-            jti=uuid.uuid4(),
             secret=SECRET,
             now=now,
         )
-        token = issue.token
         claims: dict[str, object] = {
             "sub": str(account.id),
             "agent_id": str(agent_id),
-            "jti": str(issue.facts.jti),
-            "exp": int(issue.facts.expires_at.timestamp()),
+            "jti": str(jti),
+            "exp": int(expiry.timestamp()),
         }
         if restriction in {"claim", "coding"}:
             coding_jti = uuid.uuid4()

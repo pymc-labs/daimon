@@ -587,7 +587,12 @@ async def _hosted_receiver_names(
     provider: str,
     on_name_conflict: Callable[[str], None] | None,
 ) -> tuple[str, ...]:
-    from daimon.core.door_selection import door_conflicts, door_connections, eligible_agent_doors
+    from daimon.core.door_selection import (
+        door_conflicts,
+        door_connections,
+        eligible_agent_doors,
+        saved_agent_matches,
+    )
     from daimon.core.ma_identity import derive_tenant_uuid
     from mux.drivers.gemini import native_server_name
 
@@ -597,6 +602,14 @@ async def _hosted_receiver_names(
         or settings.mcp.public_url is None
         or not settings.mcp_identity.doors
         or not _hosted_receiver_place(request)
+        or source.source is None
+        or not saved_agent_matches(
+            saved,
+            tenant_id=request.tenant_id,
+            ma_agent_id=source.source.ref.id,
+            agent_name=source.source.spec.name,
+            provider=provider,
+        )
     ):
         return ()
 
@@ -611,7 +624,7 @@ async def _hosted_receiver_names(
 
     candidates = [
         pair
-        for pair in eligible_agent_doors(settings, saved)
+        for pair in eligible_agent_doors(settings, saved, provider=provider)
         if serves_workspace(pair[1].workspaces)
     ]
     if not candidates:
@@ -659,6 +672,7 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
         or settings.mcp.public_url is None
         or not settings.mcp_identity.doors
         or target is None
+        or target.model.provider not in DAIMON_RECORD_PROVIDERS
     ):
         return False
     saved = request.admission.agent
@@ -666,7 +680,7 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
     own = {normalize(server.name) for server in saved.mcp_servers}
     declared = {
         (door.name, relay_url(str(settings.mcp.public_url), door.name))
-        for _, door in eligible_agent_doors(settings, saved)
+        for _, door in eligible_agent_doors(settings, saved, provider=target.model.provider)
         if normalize(door.name) not in own
     }
     return any((server.name, server.url) in declared for server in target.mcp_servers or ())

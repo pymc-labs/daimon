@@ -416,17 +416,6 @@ def parse_relay_claim(raw: object) -> RelayBinding:
     )
 
 
-def door_claim(*, name: str, digest: str) -> dict[str, str]:
-    if (
-        not isinstance(cast("object", name), str)
-        or not name
-        or not isinstance(cast("object", digest), str)
-        or not digest
-    ):
-        raise ValueError("invalid receiver claim")
-    return {name: digest}
-
-
 def parse_door_binding(raw: object) -> RelayBinding:
     if not isinstance(raw, Mapping):
         raise ValueError("invalid personal relay binding")

@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from daimon.core.door_registration import DoorRegistration
     from daimon.core.door_selection import DoorChoice
     from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, MaTool, SessionSnapshot
+    from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon.core.stores.platform_names import KnownName
     from daimon_door import ToolKind
@@ -694,16 +694,13 @@ def door_pause(
 def door_posture(
     posture: PolicyApproval,
     *,
-    mount: DoorMount | None = None,
-    receivers: tuple[DeclaredReceiver, ...] = (),
+    receivers: tuple[DeclaredReceiver, ...],
     decide: Callable[[ToolCall, DeclaredReceiver], Awaitable[ToolConfirmationResult]],
 ) -> PolicyApproval:
-    bindings = mount.slots if mount is not None else receivers
-
     async def decide_call(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
             return _unseen_refusal(call)
-        for slot in bindings:
+        for slot in receivers:
             if slot.name == call.server_name:
                 return await decide(call, slot)
         return await posture.decide(call)
@@ -813,7 +810,7 @@ async def decide_door_pause(
         current = facts.mapping.effective_config
         if (
             current is None
-            or current.door_mount != snapshot.door_mount
+            or current.door_mount is not None
             or current.receiver_bindings != snapshot.receiver_bindings
             or current.receiver_vault_id != snapshot.receiver_vault_id
             or current.receiver_only != snapshot.receiver_only

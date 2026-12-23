@@ -6949,7 +6949,6 @@ async def test_turn_uses_executing_door(
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.mux_backend import managed_agents, resource_ref
     from daimon.core.session_snapshot import (
-        DoorMount,
         SessionSnapshot,
         snapshot_from_created_session,
     )
@@ -7013,11 +7012,10 @@ async def test_turn_uses_executing_door(
     signed_write = case.startswith("signed-write")
     settings = places._receiver_settings(writes=("revise",) if signed_write else ())
     (registration,) = eligible_door_registrations(settings)
-    assert registration.local_url == SERVER["url"]
-    slot = _slot(registration)
+    installed = registration.for_session(str(settings.mcp.public_url))
+    slot = _slot(installed)
     if case == "changed-slot":
         slot = slot.model_copy(update={"digest": "obsolete"})
-    mount = DoorMount(relay_vault_id="relay", slots=(slot,))
     agent = ma_agent(id=places.AGENT, name="reader", tenant_id=tenant.id)
     admission = with_invocation(
         _admission(account_id=account.id, agent=agent, env=ma_environment()),
@@ -7063,7 +7061,13 @@ async def test_turn_uses_executing_door(
             vault_id="ordinary",
             sent_skills=(),
         )
-        return frozen.model_copy(update={"door_mount": mount if mounted else None})
+        return frozen.model_copy(
+            update={
+                "declared_receivers": (slot,) if mounted else (),
+                "has_declared_receiver": mounted,
+                "receiver_vault_id": "relay" if mounted else None,
+            }
+        )
 
     first = snapshot(initial, mounted=not replacing or case == "unmounted")
     next_snapshot = snapshot(successor, mounted=case != "unmounted")
@@ -7219,7 +7223,7 @@ async def test_turn_uses_executing_door(
             toolset["configs"][0]["name"] = "totals"
         if case == "default-on":
             toolset["default_config"]["enabled"] = True
-        body["agent"]["mcp_servers"] = [dict(SERVER)]
+        body["agent"]["mcp_servers"] = [SERVER | {"url": installed.local_url}]
         body["agent"]["tools"] = [toolset, toolset] if case == "duplicate" else [toolset]
         if case == "wrong-session":
             body["id"] = "sess_other"
