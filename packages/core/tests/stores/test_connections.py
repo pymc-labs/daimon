@@ -251,7 +251,7 @@ async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_
     await db_session.flush()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id)).db
+    report = (await purge_account(sm=db_session_factory, account_id=ana.id, doors=(), confirmation=None)).db
     assert (preview.connection_shares.count, preview.connection_requests.count) == (1, 2)
     assert (report.connection_shares, report.connection_requests) == (1, 2)
 
@@ -298,7 +298,7 @@ async def test_a_person_sign_in_held_by_a_connection_is_erased_with_the_person(
         refresh_owner="daimon",
         now=NOW,
     )
-    await purge_account(sm=db_session_factory, account_id=ana.id)
+    await purge_account(sm=db_session_factory, account_id=ana.id, doors=(), confirmation=None)
     assert await _count(db_session, "connector_tokens") == 0, "the sign-in goes with the person"
 
 
