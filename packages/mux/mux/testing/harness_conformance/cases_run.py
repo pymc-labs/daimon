@@ -155,12 +155,20 @@ async def deadline(ctx: CaseContext) -> None:
     ``usage_unavailable``, then at most its estimate (surely when its start recorded one), never
     a measured usage."""
     ctx.script(say("never delivered", delay_s=60))
-    request = ctx.turn_request(deadline_s=2)
+    expire = ctx.target.expire_turn_deadline
+    # Some loops start a fresh controller on every turn. With a controlled timer, allow
+    # normal startup and expire the deadline only when the fake provider has the request.
+    request = ctx.turn_request() if expire else ctx.turn_request(deadline_s=2)
     await ctx.start(request)
+    if expire is not None:
+        await ctx.wait_for_model_requests(1)
+        await expire(ctx.client, request.turn_id)
     events = await ctx.client.wait_ended(ctx.session_id, request.turn_id)
     ended = ended_data(events)
     check(ended["outcome"] == "interrupted" and ended.get("reason") == "deadline", f"ended {ended}")
-    [start] = [e for e in events if e.type == "model_request_started"]
+    starts = [e for e in events if e.type == "model_request_started"]
+    check(len(starts) == 1, f"expected one model request before the deadline, got {len(starts)}")
+    [start] = starts
     lost = [e for e in events if e.type == "error" and e.data.get("kind") == "usage_unavailable"]
     check(len(lost) == 1, f"expected one usage_unavailable error, got {len(lost)}")
     check(lost[0].data.get("request_id") == start.data["request_id"], "error names another request")
