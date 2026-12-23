@@ -241,8 +241,8 @@ migration conflict there instead of breaking `main`.
    so old and new code both run on it. Anything else is `contract`: it must not
    remove or change anything the previous release still uses.
 3. After merging or rebasing `main`, run `scripts/rechain_migrations.py`. It
-   renumbers only your new migrations and rewrites `head.txt`. If `head.txt`
-   conflicts, take `main`'s copy, finish the merge, then run it.
+   renumbers only your new migrations and rewrites `head.txt` and `hashes.txt`.
+   If either file conflicts, take `main`'s copy, finish the merge, then run it.
 4. Never rename or edit a migration that is on `main`.
 5. Tests load a migration with `load_migration("<slug>")` and never assert its
    `down_revision`. `test_migration_chain.py` reads the chain from the files.

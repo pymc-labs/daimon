@@ -3,18 +3,20 @@
 Default: the migrations present in the working tree but absent from `--base` are this
 branch's. Number them after the base's newest one, in the order their own
 `down_revision` links give, rewrite their ids (and every file the branch changed that
-names them), and write `packages/core/alembic/head.txt`. Idempotent; never touches a
-file that exists on the base.
+names them), and write `packages/core/alembic/head.txt` and `hashes.txt`. The hash
+manifest keeps the base's entries and adds a hash for each unpinned migration.
 
 `--check` needs no git and no database: one head, `head.txt` equal to it, file stem
-equal to revision id, ids within `alembic_version`'s 32 characters, and every revision
-after the preview merge with one parent that has a lower number. stdlib only.
+equal to revision id, ids within `alembic_version`'s 32 characters, every revision
+after the preview merge with one parent that has a lower number, and matching
+migration hashes when `hashes.txt` exists. stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import re
 import subprocess
 import sys
@@ -22,10 +24,12 @@ from pathlib import Path
 
 VERSIONS = Path("packages/core/alembic/versions")
 HEAD_FILE = Path("packages/core/alembic/head.txt")
+HASH_FILE = Path("packages/core/alembic/hashes.txt")
 MERGE = "0168_merge_main_preview"
 _STALE = 'merge main, run scripts/rechain_migrations.py (AGENTS.md "Migrations" item 3)'
 MAX_ID = 32  # alembic_version.version_num is varchar(32)
 _NUMBERED = re.compile(r"^(\d+)([a-z]?)_")
+_HASH_LINE = re.compile(r"([0-9a-f]{64})  ([^/\\\s]+\.py)")
 
 Links = dict[str, tuple[str, ...]]  # revision -> parents
 
@@ -59,6 +63,43 @@ def _number(stem: str) -> tuple[int, str]:
     return (int(m.group(1)), m.group(2)) if m else (-1, "")
 
 
+def _parse_hashes(manifest: str, source: str) -> dict[str, str]:
+    if not manifest:
+        raise ValueError(f"{source}: empty migration hash manifest")
+    pinned: dict[str, str] = {}
+    for number, line in enumerate(manifest.splitlines(), start=1):
+        match = _HASH_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(
+                f"{source}:{number}: expected a SHA-256 digest and a migration filename"
+            )
+        digest, name = match.groups()
+        if name in pinned:
+            raise ValueError(f"{source}:{number}: duplicate migration {name}")
+        pinned[name] = digest
+    return pinned
+
+
+def migration_hash_errors(manifest: Path) -> list[str]:
+    try:
+        pinned = _parse_hashes(manifest.read_text(encoding="utf-8"), str(manifest))
+    except ValueError as error:
+        return [str(error)]
+    found = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (manifest.parent / VERSIONS.name).glob("*.py")
+    }
+    changed = sorted(name for name, digest in pinned.items() if found.get(name) != digest)
+    unpinned = sorted(set(found) - set(pinned))
+    if changed or unpinned:
+        return [
+            f"{manifest}: Never edit an applied migration; "
+            "for a new one run scripts/rechain_migrations.py. "
+            f"Changed or missing: {changed}; files without hashes: {unpinned}"
+        ]
+    return []
+
+
 def check(root: Path) -> list[str]:
     errors: list[str] = []
     links: Links = {}
@@ -68,6 +109,9 @@ def check(root: Path) -> list[str]:
         links[revision], stems[revision] = parents, path.stem
         if len(revision) > MAX_ID:
             errors.append(f"{path.name}: id is over {MAX_ID} characters")
+    manifest = root / HASH_FILE
+    if manifest.exists():
+        errors.extend(migration_hash_errors(manifest))
     parents_of_any = {p for parents in links.values() for p in parents}
     heads = sorted(set(links) - parents_of_any)
     if len(heads) != 1:
@@ -165,7 +209,27 @@ def _replace(text: str, mapping: dict[str, str]) -> str:
     )
 
 
+def _base_hashes(root: Path, base: str) -> dict[str, str]:
+    if not _git(root, "ls-tree", "--name-only", base, str(HASH_FILE)):
+        return {}  # The base predates the manifest.
+    source = f"{base}:{HASH_FILE}"
+    try:
+        return _parse_hashes(_git(root, "show", source), source)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+
+def _write_hashes(root: Path, pinned: dict[str, str]) -> None:
+    """Keep the base's pins so edited applied migrations still fail the check."""
+    lines = [f"{digest}  {name}\n" for name, digest in pinned.items()]
+    for path in sorted((root / VERSIONS).glob("*.py")):
+        if path.name not in pinned:
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
+    (root / HASH_FILE).write_text("".join(lines), encoding="utf-8")
+
+
 def rechain(root: Path, base: str) -> dict[str, str]:
+    pinned = _base_hashes(root, base)
     base_head, files = _branch_chain(root, base)
     number = _number(base_head)[0]
     mapping: dict[str, str] = {}
@@ -190,7 +254,7 @@ def rechain(root: Path, base: str) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
         path.write_text(_replace(text, local), encoding="utf-8")
     for path in _changed_files(root, base):
-        if path.parent == root / VERSIONS and path.suffix == ".py":
+        if path == root / HASH_FILE or (path.parent == root / VERSIONS and path.suffix == ".py"):
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -208,6 +272,7 @@ def rechain(root: Path, base: str) -> dict[str, str]:
         else:
             path.rename(target)
     (root / HEAD_FILE).write_text(f"{parent}\n", encoding="utf-8")
+    _write_hashes(root, pinned)
     return {old: new for old, new in mapping.items() if old != new}
 
 

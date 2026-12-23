@@ -8,6 +8,7 @@ preview branch is compared without the objects main's branch changes.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import secrets
@@ -41,6 +42,8 @@ from sqlalchemy import (
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from scripts.rechain_migrations import migration_hash_errors
 
 from .factories.write_proofs import proof_evidence, proof_values
 
@@ -624,6 +627,49 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         assert isinstance(usage_columns[name]["type"], Text)
         assert usage_columns[name]["nullable"]
     connection.commit()
+
+
+def _assert_migration_hashes(scripts: Path) -> None:
+    errors = migration_hash_errors(scripts / "hashes.txt")
+    assert not errors, "\n".join(errors)
+
+
+def test_applied_migration_files_are_unchanged() -> None:
+    _assert_migration_hashes(SCRIPTS)
+
+
+@pytest.mark.parametrize(
+    ("name", "contents", "message"),
+    [
+        ("0001_base.py", b"# edited\n", r"Changed or missing: \['0001_base.py'\]"),
+        ("0001_base.py", None, r"Changed or missing: \['0001_base.py'\]"),
+        ("0002_new.py", b"# new\n", r"files without hashes: \['0002_new.py'\]"),
+        ("hashes.txt", b"0" * 64 + b"  0001_base.py\n", "duplicate migration 0001_base.py"),
+    ],
+    ids=["edited", "missing", "unpinned", "duplicate"],
+)
+def test_applied_migration_hashes_reject_drift(
+    tmp_path: Path, name: str, contents: bytes | None, message: str
+) -> None:
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    base = versions / "0001_base.py"
+    base.write_bytes(b"# applied\n")
+    digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    manifest = tmp_path / "hashes.txt"
+    manifest.write_text(f"{digest}  {base.name}\n", encoding="utf-8")
+    _assert_migration_hashes(tmp_path)
+
+    path = versions / name
+    if name == manifest.name and contents is not None:
+        manifest.write_bytes(contents + manifest.read_bytes())
+    elif contents is None:
+        path.unlink()
+    else:
+        path.write_bytes(contents)
+
+    with pytest.raises(AssertionError, match=message):
+        _assert_migration_hashes(tmp_path)
 
 
 def test_authoritative_chain() -> None:
