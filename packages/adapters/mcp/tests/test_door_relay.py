@@ -28,7 +28,7 @@ from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
-from daimon.core import door_decision
+from daimon.core import door_decision, door_routine
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -1611,25 +1611,6 @@ def _serve_provider(setup):
     setup.script.router = router
 
 
-async def test_signed_read_outlives_signing_deadline(signed_call, read_setup, wire, monkeypatch):
-    now = 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
-
-    async def respond(_request):
-        nonlocal now
-        now = 120.0
-        return _json_reply(RESULT)
-
-    _serve_provider(read_setup)
-    wire.replies.append(respond)
-    with capture_logs() as logs:
-        response = await signed_call.request(CALL)
-    assert (response.status_code, response.content) == (200, RESULT)
-    assert len(_read_events(logs, "door.read_released")) == 1
-    assert len(read_setup.script.requests) == 2
-    assert await read_setup.stored() == (None, None)
-
-
 async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call, read_setup, wire):
     setup = read_setup
     first_receiving, second_receiving, release_first, release_second = (
@@ -1883,6 +1864,41 @@ async def test_door_handler_bounds_the_entire_request(
     assert len(_read_events(logs, "door.read_signed")) == int(has_exchange)
     assert await setup.stored() == (None, None)
     assert not setup.checkouts
+
+
+@pytest.mark.parametrize(
+    ("read_setup", "expected", "released"),
+    [(None, RESULT, 1), ("private", _tool_error(CALL_FAILED), 0)],
+    indirect=["read_setup"],
+    ids=["room", "private"],
+)
+async def test_signed_read_reply_after_signing_deadline(
+    signed_call, read_setup, wire, monkeypatch, expected, released
+):
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
+
+    async def respond(_request):
+        nonlocal now
+        # Advance after the receiver accepts the signed call, past the 20 s read window.
+        now = 121.0
+        return _json_reply(RESULT)
+
+    _serve_provider(read_setup)
+    wire.replies.append(respond)
+    with capture_logs() as logs:
+        response = await signed_call.request(CALL)
+    assert len(wire.calls) == 1
+    assert _read_events(logs, "door.read_signed") == [("tools", _digest(wire.calls[0][1].token_id))]
+    assert (response.status_code, response.content) == (200, expected)
+    assert len(_read_events(logs, "door.read_released")) == released
+    if released:
+        assert not _events(logs, "mcp_identity.relay_refused")
+    else:
+        _refusal(logs, 200, "unavailable")
+    assert len(read_setup.script.requests) == 2
+    assert await read_setup.stored() == (None, None)
 
 
 async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire, monkeypatch):
