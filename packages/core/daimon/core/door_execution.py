@@ -126,6 +126,11 @@ class ExecutionPin:
     turn_id: str
     acquired_at: datetime
 
+    @property
+    def private(self) -> bool:
+        """A verified private chat's turn. Its message mentions nobody."""
+        return self.thread_id.startswith("dm:")
+
 
 @dataclass(frozen=True)
 class ReadPin:
@@ -601,10 +606,20 @@ async def _compare_execution(
             origin.parent_channel_id,
             origin.thread_id,
         )
-        if not message_id or origin.direct_mention_message_id is None:
+        private = thread_id.startswith("dm:")
+        if not message_id or (origin.direct_mention_message_id is None and not private):
             raise ExecutionRefused("invocation")
+        if private and (
+            origin.direct_mention_message_id is not None
+            or not origin.own_dm_reach
+            or origin.public_thread
+            or origin.platform_channel_id != parent_id
+            or origin.helper_of is not None
+            or origin.helper_key is not None
+        ):
+            raise ExecutionRefused("changed")
         if (
-            origin.direct_mention_message_id != message_id
+            (not private and origin.direct_mention_message_id != message_id)
             or not message_id.strip()
             or not parent_id.strip()
             or not thread_id.strip()
@@ -798,7 +813,8 @@ async def require_write_dispatch(session: AsyncSession, *, pin: ExecutionPin) ->
     )
     if isinstance(origin, str) or (
         origin.id,
-        origin.direct_mention_message_id,
+        # Stop clears a mention in a room and the lease stamp in a private chat.
+        origin.platform_message_id if pin.private else origin.direct_mention_message_id,
         origin.lease_holder,
         origin.lease_fence,
     ) != (pin.origin_id, pin.message_id, pin.holder, pin.fence):

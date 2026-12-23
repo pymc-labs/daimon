@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
-from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
-from daimon.core.door_comparison import installed_door_pairs
+from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm, start_dm
+from daimon.core.door_comparison import (
+    effective_session_matches,
+    installed_door_pairs,
+    same_installation,
+)
+from daimon.core.door_execution import (
+    ExecutionRefused,
+    identify_execution,
+    identify_read,
+    require_write_dispatch,
+)
 from daimon.core.door_selection import PRIVATE_DRAFT, DoorChoice
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -17,10 +28,12 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.stores.turn_origins import revoke_origin_read_stamp
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.posture import ToolConfirmationResult
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -44,7 +57,7 @@ from packages.core.tests.turn.conftest import (
     make_status_idle,
 )
 
-from .test_signed_read import DRAFT_ARGUMENTS, World, relay
+from .test_signed_read import DRAFT_ARGUMENTS, World, _verified_dm_credential, relay
 from .test_signed_read import db_committing_engine as db_committing_engine
 from .test_signed_read import db_committing_pool as db_committing_pool
 from .test_signed_read import wire as wire
@@ -52,6 +65,21 @@ from .test_signed_read import world as world
 
 ROUTE = "730000000000000090"
 ARGUMENTS = {"name": "First"}
+#: A turn with any of these is not the person's own private turn.
+NOT_PRIVATE = (
+    "helper_of = id",
+    "helper_key = 'lane'",
+    "own_dm_reach = false",
+    "public_thread = true",
+    "platform_channel_id = '730000000000000099'",
+    "direct_mention_message_id = platform_message_id, direct_mention_user_id = 'someone'",
+)
+#: A second conversation row that claims the same message.
+TWO_CHATS = """
+    INSERT INTO direct_message_conversations
+    SELECT (jsonb_populate_record(chat, '{"route_key": "another"}')).*
+    FROM direct_message_conversations chat
+"""
 #: The person's own card, and one a room may show too.
 WRITES = ("share", "revise")
 
@@ -117,8 +145,35 @@ def _space(role=TEAM):
     return {"member_roles": [role], "mcp_servers": {"tools": {"integrations": ["google"]}}}
 
 
-async def _open(world: World):
+async def _open(world: World, *, sourced=False):
     tenant_id = world.room.tenant_id
+    if sourced:
+        admission = await admit_chat(
+            world.deps,
+            tenant_id,
+            external_user_id=ASKER,
+            channel_id=GENERAL,
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            is_dm=True,
+            dm_source_channel_id=GENERAL,
+            now=datetime.now(UTC),
+        )
+        return await start_dm(
+            world.deps,
+            admission,
+            tenant_id=tenant_id,
+            platform="discord",
+            workspace_id=GUILD,
+            route_key=ROUTE,
+            channel_id=ROUTE,
+            external_user_id=ASKER,
+            source_url="https://discord.com/channels/source",
+            source_channel_id=GENERAL,
+            source_thread_id=None,
+            context=[],
+        )
     admission = await admit_cold_dm(
         world.deps,
         tenant_id=tenant_id,
@@ -302,6 +357,66 @@ async def test_no_server_offers_a_private_write_yet(world):
     await _start(world)
     await _say(world, await _open(world), 1)
     assert _installed(world) == ["read", PRIVATE_DRAFT]
+
+
+@pytest.mark.usefixtures("offered")
+@pytest.mark.parametrize("sourced", [False, True], ids=["cold", "dm-me"])
+async def test_a_private_turn_is_pinned_and_stop_ends_it(world, sourced):
+    await _start(world)
+    chat = await _open(world, sourced=sourced)
+    checked = []
+
+    async def pin_then_stop():
+        credential = await _verified_dm_credential(world)
+        async with world.sessions.begin() as db:
+            read, facts = await identify_read(db, facts=credential)
+            pin = read.execution
+            assert pin.private and pin.thread_id == chat.scope_id and pin.parent_id == ROUTE
+            assert pin.message_id == "730000000000000091" and read.stamp.author_id == ASKER
+            assert facts.origin.direct_mention_message_id is None
+            await require_write_dispatch(db, pin=pin)
+        session = await world.deps.anthropic.beta.sessions.retrieve(pin.ma_session_id)
+        assert effective_session_matches(session, facts)
+        # The same session with another chat's private stamp is not this one.
+        moved = {**session.metadata, "daimon_private_dm": "dm:another"}
+        for broken in ({"metadata": moved}, {"agent": None}, {"resources": None}):
+            assert not effective_session_matches(session.model_copy(update=broken), facts)
+        assert same_installation(facts.mapping, facts.mapping)
+        for change in NOT_PRIVATE:
+            async with world.sessions() as db:
+                await db.execute(
+                    text(f"UPDATE turn_origins SET {change} WHERE id = :id"), {"id": pin.origin_id}
+                )
+                with pytest.raises(ExecutionRefused):
+                    await identify_execution(db, facts=credential)
+        async with world.sessions() as db:
+            await db.execute(text(TWO_CHATS))
+            with pytest.raises(ExecutionRefused):
+                await identify_read(db, facts=credential)
+        await _stop(world, chat)
+        async with world.sessions.begin() as db:
+            with pytest.raises(ExecutionRefused):
+                await require_write_dispatch(db, pin=pin)
+            with pytest.raises(ExecutionRefused):
+                await identify_read(db, facts=credential)
+        checked.append(True)
+
+    await _during_a_turn(world, chat, pin_then_stop)
+    assert checked
+
+
+async def _stop(world, chat):
+    async with world.sessions.begin() as db:
+        stamp = (
+            await db.execute(
+                text(
+                    "SELECT id, chat_session_id, lease_holder, lease_fence FROM turn_origins "
+                    "WHERE thread_id = :thread AND lease_fence IS NOT NULL"
+                ),
+                {"thread": chat.scope_id},
+            )
+        ).one()
+        await revoke_origin_read_stamp(db, origin_id=stamp[0], expected_binding=tuple(stamp[1:]))
 
 
 async def test_a_private_card_is_refused_in_a_room(world):
