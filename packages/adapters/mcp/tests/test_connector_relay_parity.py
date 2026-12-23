@@ -107,6 +107,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+from structlog.testing import capture_logs
 
 from .harness import auth_identity
 
@@ -1376,15 +1377,17 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "reason"),
     [
-        {},
-        {"chat_session_id": "missing-origin"},
-        {"chat_session_id": None},
+        ({}, "origin_grant_mismatch"),
+        ({"chat_session_id": "missing-origin"}, "origin_missing"),
+        ({"chat_session_id": None}, "turn_unbound"),
     ],
     ids=["bound", "missing-origin", "unbound"],
 )
-async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str, Any]) -> None:
+async def test_hosted_receiver_discovery_and_refusal(
+    rig: Rig, changes: dict[str, Any], reason: str
+) -> None:
     # OpenAI and Gemini use the same verified provider-turn claims.
     rig.receivers = (_receiver("data", door={"tools": [["read", "read"], ["write", "write"]]}),)
     claims = _signed_claims(rig) | changes
@@ -1395,9 +1398,27 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     assert (note.status_code, note.content) == (202, b"")
     assert not rig.loads
 
-    listed = await rig.send("tools/list", claims=claims, key="data", relay=relay)
+    with capture_logs() as logs:
+        listed = await rig.send("tools/list", claims=claims, key="data", relay=relay)
+        called = await rig.send(
+            "tools/call",
+            {"name": "read", "arguments": {"query": "private"}},
+            claims=claims,
+            key="data",
+            relay=relay,
+        )
+    assert [entry for entry in logs if entry["event"] == "door.hosted_request_refused"] == [
+        {
+            "event": "door.hosted_request_refused",
+            "log_level": "info",
+            "server": "data",
+            "method": method,
+            "reason": reason,
+        }
+        for method in ("tools/list", "tools/call")
+    ]
+    assert not any(entry["event"] == "connector_relay.hosted_failure" for entry in logs)
     assert _result(listed) == {"tools": []}
-    called = await rig.send("tools/call", {"name": "read"}, claims=claims, key="data", relay=relay)
     result = _result(called)
     assert result["isError"] is True
     assert _text(result) == REFUSE_NO_ELIGIBLE_SPACE
@@ -1479,6 +1500,7 @@ _UNKNOWN_RESULT = "I couldn't confirm whether this finished. Check before asking
             "origin-raises",
             "origin-times-out",
             "origin-missing",
+            "origin-database-declared",
             "hosted-agent-raises",
             "hosted-agent-times-out",
             "hosted-agent-missing",
@@ -1487,6 +1509,7 @@ _UNKNOWN_RESULT = "I couldn't confirm whether this finished. Check before asking
             "removed-load-empty",
             "older-turn",
             "relay-off",
+            "relay-off-declared",
             "hold-rpc-error",
             "reconnect-rpc-error",
             "signed-rpc-error",
@@ -1520,9 +1543,9 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     args = {"text": "hi"}
     key = "removed" if case.startswith(("removed-load-", "older-turn")) else _KEY
     name = "read"
-    if case.startswith(("hosted-agent-", "signed-")) or case == "unsupported-declared":
+    if case.startswith(("hosted-agent-", "signed-")) or case.endswith("-declared"):
         rig.receivers = (_receiver(),)
-    if case == "relay-off":
+    if case.startswith("relay-off"):
         rig.features = {"mcp_connector_relay": "off"}
     if case == "hold-rpc-error":
         claims[HOLD_CLAIM] = "h"
@@ -1537,11 +1560,14 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     assert origin is not None
     expected_text = _HOSTED_UNAVAILABLE
     settlements: list[uuid.UUID] = []
-    events: list[object] = []
+    events: list[connector_relay.OpsEvent] = []
     errors: list[dict[str, Any]] = []
+    refusals: list[tuple[str, str, str]] = []
 
     async def fail_discovery(*_args: object, **_kwargs: object) -> None:
-        if case.endswith("-times-out"):
+        if case == "origin-database-declared":
+            raise OperationalError(None, None, ConnectionError())
+        elif case.endswith("-times-out"):
             await asyncio.sleep(0)
             pytest.fail("discovery should have hit its deadline at the first suspension")
         elif case.endswith("-raises"):
@@ -1636,6 +1662,11 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     monkeypatch.setattr(
         connector_relay.log, "error", lambda _event, **fields: errors.append(fields)
     )
+    monkeypatch.setattr(
+        connector_relay,
+        "log_hosted_refusal",
+        lambda server, method, reason: refusals.append((server, method, reason)),
+    )
     response = await rig.send(
         method, {"name": name, "arguments": args}, claims=claims, key=key, relay=relay, request_id=1
     )
@@ -1646,7 +1677,7 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
             "id": 1,
             "error": {"code": -32601, "message": "Method not found"},
         }
-        assert not errors and not events
+        assert not errors and not events and not refusals
         assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
         return
     expected = (
@@ -1656,9 +1687,23 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     )
     assert _result(response) == expected
     assert response.json() == {"jsonrpc": "2.0", "id": 1, "result": expected}
-    assert len(events) == 1
+    if case == "relay-off-declared":
+        assert refusals == [(key, method, "relay_disabled")]
+        assert not errors and not events
+        assert not rig.upstream.calls
+        return
+    assert not refusals
+    [operation] = events
     [error] = errors
     assert error["method"] == method
+    expected_reason = {
+        "origin-database-declared": "origin_lookup_unavailable",
+        "hosted-agent-times-out": "agent_lookup_timeout",
+        "hosted-agent-missing": "saved_agent_unavailable",
+    }.get(case)
+    if expected_reason is not None:
+        assert error["reason"] == operation.reason == expected_reason
+        assert operation.code == "connector.call_failed"
     if case.endswith("-times-out"):
         assert error["error_type"] == "TimeoutError"
     if case.endswith("-rpc-error") and case != "upstream-rpc-error":

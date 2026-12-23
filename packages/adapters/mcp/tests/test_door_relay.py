@@ -817,6 +817,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
     from mux.contracts.ids import ModelRef, ThreadRef
     from mux.contracts.resources import AgentSpec, ProviderBinding
     from mux.state.lease import Slot
+    from structlog.testing import capture_logs
 
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
@@ -1117,8 +1118,26 @@ async def test_hosted_company_reads_through_the_connector_relay(
                     else _json_reply(RESULT),
                 )
             )
-        listed = await send(LIST)
+        with capture_logs() as logs:
+            listed = await send(LIST)
         assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
+        refusals = [
+            entry
+            for entry in logs
+            if entry["event"] in ("door.hosted_request_refused", "door.list_unavailable")
+        ]
+        if case == "room":
+            assert refusals == []
+        elif case == "missing-mention":
+            assert refusals == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/list",
+                    "reason": "invocation",
+                }
+            ]
         if case == "stopped":
             refusal = "This run was stopped before I could return the answer."
         elif case.startswith("withdrawn"):
@@ -1137,8 +1156,22 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert refused["isError"]
             assert refused["content"][0]["text"] == write_refusal
         stop_reads.clear()
-        result = await send(CALL)
+        with capture_logs() as logs:
+            result = await send(CALL)
         if case == "missing-mention":
+            assert [
+                entry
+                for entry in logs
+                if entry["event"] in ("door.hosted_request_refused", "mcp_identity.relay_refused")
+            ] == [
+                {
+                    "event": "door.hosted_request_refused",
+                    "log_level": "info",
+                    "server": "tools",
+                    "method": "tools/call",
+                    "reason": "invocation",
+                }
+            ]
             assert result == {
                 "isError": True,
                 "content": [
