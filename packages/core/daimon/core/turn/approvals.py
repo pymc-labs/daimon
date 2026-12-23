@@ -81,6 +81,7 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -456,6 +457,10 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
 
 
 _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+DOOR_CHECK_UNAVAILABLE = ToolConfirmationResult(
+    allow=False,
+    deny_message="The check couldn't be completed just now. Nothing ran. Call the tool again once.",
+)
 
 
 DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
@@ -869,12 +874,12 @@ async def decide_door_pause(
             restrictions=decision.restrictions,
             direct_mention_message_id=stamp.message_id,
         )
-    except ExecutionRefused:
+    except (ExecutionRefused, ScopeViolation, UnsupportedCapability):
         return _DOOR_ACCESS
     except Exception as error:
         # A failed evidence read must never fall through to ordinary approval.
         log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-        return _DOOR_ACCESS
+        return DOOR_CHECK_UNAVAILABLE
 
 
 def pending_confirmation_ids(

@@ -414,6 +414,7 @@ async def test_a_stop_ends_a_github_session_pass_between_two_sessions(
         "select_due_superseded_tokens": AsyncMock(return_value=[]),
         "recheck_token_revoke_due": AsyncMock(return_value=None),
         "list_live_app_sessions": rows("mapped"),
+        "list_live_app_session_ids": AsyncMock(return_value=set()),
         "list_live_mcp_app_sessions": rows("mcp"),
         "list_closed_app_sessions": rows("close"),
         "closed_app_session_for_id": AsyncMock(return_value=None),
