@@ -399,8 +399,10 @@ async def test_gemini_session_when_made_before_setups_carried_then_it_is_replace
 
 
 async def _check_receiver_replacement(request, *, normalized_sign_in=None):
+    from daimon.core.authz import Surface
     from daimon.core.config import McpIdentitySettings
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.stores.accounts import get_account
     from daimon.core.stores.domain import Role
     from daimon.core.stores.mcp_oauth_flows import forget_account_sign_in
@@ -428,36 +430,47 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
             platform="discord",
             external_id=request.external_user_id,
         )
+    thread_id = f"dm:{request.external_user_id}"
+    admission = with_invocation(
+        request.admission,
+        request.tenant_id,
+        human=True,
+        external_user_id=request.external_user_id,
+        channel_id=thread_id,
+        thread_id=thread_id,
+    )
     request = replace(
         request,
-        admission=with_invocation(
-            request.admission,
-            request.tenant_id,
-            human=True,
-            external_user_id=request.external_user_id,
-            channel_id="channel",
-            thread_id=request.thread_id,
+        thread_id=thread_id,
+        admission=replace(
+            admission,
+            grant=replace(admission.grant, surface=Surface.DM, is_dm=True, public_thread=False),
+            config=admission.config.model_copy(
+                update={"responder_ma_agent_id": admission.agent.id}
+            ),
+            origin_channel_id=thread_id,
+            origin_thread_id=thread_id,
+            private_dm_id=thread_id,
         ),
     )
 
-    async def turn(prepared, *, stamped):
+    async def turn(prepared, *, stamped, message, routine=False):
         async with turn_origin(
             sessions,
             tenant_id=tenant.id,
             account_id=account.id,
             platform="discord",
-            parent_channel_id="channel",
+            parent_channel_id="510",
             thread_id=request.thread_id,
             responder_ma_agent_id=request.admission.agent.id,
             responder_name=request.admission.agent.name,
             role=Role.USER,
             sender_foreign=False,
             shared_channel=False,
-            public_thread=True,
-            platform_message_id="710",
-            direct_mention_message_id="710",
-            direct_mention_user_id=request.external_user_id,
-            mention_check=lambda: True,
+            own_dm_reach=True,
+            attended=not routine,
+            platform_channel_id="510",
+            platform_message_id=message,
         ) as origin:
             seen = []
 
@@ -482,9 +495,9 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
                     thread_id=request.thread_id,
                     external_user_id=request.external_user_id,
                     before_send=before_send,
-                    direct_mention_message_id="710",
-                    mention_check=lambda: True,
-                    operation_key=f"receiver-stamp:{stamped}",
+                    attended=not routine,
+                    origin="routine" if routine else "chat",
+                    operation_key=f"receiver-stamp:{message or 'routine'}",
                 )
             stamp_locks = [
                 query
@@ -505,7 +518,7 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
 
     first = await _bind(request, reuse=False)
     assert not first.hosted_receiver_mounted
-    await turn(first, stamped=False)
+    await turn(first, stamped=False, message="710")
     slot = Slot(
         thread=ThreadRef(
             channel=request.admission.backend_revision.channel, thread_id=request.thread_id
@@ -513,13 +526,12 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
         account_id=request.scope.account_id,
     )
     store = request.deps.state_store
-    original = await store.get_binding(slot)
 
     def settings_for(workspace):
         return bare_settings().model_copy(
             update={
                 "mcp": request.deps.mcp,
-                "features": {"mcp_connector_relay": "on"},
+                "features": {"mcp_connector_relay": "on", "host_call_gate": "on"},
                 "mcp_identity": McpIdentitySettings.model_validate(
                     {
                         "servers": [
@@ -587,10 +599,27 @@ async def _check_receiver_replacement(request, *, normalized_sign_in=None):
     assert moved.ma_session_id != first.ma_session_id
     assert replacement.generation == original.generation + 1
     assert moved.hosted_receiver_mounted
-    await turn(moved, stamped=True)
+    await turn(moved, stamped=True, message="711")
+    admission = request.admission
+    routine = replace(
+        request,
+        admission=replace(
+            admission,
+            grant=replace(admission.grant, act_for_creator=True, human_invocation=False),
+            routine_sandbox_tools=True,
+            dm_routine_relay=DmRoutineRelay(
+                uuid.uuid4(), request.external_user_id, uuid.uuid4(), None, "510"
+            ),
+        ),
+    )
+    unattended = await _bind(routine, reuse=True)
+    assert unattended.ma_session_id == moved.ma_session_id
+    assert unattended.hosted_receiver_mounted
+    await turn(unattended, stamped=False, message=None, routine=True)
     again = await _bind(request, reuse=True)
     assert again.ma_session_id == moved.ma_session_id
     assert await store.get_binding(slot) == replacement
+    await turn(again, stamped=True, message="712")
 
 
 @pytest.mark.parametrize(

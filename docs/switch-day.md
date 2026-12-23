@@ -169,8 +169,8 @@ rule, and exits 1 when something needs a person.
   effect in any place the agent can run.
 - A read with a saved `ask` rule is refused by the receiver, which has no
   approval step for reads. Clear that rule first if people need the read.
-- The receiver cannot serve agents that Daimon holds itself. The preview shows
-  them as blocked.
+- This command moves Claude agents. OpenAI and Gemini agents can use receivers
+  for company reads in Discord. Manage their saved connections separately.
 
 <!-- step apply-swap -->
 ### 11. Move the agents

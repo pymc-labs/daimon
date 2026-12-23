@@ -2226,6 +2226,7 @@ async def test_swap_preview(
         assert last == TOTAL_ONE
     if case in {"web-policy", "web-required"}:
         required = case == "web-required"
+        assert "blocked. This command can only move Claude agents" in result.stdout
         assert f"connection source required {required}" in result.stdout
         assert "connection source has a credential reference" in result.stdout
         assert "connection source has a tool allowlist" in result.stdout

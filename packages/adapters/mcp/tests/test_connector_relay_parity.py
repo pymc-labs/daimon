@@ -1311,6 +1311,11 @@ async def test_a_turn_that_is_not_claudes_answers_as_before_a_receiver(
     assert seen[0] == seen[1] and not rig.signed
 
 
+HOSTED_WRITE_REFUSAL = (
+    "I can read company data, but I can’t make changes or save Gmail drafts here."
+)
+
+
 async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_sessionmaker):
     rig = await _make_rig(committing_sessionmaker, attended=True, private=True)
     rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
@@ -1323,7 +1328,7 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
             claims=_signed_claims(rig),
         )
     )
-    assert result["isError"] is True and _text(result) == REFUSE_WRITE_NEEDS_PERSON
+    assert result["isError"] is True and _text(result) == HOSTED_WRITE_REFUSAL
     assert not rig.signed and not rig.upstream.calls and not rig.posted
 
 
@@ -1356,7 +1361,7 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     refused = _result(
         await rig.send("tools/call", {"name": "write"}, claims=claims, key="data", relay=relay)
     )
-    assert refused["isError"] and _text(refused) == REFUSE_WRITE_NEEDS_PERSON
+    assert refused["isError"] and _text(refused) == HOSTED_WRITE_REFUSAL
     assert not rig.signed and not rig.upstream.raw_requests
 
     assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405

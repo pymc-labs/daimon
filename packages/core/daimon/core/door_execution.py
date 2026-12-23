@@ -162,10 +162,16 @@ async def read_private_stamp(
         if isinstance(active, str):
             raise ExecutionRefused("changed")
         locked_lease = active[0]
+    return _confirm_private_stamp(origin, pin=pin, lease=locked_lease, confirming=confirming)
+
+
+def _confirm_private_stamp(
+    origin: TurnOriginRow | str, *, pin: PrivateReadPin, lease: Lease, confirming: bool
+) -> TurnOriginRow:
     if (
         isinstance(origin, str)
         or origin.id != pin.origin_id
-        or origin.thread_id != slot.thread.thread_id
+        or origin.thread_id != pin.lease.slot.thread.thread_id
         or not origin.own_dm_reach
     ):
         raise ExecutionRefused("changed")
@@ -177,7 +183,7 @@ async def read_private_stamp(
     ):
         raise ExecutionRefused("changed")
     stamp = origin.lease_holder, origin.lease_fence
-    if stamp != (locked_lease.holder, locked_lease.fence):
+    if stamp != (lease.holder, lease.fence):
         # The same locked execution already had a live stamp. Stop can
         # withdraw it before the turn loop records the cancellation.
         raise ExecutionRefused(
@@ -408,6 +414,7 @@ async def identify_hosted_read(
         if isinstance(active, str):
             raise ExecutionRefused("changed")
         lease, _ = active
+        await _require_not_cancelled(session, pin=lease)
         await _check_hosted_stamp(session, credential, origin, lease)
         return HostedReadPin(origin, binding, lease)
 
@@ -461,17 +468,17 @@ def _origin_read_identity(origin: TurnOriginRow) -> tuple[object, ...]:
 async def _check_hosted_stamp(
     session: AsyncSession, credential: HostedCredential, origin: TurnOriginRow, lease: Lease
 ) -> None:
-    await _require_not_cancelled(session, pin=lease)
     _hosted_invocation(origin)
     if (origin.lease_holder, origin.lease_fence) != (lease.holder, lease.fence):
         raise ExecutionRefused("changed")
     if origin.thread_id.startswith("dm:"):
         if not origin.platform_message_id:
             raise ExecutionRefused("invocation")
-        await read_private_stamp(
-            session,
+        _confirm_private_stamp(
+            origin,
             pin=PrivateReadPin(origin.id, credential.grant, lease, origin.platform_message_id),
-            locked_lease=lease,
+            lease=lease,
+            confirming=True,
         )
     else:
         stamp = await read_stamp_in(

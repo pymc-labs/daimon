@@ -138,7 +138,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
 from mux.drivers.anthropic import SessionReads
 from mux.errors import ScopeViolation
-from mux.profiles import get_profile
+from mux.profiles import MANAGED_AGENTS, get_profile
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -490,7 +490,11 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
     )
 
 
-def private_receiver_listing(admission: Admission, thread_id: str) -> bool:
+def private_receiver_listing(
+    admission: Admission, thread_id: str, *, provider: str = MANAGED_AGENTS.provider
+) -> bool:
+    from daimon.core.door_selection import receiver_record_allowed
+
     grant = admission.grant
     return (
         grant is not None
@@ -523,7 +527,7 @@ def private_receiver_listing(admission: Admission, thread_id: str) -> bool:
         and admission.slack_turn_context_id is None
         and admission.config.thread_binding_kind in (None, "handoff")
         and admission.config.responder_ma_agent_id == admission.agent.id
-        and not admission.agent.id.startswith(DAIMON_ID_PREFIXES)
+        and receiver_record_allowed(admission.agent, provider=provider)
     )
 
 

@@ -2597,7 +2597,15 @@ async def run_prepared_turn_impl(
                             external_user_id
                             if can_stamp_person
                             and direct_mention_message_id is None
-                            and private_receiver_listing(admission, thread_id)
+                            and private_receiver_listing(
+                                admission,
+                                thread_id,
+                                provider=(
+                                    revision.backend
+                                    if hosted_stamp and revision is not None
+                                    else MANAGED_AGENTS.provider
+                                ),
+                            )
                             else None
                         )
                         stamped_binding = await bind_origin_session(
