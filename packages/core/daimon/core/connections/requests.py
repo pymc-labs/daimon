@@ -39,6 +39,7 @@ from daimon.core.connections.model import (
     may_resume,
 )
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
+from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
@@ -116,12 +117,13 @@ async def _synced(deps: Deps, conn: ConnectionRow, text: str = "") -> Done:
 
 
 def _is_door(deps: Deps, key: str, url: str) -> bool:
-    """A connection under a door's name, or at a door's own or relayed address. A door is
-    reserved for its receiver, so no connection stands in for it."""
+    """A connection under a door's name, or at a door's own address or either relay address
+    (identity or connector). A door is reserved for its receiver, so no connection stands in
+    for it."""
     doors = deps.identity.doors
     addresses = [door.url for door in doors]
-    if deps.public_url is not None:
-        addresses += [relay_url(deps.public_url, door.name) for door in doors]
+    if (root := deps.public_url) is not None:
+        addresses += [url(root, door.name) for door in doors for url in (relay_url, connector_url)]
     return adds_or_repoints_door((), [(key, url)], deps.identity.door_names) or any(
         same_receiver_endpoint(url, address) is not False for address in addresses
     )

@@ -319,6 +319,7 @@ async def test_no_connection_is_added_under_a_doors_name_or_at_its_address(world
         ("Ledger", URL),
         ("Books", "https://ledger.example.com/mcp"),
         ("Books", "https://daimon.example.com/mcp-identity/ledger"),
+        ("Books", "https://daimon.example.com/mcp/connectors/ledger"),
     ):
         refused = await requests.add(deps, admin, name=name, url=url, sign_in="none")
         assert refused == Refused("This connection isn’t ready yet. Nothing was changed."), url
