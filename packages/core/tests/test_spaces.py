@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import random
 import re
 import sys
 from collections.abc import Callable, Iterable, Mapping
@@ -21,7 +22,7 @@ from typing import Any
 import pytest
 import yaml
 from daimon.core import spaces
-from daimon.core.access_policy import ChannelRule, room_fact_rules
+from daimon.core.access_policy import ChannelRule, LimitedRooms, room_fact_rules
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import (
     PATHS,
@@ -1098,12 +1099,12 @@ def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
         m.setattr(spaces, "_may_use", lambda pol, f, asker, sp: spaces._holds(f, asker, sp.viewers))
 
     def no_viewer_check(m: pytest.MonkeyPatch) -> None:
-        m.setattr(spaces, "_all_viewers_in", lambda f, viewers, roles: True)
+        m.setattr(spaces, "_all_viewers_in", lambda viewers, roles: True)
 
     def repos_in_private(m: pytest.MonkeyPatch) -> None:
         real = spaces._private
 
-        def opens_repos(facts: Mapping[str, Any], pol: Any, call: Call) -> Audience:
+        def opens_repos(facts: spaces.SpacesSnapshot, pol: Any, call: Call) -> Audience:
             got = real(facts, pol, call)
             mine = (s for name in got.spaces for s in spaces._shares(pol.spaces[name]))
             return replace(got, shares=tuple(dict.fromkeys(mine)))
@@ -1112,7 +1113,7 @@ def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
 
     def first_of_many(m: pytest.MonkeyPatch) -> None:
         real = spaces._matched_unpinned
-        m.setattr(spaces, "_matched_unpinned", lambda pol, f, viewers: real(pol, f, viewers)[:1])
+        m.setattr(spaces, "_matched_unpinned", lambda pol, viewers: real(pol, viewers)[:1])
 
     def pinned_rooms_in_chat(m: pytest.MonkeyPatch) -> None:
         m.setattr(spaces._Policy, "pinned_rooms", property(lambda self: frozenset()))
@@ -1144,6 +1145,138 @@ def test_the_oracle_catches_each_broken_rule(mutant: str, monkeypatch: pytest.Mo
 
     with pytest.raises(AssertionError):
         probe()
+
+
+def test_room_answer_builds_limited_rooms_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    rooms = {str(1000 + i): ("member",) for i in range(200)}
+    facts = world(
+        {"member": [TEAM_A]}, rooms, {}, hold="on", room_facts=dict.fromkeys(rooms, False)
+    )
+    init = LimitedRooms.__init__
+    builds = 0
+
+    def counted(self: LimitedRooms, *args: Any, **kwargs: Any) -> None:
+        nonlocal builds
+        builds += 1
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LimitedRooms, "__init__", counted)
+    assert len(decide(facts, Call(ROOM, "member", "1000")).chat_rooms) == 200
+    assert builds == 1
+
+
+def _uncached_bits(f: spaces._Facts, person: spaces.DiscordMember, room: str) -> int:
+    base = spaces.discord_base_permissions(person, guild_id=f.guild_id, role_permissions=f.roles)
+    held = spaces.discord_channel_permissions(
+        person, guild_id=f.guild_id, base_permissions=base, overwrites=f.rooms[room]
+    )
+    return VR if held & spaces.DISCORD_ADMINISTRATOR else held & VR
+
+
+def _uncached_audience(f: spaces._Facts, room: str) -> spaces._RoomReaders:
+    rights = {u: _uncached_bits(f, p, room) for u, p in f.people.items()}
+    viewers = frozenset(u for u, bits in rights.items() if bits & spaces._VIEW)
+    return spaces._RoomReaders(
+        tuple(sorted(viewers)),
+        viewers,
+        frozenset(f.people[u].role_ids for u in viewers),
+        frozenset(u for u, bits in rights.items() if bits == VR),
+    )
+
+
+def _uncached_chat(f: spaces._Facts, asker: str | None, room: str | None) -> tuple[str, ...]:
+    person = f.people.get(asker or "")
+    if person is None:
+        return ()
+    viewers = _uncached_audience(f, f.here(room)).viewers if room is not None else ()
+    return tuple(
+        key(c)
+        for c in f.rooms
+        if f.meta[c][0] not in spaces._THREADS
+        and _uncached_bits(f, person, c) == VR
+        and all(_uncached_bits(f, f.people[u], c) == VR for u in viewers)
+    )
+
+
+def _uncached_policy_read(
+    policy: spaces.TenantAccessPolicy,
+    origin: set[str],
+    channel: str,
+    parent: str | None,
+) -> bool:
+    limited = spaces.TenantAccessPolicy.limited_rooms.func(policy)
+    room = limited.room(channel)
+    if room == channel and channel in limited:
+        return channel in origin
+    parents = {p for p in (room, parent) if p is not None and p != channel}
+    return all(p in origin for p in parents if p in limited)
+
+
+def test_room_answers_match_per_person_permission_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    randomizer = random.Random(971)
+    public, private, missing, unknown_thread = "1100", "1101", "1102", "1103"
+    rooms = (GENERAL, SMALL, ACME_ROOM, EXCLUDED)
+    policy = {
+        **compiled(
+            {
+                "team": {"member_roles": [TEAM_A]},
+                "project": {"rooms": [ACME_ROOM], "member_roles": [ACME], "guest_roles": [TEAM_A]},
+            },
+            excluded_rooms=[EXCLUDED],
+        ),
+        "internal_role_ids": [TEAM_A, ACME],
+        "channel_rules": {SMALL: {"readers": "inside"}, "1104": {"readers": "inside"}},
+    }
+    for i in range(240):
+        people = {
+            "a": [TEAM_A],
+            "b": [TEAM_A],
+            "c": [ACME],
+            "d": randomizer.choice([[], [TEAM_A], [ACME], [TEAM_A, ACME]]),
+        }
+        threads = {public: (GENERAL, 11), private: (GENERAL, 12), unknown_thread: (missing, 11)}
+        facts = world(
+            people,
+            dict.fromkeys(rooms, ()),
+            policy,
+            fresh=i % 13 != 0,
+            threads=threads,
+            hold=("on", "off", "shadow")[i % 3],
+            room_facts={r: randomizer.choice((True, False)) for r in rooms if i % 7 or r != SMALL},
+        )
+        if i % 2:
+            facts["public_threads"] = {public: GENERAL}
+        facts["guild"]["owner"] = randomizer.choice(("a", "nobody"))
+        if i % 5 == 0:
+            facts["members"][1]["timed_out_until"] = facts["state"]["fresh_until"]
+        if i % 11 == 0:
+            facts["roles"][ACME] = spaces.DISCORD_ADMINISTRATOR
+        masks = ((0, 0), (0, VR), (VR, 0), (0, DISCORD_READ_HISTORY))
+        for room in facts["rooms"][: len(rooms)]:
+            room["overwrites"] = [
+                [kind, target, allow, deny]
+                for kind, targets in ((0, (GUILD, TEAM_A, ACME)), (1, tuple(people)))
+                for target in targets
+                for allow, deny in [randomizer.choice(masks)]
+                if allow or deny
+            ]
+        who = randomizer.choice(tuple(people))
+        calls = (
+            Call(ROOM, who, channel=randomizer.choice(rooms)),
+            Call(ROOM, who, channel=public, parent=GENERAL, public_thread=True),
+            Call(ROOM, who, channel=randomizer.choice((private, missing, unknown_thread))),
+            Call(DM, who, reach=True),
+        )
+        snapshot = spaces.SpacesSnapshot(facts)
+        answer = snapshot.with_policy(policy)
+        actual = [answer(call) for call in calls]
+        assert actual == [decide(facts, call) for call in calls], (i, who)
+        with monkeypatch.context() as slow:
+            slow.setattr(spaces._Facts, "bits", _uncached_bits)
+            slow.setattr(spaces._Facts, "audience", _uncached_audience)
+            slow.setattr(spaces, "_chat_rooms", _uncached_chat)
+            slow.setattr(spaces, "readable_from", _uncached_policy_read)
+            assert actual == [decide(facts, call) for call in calls], (i, who)
 
 
 def test_every_place_kind_is_one_the_decision_knows() -> None:

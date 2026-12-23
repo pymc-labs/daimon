@@ -11,8 +11,9 @@ object and conversation ids) for the tenant's own platform. Channels are named b
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import Any, Final, Literal, cast
+from collections.abc import Iterable, Mapping
+from functools import cached_property
+from typing import Any, Final, Literal, Self, cast
 
 from mux.contracts.ids import Provider
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -144,6 +145,51 @@ def is_discord_snowflake(value: str) -> bool:
     )
 
 
+class LimitedRooms:
+    """The ids whose readers are limited. Not a set: with unknown room facts a Discord id
+    with no fact is a member too, and a set operation or a loop would drop it.
+
+    Test membership with `in` and emptiness with `bool`. `listed` holds the known ids only.
+
+    A Discord public thread with no rule set by hand on it lies in its parent's room
+    (`room`): it is limited exactly when its parent is, and a turn inside that room is
+    inside it.
+    """
+
+    def __init__(
+        self,
+        listed: Iterable[str],
+        *,
+        unknown_narrow: bool = False,
+        known: frozenset[str] = frozenset(),
+        rooms: Mapping[str, str] | None = None,
+    ) -> None:
+        self.listed: frozenset[str] = frozenset(listed)
+        self._unknown_narrow = unknown_narrow
+        self._known = known
+        self._rooms: Mapping[str, str] = rooms or {}
+
+    def room(self, item: str) -> str:
+        """The id whose inside a turn must be in to read `item`: a public thread's parent,
+        else `item` itself."""
+        return self._rooms.get(item, item)
+
+    def __contains__(self, item: object) -> bool:
+        if item in self.listed:
+            return True
+        if isinstance(item, str) and item in self._rooms:
+            return self._rooms[item] in self
+        return (
+            self._unknown_narrow
+            and isinstance(item, str)
+            and item not in self._known
+            and is_discord_snowflake(item)
+        )
+
+    def __bool__(self) -> bool:
+        return self._unknown_narrow or bool(self.listed)
+
+
 class TenantAccessPolicy(BaseModel):
     """One tenant's access policy. Renaming a field means reading the old name too."""
 
@@ -201,6 +247,37 @@ class TenantAccessPolicy(BaseModel):
     automatic_unknown_narrow: bool = Field(default=False, exclude=True, repr=False)
     # Whether the room facts are missing, incomplete or expired: no room is known.
     automatic_facts_missing: bool = Field(default=False, exclude=True, repr=False)
+
+    @cached_property
+    def limited_rooms(self) -> LimitedRooms:
+        """Every id enforced as inside or own: stored rules and automatic ones."""
+        stored = {i for i, rule in self.channel_rules.items() if rule.readers != "any"}
+        automatic = {
+            i
+            for i, rule in self.automatic_channel_rules.items()
+            if rule.readers != "any" and self.channel_rules.get(i, OPEN_RULE).readers == "any"
+        }
+        # A stored rule that leaves readers open (writers set) takes the automatic `inside`.
+        known = frozenset(self.automatic_channel_rules) | frozenset(self.automatic_public_threads)
+        # A public thread lies in its parent's room unless a rule set by hand keeps it to itself.
+        rooms = {
+            thread: parent
+            for thread, parent in self.automatic_public_threads.items()
+            if self.channel_rules.get(thread, OPEN_RULE).readers == "any"
+        }
+        listed = stored | automatic
+        return LimitedRooms(
+            listed | {thread for thread, parent in rooms.items() if parent in listed},
+            unknown_narrow=self.automatic_unknown_narrow,
+            known=known,
+            rooms=rooms,
+        )
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        # Pydantic also copies cached properties. A new snapshot needs its own room index.
+        vars(copied).pop("limited_rooms", None)
+        return copied
 
     def __eq__(self, other: object) -> bool:
         """Equal when the stored fields are: a policy rebuilt from a dump carries no
