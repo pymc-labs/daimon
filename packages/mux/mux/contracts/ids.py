@@ -114,7 +114,11 @@ class Revision(Contract):
 
 
 class PageRequest(Contract):
-    """What page to fetch. `None` sends nothing, so the provider's default applies."""
+    """What page to fetch. `None` lets the provider choose its default.
+
+    An adapter may cap the requested limit to the provider's maximum. Follow the
+    returned cursor to read the next page, even if this page is short.
+    """
 
     cursor: str | None = None
     limit: int | None = Field(default=None, ge=1, le=1000)
