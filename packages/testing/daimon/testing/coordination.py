@@ -310,6 +310,7 @@ async def check_rule_shutdown(
         runtime, "build_engine", MagicMock(return_value=SimpleNamespace(dispose=dispose))
     )
     monkeypatch.setattr(runtime, "build_session_factory", MagicMock(return_value=None))
+    monkeypatch.setattr(runtime, "ensure_database_migrated", AsyncMock())
     monkeypatch.setattr(runtime, "build_turn_deps", MagicMock(return_value=deps))
     monkeypatch.setattr(
         runtime, "parse_deployment_default", MagicMock(return_value=DeploymentDefault())

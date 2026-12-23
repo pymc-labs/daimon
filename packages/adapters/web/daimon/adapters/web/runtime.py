@@ -23,7 +23,7 @@ from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings, WebSettings
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.defaults.loader import (
     load_agent_templates,
     load_skill_descriptions,
@@ -140,6 +140,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
     sessionmaker = build_session_factory(
         engine, crypto_keys=keys, allow_plaintext=settings.crypto.allow_plaintext
     )
+    await ensure_database_migrated(sessionmaker)
     page_engine = build_engine(
         str(settings.database.url),
         pool_size=web.artifact_db_pool_size,

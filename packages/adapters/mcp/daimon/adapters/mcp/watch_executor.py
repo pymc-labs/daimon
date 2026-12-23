@@ -12,7 +12,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.watch_polling import poll_endpoint
 from daimon.core.config import load_settings
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ops_events import drain_ops_events
@@ -60,6 +60,7 @@ def create_watch_executor_app() -> Starlette:
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
+        await ensure_database_migrated(sessions)
         try:
             yield
         finally:

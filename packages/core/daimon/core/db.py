@@ -7,12 +7,14 @@ threads the `async_sessionmaker` into stores as an explicit parameter.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Literal, TypedDict
+from typing import Final, Literal, TypedDict
 
 import structlog
 from daimon.core.config import load_crypto_settings
+from daimon.core.db_transient import is_database_io_failure, sqlstate
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -190,3 +192,33 @@ async def read_only_snapshot(
     async with sessions() as session:
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         yield session
+
+
+MIGRATE_HINT: Final = (
+    "database not migrated.\n  run: uv run alembic upgrade head\n"
+    "  (with DAIMON_DATABASE_URL set to your target DB)"
+)
+_UNDEFINED_TABLE: Final = "42P01"
+_MIGRATED_CHECK_S: Final = 10
+
+
+def is_unmigrated(error: BaseException) -> bool:
+    """Whether a query failed because a table it needs was never created."""
+    return sqlstate(error) == _UNDEFINED_TABLE
+
+
+async def ensure_database_migrated(sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    """End the process with `MIGRATE_HINT` when the database has no Daimon tables.
+
+    Every process that serves calls this first (`tests/parity/test_database_migrated.py`).
+    A database that cannot be reached is left to the caller, which has its own answer to it.
+    """
+    try:
+        async with asyncio.timeout(_MIGRATED_CHECK_S), sessionmaker() as session:
+            found = await session.scalar(text("SELECT to_regclass('tenants') IS NOT NULL"))
+    except Exception as error:
+        if not is_database_io_failure(error):
+            raise
+        return
+    if not found:
+        raise SystemExit(MIGRATE_HINT)
