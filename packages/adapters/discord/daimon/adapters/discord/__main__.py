@@ -15,6 +15,7 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.confirm_click import start_confirm_click_server
 from daimon.adapters.discord.runtime import build_runtime
 from daimon.core.config import load_settings
+from daimon.core.door_registration import door_declaration_digests
 from daimon.core.health import start_liveness_responder
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.observability import init_sentry
@@ -141,6 +142,7 @@ async def main() -> None:
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
     configure_logging(settings.log.level)
+    log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
         environment=settings.sentry.environment,

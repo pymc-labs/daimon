@@ -226,10 +226,12 @@ def build_door_handler(
                 else:
                     reads = await listed_session_tools(
                         sessions,
+                        settings=settings,
                         declaration=declaration,
                         credential=credential,
                         registration=request.registration,
                         policy=settings.tool_safety,
+                        clock=utc_now,
                     )
                 if reads:
                     assert declaration.workspaces is not None

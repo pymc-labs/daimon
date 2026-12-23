@@ -21,6 +21,7 @@ import httpx
 import structlog
 from cryptography.fernet import MultiFernet
 from daimon.adapters.mcp.connection_tools import HUB_INSTRUCTION
+from daimon.adapters.mcp.hub.company import CompanyData
 from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_hub_connections
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
@@ -97,6 +98,7 @@ def build_hub_app(
     auth: AuthProvider,
     billing_config: BillingConfig | None,
     connections: CallDeps | None = None,
+    company: CompanyData | None = None,
 ) -> FastMCP:
     instructions = (
         "Every daimon reachable here belongs to a chat space. "
@@ -110,7 +112,7 @@ def build_hub_app(
     mcp.add_middleware(MaErrorMiddleware())
     register_hub_tools(mcp, runtime, billing_config=billing_config)
     if connections is not None:
-        register_hub_connections(mcp, ConnectionsHub(runtime, connections))
+        register_hub_connections(mcp, ConnectionsHub(runtime, connections, company))
     return mcp
 
 
@@ -266,6 +268,9 @@ def mount_hub_apps(
     kv_store, hub_kv = build_hub_kv_base(
         database_url=asyncpg_dsn(str(settings.database.url)), fernet=fernet
     )
+    # The receiver's own decision, bound where its relay is built; absent where none is set up.
+    decide, signer = getattr(app.state, "decide_personal", None), runtime.identity_signer
+    company = CompanyData(runtime, decide, signer) if decide and signer else None
     sub_apps: list[Starlette] = []
     mounted: list[str] = []
     for platform, provider in _providers(
@@ -282,6 +287,7 @@ def mount_hub_apps(
             billing_config=billing_config,
             # Connections are on the Discord hub only.
             connections=runtime.connections if platform == "discord" else None,
+            company=company if platform == "discord" else None,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):

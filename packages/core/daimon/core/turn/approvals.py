@@ -515,7 +515,7 @@ async def decide_room_write(
     turn_ends_at: float,
     clock: Callable[[], datetime],
 ) -> ToolConfirmationResult:
-    from daimon.core.door_comparison import recorded_door_registration
+    from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
     from daimon.core.mcp_vault import mounted_room_credential
@@ -525,7 +525,7 @@ async def decide_room_write(
         snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
         or call.tool_name not in declared_door_choice(registration, declaration).writes
-        or (installed := recorded_door_registration(settings, snapshot, registration)) is None
+        or (installed := installed_door_registration(settings, snapshot, registration)) is None
     ):
         return DOOR_WRITE_DENIED
     try:
@@ -605,7 +605,6 @@ def installed_read_pause(
         declaration is None
         or call.server_name != slot.name
         or registration.name != slot.name
-        or registration.digest != slot.digest
         or registration.local_url != slot.local_url
         or slot.channel_scoped is not False
     ):
@@ -661,7 +660,6 @@ def door_pause(
     if (
         declaration is None
         or registration.name != slot.name
-        or registration.digest != slot.digest
         or registration.local_url != slot.local_url
         or declaration.channel_scoped != slot.channel_scoped
         or declaration.channel_scoped is not False
@@ -759,7 +757,7 @@ async def decide_door_pause(
 ) -> ToolConfirmationResult:
     """Decide this generated call using the executing attempt's original invocation."""
     from daimon.core.call_place import of_turn
-    from daimon.core.door_comparison import effective_session_matches, recorded_door_registration
+    from daimon.core.door_comparison import effective_session_matches, installed_door_registration
     from daimon.core.door_execution import ExecutionRefused, stamped_execution_in
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import (
@@ -792,12 +790,11 @@ async def decide_door_pause(
         if len(registrations) != 1:
             return _DOOR_ACCESS
         (registration,) = registrations
-        live_registration = recorded_door_registration(settings, snapshot, registration)
+        live_registration = installed_door_registration(settings, snapshot, registration)
         declaration = door_declaration(settings, registration)
         if (
             declaration is None
             or execution.agent_name not in declaration.agents
-            or registration.digest != slot.digest
             or live_registration is None
             or live_registration.local_url != slot.local_url
             or slot.channel_scoped is not False

@@ -31,6 +31,7 @@ from daimon.adapters.mcp.connection_tools import (
     register_connection_tools,
     run,
 )
+from daimon.adapters.mcp.hub.company import CompanyData
 from daimon.adapters.mcp.hub.identity import (
     HUB_AUTH_STATE_KEY,
     HubIdentity,
@@ -126,9 +127,12 @@ def _points_at(handle: str, name: str) -> bool:
 class ConnectionsHub:
     """What the hub offers of connections, rebuilt from the login on every request."""
 
-    def __init__(self, runtime: McpRuntime, deps: CallDeps) -> None:
+    def __init__(
+        self, runtime: McpRuntime, deps: CallDeps, company: CompanyData | None = None
+    ) -> None:
         self._runtime = runtime
         self._deps = deps
+        self._company = company
 
     async def _on(self, identity: HubIdentity) -> list[HubTenant]:
         """The person's workspaces that turned connections on."""
@@ -152,7 +156,11 @@ class ConnectionsHub:
 
     async def connections(self, identity: HubIdentity) -> list[Connection]:
         """Every connection the person reaches, in every workspace with the feature on."""
-        tenants = await self._on(identity)
+        return await self._connections(identity, await self._on(identity))
+
+    async def _connections(
+        self, identity: HubIdentity, tenants: Sequence[HubTenant]
+    ) -> list[Connection]:
         now = self._deps.upstream.clock()
         people = [
             Person(
@@ -180,7 +188,11 @@ class ConnectionsHub:
 
     async def look(self, ctx: Context) -> Found:
         """Who is asking, for the shared tools."""
-        return Found(await self.connections(await _hub_auth(ctx)), notes=(HUB_NOTE,))
+        identity = await _hub_auth(ctx)
+        tenants = await self._on(identity)
+        mine = await self._connections(identity, tenants)
+        company = self._company.of(identity, tenants, mine) if self._company else None
+        return Found(mine, notes=(HUB_NOTE,), company=company)
 
     # --- each connection's own tools ----------------------------------------------
 

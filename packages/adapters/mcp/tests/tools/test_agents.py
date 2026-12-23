@@ -31,7 +31,7 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
-from daimon.core import agent_editing, agent_fork, agent_lifecycle, channel_backend
+from daimon.core import agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
 from daimon.core.config import McpIdentitySettings
@@ -551,17 +551,24 @@ async def test_list_agents_impl_never_returns_system_prompt(
     )
 
 
+@pytest.mark.parametrize("avatar_fails", [False, True])
 async def test_create_agent_impl_calls_ma_create(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    avatar_fails: bool,
 ) -> None:
+    from daimon.core import agent_identity
+
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
     queued: list[tuple[uuid.UUID, str]] = []
-    monkeypatch.setattr(
-        agents_mod,
-        "queue_agent_face",
-        lambda _factory, *, tenant_id, agent_name, **_: queued.append((tenant_id, agent_name)),
-    )
+
+    def schedule(_factory: object, *, tenant_id: uuid.UUID, agent_name: str) -> None:
+        queued.append((tenant_id, agent_name))
+        if avatar_fails:
+            raise RuntimeError("avatar unavailable")
+
+    monkeypatch.setattr(agent_identity, "_schedule_face", schedule)
 
     created: list[dict[str, Any]] = []
 
@@ -580,13 +587,24 @@ async def test_create_agent_impl_calls_ma_create(
     )
     client = build_fake_anthropic(router.dispatch)
 
-    spec = AgentSpec(name="demo", model="claude-opus-4-5")
-    auth = auth_identity(account_id, tenant_id)
-    result = await _create_agent_impl(
-        _runtime(client, session_factory=db_session_factory), auth, spec
+    token = "create-agent"
+    claims = {
+        "sub": str(account_id),
+        "tenant_id": str(tenant_id),
+        "role": "admin",
+        "client_id": "test",
+    }
+    app = _agents_mcp_app(client, token, claims, db_session_factory)
+    result = await call_mcp_tool(
+        app,
+        token=token,
+        name="create_agent",
+        arguments={"name": "demo", "model": "claude-sonnet-4-6"},
     )
-    assert result.name == "demo", "should return the created agent name"
-    assert result.id == "ag_new", "should store the MA-assigned id"
+    reply = result["result"]
+    assert not reply.get("isError"), reply
+    assert reply["structuredContent"]["name"] == "demo"
+    assert reply["structuredContent"]["id"] == "ag_new"
     assert len(created) == 1, "should call MA create exactly once"
     assert created[0].get("metadata", {}).get("daimon_tenant") == str(tenant_id), (
         "should tag the agent with the tenant id"
@@ -6312,8 +6330,11 @@ async def test_create_agent_records_the_person_who_created_it_as_owner(
     assert [(row.operation, row.account_id) for row in rows] == [("create", creator.id)]
 
 
+@pytest.mark.parametrize("archive_fails", [False, True])
 async def test_create_refuses_to_start_a_replacement_with_the_same_name(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    archive_fails: bool,
 ) -> None:
     from daimon.testing.factories import make_account
 
@@ -6323,7 +6344,7 @@ async def test_create_refuses_to_start_a_replacement_with_the_same_name(
     made = ma_agent(id="ag_original", name="demo", tenant_id=tenant.id)
     replacement = ma_agent(id="ag_replacement", name="demo", tenant_id=tenant.id)
     after_create = False
-    real_lock = agent_editing.agent_name_lock
+    real_lock = agent_lifecycle.agent_name_lock
 
     @asynccontextmanager
     async def lock(
@@ -6349,19 +6370,24 @@ async def test_create_refuses_to_start_a_replacement_with_the_same_name(
         r"/v1/agents/ag_original",
         lambda _r, _m: httpx.Response(200, json=archived.model_dump(mode="json")),
     )
-    router.add(
-        "POST",
-        r"/v1/agents/ag_original/archive",
-        lambda _r, _m: httpx.Response(200, json=archived.model_dump(mode="json")),
-    )
+    removed: list[str] = []
+
+    def archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if archive_fails:
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error"}})
+        removed.append(match.group(1))
+        return httpx.Response(200, json=archived.model_dump(mode="json"))
+
+    router.add("POST", r"/v1/agents/([^/]+)/archive", archive)
     service = MagicMock(edit_refusal=AsyncMock(return_value="owner_or_admin_required"))
-    monkeypatch.setattr(agent_editing, "agent_name_lock", lock)
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
     monkeypatch.setattr(channel_backend, "make_backend_service", lambda *_a, **_kw: service)
     monkeypatch.setattr(channel_backend, "backend_selection_enabled", lambda _settings: True)
     monkeypatch.setattr(agents_mod, "_require_selectable_model", AsyncMock())
     auth = auth_identity(creator.id, tenant.id, role=Role.ADMIN, platform="discord")
     async with build_fake_anthropic(router.dispatch) as client:
-        with pytest.raises(ToolError, match="No such agent"):
+        message = "Ask an admin to archive demo" if archive_fails else "No such agent"
+        with pytest.raises(ToolError, match=message):
             await _create_agent_impl(
                 _runtime(client, session_factory=db_session_factory),
                 auth,
@@ -6369,6 +6395,8 @@ async def test_create_refuses_to_start_a_replacement_with_the_same_name(
                 backend=("openai", "gpt-6-astra"),
             )
     service.edit_refusal.assert_not_awaited()
+
+    assert removed == ([] if archive_fails else [made.id])
 
 
 async def test_two_people_creating_one_name_get_one_agent_and_one_owner(

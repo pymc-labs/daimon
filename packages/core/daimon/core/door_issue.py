@@ -21,9 +21,9 @@ from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_approval import REFUSE_WRITE_RETRY, WRITE_CHECK_FIRST, Decision, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import (
+    installed_door_registration,
     memory_access_permitted,
     ordinary_connections_clear,
-    recorded_door_registration,
     relay_scope_clear,
     require_current_permission,
     same_installation,
@@ -502,14 +502,16 @@ async def identify_write(
     guild_id = workspace.removeprefix("discord:")
     pin, original = await identify_read(db, facts=credential)
     p = pin.execution
-    if p.agent_name not in server.agents or (origin_id is not None and p.origin_id != origin_id):
+    if p.agent_name not in server.agents:
+        raise WriteAuthorityRefused("access")
+    if origin_id is not None and p.origin_id != origin_id:
         raise ExecutionRefused("changed")
     execution = session_write_execution(original, credential)
     snapshot = original.mapping.effective_config
     seals = original.mapping.seal_ids
     if snapshot is None or seals is None or not snapshot.declared_receivers:
         raise ExecutionRefused("changed")
-    installed = recorded_door_registration(settings, snapshot, registration)
+    installed = installed_door_registration(settings, snapshot, registration)
     if installed is None:
         raise ExecutionRefused("changed")
     facts = await session_door_facts(

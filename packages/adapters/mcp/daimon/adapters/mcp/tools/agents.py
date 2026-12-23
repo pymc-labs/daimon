@@ -818,8 +818,6 @@ async def _create_agent_impl(
     backend: tuple[Provider, str] | None = None,
 ) -> AgentInfo:
     """Create `spec`; `backend` (from `_create_model`) starts it on another provider."""
-    from daimon.core.turn.notices import provider_name
-
     if spec.mcp_servers and not may_own(auth):
         _require_admin(auth)
     if spec.skills:
@@ -887,12 +885,7 @@ async def _create_agent_impl(
     except agent_editing.AgentNameTakenError as exc:
         raise ToolError(_name_taken(auth, spec.name)) from exc
     except agent_editing.AgentDiscardFailedError as exc:
-        there = provider_name(backend[0]) if backend is not None else "its provider"
-        raise ToolError(
-            f"{spec.name} couldn't start on {there}, and removing "
-            "it failed too, so it may still exist on Claude. Ask an admin to archive "
-            f"{spec.name}."
-        ) from exc.__cause__
+        raise ToolError(str(exc)) from exc
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
     queue_agent_face(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -246,8 +248,8 @@ async def test_a_thread_another_bot_opened_is_found_and_a_failed_lookup_is_logge
     ("change", "original"),
     [
         ({}, True),
-        ({"flags": 32}, True),
-        ({"embeds": [{"type": "link"}]}, True),
+        ("thread-opened", True),
+        ("link-preview", True),
         ({"content": "Another question"}, False),
         ({"content": None}, False),
         ({"edited_timestamp": "2026-12-23T00:00:00+00:00"}, False),
@@ -273,15 +275,23 @@ async def test_a_thread_another_bot_opened_is_found_and_a_failed_lookup_is_logge
 )
 async def test_only_an_update_that_repeats_the_message_keeps_it_original(
     db_session_factory: async_sessionmaker[AsyncSession],
-    change: dict[str, Any],
+    change: dict[str, Any] | str,
     original: bool,
 ) -> None:
     bot = _bot(db_session_factory)
+    if isinstance(change, str):
+        fixture = Path(__file__).with_name("fixtures") / "message-updates.json"
+        data: dict[str, Any] = json.loads(fixture.read_text())["updates"][change]["d"]
+        before_content = data["content"]
+        before_attachments: list[SimpleNamespace] = []
+    else:
+        before_content = "A question"
+        before_attachments = [SimpleNamespace(id=8)]
+        data = {"content": before_content, "edited_timestamp": None, "attachments": [{"id": "8"}]}
+        data |= change
     bot._unedited[5] = MagicMock(
-        spec=discord.Message, content="A question", attachments=[SimpleNamespace(id=8)]
+        spec=discord.Message, content=before_content, attachments=before_attachments
     )
-    data = {"content": "A question", "edited_timestamp": None, "attachments": [{"id": "8"}]}
-    data |= change
     if data["edited_timestamp"] == "absent":
         del data["edited_timestamp"]
     payload = MagicMock(spec=discord.RawMessageUpdateEvent, message_id=5, data=data)

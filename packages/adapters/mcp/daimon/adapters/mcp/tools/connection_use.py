@@ -11,7 +11,7 @@ read afresh for each call, so nothing outlives a share, a setting or a yes that 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
@@ -19,9 +19,11 @@ from daimon.adapters.mcp.connection_tools import (
     NONE,
     Connection,
     Found,
+    Source,
     overview,
     register_connection_tools,
 )
+from daimon.adapters.mcp.hub.company import agent_note
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card_in
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -57,6 +59,21 @@ class _Approved(Connection):
         return await Connection.call(self, tool, arguments, via)
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldData:
+    """Company data for an agent: its session already has those tools, so a list only says so."""
+
+    runtime: McpRuntime
+    auth: AuthIdentity
+
+    async def shown(self, found: Found) -> Found:
+        note = await agent_note(self.runtime, self.auth)
+        return found if note is None else replace(found, notes=(*found.notes, note))
+
+    def named(self, handle: str) -> Source | None:
+        return None
+
+
 async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Asking]:
     if runtime.connections is None:
         raise ToolError(NOT_SET_UP)
@@ -89,6 +106,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         # In a room or before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.note else NONE,
         notes=() if use.note is None else (use.note,),
+        company=_HeldData(runtime, auth),
     )
 
 

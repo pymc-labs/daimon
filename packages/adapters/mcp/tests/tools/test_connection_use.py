@@ -14,11 +14,12 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HUB_NOTE
+from daimon.adapters.mcp.hub.company import AGENT_NOTE
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools import _conversation_calls
+from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import NEEDS_CARD
 from daimon.adapters.mcp.tools.connection_forms import sign_in_to_connection_impl
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
@@ -634,6 +635,24 @@ async def test_nobody_s_connections_are_used_where_nobody_asks(scene: Scene) -> 
     with pytest.raises(ToolError):
         await scene.change()
     assert scene.server.called == ["list_issues"], "and changes nothing"
+
+
+async def test_a_list_ends_with_the_company_data_the_session_already_has(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def held(*_: object) -> str:
+        return AGENT_NOTE
+
+    await scene.turns.turn()
+    await scene.allow()
+    find = {"query": "issues"}
+    assert AGENT_NOTE not in await scene.call("what_can_i_use") + await scene.call(
+        "find_tools", find
+    )
+    monkeypatch.setattr(connection_use, "agent_note", held)
+    for listed in (await scene.call("what_can_i_use"), await scene.call("find_tools", find)):
+        assert listed.endswith(AGENT_NOTE)
+        assert "Tracker" in listed
 
 
 async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) -> None:

@@ -1,0 +1,10 @@
+{
+  "captured_on": "2026-12-23",
+  "capture": "MCP tool fields from a saved OpenAI Agents API list response. The server label was replaced. The test supplies the rest of the agent and tool.",
+  "tool": {
+    "type": "mcp",
+    "server_label": "receiver",
+    "allowed_tools": null,
+    "required": false
+  }
+}

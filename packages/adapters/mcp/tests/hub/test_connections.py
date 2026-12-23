@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -207,6 +207,32 @@ async def _approve(
             )  # fmt: skip
 
 
+def connection_deps(
+    runtime: McpRuntime, server: Server, monotonic: Callable[[], float] = lambda: 0.0
+) -> CallDeps:
+    """What the hub calls connections with, every address answered by `server`."""
+    return CallDeps(
+        upstream=UpstreamDeps(
+            sessions=runtime.session_factory,
+            fernet=FERNET,
+            identity=McpIdentitySettings(),
+            resolve=_public,
+            wire=httpx.MockTransport(server),
+        ),
+        settings=runtime.settings,
+        tools=ToolsCache(clock=monotonic),
+        app_root_url="https://daimon.example.com",
+        changes=Deps(
+            sessions=runtime.session_factory,
+            client=runtime.client,
+            fernet=FERNET,
+            identity=McpIdentitySettings(),
+            public_url=None,
+            clock=lambda: datetime.now(UTC),
+        ),
+    )
+
+
 class Hub:
     """The Discord hub app, spoken to over HTTP as a coding tool does."""
 
@@ -236,26 +262,7 @@ class Hub:
             settings=_settings(),
             deployment_default=DeploymentDefault(environment_name=None),
         )
-        deps = CallDeps(
-            upstream=UpstreamDeps(
-                sessions=self.sm,
-                fernet=FERNET,
-                identity=McpIdentitySettings(),
-                resolve=_public,
-                wire=httpx.MockTransport(self.server),
-            ),
-            settings=runtime.settings,
-            tools=ToolsCache(clock=lambda: self.now),
-            app_root_url="https://daimon.example.com",
-            changes=Deps(
-                sessions=self.sm,
-                client=runtime.client,
-                fernet=FERNET,
-                identity=McpIdentitySettings(),
-                public_url=None,
-                clock=lambda: datetime.now(UTC),
-            ),
-        )
+        deps = connection_deps(runtime, self.server, lambda: self.now)
         mcp = build_hub_app(
             platform="discord",
             runtime=runtime,
