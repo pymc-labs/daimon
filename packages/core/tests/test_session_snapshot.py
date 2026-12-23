@@ -137,8 +137,32 @@ def test_receiver_offers_round_trip_without_changing_fingerprints() -> None:
     assert fingerprint_mutable(new) == fingerprint_mutable(old)
 
 
+def test_receiver_retry_markers_survive_previous_release_pruning() -> None:
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+    from daimon_door import digest, validate_tools
+
+    servers_hash = hash_mcp_servers(_agent().mcp_servers)
+    keys = ReceiverOfferKeys(servers_hash)
+    history = {("reports", "first-digest", f"{servers_hash}:summary")}
+    original = history.copy()
+    for _ in range(2):
+        marker = keys.next_retry("reports", "first-digest", history)
+        assert marker is not None
+        history.add(marker)
+
+    legacy = {servers_hash, f"writes:{servers_hash}", digest(f"{servers_hash}\ngoogle_mail_draft")}
+    pruned = {
+        offer for offer in history if offer[2] in legacy or offer[2].startswith(f"{servers_hash}:")
+    }
+    assert pruned == history
+    assert keys.next_retry("reports", "first-digest", pruned) is None
+    for _, _, marker_key in history - original:
+        with pytest.raises(ValueError, match="control characters"):
+            validate_tools(((marker_key.removeprefix(f"{servers_hash}:"), "read"),))
+
+
 def test_receiver_offered_keeps_only_current_markers_in_all_supported_formats() -> None:
-    from daimon.core.receiver_offer_history import record_receiver_offers
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys, record_receiver_offers
     from daimon_door import digest
 
     agent = _agent()
@@ -165,11 +189,12 @@ def test_receiver_offered_keeps_only_current_markers_in_all_supported_formats() 
             (*key, f"writes:{servers_hash}"),
             (*key, digest(f"{servers_hash}\ngoogle_mail_draft")),
             (*key, f"{servers_hash}:summary"),
+            (*key, f"{ReceiverOfferKeys(servers_hash).retry_prefix}2"),
         )
 
     current = markers(current_hash)
     other_declaration = ("reports", "other-digest", f"{current_hash}:summary")
-    invalidated = ("reports", "trimmed-digest", f"{current_hash}:summary")
+    invalidated = ("reports", "trimmed-digest", f"{ReceiverOfferKeys(current_hash).retry_prefix}2")
     snapshot = snapshot.model_copy(
         update={
             "receiver_offered": (*markers(stale_hash), other_declaration, invalidated, *current[:2])

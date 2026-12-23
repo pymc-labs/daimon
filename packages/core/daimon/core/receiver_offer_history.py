@@ -25,6 +25,21 @@ class ReceiverOfferKeys:
     def tool(self, name: str) -> str:
         return f"{self.servers_hash}:{name}"
 
+    @property
+    def retry_prefix(self) -> str:
+        # Older workers keep the tool prefix. Tool names cannot contain a newline.
+        return self.tool("\nreceiver-retry:")
+
+    def next_retry(
+        self, name: str, registration_digest: str, history: set[ReceiverOfferMarker]
+    ) -> ReceiverOfferMarker | None:
+        """The original offer is attempt one, including on older sessions."""
+        for attempt in (2, 3):
+            marker = (name, registration_digest, f"{self.retry_prefix}{attempt}")
+            if marker not in history:
+                return marker
+        return None
+
 
 def record_receiver_offers(
     snapshot: SessionSnapshot,

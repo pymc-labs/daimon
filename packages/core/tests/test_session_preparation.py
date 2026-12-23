@@ -1649,6 +1649,29 @@ async def test_identity_features_keep_a_live_session_and_apply_on_new(
     assert again.ma_session_id == fresh.ma_session_id, "the frozen values read as current"
 
 
+async def _exhaust_receiver_offers(
+    session: AsyncSession, row: ThreadSessionRow, agent: BetaManagedAgentsAgent
+) -> None:
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
+    from daimon.core.stores.thread_sessions import record_snapshot
+
+    assert row.effective_config is not None
+    keys = ReceiverOfferKeys(hash_mcp_servers(agent.mcp_servers))
+    markers = tuple(
+        ("reports", "declaration", marker)
+        for marker in (keys.tool("summary"), f"{keys.retry_prefix}2", f"{keys.retry_prefix}3")
+    )
+    snapshot = row.effective_config.model_copy(update={"receiver_offered": markers})
+    await record_snapshot(
+        session,
+        id=row.id,
+        snapshot=snapshot,
+        identity_fingerprint=fingerprint_identity(snapshot),
+        mutable_fingerprint=fingerprint_mutable(snapshot),
+    )
+
+
 async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1665,6 +1688,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
     async with db_session_factory() as session, session.begin():
+        await _exhaust_receiver_offers(session, old_row, admission.agent)
         await request_fresh_start(session, id=old_row.id, at=_NOW)
 
     transfers: list[str] = []
@@ -1677,6 +1701,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
 
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "starting over means a new session"
+    assert second.snapshot is not None and second.snapshot.receiver_offered == ()
     assert transfers == [], "nothing is carried into a session the caller asked to be empty"
     retired = await get_thread_session_by_id(db_session, id=old_row.id)
     assert retired is not None
@@ -2593,6 +2618,8 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     successor_agent = _agent(agent_id="ag_successor")
     _register(transport.state, successor_agent)
     async with db_session_factory() as session, session.begin():
+        assert first.admission.agent.mcp_servers == successor_agent.mcp_servers
+        await _exhaust_receiver_offers(session, old_row, first.admission.agent)
         binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
 
     handed = await _prepare(
@@ -2604,6 +2631,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
 
     assert isinstance(handed, PreparedTurn), "an authorized handoff continues the task"
     assert handed.ma_session_id != first.ma_session_id, "under the new agent's own session"
+    assert handed.snapshot is not None and handed.snapshot.receiver_offered == ()
     assert handed.continuity.state == "replaced"
     assert handed.continuity.applied == ("agent_identity",)
     superseded = await get_thread_session_by_id(db_session, id=old_row.id)
@@ -6026,12 +6054,12 @@ async def _receiver_creation_world(
 
 
 @pytest.mark.parametrize("busy_server_edit", [False, True])
-async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
+async def test_a_legacy_refused_receiver_can_be_retried_twice(
     committing_sessionmaker, monkeypatch, busy_server_edit
 ):
     from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
     from daimon.core.stores.thread_sessions import record_snapshot
-    from daimon.core.turn.prepare import bind_session
+    from daimon.core.turn import prepare
 
     def refuse_update(request):
         if (
@@ -6094,15 +6122,27 @@ async def test_a_refused_receiver_without_public_writes_is_not_offered_again(
             follow_up = replace(
                 admission, agent=edited, grant=replace(admission.grant, human_invocation=False)
             )
-            deferred = await bind_session(deps, follow_up, **kwargs)
+            deferred = await prepare.bind_session(deps, follow_up, **kwargs)
             assert deferred.continuity.pending == ("mcp_servers",)
             assert deferred.snapshot is not None and deferred.snapshot.receiver_offered == history
             _register(transport.state, admission.agent)
 
-        reused = await bind_session(deps, admission, **kwargs)
-        assert reused.ma_session_id == ordinary.ma_session_id
-        assert reused.snapshot is not None and not reused.snapshot.receiver_bindings
-        assert transport.creates == 1
+        create_session = prepare.create_ma_session
+
+        async def refuse_receivers(*args, **kwargs):
+            kwargs.pop("door_candidates", None)
+            return await create_session(*args, **kwargs)
+
+        monkeypatch.setattr(prepare, "create_ma_session", refuse_receivers)
+        session_id = ordinary.ma_session_id
+        for _ in range(2):
+            retried = await prepare.bind_session(deps, admission, **kwargs)
+            assert retried.ma_session_id != session_id
+            assert retried.snapshot is not None and not retried.snapshot.receiver_bindings
+            session_id = retried.ma_session_id
+        reused = await prepare.bind_session(deps, admission, **kwargs)
+        assert reused.ma_session_id == session_id
+        assert transport.creates == 3
     finally:
         await deps.anthropic.close()
 
@@ -6206,8 +6246,219 @@ async def test_ordinary_turns_preserve_offer_history_across_processes(
                 persist.assert_not_awaited()
                 assert turn.snapshot is not None
                 assert turn.snapshot.receiver_offered == offered.snapshot.receiver_offered
-                turn = await prepare.bind_session(offering, owner, **kwargs)
-                assert turn.ma_session_id == session_id
+                offered = await prepare.bind_session(offering, owner, **kwargs)
+                assert offered.ma_session_id != session_id
+                session_id = offered.ma_session_id
+            exhausted = await prepare.bind_session(offering, owner, **kwargs)
+            assert exhausted.ma_session_id == session_id
+        assert transport.creates == 7
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("outcome", ["second-succeeds", "room-stops-fitting", "two-workers"])
+async def test_failed_room_receiver_installation(committing_sessionmaker, monkeypatch, outcome):
+    from daimon.core import session_preparation
+    from daimon.core.session_fence_retry import FenceUnavailable
+    from daimon.core.session_preparation_gate import PreparationGate
+    from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+    from daimon.core.turn import prepare
+    from daimon.testing.db import sibling_nullpool_engine
+
+    from .creation_exit_checks.evidence import wait_for_event_or_caller
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    owner = create.args[1]
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    create_session = prepare.create_ma_session
+    creating, finished = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def create_with_refusal(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if outcome != "second-succeeds" or calls == 1:
+            kwargs.pop("door_candidates", None)
+        if outcome == "two-workers" and calls == 3:
+            creating.set()
+            await finished.wait()
+        return await create_session(*args, **kwargs)
+
+    monkeypatch.setattr(prepare, "create_ma_session", create_with_refusal)
+    engine = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+    worker = replace(
+        deps,
+        sessionmaker=async_sessionmaker(engine, expire_on_commit=False),
+        preparation_gate=PreparationGate(2),
+    )
+    try:
+        first = await prepare.bind_session(deps, owner, **kwargs)
+        assert first.snapshot is not None and not first.snapshot.receiver_bindings
+        if outcome == "room-stops-fitting":
+            tenant_id = kwargs["tenant_id"]
+            async with committing_sessionmaker.begin() as db:
+                policy = await load_access_policy(db, tenant_id=tenant_id)
+                await set_access_policy(
+                    db, tenant_id=tenant_id, policy=policy.model_copy(update={"spaces": {}})
+                )
+            refused = await prepare.bind_session(worker, owner, **kwargs)
+            assert refused.ma_session_id == first.ma_session_id
+            assert refused.snapshot is not None
+            assert refused.snapshot.receiver_offered == first.snapshot.receiver_offered
+            async with committing_sessionmaker.begin() as db:
+                await set_access_policy(db, tenant_id=tenant_id, policy=policy)
+
+        second = await prepare.bind_session(worker, owner, **kwargs)
+        assert second.ma_session_id != first.ma_session_id
+        assert second.snapshot is not None
+        if outcome == "second-succeeds":
+            assert second.snapshot.receiver_bindings
+            last = second
+        elif outcome == "two-workers":
+            # Make the second worker hit the real PostgreSQL fence during the last retry.
+            async def retry_after_winner(operation):
+                try:
+                    return await operation()
+                except FenceUnavailable:
+                    finished.set()
+                    await winner
+                    return await operation()
+
+            async with asyncio.TaskGroup() as group:
+                winner = group.create_task(prepare.bind_session(deps, owner, **kwargs))
+                assert await wait_for_event_or_caller(creating, winner)
+                monkeypatch.setattr(session_preparation, "retry_fences", retry_after_winner)
+                try:
+                    other = await prepare.bind_session(worker, owner, **kwargs)
+                finally:
+                    finished.set()
+            last = winner.result()
+            assert other.ma_session_id == last.ma_session_id
+            assert last.ma_session_id != second.ma_session_id
+        else:
+            last = await prepare.bind_session(worker, owner, **kwargs)
+            assert last.ma_session_id != second.ma_session_id
+
+        reused = await prepare.bind_session(deps, owner, **kwargs)
+        assert reused.ma_session_id == last.ma_session_id
+        assert reused.snapshot is not None and last.snapshot is not None
+        assert reused.snapshot.receiver_offered == last.snapshot.receiver_offered
+        assert transport.creates == (2 if outcome == "second-succeeds" else 3)
+    finally:
+        await engine.dispose()
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    ("installs", "draft_only"),
+    [
+        pytest.param(True, False, id="installs-on-third"),
+        pytest.param(False, False, id="stops-after-third"),
+        pytest.param(False, True, id="draft-only-stops-after-third"),
+    ],
+)
+async def test_failed_private_receiver_installation(
+    committing_sessionmaker, monkeypatch, installs, draft_only
+):
+    from daimon.core import door_selection
+    from daimon.core.authz import Place, Surface
+    from daimon.core.mcp_identity import PRIVATE_DRAFT
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
+    from daimon.core.stores.thread_sessions import record_snapshot
+    from daimon.core.turn import prepare
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker,
+        monkeypatch,
+        reads=() if draft_only else ("summary",),
+        writes=(PRIVATE_DRAFT,),
+    )
+    if draft_only:
+        receiver_declared_for = door_selection._receiver_declared_for
+
+        def eligible_draft_fixture(declaration, **kwargs):
+            # Satisfy the read requirement for catalogue eligibility in isolation.
+            # The offer being retried still contains only the draft.
+            tools = (*declaration.door.tools, ("summary", "read"))
+            door = declaration.door.model_copy(update={"tools": tools})
+            return receiver_declared_for(declaration.model_copy(update={"door": door}), **kwargs)
+
+        monkeypatch.setattr(door_selection, "_receiver_declared_for", eligible_draft_fixture)
+    owner = create.args[1]
+    thread_id = f"dm:{_RECEIVER_USER}"
+    place = Place(channel_id=thread_id)
+    owner = replace(
+        owner,
+        origin_channel_id=thread_id,
+        origin_thread_id=thread_id,
+        private_dm_id=thread_id,
+        grant=replace(
+            owner.grant,
+            surface=Surface.DM,
+            turn_place=place,
+            run_place=place,
+            channel_id=thread_id,
+            thread_id=thread_id,
+            is_dm=True,
+            dm_no_source=True,
+            public_thread=False,
+        ),
+    )
+    kwargs = {key: create.keywords[key] for key in ("tenant_id", "platform", "session_account_id")}
+    kwargs.update(
+        thread_id=thread_id, external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW
+    )
+    create_session = prepare.create_ma_session
+
+    async def refuse_receivers(*args, **kwargs):
+        if not installs or transport.creates < 2:
+            kwargs.pop("door_candidates", None)
+        return await create_session(*args, **kwargs)
+
+    monkeypatch.setattr(prepare, "create_ma_session", refuse_receivers)
+    try:
+        session_ids = set()
+        for attempt in range(1, 4):
+            turn = await prepare.bind_session(deps, owner, **kwargs)
+            assert turn.ma_session_id not in session_ids
+            session_ids.add(turn.ma_session_id)
+            assert turn.snapshot is not None
+            assert bool(turn.snapshot.receiver_bindings) == (installs and attempt == 3)
+            if attempt == 1 and not installs and not draft_only:
+                # Older private chats tracked a draft offer with a single marker.
+                assert turn.mapping_id is not None
+                keys = ReceiverOfferKeys(hash_mcp_servers(owner.agent.mcp_servers))
+                history = tuple(
+                    (item.name, item.digest, keys.draft)
+                    for item in create.keywords["door_candidates"]
+                )
+                snapshot = turn.snapshot.model_copy(update={"receiver_offered": history})
+                async with committing_sessionmaker.begin() as db:
+                    await record_snapshot(
+                        db,
+                        id=turn.mapping_id,
+                        snapshot=snapshot,
+                        identity_fingerprint=fingerprint_identity(snapshot),
+                        mutable_fingerprint=fingerprint_mutable(snapshot),
+                    )
+            elif installs or draft_only:
+                assert any(
+                    marker.endswith(f":{PRIVATE_DRAFT}")
+                    for _, _, marker in turn.snapshot.receiver_offered
+                )
+        if installs:
+            assert all(slot.writes == (PRIVATE_DRAFT,) for slot in turn.snapshot.receiver_bindings)
+        reused = await prepare.bind_session(deps, owner, **kwargs)
+        assert reused.ma_session_id == turn.ma_session_id
+        assert reused.snapshot is not None
+        assert reused.snapshot.receiver_offered == turn.snapshot.receiver_offered
         assert transport.creates == 3
     finally:
         await deps.anthropic.close()

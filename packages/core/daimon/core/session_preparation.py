@@ -565,6 +565,7 @@ async def _run_replacement(
             predecessor_id=row.id,
             transfer_file_id=None if replacement is None else replacement.transfer_file_id,
             transfer_kind=None if replacement is None else replacement.transfer_kind,
+            fresh_start=fresh_start,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
         if isinstance(error.__cause__, ReleaseFailed):
@@ -884,7 +885,7 @@ async def _prepare_session_for_turn_locked(
         if pending or prior_sent:
             await _persist_refresh(deps.sessionmaker, id=fresh.mapping_id, snapshot=snapshot)
         installed = {(slot.name, slot.digest) for slot in snapshot.receiver_bindings}
-        if {(name, digest) for name, digest, _ in snapshot.receiver_offered} - installed:
+        if {(name, digest) for name, digest, _ in fresh.receiver_offers} - installed:
             log.info(
                 "session_preparation.receiver_install_refused",
                 session_id=fresh.ma_session_id,
