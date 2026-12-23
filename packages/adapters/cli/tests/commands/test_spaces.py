@@ -1137,6 +1137,27 @@ async def test_a_room_pinned_to_a_space_keeps_its_answering_agent(
         assert (await space_store.agent_pins(session, tenant_id=w.tenant))[SOUTH_ROOM] == "helper"
 
 
+async def test_space_preview_ignores_a_kept_non_agent_channel_config(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+    await _switch(w, "on")
+    async with w.sessions.begin() as session:
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=w.tenant, channel_id=SOUTH_ROOM),
+            tenant_id=w.tenant,
+            agent_name="helper",
+            mode="user_active",
+        )
+
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    assert 'the agent "helper" answers there' not in report
+
+
 @pytest.mark.parametrize("agent", ["former-agent", None])
 async def test_space_agent_is_stored_but_does_not_choose_who_answers(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, agent: str | None

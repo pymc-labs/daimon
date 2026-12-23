@@ -38,6 +38,7 @@ from daimon.core.place_decision import (
     PlaceDecision,
     Restriction,
     Unplaced,
+    Unreadable,
     decide_operation,
     is_receiver_tool_restricted,
     receiver_restriction,
@@ -634,7 +635,7 @@ async def listed_session_tools(
         )
         # Before creation the grant has a derived agent ID. Space rules already apply,
         # and the provider pause and call check rules for the executing agent too.
-        if await private_draft_place_permits(sessions, caller, registration, agent_id=""):
+        if await private_draft_place_permits(sessions, caller, registration, agent_id="") is True:
             return (*reads, PRIVATE_DRAFT)
     if (
         reads
@@ -721,13 +722,16 @@ async def private_draft_place_permits(
     registration: DoorRegistration,
     *,
     agent_id: str,
-) -> bool:
+) -> bool | Unreadable:
+    """Keep a failed place read available to the pause checking the draft."""
     decision = await decide_operation(
         sessions,
         caller,
         Operation(agent_id, registration.name, registration.local_url, tool=PRIVATE_DRAFT),
         clock=lambda: dt.datetime.now(dt.UTC),
     )
+    if isinstance(decision, Unreadable):
+        return decision
     return isinstance(decision, (Placed, Unplaced)) and not is_receiver_tool_restricted(
         decision.restrictions, server=registration.name, tool=PRIVATE_DRAFT
     )

@@ -767,7 +767,7 @@ async def decide_door_pause(
         door_space_allows,
         installed_door_choice,
     )
-    from daimon.core.place_decision import Operation, decide_operation
+    from daimon.core.place_decision import Operation, Unreadable, decide_operation
 
     if _is_unseen(call):
         return _unseen_refusal(call)
@@ -863,6 +863,8 @@ async def decide_door_pause(
             execution.ma_agent_id, registration.name, registration.local_url, call.tool_name
         )
         decision = await decide_operation(sessions, caller, operation, clock=clock)
+        if isinstance(decision, Unreadable) and decision.retryable:
+            return DOOR_CHECK_UNAVAILABLE
         if not door_space_allows(decision, registration.name):
             return _DOOR_ACCESS
         return door_pause(
