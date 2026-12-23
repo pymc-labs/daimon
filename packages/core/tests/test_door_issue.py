@@ -391,6 +391,80 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
     assert not result.allow and result.deny_message == message
 
 
+@pytest.mark.parametrize("promoted", [False, True], ids=["changed-card", "read-becomes-write"])
+async def test_room_write_pause_uses_the_changed_declaration(
+    read_setup, issuer, monkeypatch, promoted
+):
+    from daimon.core import door_decision, mcp_vault
+    from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
+    from daimon.core.turn.posture import ToolConfirmationResult
+
+    from .test_door_decision import _dispatch, _refused, changed_declaration
+
+    pin = (await _dispatch(read_setup, door_decision)).pin.execution
+    settings = skewed_declaration(issuer["settings"], "card-words")
+    tool = "read" if promoted else "revise"
+    if promoted:
+        (declaration,) = settings.mcp_identity.doors
+        door = declaration.door.model_dump(mode="json")
+        door["tools"][0] = ["read", "write"]
+        door["cards"]["read"] = door["cards"]["revise"]
+        settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    assert registration.digest != read_setup.snapshot.declared_receivers[0].digest
+    (declaration,) = settings.mcp_identity.doors
+    if promoted:
+        await _refused(
+            read_setup, door_decision, "access", settings=settings, registration=registration
+        )
+
+    credential = issuer["credential"]
+    mounted = []
+
+    async def mounted_credential(client, **options):
+        mounted.append(options["url"])
+        read_setup.queue()
+        return credential
+
+    waited = []
+    answer = ToolConfirmationResult(allow=False, deny_message="Answered the card.")
+
+    async def wait(issued, live_declaration, stopped):
+        assert isinstance(issued.approval, ThreadApproval)
+        assert live_declaration == declaration
+        waited.append(issued.row)
+        return answer
+
+    monkeypatch.setattr(mcp_vault, "mounted_room_credential", mounted_credential)
+    await _set_tool(read_setup.room, f"tools/{tool}", "ask")
+    result = await decide_room_write(
+        issuer["call"].model_copy(update={"tool_name": tool}),
+        host=RoomWriteHost(issuer["discord"], issuer["requester"], wait),
+        settings=settings,
+        registration=registration,
+        declaration=declaration,
+        sessions=read_setup.sessions,
+        client=issuer["client"],
+        scope=resource_scope(
+            tenant_id=str(credential.tenant_id),
+            account_id=str(credential.account_id),
+            authorization_id="approval",
+        ),
+        pin=pin,
+        asker_user_id=ASKER,
+        owner=issuer["owner"],
+        snapshot=read_setup.snapshot,
+        stopped=asyncio.Event(),
+        turn_ends_at=issuer["turn_ends_at"],
+        clock=read_setup.clock.now,
+    )
+    assert result == answer
+    assert mounted == [read_setup.snapshot.declared_receivers[0].local_url]
+    (row,) = waited
+    assert await _rows(read_setup) == [row]
+    assert row.evidence.attachment.registration_digest == registration.digest
+
+
 async def test_guest_visibility_refuses_with_a_reason_and_no_values(read_setup, issuer):
     from daimon.core.door_issue import issue_approval
 

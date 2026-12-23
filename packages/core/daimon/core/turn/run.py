@@ -2408,6 +2408,7 @@ async def run_prepared_turn_impl(
                     slot,
                     registration,
                     door_declaration(settings, registration),
+                    agent_name=snapshot.agent_name,
                     servers=live.agent.mcp_servers,
                     tools=live.agent.tools,
                     policy=deps.tool_safety,

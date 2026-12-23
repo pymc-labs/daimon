@@ -2,8 +2,8 @@
 
 Anthropic runs over the transport-level fake client, Gemini over its real driver
 with a fake transport (a workspace file cannot be removed, so a ledger hides it),
-self-hosted over its real driver with a fake harness, and a third port removes
-deleted artifacts outright.
+self-hosted over its real driver with a fake harness, and OpenAI over its real
+driver and SDK with fake HTTP responses.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import base64
 import io
 import re
 import tarfile
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -31,24 +30,28 @@ from daimon.testing.builders import file_meta
 from mux.contracts.actions import UserMessage
 from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
-from mux.contracts.ids import ModelRef, Page, PageRequest, ResourceRef, Revision, Scope
-from mux.contracts.ports import Agents, Artifacts, Environments
-from mux.contracts.receipts import DeletionReceipt
+from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope
+from mux.contracts.ports import Agents, Environments
 from mux.contracts.resources import (
     Agent,
     AgentSpec,
-    Artifact,
     Environment,
     EnvironmentSpec,
     SessionSpec,
 )
 from mux.drivers.gemini import GeminiManagedAgents
+from mux.drivers.openai import (
+    MemoryRecoveryJournal,
+    MemoryUsageRevisions,
+    OpenAIDriver,
+    SDKTransport,
+)
 from mux.drivers.selfhosted import SelfHostedDriver, wire
 from mux.drivers.selfhosted.transport import DirectTransport
-from mux.errors import ProviderError
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
+from openai import AsyncOpenAI
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="allowed")
 NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
@@ -100,44 +103,6 @@ def _anthropic() -> tuple[OutputRuntime, list[str]]:
     router.add("DELETE", r"/v1/files/([^/]+)", on_delete)
     client = build_fake_anthropic(router.dispatch)
     return AnthropicOutputRuntime(client, "sesn_1", scope=SCOPE), deleted
-
-
-class _RemovingArtifacts:
-    """A port whose delete removes the artifact, as OpenAI's does."""
-
-    def __init__(self) -> None:
-        self.live = dict(FILES)
-        self.deleted: list[str] = []
-
-    def _ref(self, name: str) -> ResourceRef:
-        return ResourceRef(provider="openai", kind="artifact", id=name, account_scope_id="a")
-
-    async def list(
-        self, scope: Scope, session: ResourceRef, *, page: PageRequest | None = None
-    ) -> Page[Artifact]:
-        data = tuple(
-            Artifact(
-                ref=self._ref(name),
-                filename=name,
-                media_type="text/plain",
-                size_bytes=len(body),
-                created_at=NOW,
-            )
-            for name, body in self.live.items()
-        )
-        return Page(data=data, has_more=False)
-
-    async def download(self, scope: Scope, ref: ResourceRef) -> AsyncIterator[bytes]:
-        body = self.live[ref.id]
-        yield body[:2]
-        yield body[2:]
-
-    async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
-        if ref.id not in self.live:
-            raise ProviderError("not_found", retryable=False)
-        del self.live[ref.id]
-        self.deleted.append(ref.id)
-        return DeletionReceipt(operation_id=key, deleted=(ref,))
 
 
 def _snapshot(files: dict[str, bytes]) -> bytes:
@@ -294,13 +259,73 @@ async def test_anthropic_outputs_are_delivered_once_then_deleted() -> None:
     assert await _deliver(runtime) == {}, "nothing is delivered twice"
 
 
-async def test_removing_port_outputs_are_delivered_once_then_deleted() -> None:
-    artifacts = _RemovingArtifacts()
-    session = ResourceRef(provider="openai", kind="session", id="s", account_scope_id="a")
-    runtime = ArtifactOutputRuntime(cast(Artifacts, artifacts), session, scope=SCOPE)
-    assert await _deliver(runtime) == FILES, "every file is posted with its bytes"
-    assert sorted(artifacts.deleted) == sorted(FILES), "each posted file is deleted"
-    assert await _deliver(runtime) == {}, "nothing is delivered twice"
+async def test_openai_delivers_outputs_from_every_page_once() -> None:
+    expected = {f"report-{i}.txt": str(i).encode() for i in range(105)}
+    live = dict(expected)
+    pages: list[tuple[int, str | None]] = []
+    session_path = "/v1/agents/sessions/s"
+
+    def record(name: str) -> dict[str, str | int]:
+        return {
+            "id": name,
+            "session_id": "s",
+            "turn_id": "turn",
+            "path": f"/mnt/data/{name}",
+            "size_bytes": len(live[name]),
+            "created_at": int(NOW.timestamp()),
+        }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == session_path:
+            return httpx.Response(200, json={"id": "s"})
+        suffix = path.removeprefix(session_path + "/artifacts")
+        if suffix == "":
+            limit = int(request.url.params["limit"])
+            assert 0 < limit <= 100
+            after = request.url.params.get("after")
+            pages.append((limit, after))
+            names = list(live)
+            start = names.index(after) + 1 if after is not None else 0
+            batch = names[start : start + limit]
+            return httpx.Response(
+                200,
+                json={
+                    "data": [record(name) for name in batch],
+                    "has_more": start + len(batch) < len(names),
+                    "last_id": batch[-1] if batch else None,
+                },
+            )
+        name, _, content = suffix.strip("/").partition("/")
+        if request.method == "DELETE":
+            del live[name]
+            return httpx.Response(200, json={"id": name, "deleted": True})
+        if content == "content":
+            return httpx.Response(200, content=live[name])
+        return httpx.Response(200, json=record(name))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    async with AsyncOpenAI(api_key="test", http_client=http) as sdk:
+        driver = OpenAIDriver(
+            SDKTransport(sdk),
+            account_scope_id="a",
+            journal=MemoryRecoveryJournal(),
+            usage_revisions=MemoryUsageRevisions(),
+            authorization=lambda scope, kind, id_: scope == SCOPE,
+        )
+        session = ResourceRef(
+            provider="openai",
+            kind="session",
+            id="s",
+            account_scope_id="a",
+            tenant_id="t",
+            account_id="a",
+        )
+        runtime = ArtifactOutputRuntime(driver.artifacts, session, scope=SCOPE)
+        assert await _deliver(runtime) == expected
+        assert pages == [(100, None), (100, "report-99.txt")]
+        assert live == {}
+        assert await _deliver(runtime) == {}
 
 
 async def test_selfhosted_outputs_are_delivered_once_then_deleted() -> None:
