@@ -4,7 +4,8 @@
     "out with sign_out. Signing in posts a card in this conversation for the asker alone:",
     "when they press it, their private sign-in link is shown only to them and works for ten",
     "minutes. The link never appears in chat. Signing out is done at once and posts",
-    "nothing. Needs an attended conversation."
+    "nothing. Where there is no card, you get the step for the person on the connection's",
+    "page. Needs an attended conversation."
   ],
   "parameters": {
     "additionalProperties": false,

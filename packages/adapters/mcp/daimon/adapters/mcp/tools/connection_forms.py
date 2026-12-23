@@ -8,12 +8,14 @@ in) are the core's; the Discord press calls them again as whoever pressed.
 
 from __future__ import annotations
 
-from typing import Annotated
+from collections.abc import Mapping
+from typing import Annotated, Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import live_asker
+from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.connections import (
     SIGN_IN_HELP,
     Handle,
@@ -27,7 +29,11 @@ from daimon.adapters.mcp.tools.credential_requests import (
     _mint_and_post,  # pyright: ignore[reportPrivateUsage]
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
+from daimon.adapters.mcp.tools.setup_target import (
+    get_web_turn_origin,
+    refuse_helper,
+    require_turn_origin,
+)
 from daimon.core.connections import calls, keys
 from daimon.core.connections.agent_use import PRIVATE_ONLY
 from daimon.core.connections.model import SignIn
@@ -46,6 +52,21 @@ _KEY_NEXT = (
 )
 
 
+async def _web_step(runtime: McpRuntime, auth: AuthIdentity, conn: ConnectionRow, step: str) -> str:
+    """In web chat the connection's own page does what the card does in chat, so no card is
+    posted: the one step for the person, by the page's name, and its link where there is one."""
+    links = await tenant_links(runtime, auth)
+    url = None if links is None else links.connection(conn.id)
+    where = f"{conn.name} under Connections in the web app"
+    return f"Tell the person to open {where}{'' if url is None else f' ({url})'} and {step}."
+
+
+_WEB_STEP: Final[Mapping[CredentialRequestKind, str]] = {
+    "connection_key": "set the shared key in its Key row. The key is never typed in chat",
+    "connection_sign_in": "press Sign in on its Your sign-in row",
+}
+
+
 async def _post_form(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -55,7 +76,13 @@ async def _post_form(
     purpose: str,
     origin_context_id: str | None,
 ) -> str:
-    """Post the asker's card for this connection; what to tell them."""
+    """Post the asker's card for this connection; what to tell them. A web chat gets no
+    card (`_web_step`), after the same checks of who is asking."""
+    web = await get_web_turn_origin(runtime, auth, origin_context_id)
+    if web is not None:
+        if not refuse_helper(web).attended:
+            raise ToolError("Ask for this in your own conversation with me.")
+        return await _web_step(runtime, auth, conn, _WEB_STEP[kind])
     requester = _require_requestable_platform(auth)
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     if not origin.attended:
@@ -207,8 +234,9 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         connection, or an admin, may; the connection must use a shared key. Posts a card in
         this conversation: only the asker can open its private form, and it expires in 30
         minutes. The key is typed into that form, never into chat or tool arguments, and
-        everyone who uses the connection through Daimon then uses it. Needs an attended
-        conversation."""
+        everyone who uses the connection through Daimon then uses it. Where there
+        is no card, you get the step for the person on the connection's page. Needs an
+        attended conversation."""
         return await set_connection_key_impl(
             runtime, await _auth(ctx), connection=connection, origin_context_id=origin_context_id
         )
@@ -221,7 +249,8 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         out with sign_out. Signing in posts a card in this conversation for the asker alone:
         when they press it, their private sign-in link is shown only to them and works for ten
         minutes. The link never appears in chat. Signing out is done at once and posts
-        nothing. Needs an attended conversation."""
+        nothing. Where there is no card, you get the step for the person on the connection's
+        page. Needs an attended conversation."""
         return await sign_in_to_connection_impl(
             runtime,
             await _auth(ctx),

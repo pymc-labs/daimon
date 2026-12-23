@@ -4,8 +4,9 @@
     "connection, or an admin, may; the connection must use a shared key. Posts a card in",
     "this conversation: only the asker can open its private form, and it expires in 30",
     "minutes. The key is typed into that form, never into chat or tool arguments, and",
-    "everyone who uses the connection through Daimon then uses it. Needs an attended",
-    "conversation."
+    "everyone who uses the connection through Daimon then uses it. Where there",
+    "is no card, you get the step for the person on the connection's page. Needs an",
+    "attended conversation."
   ],
   "parameters": {
     "additionalProperties": false,
