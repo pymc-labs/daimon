@@ -24,6 +24,7 @@ from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_WRITE_NEEDS_PERSON,
     CallerRefused,
 )
@@ -574,6 +575,47 @@ async def test_an_approved_private_write_is_sent_once_with_a_private_document(wo
     assert [space.name for space in document.place.spaces] == ["member"]
     # The approval ended with its turn.
     assert (await _send(world, tool))["isError"] and len(_sent(world)) == 1
+
+
+@pytest.mark.usefixtures("opened")
+@pytest.mark.parametrize("imported", [True, False], ids=["imported", "missing"])
+async def test_a_personal_google_write_needs_a_company_email(world, monkeypatch, imported):
+    monkeypatch.setattr(door_issue, "PERSONAL_GOOGLE_TOOLS", frozenset({"share"}))
+    await _start(world)
+    if not imported:
+        async with world.sessions.begin() as db:
+            await db.execute(text("DELETE FROM account_external_ids WHERE kind = 'email'"))
+    chat = await _open(world)
+    issued = []
+
+    async def ask():
+        issued.append(await _issue(world, "share"))
+        issued.append(await _issue(world, "revise") if not imported else None)
+
+    await _during_a_turn(world, chat, ask)
+    if imported:
+        assert isinstance(issued[0], IssuedApproval)
+        return
+    assert issued[0] == Refusal(REFUSE_UNVERIFIED_COMPANY_EMAIL, "")
+    assert isinstance(issued[1], IssuedApproval), "other private writes ask for no company email"
+    assert [row.tool for row in await _rows(world)] == ["revise"]
+
+
+@pytest.mark.usefixtures("opened")
+async def test_a_company_email_taken_away_after_the_press_sends_nothing(world, monkeypatch):
+    await _start(world)
+    chat = await _open(world)
+    results = []
+
+    async def lose_it_then_send():
+        monkeypatch.setattr(door_issue, "PERSONAL_GOOGLE_TOOLS", frozenset({"share"}))
+        async with world.sessions.begin() as db:
+            await db.execute(text("DELETE FROM account_external_ids WHERE kind = 'email'"))
+        results.append(await _send(world, "share"))
+
+    await _approve(world, chat, "share", lose_it_then_send)
+    assert results[0]["isError"] and not _sent(world)
+    assert results[0]["content"][0]["text"] == REFUSE_UNVERIFIED_COMPANY_EMAIL
 
 
 @pytest.mark.usefixtures("opened")

@@ -11,7 +11,7 @@ import pytest
 from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import listed_session_tools
+from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS, listed_session_tools
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
 from daimon.core.turn_hold import TurnHold
@@ -189,15 +189,7 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     read_setup, stored_kind, claim, private
 ):
     setup = read_setup
-    personal = (
-        "google_mail_find",
-        "google_mail_labels",
-        "google_mail_settings",
-        "google_calendar_events",
-        "google_calendar_event",
-        "google_calendar_free_busy",
-        "google_tasks_read",
-    )
+    personal = sorted(PERSONAL_GOOGLE_TOOLS - {"google_mail_draft"})
     declaration = setup.request["settings"].mcp_identity.doors[0]
     declaration = declaration.model_copy(
         update={

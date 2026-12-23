@@ -19,6 +19,11 @@ from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_TOOLS,
+    declared_door_choice,
+    write_may_be_asked,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
@@ -1010,7 +1015,6 @@ async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
 )
 @pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
 def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
-    from daimon.core.door_selection import write_may_be_asked
     from daimon.core.place_decision import Restriction
 
     tools = [["summary", "read"], ["revise", change.get("kind", "write")], ["submit", "write"]]
@@ -1044,6 +1048,36 @@ def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
         )
         is expected
     )
+
+
+@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_TOOLS - {"google_mail_draft"}))
+def test_a_room_never_gets_a_personal_google_write(tool) -> None:
+    """Even when the server's entry says anyone may read its card."""
+    settings = _settings(
+        reports={
+            "door": {"tools": [["summary", "read"], [tool, "write"]], "cards": {tool: REVISE}},
+            "channel_scoped": False,
+        }
+    )
+    (declaration,), (registration,) = (
+        settings.mcp_identity.doors,
+        eligible_door_registrations(settings),
+    )
+    dm = {"kind": "dm", "room_id": None, "thread_id": "dm:private", "public_thread": False}
+    for caller, private in ((CALLER, False), (replace(CALLER, **dm), True)):
+        assert (
+            tool in declared_door_choice(registration, declaration, private=private).writes
+        ) is private
+        assert (
+            write_may_be_asked(
+                declaration,
+                caller=caller,
+                tool=tool,
+                policy=ToolSafetyPolicy(enabled=True),
+                restrictions=(),
+            )
+            is private
+        )
 
 
 def test_spaces_off_is_not_receiver_placement() -> None:
