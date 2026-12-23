@@ -442,9 +442,7 @@ async def _hosted_origin(session: AsyncSession, credential: HostedCredential) ->
 
 def _hosted_invocation(origin: TurnOriginRow) -> None:
     private = origin.thread_id.startswith("dm:")
-    if origin.lease_holder is not None and (
-        origin.lease_fence is None or not private and origin.direct_mention_message_id is None
-    ):
+    if origin.lease_holder is not None and origin.lease_fence is None:
         raise ExecutionRefused("cancelled")
     if not origin.platform_message_id or origin.lease_holder is None:
         raise ExecutionRefused("invocation", REFUSE_UNVERIFIED_PRIVATE_CHAT if private else None)

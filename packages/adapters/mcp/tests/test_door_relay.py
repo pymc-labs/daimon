@@ -27,6 +27,7 @@ from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
+from daimon.core import door_decision
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -751,6 +752,7 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
         "routine",
         "source-unavailable",
         "own-url",
+        "missing-mention",
         "withdrawn-room",
         "withdrawn-private",
         "parallel",
@@ -785,6 +787,16 @@ async def test_hosted_company_reads_through_the_connector_relay(
     record_scope = resource_scope(
         tenant_id=str(origin.tenant_id), account_id=str(origin.account_id)
     )
+    if case == "room":
+        setup.queue()
+        assert isinstance(await setup.read(door_decision), door_decision.ReadDecision)
+    elif case == "missing-mention":
+        await setup.change_origin(direct_mention_message_id=None)
+        with pytest.raises(door_decision.ReadRefused) as refused:
+            await setup.read(door_decision)
+        assert refused.value.reason == "invocation"
+        await setup.change_origin(direct_mention_message_id=origin.platform_message_id)
+    claude_requests = list(setup.script.requests)
     if owned:
         record = await create_owned_agent(
             signed_call.provider,
@@ -943,6 +955,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
             )
 
     token = await turn_token(origin, lease, routine=case == "routine")
+    if case == "missing-mention":
+        await setup.change_origin(direct_mention_message_id=None)
 
     async def connectors(_turn, _origin):
         return {}
@@ -1059,11 +1073,14 @@ async def test_hosted_company_reads_through_the_connector_relay(
             )
         listed = await send(LIST)
         assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
-        refusal = (
-            "I couldn’t use this data server. Please try again."
-            if case in ("stopped", "source-unavailable") or case.startswith("withdrawn")
-            else REFUSE_NO_ELIGIBLE_SPACE
-        )
+        if case == "stopped":
+            refusal = "This run was stopped before I could return the answer."
+        elif case.startswith("withdrawn"):
+            refusal = "This run was stopped before reading company data."
+        elif case == "source-unavailable":
+            refusal = CALL_FAILED
+        else:
+            refusal = REFUSE_NO_ELIGIBLE_SPACE
         write_refusal = (
             refusal
             if case == "source-unavailable"
@@ -1075,7 +1092,17 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert refused["content"][0]["text"] == write_refusal
         stop_reads.clear()
         result = await send(CALL)
-        if case in ("room", "private", "parallel"):
+        if case == "missing-mention":
+            assert result == {
+                "isError": True,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Please mention me once more in this thread so I can check the data.",
+                    }
+                ],
+            }
+        elif case in ("room", "private", "parallel"):
             assert result == json.loads(RESULT)["result"]
             # Initial pin, pre-dispatch confirmation and buffered reply confirmation.
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
@@ -1084,6 +1111,16 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert result["content"][0]["text"] == refusal
         if case == "stopped":
             assert await verifier.verify_token(token) is not None
+        if case.startswith("withdrawn"):
+            async with setup.sessions.begin() as db:
+                await bind_origin_session(
+                    db,
+                    origin_id=origin.id,
+                    chat_session_id=None,
+                    expected_binding=(str(origin.id), lease.holder, lease.fence),
+                )
+            assert (await send(LIST))["tools"] == []
+            assert (await send(CALL))["content"][0]["text"] == REFUSE_NO_ELIGIBLE_SPACE
         if case == "private":
             async with setup.sessions.begin() as db:
                 binding = await mux_state.read_execution_binding(db, slot, lock=False)
@@ -1135,7 +1172,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
     if case == "source-unavailable":
         assert loads == 4, "a failed source read is never cached"
     assert len(wire.calls) == (2 if eligible else 0) + (1 if case == "private" else 0)
-    assert not setup.script.requests
+    assert setup.script.requests == claude_requests
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])

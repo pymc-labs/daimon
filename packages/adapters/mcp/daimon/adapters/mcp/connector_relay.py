@@ -381,26 +381,23 @@ class ConnectorRelay:
         claims = access.claims if access is not None else {}
         turn = relay_turn(claims)
         credential = session_credential(claims)
-        # The verifier sets this from the registered provider-turn surface,
-        # including before the credential is bound to an origin.
-        hosted_receiver = declared and claims.get("no_confirmation_surface") is True
-        unverified = turn is None and credential is None
-        if (
-            unverified
-            and not hosted_receiver
-            and (
-                claims.get("anthropic_disabled") is True
-                or claims.get("no_confirmation_surface") is True
-            )
-        ):
-            return Response(status_code=403)
-        if unverified and not hosted_receiver and (request.method != "POST" or not declared):
-            return Response(status_code=401 if access is None else 403)
-        if turn is not None or hosted_receiver:
+        # Only the verifier can identify a registered provider turn, even when
+        # its token is no longer bound to an origin.
+        provider_turn = claims.get("no_confirmation_surface") is True
+        hosted_receiver = declared and provider_turn
+        unbound = turn is None and credential is None
+        if unbound and not provider_turn:
+            if claims.get("anthropic_disabled") is True:
+                return Response(status_code=403)
+            if request.method != "POST" or not declared:
+                return Response(status_code=401 if access is None else 403)
+        relay_off = False
+        if turn is not None or provider_turn:
             platform = turn.platform if turn is not None else claims.get("platform")
-            if not isinstance(platform, str) or not deployment_on(
+            relay_off = not isinstance(platform, str) or not deployment_on(
                 self._settings, FEATURE, platform
-            ):
+            )
+            if relay_off and (not provider_turn or request.method != "POST"):
                 return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
@@ -410,7 +407,12 @@ class ConnectorRelay:
         message, raw_body = parsed
         method = str(message["method"])
         request_id = message.get("id")
-        if unverified and not hosted_receiver:
+        provider_rpc = provider_turn and "id" in message and method in ("tools/list", "tools/call")
+        if relay_off or (unbound and provider_turn and not hosted_receiver):
+            if provider_rpc:
+                return _hosted_unavailable(request_id, method)
+            return Response(status_code=404 if relay_off else 403)
+        if unbound and not hosted_receiver:
             if method == "notifications/initialized":
                 return Response(status_code=202)
             if method in ("initialize", "ping") and "id" in message:
@@ -460,11 +462,11 @@ class ConnectorRelay:
                         connectors = await self._turn_connectors(turn, origin)
                     connector = connectors.get(key)
         except Exception as error:
-            if not hosted_receiver or not (
-                isinstance(error, TimeoutError) or is_database_io_failure(error)
+            if (provider_rpc and is_database_io_failure(error)) or (
+                hosted_receiver and isinstance(error, TimeoutError)
             ):
-                raise
-            return _hosted_unavailable(request_id, method)
+                return _hosted_unavailable(request_id, method)
+            raise
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
@@ -510,10 +512,10 @@ class ConnectorRelay:
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
             return receiver_tool_error(request_id, message_text)
-        if origin is None:
-            return Response(status_code=403)
-        if connector is None:
-            return Response(status_code=404)
+        if origin is None or connector is None:
+            if provider_rpc:
+                return _hosted_unavailable(request_id, method)
+            return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
@@ -550,6 +552,10 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
+        except Exception as error:
+            if provider_rpc and is_database_io_failure(error):
+                return _hosted_unavailable(request_id, method)
+            raise
 
     def _calls_declared_write(
         self,

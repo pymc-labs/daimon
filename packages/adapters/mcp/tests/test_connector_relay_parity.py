@@ -22,6 +22,7 @@ import httpx
 import jwt
 import pytest
 from cryptography.fernet import MultiFernet
+from daimon.adapters.mcp import connector_relay
 from daimon.adapters.mcp.auth import verifier as auth_verifier
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
@@ -290,9 +291,11 @@ class Rig:
         key: str = _KEY,
         relay: ConnectorRelay | None = None,
         verb: str = "POST",
+        valid_credential: bool = True,
     ) -> httpx.Response:
         bearer = f"t-{uuid.uuid4()}"
-        self.verifier.claims[bearer] = claims if claims is not None else self.claims()
+        if valid_credential:
+            self.verifier.claims[bearer] = claims if claims is not None else self.claims()
         handler = (relay or self.relay()).handle
         app = Starlette(routes=[Route(CONNECTOR_ROUTE, handler, methods=["GET", "POST"])])
         async with httpx.AsyncClient(
@@ -665,7 +668,7 @@ async def test_an_approved_card_never_runs_under_another_persons_credential(rig:
         guest = await make_account(session, tenant=rig.tenant)
     confirmed = rig.claims(sub=str(guest.id), confirmed_call=str(card.id))
     refused = await rig.send("tools/call", {"name": "write", "arguments": args}, claims=confirmed)
-    assert refused.status_code == 403 and rig.upstream.calls == [], f"refused: {refused}"
+    assert _result(refused)["isError"] and not rig.upstream.calls
     [after] = await _cards(rig)
     assert after.status == "approved", f"the card still waits for its own wake: {after.status}"
 
@@ -819,16 +822,16 @@ async def test_http_failure_after_token_retrieval_reports_transport(
 async def test_server_keys_resolve_only_in_the_turns_tenant_and_agent(rig: Rig) -> None:
     """Another agent's or tenant's credential, an unknown key, or MA's own credential fail."""
     other_agent = rig.claims(chat_agent_id=str(uuid.uuid4()))
-    assert (await rig.send("tools/list", claims=other_agent)).status_code == 403, "agent"
+    assert _result(await rig.send("tools/list", claims=other_agent)) == {"tools": []}, "agent"
     other_tenant = rig.claims(tenant_id=str(uuid.uuid4()))
-    assert (await rig.send("tools/list", claims=other_tenant)).status_code == 403, "tenant"
-    assert (await rig.send("tools/list", key="other")).status_code == 404, "unknown key"
+    assert _result(await rig.send("tools/list", claims=other_tenant)) == {"tools": []}, "tenant"
+    assert _result(await rig.send("tools/list", key="other")) == {"tools": []}, "unknown key"
     # Managed Agents turns can show cards and call connectors natively: no relay.
     native = _on_claude_claims(rig)
     assert _result(await rig.send("tools/list", claims=native)) == {"tools": []}, "MA gets none"
     assert "error" in (await rig.send("tools/call", {"name": "read"}, claims=native)).json()
     malformed = rig.claims(requester_account_id="not-a-uuid")
-    assert (await rig.send("tools/list", claims=malformed)).status_code == 403, "malformed"
+    assert _result(await rig.send("tools/list", claims=malformed)) == {"tools": []}, "malformed"
     assert set(rig.loads) == {(rig.tenant_id, rig.agent_id)}, "only this agent's spec loads"
 
 
@@ -902,12 +905,12 @@ async def test_a_self_hosted_record_serves_only_its_daimon_signed_connectors(rig
 
 
 async def test_the_relay_stays_closed_when_turned_off(rig: Rig) -> None:
-    """On by default; turned off, the relay answers nothing."""
+    """The switch removes the tools from a running provider turn."""
     rig.features = {"mcp_connector_relay": "off"}
-    assert (await rig.send("tools/list")).status_code == 404, "closed when turned off"
+    assert _result(await rig.send("tools/list")) == {"tools": []}
     assert rig.upstream.lists == 0, "and reaches no connector"
     rig.features = {}
-    assert (await rig.send("tools/list")).status_code != 404, "open by default"
+    assert _result(await rig.send("tools/list"))["tools"]
 
 
 # --- tokens ------------------------------------------------------------------------
@@ -1397,8 +1400,39 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     assert not rig.signed and not rig.upstream.raw_requests
 
     assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405
-    rig.features = {"mcp_connector_relay": "off"}
-    assert (await rig.send("tools/list", claims=claims, key="data")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "failure", ["unbound", "missing-origin", "removed", "database", "relay-off"]
+)
+async def test_verified_provider_turn_keeps_its_mcp_session(rig: Rig, monkeypatch, failure: str):
+    claims = _signed_claims(rig)
+    if failure == "unbound":
+        claims["chat_session_id"] = None
+    elif failure == "missing-origin":
+        claims["chat_session_id"] = "missing-origin"
+    elif failure == "database":
+
+        async def unavailable(*args, **kwargs):
+            raise OperationalError(None, None, ConnectionError())
+
+        monkeypatch.setattr(connector_relay, "get_session_origin", unavailable)
+    elif failure == "relay-off":
+        rig.features = {"mcp_connector_relay": "off"}
+
+    relay = rig.relay()
+    assert _result(await rig.send("tools/list", claims=claims, key="removed", relay=relay)) == {
+        "tools": []
+    }
+    call = await rig.send("tools/call", {"name": "read"}, claims=claims, key="removed", relay=relay)
+    assert _result(call) == {
+        "isError": True,
+        "content": [{"type": "text", "text": "I couldn’t use this data server. Please try again."}],
+    }
+    for method in ("tools/list", "tools/call"):
+        denied = await rig.send(method, key="removed", relay=relay, valid_credential=False)
+        assert denied.status_code == 401
+    assert not rig.signed and not rig.upstream.raw_requests and not rig.posted
 
 
 async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: Rig) -> None:
@@ -1428,9 +1462,9 @@ async def test_removed_hosted_receiver_fails_closed_using_the_bound_origin(rig: 
 
     assert _result(await rig.send("tools/list", claims=claims, relay=relay))["tools"]
     assert rig.loads == [(rig.tenant_id, rig.agent_id)]
-    assert (
-        await rig.send("tools/list", claims=claims, key="other", relay=relay)
-    ).status_code == 404
+    assert _result(await rig.send("tools/list", claims=claims, key="other", relay=relay)) == {
+        "tools": []
+    }
 
 
 @pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])

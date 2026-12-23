@@ -445,24 +445,6 @@ async def test_enable_failure_and_stop_race(
     assert (await case.commit(case.claim(), seconds=6)).outcome is proofs.Outcome.UNCHANGED
 
 
-@pytest.mark.parametrize("failure", ["definitive", "unknown", "invalidated"])
-async def test_approved_unknown_confirmation_expires(case: Case, failure: str) -> None:
-    row = await case.answered()
-    if failure == "definitive":
-        result = await case.commit(proofs.ConfirmFailed(row.id), seconds=4)
-        assert result.outcome is proofs.Outcome.RETIRED
-    else:
-        check = compare if failure == "unknown" else only(proofs.Unavailable.INVALIDATED, {})
-        result = await case.commit(proofs.ConfirmUnknown(row.id, compare=check), seconds=4)
-        assert result.outcome is (
-            proofs.Outcome.UNCHANGED if failure == "unknown" else proofs.Outcome.RETIRED
-        )
-    await case.commit(proofs.Expire(row.id), seconds=20)
-    state = (await case.rows())[row.id]
-    assert state.status == ("expired" if failure == "unknown" else "retired")
-    assert state.claimed_at is None
-
-
 @pytest.mark.parametrize("deny_first", [True, False])
 async def test_mixed_twins_keep_individual_states(case: Case, deny_first: bool) -> None:
     older = await case.issue_row("older")
@@ -929,7 +911,6 @@ async def test_exact_native_decision_refuses_different_immutable_inputs(case: Ca
         "enable_failure",
         "press",
         "confirm_failure",
-        "confirm_unknown",
         "claim",
         "stop",
         "expiry",
@@ -975,8 +956,6 @@ async def test_principal_purge_fences_proof_writers(
             mutation = press(row)
         case "confirm_failure":
             mutation = proofs.ConfirmFailed(row.id)
-        case "confirm_unknown":
-            mutation = proofs.ConfirmUnknown(row.id, compare=compare)
         case "claim":
             mutation = case.claim()
         case "stop":

@@ -24,6 +24,7 @@ from daimon.adapters.mcp.door_transport import (
 from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE
 from daimon.core.config import DoorServer, Settings
 from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.door_approval import REFUSE_ROOM_MENTION
 from daimon.core.door_decision import (
     ReadDecision,
     ReadRefusalReason,
@@ -89,7 +90,7 @@ def _read_refusal(
                 else _CALL_FAILED
             )
         case "invocation":
-            message = "Please mention me once more in this thread so I can check the data."
+            message = REFUSE_ROOM_MENTION
         case "incapable":
             message = (
                 "I can’t use this data server in this conversation. "
@@ -386,8 +387,6 @@ def build_door_handler(
                             REFUSE_DISCORD_ACCESS_UNAVAILABLE
                             if isinstance(token, HostedCredential)
                             and refusal.reason == "unavailable"
-                            else _CALL_FAILED
-                            if isinstance(token, HostedCredential) and refusal.reason == "cancelled"
                             else _DRAFT_STOPPED
                             if tool_name == PRIVATE_DRAFT and refusal.reason == "cancelled"
                             else refusal.message
@@ -480,11 +479,7 @@ def build_door_handler(
                             admitted,
                             server,
                             detail=(
-                                (
-                                    _CALL_FAILED
-                                    if isinstance(token, HostedCredential)
-                                    else "This run was stopped before I could return the answer."
-                                )
+                                "This run was stopped before I could return the answer."
                                 if refusal.reason == "cancelled"
                                 else refusal.message
                             ),

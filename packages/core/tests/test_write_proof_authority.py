@@ -100,18 +100,6 @@ _EXPIRED = (Outcome.EXPIRED, True, "expired")
             ),
         ),
         (
-            "confirm_unknown",
-            (
-                (Outcome.UNCHANGED, False, "approved"),
-                (Outcome.UNCHANGED, False, "approved"),
-                _RETIRED,
-                *(_RETIRED,) * 6,
-                (Outcome.UNCHANGED, False, "approved"),
-                (Outcome.UNCHANGED, False, "approved"),
-                _RETIRED,
-            ),
-        ),
-        (
             "claim",
             (
                 (Outcome.CLAIMED, True, "claimed"),
@@ -146,7 +134,6 @@ async def test_dispatcher_authority_and_record_outcomes(
     if handler in {
         "replay",
         "press_repeat",
-        "confirm_unknown",
         "claim",
         "confirm_failed",
         "settle",
@@ -174,7 +161,6 @@ async def test_dispatcher_authority_and_record_outcomes(
         "enable": proofs.EnableAck(row.id, compare=check),
         "press": replace(press(row), compare=check),
         "press_repeat": replace(press(row, proofs.Answer.DENY), compare=check),
-        "confirm_unknown": proofs.ConfirmUnknown(row.id, compare=check),
         "claim": replace(case.claim(), compare=check),
         "post_failed": proofs.PostFailed(row.id),
         "enable_failed": proofs.EnableFailed(row.id),

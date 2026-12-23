@@ -164,11 +164,6 @@ class ConfirmFailed(_ForProof):
 
 
 @dataclass(frozen=True)
-class ConfirmUnknown(_ForProof, _LiveEvent):
-    """The native decision may have reached its destination."""
-
-
-@dataclass(frozen=True)
 class Stop:
     execution: ProofExecution
 
@@ -202,7 +197,7 @@ class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
 
-type AuthorityEvent = Issue | Claim | Post | EnableAck | Press | ConfirmUnknown
+type AuthorityEvent = Issue | Claim | Post | EnableAck | Press
 type Event = (
     AuthorityEvent | PostFailed | EnableFailed | ConfirmFailed | Stop | Expire | Settlement | _Sweep
 )
@@ -523,8 +518,6 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             return await _answer(session, event, facts, row)
         case ConfirmFailed():
             return await _confirm_failed(session, facts, row)
-        case ConfirmUnknown():
-            return await _confirm_unknown(session, facts, row)
         case Expire():
             return await _expire(session, facts, row)
         case Settlement():
@@ -838,11 +831,6 @@ async def _confirm_failed(session: AsyncSession, facts: _Facts, row: WriteProofR
     if row.status in _UNUSED:
         return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
     return Result(Outcome.UNCHANGED)
-
-
-async def _confirm_unknown(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
-    row, ended = await _refresh_unused(session, facts, row, facts.target_authority(row))
-    return Result(ended, row) if ended is not None else Result(Outcome.UNCHANGED)
 
 
 async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
