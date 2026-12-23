@@ -2870,13 +2870,12 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.connector_relay import ConnectorRelay
-    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
     from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn import persistence, run
-    from daimon.core.turn.approvals import RoomWriteHost
+    from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.core.turn.state import ToolUseBlock, extract_final_response
     from daimon.core.turn_origin import current_origin_id, turn_origin
@@ -3265,7 +3264,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
         assert decisions[1]["deny_message"] == WRITE_ALREADY_DONE
         assert len(transport.sent) == 1
     if action == "deny":
-        assert decisions[0]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
+        assert decisions[0]["deny_message"] == not_approved_message("tools/revise", expired=False)
     if action == "renew":
         assert results[0]["isError"]
         assert (

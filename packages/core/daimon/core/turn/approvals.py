@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -569,10 +569,7 @@ async def decide_room_write(
         if issued.row.status in ("claimed", "unconfirmed"):
             return ToolConfirmationResult(allow=False, deny_message=WRITE_CHECK_FIRST)
         if issued.approval is not None:
-            result = await host.wait(issued, declaration, stopped)
-            return (
-                result if result.allow else replace(result, deny_message=REFUSE_WRITE_NEEDS_PERSON)
-            )
+            return await host.wait(issued, declaration, stopped)
     except Exception as error:
         log.warning("turn.door_approval_unavailable", error_type=type(error).__name__)
     return DOOR_WRITE_DENIED
