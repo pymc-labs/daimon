@@ -273,7 +273,9 @@ async def test_only_an_update_that_repeats_the_message_keeps_it_original(
     original: bool,
 ) -> None:
     bot = _bot(db_session_factory)
-    bot._unedited[5] = MagicMock(content="A question", attachments=[SimpleNamespace(id=8)])
+    bot._unedited[5] = MagicMock(
+        spec=discord.Message, content="A question", attachments=[SimpleNamespace(id=8)]
+    )
     data = {"content": "A question", "edited_timestamp": None, "attachments": [{"id": "8"}]}
     data |= change
     if data["edited_timestamp"] == "absent":
