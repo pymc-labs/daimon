@@ -1328,9 +1328,11 @@ async def create_session(
         async def make_relay_vault(grant: str | None) -> str | None:
             if not relay_urls or (caller_vault_id or vault_id) is None or account_id is None:
                 return None
-            # A room routine names its fire and destination. Its session key is
-            # used only to install the receiver.
-            session_key = relay_session_key if relay_routine_id is None else None
+            # A headless run has no thread session row. A room routine's
+            # temporary session key is used only to install the receiver.
+            session_key = (
+                None if relay_routine_id is not None or requester_is_headless else relay_session_key
+            )
             assert agent_uuid is not None and session_factory is not None
             assert mcp_settings is not None and mcp_settings.jwt_secret is not None
             return await create_relay_vault(
