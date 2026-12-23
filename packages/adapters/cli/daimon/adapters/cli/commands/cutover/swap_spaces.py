@@ -18,7 +18,6 @@ from daimon.core.stores.access_policy import (
 from daimon.core.stores.spaces import (
     SpaceBinding,
     agent_pins,
-    competing_pin,
     pin_default,
     space_bindings,
     space_ids,
@@ -81,6 +80,7 @@ async def plan_spaces(
         for agent_id, name in agents.items()
         if names[name] == 1 and name in door.agents
     }
+    default_caller = active.get(default_agent) if default_agent is not None else None
     callers: dict[uuid.UUID, str | None] = {}
     planned: list[PlannedSpace] = []
     if not enabled:
@@ -90,13 +90,14 @@ async def plan_spaces(
         lines.append("The workspace Space row is missing.")
         review = True
     for binding in bindings:
-        declared_space = specs.get(binding.label) if binding.kind == "space" else None
-        selected = declared_space.agent if declared_space is not None else None
-        selected = selected or binding.pinned_agent or default_agent
-        if binding.agent_id is not None:
+        if binding.kind == "space":
+            callers[binding.id] = default_caller
+        elif binding.agent_id is not None:
             callers[binding.id] = binding.agent_id if binding.agent_id in agents else None
+        elif binding.pinned_agent is not None:
+            callers[binding.id] = active.get(binding.pinned_agent)
         else:
-            callers[binding.id] = active.get(selected) if selected is not None else None
+            callers[binding.id] = default_caller
         prefix = f"Space {binding.label}"
         lines.append(f"{prefix} row {binding.id} kind {binding.kind}")
         if binding.kind == "space" and binding.label not in specs:
@@ -128,11 +129,7 @@ async def plan_spaces(
         for key in sorted(carried):
             lines.append(f"{prefix} carried setting {key} needs conversion")
             review = True
-        binding = rows.get(space_id) if space_id is not None else None
-        owner = callers.get(space_id) if space_id is not None else None
-        if binding is None:
-            fallback = spec.agent or default_agent
-            owner = active.get(fallback) if fallback is not None else None
+        owner = default_caller
 
         sources = set(requested)
         if owner is not None:
@@ -173,31 +170,10 @@ async def plan_spaces(
         present = door.name in spec.mcp_servers
         status = "present" if present else "missing"
         lines.append(f"{prefix} receiver {door.name} {status}")
-        agent = spec.agent
-        if agent is not None:
-            lines.append(f"{prefix} agent {agent}")
-            if names[agent] != 1:
-                lines.append(f"{prefix} agent {agent} is missing or ambiguous")
-                review = True
-            if agent not in door.agents:
-                lines.append(f"{prefix} agent {agent} is excluded")
-                review = True
-            if (
-                space_id is not None
-                and (binding := rows.get(space_id)) is not None
-                and binding.agent_name is not None
-                and binding.agent_name != agent
-            ):
-                lines.append(f"{prefix} agent differs from the stored claim")
-                review = True
         for room in sorted(spec.rooms):
             lines.append(f"{prefix} room {room}")
             if space_id is None or ids.pinned.get(room) != space_id:
                 lines.append(f"Room {room} has a different stored Space")
-                review = True
-            held = rows.get(ids.pinned[room]) if room in ids.pinned else None
-            if competing_pin(pins.get(room), default_agent, held.kind if held else None):
-                lines.append(f"Room {room} has conflicting pins")
                 review = True
 
     for room, space_id in sorted(ids.pinned.items()):
@@ -233,14 +209,17 @@ async def plan_spaces(
     rooms = set(routing.pinned) | set(pins)
     rooms.update(row.channel_id for row in report.saved_rules if row.channel_id is not None)
     for room in sorted(rooms):
-        if room in routing.pinned:
-            placements.append(RulePlace(room, None, callers.get(routing.pinned[room])))
-            continue
-        caller = active.get(pins[room]) if room in pins else workspace_agent
+        space_id = routing.pinned.get(room)
+        fallback = callers.get(space_id) if space_id is not None else workspace_agent
+        pin = pins.get(room)
+        caller = active.get(pin) if pin is not None else fallback
         placements.append(RulePlace(room, None, caller))
+        if space_id is not None:
+            continue
         for name, space_id in sorted(routing.named.items()):
             if not specs[name].rooms:
-                placements.append(RulePlace(room, name, callers.get(space_id)))
+                caller = active.get(pin) if pin is not None else callers.get(space_id)
+                placements.append(RulePlace(room, name, caller))
 
     return SpacePlan(
         base=base,

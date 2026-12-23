@@ -53,13 +53,21 @@ from daimon.core.place_decision import (
     decide_operation,
     rule_for,
 )
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_place
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
 from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import load_access_policy, policy_revision, set_access_policy
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.spaces import (
+    mark_prepared,
+    named_space_id,
+    put_named_spaces,
+    room_set_id,
+    workspace_space_id,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import DatabasePreflight, build_test_engine, statements
@@ -653,6 +661,15 @@ async def test_an_agent_s_own_rule_no_space_holds_yet_narrows_everywhere(
         async with committing_sessionmaker.begin() as s:
             await s.execute(text("DELETE FROM spaces WHERE id = :id"), {"id": world.workspace})
             await _name_spaces(s, world.tenant_id)
+            await mark_prepared(s, tenant_id=world.tenant_id, default_agent_name="default", now=NOW)
+            await set_fields(
+                s,
+                tenant_id=world.tenant_id,
+                scope=ChannelScopeRef(tenant_id=world.tenant_id, channel_id=GENERAL),
+                agent_name="researcher",
+            )
+            held = room_set_id(world.tenant_id, "researcher")
+            s.add(_rule(world.tenant_id, held, "tools/archive", "deny"))
         space = named_space_id(world.tenant_id, "north")
     await _on(
         committing_sessionmaker, world,
