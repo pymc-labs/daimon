@@ -80,8 +80,8 @@ the schema rebuilt for the next one (`DAIMON_TEST_FRESH_SCHEMA=1` gives each suc
 private throwaway schema). Run `scripts/db/sweep_test_schemas.py` to reclaim schemas left
 behind by a killed run.
 
-Install pre-commit hooks once so the gates below run automatically on every
-commit:
+Install the git hooks once so the gates below run automatically when you commit
+and push:
 
 ```bash
 uv run pre-commit install
