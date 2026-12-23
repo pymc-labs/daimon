@@ -159,8 +159,10 @@ the planner does not know runs every job. A test that reads a file outside its
 own package, such as a manifest under `docs/`, needs that file in the planner's
 `FILES`; `tests/test_ci_plan.py` flags the reads it can find.
 
-The pre-commit hooks from the setup above run the linters and the generator
-checks on `git commit`; `pytest` stays a manual step.
+The pre-commit hooks from the setup above run the quick linters and the generator
+checks on `git commit`, and pyright and import-linter, which read the whole project
+and take two to three minutes, on `git push`; `pytest` stays a manual step. After
+pulling a change to `default_install_hook_types`, run `uv run pre-commit install` again.
 
 `tests/platform_contract/` checks every Slack and Discord payload offline, and against the real
 platform validators when you opt in with `pytest -m platform_contract` and QA bot tokens (see its

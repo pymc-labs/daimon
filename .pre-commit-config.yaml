@@ -1,6 +1,8 @@
-# Install both hook types with a plain `pre-commit install` (setup script
-# relies on this) so the commit-msg gate below is active for everyone.
-default_install_hook_types: [pre-commit, commit-msg]
+# Install every hook type with a plain `pre-commit install` (setup script
+# relies on this) so the commit-msg and pre-push gates below are active for everyone.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+# A hook runs on commit unless it names another stage.
+default_stages: [pre-commit]
 
 repos:
   - repo: https://github.com/compilerla/conventional-pre-commit
@@ -13,8 +15,10 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        stages: [pre-commit]
         exclude: /viewer/vendor/
       - id: end-of-file-fixer
+        stages: [pre-commit]
         # Vendored files stay byte-identical to their upstream release.
         exclude: /viewer/vendor/
       - id: check-yaml
@@ -27,7 +31,9 @@ repos:
         args: [--unsafe]
       - id: check-toml
       - id: check-merge-conflict
+        stages: [pre-commit]
       - id: check-added-large-files
+        stages: [pre-commit]
         exclude: /viewer/vendor/
 
   - repo: local
@@ -53,11 +59,13 @@ repos:
       # pass_filenames must stay false: passing paths overrides the
       # [tool.pyright] include scope and drags tests/ + scripts/
       # (~1200 ungated errors) into the commit gate. With no args this is
-      # exactly the CI invocation.
+      # exactly the CI invocation. It checks the whole project, which takes
+      # minutes, so it runs on push.
       - id: pyright
         name: pyright
         entry: env PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright
         language: system
+        stages: [pre-push]
         types: [python]
         pass_filenames: false
 
@@ -65,8 +73,9 @@ repos:
         name: import-linter
         entry: uv run lint-imports
         language: system
+        stages: [pre-push]
         pass_filenames: false
-        always_run: true
+        files: ^pyproject\.toml$|\.py$
 
       - id: lint-discord-modals
         name: lint discord modals
