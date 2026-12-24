@@ -157,7 +157,7 @@ An admin or the agent's owner chooses Ask first or Blocked. An operator sets it 
 
 ## Share an agent
 
-A person who may change an agent shares it with named people, a Space or everyone. An admin approves each share. Each person it is shared with reaches the agent from their coding tool. Coding tools have no sign-in on Microsoft Teams, so agents are not shared there.
+A person who may change an agent shares it with named people, a Space or everyone, for use from their coding tool. An admin approves each share. Agents are not shared on Teams, which has no coding-tool sign-in.
 
 ## Use connections from a coding tool
 
@@ -179,7 +179,7 @@ The coding tool then calls `what_can_i_use` to see the connections it reaches, w
 
 Some connections ask each person to sign in with their own account. The first use from a coding tool answers with a sign-in link, for that person alone, for ten minutes.
 
-In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
+In chat, a person asks Daimon to sign them in or out, and gets a button only they can use.
 
 <!-- knowledge: web -->
 The web app's chat shows no card. Daimon gives a link that opens the request on the Connections tab, and the chat goes on after it.
