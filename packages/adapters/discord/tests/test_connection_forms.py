@@ -7,18 +7,18 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import httpx
 import pytest
 import structlog
-from daimon.adapters.discord.connection_cards import ConnectionCardControl, follower
+from daimon.adapters.discord.connection_cards import follower
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal, press_connection_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import agents, connect
+from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -154,7 +154,6 @@ class Scene:
         found = await connect.propose(
             self.deps,
             Actor(person, admin=user_id == ADMIN),
-            await self.runtime.anthropic.beta.agents.retrieve(_AGENT),
             url=URL,
             name=None,
             conversation=None,
@@ -190,20 +189,13 @@ class Scene:
         async with self.runtime.sessionmaker() as session:
             return await ready_turns(session)
 
-    async def admin_cards(self) -> tuple[list[tuple[str, PostedCard]], AsyncMock]:
-        """One round of the cards to admins: those sent by private message, and the thread the
-        card was asked in."""
+    async def admin_cards(self) -> list[tuple[str, PostedCard]]:
+        """One round of the cards to admins: those sent by private message."""
         sent: list[tuple[str, PostedCard]] = []
-        thread = MagicMock(spec=discord.Thread)
-        thread.send = AsyncMock()
 
         async def send(_tenant: uuid.UUID, user: str, card: PostedCard) -> object:
             sent.append((user, card))
             return object()
-
-        async def channel(channel_id: int) -> object:
-            assert channel_id == 333
-            return thread
 
         async def nothing(*_: object) -> None:
             return None
@@ -211,24 +203,8 @@ class Scene:
         async def no_round() -> int:
             return 0
 
-        await follower(
-            self.runtime, send=send, channel_by_id=channel, links=nothing, workflow_round=no_round
-        )()
-        return sent, thread.send
-
-    async def approve(self, request_id: uuid.UUID) -> None:
-        """The admin's press on the card about this request."""
-        member = self.interaction(ADMIN).user
-        guild = SimpleNamespace(owner_id=1, get_member={ADMIN: member}.get)
-        interaction = MagicMock()
-        interaction.client = SimpleNamespace(
-            runtime=self.runtime, _channel_by_id=AsyncMock(), get_guild={_GUILD_ID: guild}.get
-        )
-        interaction.user = member
-        interaction.response.defer = AsyncMock()
-        interaction.edit_original_response = AsyncMock()
-        button = discord.ui.Button[discord.ui.LayoutView](custom_id=f"cnr:{request_id}:approve")
-        await ConnectionCardControl(button).callback(cast("Any", interaction))
+        await follower(self.runtime, send=send, links=nothing, workflow_round=no_round)()
+        return sent
 
 
 @pytest.fixture
@@ -332,20 +308,10 @@ async def test_one_card_ends_in_the_agent_going_on(scene: Scene, who: int, wants
         assert _private(pressed) == "" and _public_card(pressed), "the card itself says it"
 
     words = [(scene.accounts[who], "333", _WORK)]
-    assert await scene.goes_on() == ([] if who == MEMBER else words)
-    async with scene.runtime.sessionmaker() as session:
-        waits = await queue.list_open(session, tenant_id=scene.tenant_id)
-    sent, thread = await scene.admin_cards()
-    if who == ADMIN:
-        assert sent == [], "an admin who connected it is asked under their own card"
-        assert thread.await_count == len(waits) == (0 if wants == "none" else 1)
-    else:
-        assert [user for user, _ in sent] == [str(ADMIN)] and not thread.await_count
-    for request in waits:
-        await scene.approve(request.id)
     assert await scene.goes_on() == words, "once, as the asker, in their thread"
     async with scene.runtime.sessionmaker() as session:
         assert await queue.list_open(session, tenant_id=scene.tenant_id) == []
+    assert await scene.admin_cards() == [], "it is theirs alone"
 
 
 async def test_a_key_is_stored_for_the_connection_and_shown_nowhere(scene: Scene) -> None:
@@ -377,7 +343,7 @@ async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene
             session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL, sign_in="key",
             signed_server=None, added_by=scene.accounts[MEMBER],
         )  # fmt: skip
-    row = await scene.post(MEMBER, Proposed(conn.name, conn.url, conn.id, connect.key_card(conn)))
+    row = await scene.post(MEMBER, connect.key_card(conn))
     async with scene.runtime.sessionmaker.begin() as session:
         await session.execute(text("UPDATE connections SET added_by = NULL"))
     refused = await scene.enter(MEMBER, row)
@@ -393,15 +359,19 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
             session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL,
             sign_in="person", signed_server=None, added_by=scene.accounts[ADMIN],
         )  # fmt: skip
-        await agents.add_to_agent(session, conn, _AGENT, by=None)
+        await store.add_share(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
+            state="approved", requested_by=scene.accounts[ADMIN],
+        )  # fmt: skip
     person = Person(scene.tenant_id, scene.accounts[MEMBER], "discord", str(MEMBER))
-    shown = await connect.sign_in_card(scene.deps, Actor(person, admin=False), conn, _AGENT)
-    assert isinstance(shown, connect.Shown)
-    row = await scene.post(
-        MEMBER, Proposed(conn.name, conn.url, conn.id, shown), "connection_sign_in"
+    card = await connect.sign_in_card(
+        scene.deps, Actor(person, admin=False), conn, conversation=None
     )
+    assert isinstance(card, Proposed)
+    row = await scene.post(MEMBER, card, card.kind)
     pressed = await scene.press(MEMBER, row)
     link = next(line for line in _private(pressed).splitlines() if line.startswith(_ROOT))
     await finish_sign_in(scene.deps, link)
     assert await scene.goes_on() == [(scene.accounts[MEMBER], "333", _WORK)]
-    assert (await scene.admin_cards())[0] == []
+    [(user, card)] = await scene.admin_cards()
+    assert (user, card.headline) == (str(ADMIN), "🔐 Review new tools"), "everyone has it"

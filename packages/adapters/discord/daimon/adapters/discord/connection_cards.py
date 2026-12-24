@@ -38,7 +38,6 @@ def follower(
     runtime: DiscordRuntime,
     *,
     send: chat_cards.CardSender,
-    channel_by_id: Callable[[int], Awaitable[object]],
     links: WebAt,
     workflow_round: Callable[[], Awaitable[int]],
 ) -> Callable[[], Awaitable[int]]:

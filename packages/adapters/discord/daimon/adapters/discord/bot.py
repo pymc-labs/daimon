@@ -4677,7 +4677,6 @@ class DaimonBot(commands.Bot):
         return connection_cards.follower(
             self.runtime,
             send=send,
-            channel_by_id=self._channel_by_id,
             links=links,
             workflow_round=workflows,
         )
