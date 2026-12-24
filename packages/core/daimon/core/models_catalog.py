@@ -212,9 +212,10 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
 
 
 def _replaced(value: str) -> str:
-    """An id or `provider:id` as it is, or its successor's when the model was retired: a
-    menu or a page opened before then still names it."""
+    """Replace a retired Gemini id in a bare or Gemini-qualified choice."""
     provider, sep, model_id = value.rpartition(":")
+    if provider and provider != "gemini":
+        return value
     return f"{provider}{sep}{RETIRED_MODELS.get(model_id, model_id)}"
 
 
