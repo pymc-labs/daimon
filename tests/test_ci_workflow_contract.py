@@ -459,6 +459,102 @@ _BUILT = {
 
 
 @pytest.mark.parametrize(
+    ("selective", "tagged", "failure"),
+    [
+        (True, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        (False, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        # A previous run can stop after tagging the other images, before daimon.
+        (True, ("notebook-host", "report-host", "daimon-harness"), ""),
+        (True, (), "lookup"),
+        (True, ("daimon",), "malformed"),
+        (True, ("daimon",), "unserved"),
+    ],
+)
+def test_staging_reuses_each_existing_commit_tag_before_any_build(
+    tmp_path: Path, selective: bool, tagged: tuple[str, ...], failure: str
+) -> None:
+    step = next(step for step in _deploy_steps() if step.get("id") == "images")
+    script = step["run"].replace("${{ inputs.environment }}", "staging")
+    script = script.replace("${{ vars.GCP_PROJECT_ID }}", "test-project")
+    packages = {"daimon": "daimon", "notebook": "notebook-host", "report": "report-host",
+                "harness": "daimon-harness"}  # fmt: skip
+    for name, package in packages.items():
+        script = script.replace(
+            f"${{{{ steps.tags.outputs.{name} }}}}",
+            f"example.test/test-project/images/{package}:{'a' * 40}",
+        )
+    tagged_digests = {
+        package: "sha256:" + char * 64
+        for package, char in zip(packages.values(), "def8", strict=True)
+    }
+    cases = "\n".join(
+        f'    *"--package={package} "*) echo "'
+        f'{"sha256:invalid" if failure == "malformed" else tagged_digests[package]}" ;;'
+        for package in tagged
+    )
+    fake = (
+        'gcloud() { case "$* " in\n'
+        + (
+            '    *"artifacts tags list "*) echo permission-denied >&2; return 1 ;;\n'
+            if failure == "lookup"
+            else cases + "\n"
+        )
+        + '    *"extract(deployed-sha)"*) echo "'
+        + "b" * 40
+        + '" ;;\n'
+        + '    *"extract("*) ;;\n'
+        + (
+            '    *"artifacts docker images describe "*) return 1 ;;\n'
+            if failure == "unserved"
+            else '    *"artifacts docker images describe "*) ;;\n'
+        )
+        + "  esac; }\n"
+    )
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "AR_HOST": "example.test",
+        "REPO": "images",
+        "REGION": "region-a",
+        "ZONE": "zone-a",
+        "VM_PREFIX": "env-daimon",
+        "SELECTIVE": str(selective).lower(),
+        "RUN_TAG": _RUN_TAG,
+        "HARNESS_VM": "env-daimon-harness",
+        "PLAN_BASE": "a" * 40,
+        **{
+            f"{name.upper()}_DIGEST": _DIGEST.get(name, "") if selective else ""
+            for name in packages
+        },
+        **{f"{name.upper()}_CHANGED": "true" for name in packages},
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", fake + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if failure:
+        assert result.returncode != 0
+        assert "prebuilt=" not in (output.read_text() if output.exists() else "")
+        return
+    assert result.returncode == 0, result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    for name, package in packages.items():
+        if package in tagged:
+            assert (
+                outputs[name]
+                == f"example.test/test-project/images/{package}@{tagged_digests[package]}"
+            )
+            assert outputs[f"build_{name}"] == "false"
+        elif selective:
+            assert outputs[name] == f"example.test/test-project/images/{package}@{_DIGEST[name]}"
+            assert outputs[f"build_{name}"] == "false"
+
+
+@pytest.mark.parametrize(
     ("environment", "selective", "digests", "changed", "expected"),
     [
         # Manual and rebuild deploys build every image from source, under a run tag:
@@ -511,6 +607,7 @@ def test_image_selection_shell_validation(
         [
             "gcloud() {",
             '  case "$*" in',
+            *(['    *"artifacts tags list"*) return 1 ;;'] if environment == "production" else []),
             *(f'    *"extract({key}-image)"*) echo "$REC_{key.upper()}" ;;' for key in ("daimon", "notebook", "report")),
             "  esac",
             "}",
