@@ -13,6 +13,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import bind_origin_session
 
+from packages.adapters.mcp.tests.test_personal_decision import evidence_time as evidence_time
 from packages.core.tests.conftest import origin_clock as origin_clock
 from packages.core.tests.test_door_decision import DECLARATION_SKEW, skewed_declaration
 from packages.core.tests.test_door_decision import read_setup as read_setup
