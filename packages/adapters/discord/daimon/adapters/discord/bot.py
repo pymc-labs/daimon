@@ -4675,7 +4675,11 @@ class DaimonBot(commands.Bot):
         if self.runtime.connections is None:
             return workflows
         return connection_cards.follower(
-            self.runtime, send=send, links=links, workflow_round=workflows
+            self.runtime,
+            send=send,
+            channel_by_id=self._channel_by_id,
+            links=links,
+            workflow_round=workflows,
         )
 
     async def _human_member_present(self, guild_id: int, user_id: int) -> bool:

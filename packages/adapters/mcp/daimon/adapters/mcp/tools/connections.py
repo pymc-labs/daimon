@@ -50,7 +50,6 @@ from daimon.core.connections.model import (
     Outcome,
     Person,
     Refused,
-    SignIn,
     SkillsMode,
     Waiting,
     manages,
@@ -62,7 +61,6 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.identity import (
     find_platform_principal,
     get_or_create_platform_principal,
@@ -82,13 +80,6 @@ _NOT_A_MEMBER = (
 )
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _CALLS_SHOWN = 30
-
-
-#: What each sign-in kind means, for the model.
-SIGN_IN_HELP = (
-    ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
-    + f", or, for an admin, signed ({words.SIGN_IN['signed']})."
-)
 
 
 Handle = Annotated[
@@ -135,7 +126,6 @@ class CodingTool(BaseModel):
 class ConnectionList(BaseModel):
     connections: list[ConnectionLine]
     open_requests: list[RequestLine] = []
-    signed_servers: list[str] = []
     coding_tool: CodingTool | None = None
     note: str | None = None
 
@@ -447,7 +437,6 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         )
     return ConnectionList(
         connections=lines,
-        signed_servers=list(views.signed_servers(deps, actor)),
         coding_tool=coding_tool,
         open_requests=[
             RequestLine(
@@ -574,28 +563,6 @@ async def list_agent_shares_impl(
         cannot_be_shared=found.refusal,
         shares=await _share_lines(runtime, actor.person.tenant_id, found.shares),
     )
-
-
-async def add_connection_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    name: str,
-    url: str | None,
-    sign_in: SignIn,
-    signed_server: str | None,
-) -> tuple[str, ConnectionRow | None, TurnOriginRow | None]:
-    """Add a connection: what to tell the asker, the connection when one was made, and the turn
-    it was added in."""
-    deps, actor, asking = await _asker(runtime, auth, card="add_connection")
-    outcome = await requests.add(
-        deps.changes, actor, name=name, url=url, sign_in=sign_in, signed_server=signed_server
-    )
-    text = _say(outcome)
-    if isinstance(outcome, Done) and outcome.connection is not None:
-        text = f"{text} Its handle is {outcome.connection.key}."
-        return text, outcome.connection, asking and asking.origin
-    return text, None, None
 
 
 async def change_connection_impl(
@@ -738,10 +705,13 @@ async def give_connection_to_agent_impl(
     *,
     connection: str,
     agent: str,
+    outside: bool = False,
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
+    if outside and not actor.admin:
+        raise ToolError(ADMIN_ONLY)
     # The agent first: a private channel's own agent refuses before anything else is looked up.
     target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     give = agents.give
@@ -752,7 +722,11 @@ async def give_connection_to_agent_impl(
             raise
         give = requests.ask_for_agent
     conn = await _carded(runtime, auth, asked, connection, card="give_connection_to_agent")
-    return _say(await give(deps.changes, actor, conn.id, target))
+    given = _say(await give(deps.changes, actor, conn.id, target))
+    if not outside:
+        return given
+    allowed = await agents.set_outside(deps.changes, actor, conn.id, target.id, outside=True)
+    return f"{given} {_say(allowed)}"
 
 
 async def take_connection_from_agent_impl(
@@ -983,6 +957,13 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context,
         connection: Handle,
         agent: str,
+        outside: Annotated[
+            bool,
+            Field(
+                description="Admin only, and only when they ask for it: the agent may also use it "
+                "in rooms that people from outside read."
+            ),
+        ] = False,
         expected_ma_agent_id: ExpectedAgent = None,
         origin_context_id: OriginContext = None,
     ) -> str:
@@ -994,6 +975,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             await _auth(ctx),
             connection=connection,
             agent=agent,
+            outside=outside,
             expected_ma_agent_id=expected_ma_agent_id,
             origin_context_id=origin_context_id,
         )

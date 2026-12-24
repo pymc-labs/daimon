@@ -78,7 +78,6 @@ from daimon.core.mcp_skills.protocol import (
     fetch_skill_listing,
 )
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError, McpToolSession
-from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
@@ -458,37 +457,13 @@ async def sign_in_refusal(
     return found if isinstance(found, Refused) else None
 
 
-async def start_sign_in(
-    deps: CallDeps, actor: Actor, connection_id: uuid.UUID, *, agent_id: str | None = None
-) -> str | Refused:
-    """A sign-in link for the asker alone, good for ten minutes. `agent_id` is the agent whose
-    card they pressed: their press lets it use this sign-in (`allow_agent`)."""
-    found = await signs_in_to(deps, actor, connection_id, agent_id)
+async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
+    """A sign-in link for the asker alone, good for ten minutes."""
+    found = await signs_in_to(deps, actor, connection_id, None)
     if isinstance(found, Refused):
         return found
-    if agent_id is not None:
-        await allow_agent(deps, actor.person, connection_id, agent_id)
     link = await sign_in_link(deps, actor.person, found)
     return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
-
-
-async def allow_agent(
-    deps: CallDeps, person: Person, connection_id: uuid.UUID, agent_id: str
-) -> bool:
-    """The person says yes: this agent may use their own sign-in to a connection it was given.
-    Call it only for the person's own press. False where the agent was not given it."""
-    async with deps.upstream.sessions.begin() as session:
-        held = await store.agent_connections(session, tenant_id=person.tenant_id, agent_id=agent_id)
-        if connection_id not in {conn.id for conn, _ in held}:
-            return False
-        await agent_people.allow(
-            session,
-            tenant_id=person.tenant_id,
-            connection_id=connection_id,
-            agent_id=agent_id,
-            account_id=person.account_id,
-        )
-        return True
 
 
 async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) -> bool:
@@ -910,7 +885,6 @@ __all__ = [
     "ListingFailures",
     "Result",
     "Verdict",
-    "allow_agent",
     "call",
     "end_sign_in",
     "how_to_sign_in",

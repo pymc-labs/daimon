@@ -135,8 +135,9 @@ def requested(
     card = None if shown is None else Shown.model_validate(shown)
     name = plain(name)
     if kind == "connection_sign_in" or card is None:
-        if card is not None and card.sign_in == "signed":
-            facts = (f"Address: {card.address}", f"Account: {card.account}")
+        if card is not None and card.needs is None:
+            account = () if card.account is None else (f"Account: {card.account}",)
+            facts = (f"Address: {card.address}", *account)
             return f"🔌 Let {agent} use {name} as you", facts, "Use my account"
         facts = (
             *(() if card is None else (f"Address: {card.address}",)),

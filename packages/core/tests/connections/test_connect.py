@@ -4,12 +4,10 @@ writes, and when the agent goes on."""
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -27,75 +25,26 @@ from daimon.core.posted_controls.cards import card_for_request, card_text
 from daimon.core.stores import agent_owners, connection_agent_people, connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
-from daimon.core.stores import mcp_oauth_flows as flows
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.testing.connection_server import (
+    KEY,
+    URL,
+    ConnectionServer,
+    Wants,
+    finish_sign_in,
+    public_address,
+    tool,
+)
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import select
 
 from .conftest import AGENT_ID, NOW, World
 
-URL = "https://mcp.tracker.example.com/mcp"
-AUTH = "https://auth.example.com"
-KEY = "sk-very-secret"
 WORK = "file this bug"
-Wants = Literal["none", "key", "person"]
 Who = Literal["admin", "owner", "member"]
-
-
-def _tool(name: str, *, reads: bool = False, words: str = "Does it") -> dict[str, object]:
-    return {
-        "name": name,
-        "description": words,
-        "inputSchema": {"type": "object"},
-        "annotations": {"readOnlyHint": reads},
-    }
-
-
-@dataclass
-class Server:
-    """A server that wants no sign-in, a key or a person's own sign-in."""
-
-    wants: Wants = "none"
-    tools: list[dict[str, object]] = field(
-        default_factory=lambda: [_tool("find_bug", reads=True), _tool("file_bug")]
-    )
-    answer: httpx.Response | Exception | None = None
-    """What every request gets instead."""
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        if self.answer is not None:
-            return self.answer
-        if request.headers["host"] == "auth.example.com":
-            ends = {
-                "authorization_endpoint": f"{AUTH}/authorize",
-                "token_endpoint": f"{AUTH}/t",
-            }
-            return httpx.Response(
-                200, json={"issuer": AUTH, "registration_endpoint": f"{AUTH}/r", **ends}
-            )
-        if "/.well-known/" in request.url.path:
-            if self.wants != "person":
-                return httpx.Response(404)
-            return httpx.Response(200, json={"resource": URL, "authorization_servers": [AUTH]})
-        given = request.headers.get("authorization")
-        if self.wants != "none" and given != f"Bearer {'at' if self.wants == 'person' else KEY}":
-            return httpx.Response(401)
-        if request.method != "POST":
-            return httpx.Response(405)
-        message = json.loads(request.content)
-        if message["method"] == "notifications/initialized":
-            return httpx.Response(202)
-        result = {"tools": self.tools} if message["method"] == "tools/list" else {}
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
-
-
-async def _public(_host: str, _port: int) -> str:
-    return "93.184.216.34"
 
 
 @dataclass
@@ -103,7 +52,7 @@ class Scene:
     """An agent owned by the workspace's member; `other_member` owns nothing."""
 
     world: World
-    server: Server
+    server: ConnectionServer
     deps: CallDeps
     agent: Any
 
@@ -173,25 +122,7 @@ class Scene:
 
     async def sign_in(self, step: Step) -> Step:
         assert step.link is not None and step.row is not None and step.state == "received"
-        state = parse_qs(urlsplit(step.link).query)["state"][0]
-        async with self.deps.upstream.sessions.begin() as session:
-            flow = await flows.save_flow_client(
-                session,
-                state=state,
-                client_id="cid",
-                client_secret_encrypted=None,
-                token_endpoint_auth_method="none",
-                token_endpoint=f"{AUTH}/t",
-                authorization_endpoint=f"{AUTH}/authorize",
-                resource=None,
-                scope=None,
-            )
-        assert flow is not None
-        wire = httpx.MockTransport(lambda _r: httpx.Response(200, json={"access_token": "at"}))
-        async with httpx.AsyncClient(transport=wire) as http:
-            return await connect.signed_in(
-                self.deps, http, flow=flow, row=step.row, code="c", configured_client=False
-            )
+        return await finish_sign_in(self.deps, step.link)
 
     async def connection(self) -> store.ConnectionRow | None:
         async with self.deps.upstream.sessions() as session:
@@ -230,7 +161,7 @@ class Scene:
 
 @pytest.fixture
 async def scene(world: World) -> Scene:
-    server = Server()
+    server = ConnectionServer()
     made_by = {"daimon_account": str(world.member.person.account_id)}
     world.state.agents[AGENT_ID]["metadata"].update(made_by)
     agent = await world.deps.client.beta.agents.retrieve(AGENT_ID)
@@ -248,7 +179,7 @@ async def scene(world: World) -> Scene:
             fernet=world.deps.fernet,
             identity=McpIdentitySettings(),
             clock=lambda: NOW,
-            resolve=_public,
+            resolve=public_address,
             wire=httpx.MockTransport(server),
         ),
         settings=make_settings(),
@@ -470,7 +401,7 @@ async def test_what_changed_since_the_card_ends_it(scene: Scene, change: str) ->
 async def test_a_press_approves_only_the_wordings_on_its_card(scene: Scene) -> None:
     admin = scene.who("admin")
     row = await scene.card(admin)
-    scene.server.tools = [_tool("find_bug", reads=True), _tool("file_bug", words="New words")]
+    scene.server.tools = [tool("find_bug", reads=True), tool("file_bug", words="New words")]
     step = await scene.press(admin, row)
     assert step.kind == "done"
     assert await scene.tool_states() == {"find_bug": "approved", "file_bug": "waiting"}
@@ -501,7 +432,7 @@ async def test_a_server_that_does_not_answer_gets_no_card(
 
 async def test_five_hundred_tools_are_counted_and_none_approved(scene: Scene) -> None:
     admin = scene.who("admin")
-    scene.server.tools = [_tool(f"tool_{n}_with_a_long_name") for n in range(500)]
+    scene.server.tools = [tool(f"tool_{n}_with_a_long_name") for n in range(500)]
     row = await scene.card(admin)
     text = card_text(card_for_request(row, state="requested"))
     assert "It has 500 tools." in text and len(text) < 1000
@@ -519,7 +450,7 @@ async def test_a_server_that_went_down_does_not_hold_the_press(scene: Scene) -> 
 
 
 async def test_names_from_a_server_are_plain_and_short(scene: Scene) -> None:
-    scene.server.tools = [_tool("**@everyone** [x](https://bad.example.com)" + "y" * 200)]
+    scene.server.tools = [tool("**@everyone** [x](https://bad.example.com)" + "y" * 200)]
     text = card_text(card_for_request(await scene.card(scene.who("admin")), state="requested"))
     assert "**" not in text and "@everyone" not in text and "y" * 80 not in text
 

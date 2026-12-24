@@ -24,7 +24,6 @@ from daimon.core.connections.calls import (
     ByAgent,
     CallDeps,
     CallReason,
-    allow_agent,
     call,
     end_sign_in,
     list_knowledge,
@@ -42,8 +41,8 @@ from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import connection_agent_people, connector_tokens
 from daimon.core.stores import connections as store
-from daimon.core.stores import connector_tokens
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
@@ -498,11 +497,14 @@ async def test_a_given_own_sign_in_is_used_once_its_person_lets_the_agent(scene:
     task = replace(task, turn=replace(task.turn, own=False, signer=None))
     assert await used(task) == Refused(ask_me), "another agent's task: a sign-in would not help"
 
-    assert not await allow_agent(scene.deps, scene.colleague, scene.conn.id, "agent_other")
-    link = await start_sign_in(
-        scene.deps, Actor(scene.colleague, admin=False), scene.conn.id, agent_id=AGENT
-    )
-    assert isinstance(link, str), "who does not reach it may sign in where the agent has it"
+    colleague = Actor(scene.colleague, admin=False)
+    refused = await sign_in_refusal(scene.deps, colleague, scene.conn.id, agent_id=AGENT)
+    assert refused is None, "who does not reach it may sign in where the agent has it"
+    async with scene.sessions.begin() as session:
+        await connection_agent_people.allow(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, agent_id=AGENT,
+            account_id=scene.colleague.account_id,
+        )  # fmt: skip
     await scene.approve("search", "read")
     scene.server.keys.clear()
     assert isinstance(await used(scene.agent(scene.colleague)), dict)

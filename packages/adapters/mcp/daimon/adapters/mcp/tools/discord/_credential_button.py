@@ -46,6 +46,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.authz import Place
+from daimon.core.connections.connect_card import Shown
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import (
     CredentialRequestKind,
@@ -88,6 +89,7 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     branch: str | None = None,
     mcp_server_url: str | None = None,
     origin: Place | None = None,
+    shown: Shown | None = None,
 ) -> str:
     """Post the `requested` card for one credential request.
 
@@ -119,6 +121,7 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
         mcp_server_url=mcp_server_url,
         repo=_repo_display(kind, target),
         branch=branch,
+        shown=None if shown is None else shown.model_dump(mode="json"),
     )
     view = build_card_view(card)
 
@@ -175,6 +178,7 @@ async def edit_card_state(
         mcp_server_url=row.mcp_server_url,
         outcome=outcome,
         refusal=refusal,
+        shown=row.shown,
     )
     view = build_card_view(card)
     try:
@@ -211,6 +215,7 @@ async def edit_card_replaced(runtime: McpRuntime, *, row: CredentialRequestRow) 
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
+        shown=row.shown,
     )
     view = build_card_view(card)
     async with rest_client(_require_bot_token(runtime)) as c:

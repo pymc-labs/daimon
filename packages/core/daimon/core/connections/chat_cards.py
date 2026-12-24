@@ -30,6 +30,8 @@ from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import ShareRow, SkillsMode
+from daimon.core.stores.credential_requests import peek_credential_request
+from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import publish_asks, views
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,6 +55,8 @@ TELL_AFTER: Final = timedelta(hours=1)
 
 #: Sends a card to one person privately: `(workspace, chat user id, card)`, where it went.
 CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
+#: Posts a card under an earlier request card, in its thread. None where it cannot.
+CardUnder = Callable[[CredentialRequestRow, PostedCard], Awaitable[object | None]]
 
 _ASKS: Final[dict[str, str]] = {
     "share": "Share a connection",
@@ -242,13 +246,15 @@ async def follow_connection_requests(
     *,
     platform: str,
     send: CardSender,
+    under: CardUnder,
     links: WebAt,
     now: datetime,
 ) -> int:
     """One round, by private message: each new request to its admins
-    (`publish_asks.reviewers`), each decision to its requester wherever it was decided, and
-    each share to the one person it names. A failed send is tried again next round, and one
-    that cannot go out yet (connections off, no admin to reach) later; the others go on."""
+    (`publish_asks.reviewers`), or `under` the card of the admin who connected it, each
+    decision to its requester wherever it was decided, and each share to the one person it
+    names. A failed send is tried again next round, and one that cannot go out yet
+    (connections off, no admin to reach) later; the others go on."""
     sm = deps.sessions
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
@@ -258,7 +264,7 @@ async def follow_connection_requests(
     for request in fresh:
         moved += await _isolated(
             sm,
-            _send_request(sm, settings, request, platform, send, links, now),
+            _send_request(sm, settings, request, platform, send, under, links, now),
             partial(queue.unclaim, request_id=request.id, claim="carded_at"),
             now,
         )
@@ -312,6 +318,7 @@ async def _send_request(
     request: ConnectionRequestRow,
     platform: str,
     send: CardSender,
+    under: CardUnder,
     links: WebAt,
     now: datetime,
 ) -> int | None:
@@ -334,9 +341,21 @@ async def _send_request(
                 session, request.tenant_id, [entry.connection.added_by]
             )
         who = await _who(session, entry)
+        form = (
+            await peek_credential_request(session, token=request.form_id)
+            if request.kind == "tools" and request.form_id is not None
+            else None
+        )
     card = request_card(
         entry, asker=asker, who=who, owner=owner, web=await links(request.tenant_id, None, None)
     )
+    if form is not None and form.platform == platform:
+        try:
+            if await under(form, card) is not None:
+                return 1
+        except Exception as err:
+            # Boundary: a chat API call; the admins get it by private message instead.
+            log.warning("connection.request_card_failed", error=type(err).__name__)
     sent = 0
     for admin in admins:
         try:
@@ -461,6 +480,7 @@ __all__ = [
     "UNAVAILABLE",
     "Action",
     "CardSender",
+    "CardUnder",
     "enabled",
     "follow_connection_requests",
     "outcome_card",

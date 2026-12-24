@@ -39,6 +39,7 @@ from daimon.core.connections.connect_card import (
 )
 from daimon.core.connections.model import (
     Actor,
+    Outcome,
     Person,
     Refused,
     keys_missing,
@@ -203,6 +204,18 @@ async def propose(
     )
 
 
+async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None) -> Outcome:
+    """Add the server at `url` for the person alone, from their coding tool: no agent asks and
+    there is no card."""
+    wanted = plain(name or "") or look.name_for(url)
+    if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
+        return refusal
+    found = await look.look(deps, url)
+    if isinstance(found, Refused):
+        return found
+    return await requests.add(deps.changes, actor, name=wanted, url=url, sign_in=found.sign_in)
+
+
 async def _channel_refusal(
     deps: CallDeps, actor: Actor, agent: BetaManagedAgentsAgent, standing: Standing
 ) -> Refused | None:
@@ -254,13 +267,11 @@ async def _propose_known(
     if (refusal := agents.giving_refusal(deps.changes, ready, agent)) is not None:
         return refusal
     async with deps.upstream.sessions() as session:
-        held = await store.agent_connections(
-            session, tenant_id=conn.tenant_id, agent_id=str(agent.id)
-        )
+        held = await _agent_holds(session, conn, str(agent.id))
         standing = await _standing(session, actor, agent, conn)
         waiting = await _waiting(session, conn)
         account = await _account(session, person, conn)
-    if conn.id in {given.id for given, _ in held}:
+    if held:
         return Refused(
             f"{agent.name} already has {conn.name}. Use it, and call sign_in_to_connection "
             "first where it asks for the person's sign-in."
@@ -300,17 +311,40 @@ def key_card(conn: ConnectionRow) -> Shown:
     )
 
 
+async def _agent_holds(session: AsyncSession, conn: ConnectionRow, agent_id: str | None) -> bool:
+    held = await store.agent_connections(session, tenant_id=conn.tenant_id, agent_id=agent_id or "")
+    return conn.id in {given.id for given, _ in held}
+
+
+async def _own_account_refusal(
+    deps: CallDeps, actor: Actor, conn: ConnectionRow, agent_id: str | None
+) -> Refused | None:
+    """Why the asker has no account of their own to use here. A signed connection has no
+    sign-in page, so there is something to agree to only where the agent was given it."""
+    if conn.sign_in == "signed":
+        async with deps.upstream.sessions() as session:
+            if await _agent_holds(session, conn, agent_id):
+                return None
+    refusal = await calls.sign_in_refusal(deps, actor, conn.id, agent_id=agent_id)
+    return None if refusal is None else Refused(refusal.text)
+
+
 async def sign_in_card(
     deps: CallDeps, actor: Actor, conn: ConnectionRow, agent_id: str | None
 ) -> Shown | Refused:
-    """The card for a later person's own account on a connection the agent has."""
+    """The card for a person's own account on a connection that is there."""
+    if (refusal := await _own_account_refusal(deps, actor, conn, agent_id)) is not None:
+        return refusal
+    needs = await _needs(deps, actor.person, conn)
     async with deps.upstream.sessions() as session:
         account = await _account(session, actor.person, conn)
-    if account is None:
-        refusal = await calls.sign_in_refusal(deps, actor, conn.id, agent_id=agent_id)
-        if refusal is not None:
-            return Refused(refusal.text)
-    return Shown(sign_in=conn.sign_in, standing="member", address=shown_host(conn), account=account)
+    return Shown(
+        sign_in=conn.sign_in,
+        standing="member",
+        address=shown_host(conn),
+        needs=needs,
+        account=account,
+    )
 
 
 # The press
@@ -487,12 +521,9 @@ async def _still(
     if conn is None or conn.sign_in != shown.sign_in:
         raise _Stop(agents.GONE)
     if row.kind == "connection_sign_in":
-        if conn.sign_in == "person":
-            refusal = await calls.sign_in_refusal(
-                deps, actor, conn.id, agent_id=row.target_ma_agent_id
-            )
-            if refusal is not None:
-                raise _Stop(refusal.text)
+        refusal = await _own_account_refusal(deps, actor, conn, row.target_ma_agent_id)
+        if refusal is not None:
+            raise _Stop(refusal.text)
         return conn
     if shown.needs == "key":
         if (refusal := keys.key_refusal(deps.changes, actor, conn)) is not None:
@@ -551,8 +582,7 @@ async def _finish(
     now, agent_id = deps.upstream.clock(), row.target_ma_agent_id or ""
     result: Result | None = None
     if row.kind == "connection_sign_in":
-        held = await store.agent_connections(session, tenant_id=conn.tenant_id, agent_id=agent_id)
-        if conn.id in {given.id for given, _ in held}:
+        if await _agent_holds(session, conn, agent_id):
             await requests.say_yes(session, conn, agent_id, person.account_id)
     elif not shown.gives:
         await review.note_listing(session, conn, listed)
@@ -695,6 +725,7 @@ __all__ = [
     "ELSEWHERE",
     "Proposed",
     "Step",
+    "add_alone",
     "key_card",
     "press",
     "propose",

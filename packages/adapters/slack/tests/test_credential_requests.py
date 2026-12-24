@@ -417,7 +417,7 @@ async def test_mcp_oauth_click_refuses_when_the_deployment_has_no_crypto_keys(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["watch_credential", "connection_key", "connection_sign_in"])
+@pytest.mark.parametrize("kind", ["watch_credential", "connect", "connection_sign_in"])
 async def test_watch_key_click_never_opens_a_form_on_slack(
     kind: str,
     db_session: AsyncSession,

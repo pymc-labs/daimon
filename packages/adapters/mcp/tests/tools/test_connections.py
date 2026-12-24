@@ -14,7 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import calls
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
@@ -283,27 +283,12 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
         await tool.list_connections_impl(scene.runtime, nobody)
 
 
-async def test_the_list_says_where_to_connect_and_which_signed_servers_an_admin_may_pick(
-    scene: Scene,
-) -> None:
+async def test_the_list_says_where_to_connect(scene: Scene) -> None:
     assert (await tool.list_connections_impl(scene.runtime, scene.member)).coding_tool is None
     scene.runtime.connections = replace(scene.runtime.connections, hub_address=HUB)
-    server = SignedIdentityServer(
-        name="data", url=URL, issuer="i", audience="a", direct_calls=True,
-        workspaces=frozenset({"discord:g-1"}),
-    )  # fmt: skip
-    upstream = replace(
-        scene.runtime.connections.upstream,
-        identity=McpIdentitySettings(servers=[server]),
-    )
-    scene.runtime.connections = replace(scene.runtime.connections, upstream=upstream)
-
     member = await tool.list_connections_impl(scene.runtime, scene.member)
-    admin = await tool.list_connections_impl(scene.runtime, scene.admin)
-
     assert member.coding_tool is not None and member.coding_tool.address == HUB
     assert "coding tool" in member.coding_tool.say, "the model is given words to repeat"
-    assert (member.signed_servers, admin.signed_servers) == ([], ["data"])
 
 
 async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:

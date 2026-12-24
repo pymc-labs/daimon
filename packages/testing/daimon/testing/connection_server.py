@@ -1,0 +1,132 @@
+"""The other end of a connection: an MCP server that wants no sign-in, a key or a person's own."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Final, Literal
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+from daimon.core._models import CredentialRequest, TaskContinuation
+from daimon.core.connections import connect
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.connect import Step
+from daimon.core.stores import mcp_oauth_flows as flows
+from daimon.core.stores.credential_requests import peek_credential_request
+from daimon.core.stores.domain import CredentialRequestRow
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+URL: Final = "https://mcp.tracker.example.com/mcp"
+AUTH: Final = "https://auth.example.com"
+KEY: Final = "sk-very-secret"
+Wants = Literal["none", "key", "person"]
+
+
+def tool(name: str, *, reads: bool = False, words: str = "Does it") -> dict[str, object]:
+    return {
+        "name": name,
+        "description": words,
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": reads},
+    }
+
+
+@dataclass
+class ConnectionServer:
+    """An `httpx.MockTransport` handler for the server at `URL` and its sign-in pages at `AUTH`."""
+
+    wants: Wants = "none"
+    tools: list[dict[str, object]] = field(
+        default_factory=lambda: [tool("find_bug", reads=True), tool("file_bug")]
+    )
+    answer: httpx.Response | Exception | None = None
+    """What every request gets instead."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        if self.answer is not None:
+            return self.answer
+        if request.headers["host"] == "auth.example.com":
+            ends = {
+                "authorization_endpoint": f"{AUTH}/authorize",
+                "token_endpoint": f"{AUTH}/t",
+            }
+            return httpx.Response(
+                200, json={"issuer": AUTH, "registration_endpoint": f"{AUTH}/r", **ends}
+            )
+        if "/.well-known/" in request.url.path:
+            if self.wants != "person":
+                return httpx.Response(404)
+            return httpx.Response(200, json={"resource": URL, "authorization_servers": [AUTH]})
+        given = request.headers.get("authorization")
+        if self.wants != "none" and given != f"Bearer {'at' if self.wants == 'person' else KEY}":
+            return httpx.Response(401)
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result = {"tools": self.tools} if message["method"] == "tools/list" else {}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+
+async def public_address(_host: str, _port: int) -> str:
+    """A resolver that finds every name on the public internet."""
+    return "93.184.216.34"
+
+
+async def finish_sign_in(deps: CallDeps, link: str) -> Step:
+    """The person signs in behind the link a press gave them, and comes back."""
+    state = parse_qs(urlsplit(link).query)["state"][0]
+    async with deps.upstream.sessions.begin() as session:
+        flow = await flows.save_flow_client(
+            session,
+            state=state,
+            client_id="cid",
+            client_secret_encrypted=None,
+            token_endpoint_auth_method="none",
+            token_endpoint=f"{AUTH}/t",
+            authorization_endpoint=f"{AUTH}/authorize",
+            resource=None,
+            scope=None,
+        )
+        assert flow is not None
+        row = await peek_credential_request(session, token=flow.request_token)
+    assert row is not None
+    wire = httpx.MockTransport(lambda _r: httpx.Response(200, json={"access_token": "at"}))
+    async with httpx.AsyncClient(transport=wire) as http:
+        return await connect.signed_in(
+            deps, http, flow=flow, row=row, code="c", configured_client=False
+        )
+
+
+async def request_cards(session: AsyncSession) -> list[CredentialRequestRow]:
+    """Every card a person was asked with, oldest first."""
+    rows = await session.scalars(select(CredentialRequest).order_by(CredentialRequest.created_at))
+    return [CredentialRequestRow.model_validate(row) for row in rows]
+
+
+async def ready_turns(session: AsyncSession) -> list[tuple[uuid.UUID, str | None, str | None]]:
+    """The turns the wake poller starts next: for whom, in which thread, with which words."""
+    rows = await session.scalars(
+        select(TaskContinuation).where(TaskContinuation.available_at.is_not(None))
+    )
+    return [(r.requester_account_id, r.thread_id, r.requested_work) for r in rows]
+
+
+__all__ = [
+    "AUTH",
+    "KEY",
+    "URL",
+    "ConnectionServer",
+    "Wants",
+    "finish_sign_in",
+    "public_address",
+    "ready_turns",
+    "request_cards",
+    "tool",
+]

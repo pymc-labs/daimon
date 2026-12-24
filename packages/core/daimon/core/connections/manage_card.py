@@ -25,10 +25,8 @@ from daimon.core.connections.model import (
     NOT_YOURS,
     Actor,
     Refused,
-    SignIn,
     manages,
 )
-from daimon.core.connections.words import SIGN_IN
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores import connections as store
@@ -60,13 +58,6 @@ class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     origin_context_id: str | None = None
-
-
-class _Add(_Input):
-    name: str
-    sign_in: SignIn
-    url: str | None = None
-    signed_server: str | None = None
 
 
 class _Change(_Input):
@@ -101,6 +92,7 @@ class _Review(_Input):
 class _Give(_Input):
     connection: str
     agent: str
+    outside: bool = False
     expected_ma_agent_id: str | None = None
 
 
@@ -220,25 +212,6 @@ def _card(title: str, denied: str, lines: Sequence[str]) -> ConnectionCard:
     return ConnectionCard(title=title, note="\n".join(lines), denied=denied)
 
 
-async def _add(on: _Reading, sent: _Add) -> ConnectionCard | Refused:
-    if len(sent.name) > _TITLE_NAME:
-        return Refused(TOO_LONG)
-    signed = sent.sign_in == "signed"
-    if signed and not on.actor.admin:
-        return Refused(ADMIN_ONLY)
-    name = _name(sent.name)
-    where = f"Server: {_words(sent.signed_server)}" if signed else f"Address: {_words(sent.url)}"
-    return _card(
-        f"Add the connection {name}?",
-        f"{name} not added",
-        [
-            where,
-            f"Sign-in: {SIGN_IN[sent.sign_in]}",
-            "Only you can use it until it is shared, and it can only read until that is changed.",
-        ],
-    )
-
-
 async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
@@ -329,6 +302,8 @@ def _everyone_there(agent: str) -> str:
 
 
 async def _give(on: _Reading, sent: _Give) -> ConnectionCard | Refused:
+    if sent.outside and not on.actor.admin:
+        return Refused(ADMIN_ONLY)
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
         return conn
@@ -346,6 +321,7 @@ async def _give(on: _Reading, sent: _Give) -> ConnectionCard | Refused:
             f"Its tools: {_words(inbox.tool_list(approved))}."
             if approved
             else "Its tools stay off until an admin approves them.",
+            *([f"{to} can use it where people from outside read."] if sent.outside else []),
         ],
     )
 
@@ -445,8 +421,6 @@ async def _share_agent(on: _Reading, sent: _ShareAgent) -> ConnectionCard | Refu
 
 async def _written(on: _Reading, call: ToolCall) -> ConnectionCard | Refused:
     match call.tool_name:
-        case "add_connection":
-            return await _add(on, _Add.model_validate(call.input))
         case "change_connection":
             return await _change(on, _Change.model_validate(call.input))
         case "remove_connection":

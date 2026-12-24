@@ -288,7 +288,6 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
         "configs": [
             {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
             for name in (
-                "add_connection",
                 "add_server_skill",
                 "add_skill",
                 "approve_reach",

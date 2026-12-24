@@ -211,7 +211,6 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "approve_server_skill_update": "skill_id",
     "use_my_connections": "origin_context_id",
     "make_change": "tool",
-    "add_connection": "name",
     "change_connection": "connection",
     "remove_connection": "connection",
     "share_connection": "connection",
@@ -224,7 +223,6 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
 #: The carded tools that widen who reaches a connection or what it may do, or delete one.
 CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "add_connection",
         "change_connection",
         "remove_connection",
         "share_connection",
@@ -444,6 +442,7 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
         "share_connection",
         "change_connection",
         "review_connection",
+        "add_connection",
         "set_connection_key",
         "decide_connection_request",
         "share_agent",

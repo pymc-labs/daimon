@@ -20,7 +20,7 @@ from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_cal
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools import _conversation_calls, connection_forms, connection_use
+from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
 from daimon.adapters.mcp.tools._company_note import AGENT_NOTE
 from daimon.adapters.mcp.tools.connection_forms import (
@@ -568,9 +568,6 @@ async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
         )  # fmt: skip
     agent = {"agent": "Analyst", "expected_ma_agent_id": AGENT}
     return {
-        "add_connection": {
-            "name": "Notes", "sign_in": "none", "url": "https://notes.example.com/mcp?a=1",
-        },
         "change_connection": {"connection": "Tracker", "changes": "allowed", "skills": "free"},
         "remove_connection": {"connection": "Tracker"},
         "share_connection": {"connection": "Tracker", "people": ["77"], "everyone": True},
@@ -648,24 +645,19 @@ async def test_one_press_runs_a_whole_review(scene: Scene, provider: Provider) -
     }, "every tool on the card, and the change it set off, with one press"
 
 
-async def test_a_shared_key_is_asked_for_in_the_turn_the_press_began(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
+async def test_an_admin_may_also_open_a_gift_to_rooms_people_from_outside_read(
+    scene: Scene,
 ) -> None:
-    origin = await scene.turns.turn()
-    turns = [origin]
-    forms: list[object] = []
-
-    async def next_turn() -> None:
-        await _ended(scene, origin)
-        turns.append(await scene.turns.turn())
-
-    async def form(*_: object, origin: TurnOriginRow, **__: object) -> None:
-        forms.append(origin.id)
-
-    monkeypatch.setattr(connection_forms, "_mint_and_post", form)
-    sent = {"name": "Notes", "sign_in": "key", "url": "https://notes.example.com/mcp"}
-    await _approved(scene, "hosted", "add_connection", sent, next_turn)
-    assert forms == [turns[1].id], "the turn that asked is over by then"
+    given = (await _managing(scene))["give_connection_to_agent"] | {"outside": True}
+    await scene.turns.turn()
+    assert "Analyst can use it where people from outside read." in await _card(
+        scene, "give_connection_to_agent", given
+    )
+    await _approved(scene, "hosted", "give_connection_to_agent", given, **ADMIN)
+    conn = await scene.connection()
+    async with scene.sessions() as session:
+        rows = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert [row.outside for row in rows] == [True]
 
 
 async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene) -> None:
@@ -675,12 +667,6 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
     asks_first = "Tracker can change things after asking."
     nobody = "Who has it: only the person who added it."
     assert said == {
-        "add_connection": [
-            "Add the connection Notes?",
-            "Address: https://notes.example.com/mcp?a=1",
-            "Sign-in: None",
-            "Only you can use it until it is shared, and it can only read until that is changed.",
-        ],
         "change_connection": [
             "Change Tracker?",
             "Tracker can change things. Today it can change things after asking.",

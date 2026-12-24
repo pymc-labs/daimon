@@ -57,6 +57,7 @@ from daimon.adapters.mcp.tools.teams._send import (
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.config import PollableTool, load_watches_settings
+from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
 from daimon.core.credential_requests import (
     DEFAULT_TTL,
@@ -102,6 +103,7 @@ from daimon.core.stores.watch_credentials import forget_watch_credential
 from daimon.core.stores.web_notices import WebCredentialNotice, send_web_notice
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, get_mcp_server_name_rejection
 from daimon.core.turn_keys import list_turn_key_names
+from daimon.core.turn_origin import origin_place
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
@@ -171,11 +173,6 @@ _REPLY_POINTS_AT_THE_FORM = (
     "Reply with at most one short sentence pointing to the form below, or "
     "nothing more if a form was all they asked for. Do not mention when it "
     "expires, who can open it, or who can use the key — the card says that."
-)
-
-
-CONNECTION_KINDS: frozenset[CredentialRequestKind] = frozenset(
-    {"connection_key", "connection_sign_in"}
 )
 
 
@@ -403,7 +400,7 @@ async def _supersede_live_siblings(
     origin_thread_id: str,
     now: datetime,
     kind: CredentialRequestKind,
-    connection_id: uuid.UUID | None = None,
+    connection: tuple[uuid.UUID | None, str | None] = (None, None),
 ) -> list[CredentialRequestRow]:
     """Retire every form this person already has open here, and return them.
 
@@ -428,10 +425,10 @@ async def _supersede_live_siblings(
     retired: list[CredentialRequestRow] = []
     for row in live:
         # A watch key and a connection's form are the person's own, not the agent's: none
-        # retires another kind. A connection's form is retired only by one for the same
-        # connection and kind.
-        if row.kind in CONNECTION_KINDS or kind in CONNECTION_KINDS:
-            if (row.kind, row.connection_id) != (kind, connection_id):
+        # retires another kind. A connection's form is retired only by one of the same kind
+        # for the same connection, or address where there is none yet.
+        if row.kind in CONNECT_KINDS or kind in CONNECT_KINDS:
+            if (row.kind, row.connection_id, row.mcp_server_url) != (kind, *connection):
                 continue
         elif (row.kind == "watch_credential") != (kind == "watch_credential"):
             continue
@@ -460,6 +457,8 @@ async def _mint_and_post(
     branch: str | None = None,
     changes_agent: bool = True,
     connection_id: uuid.UUID | None = None,
+    shown: Shown | None = None,
+    own_turn: bool = False,
 ) -> RequestCredentialResult:
     if kind in ("mcp", "mcp_oauth"):
         if mcp_server_url is None:
@@ -478,8 +477,10 @@ async def _mint_and_post(
         # credential row must never come of one.
         raise ToolError("This isn't available in an eval.")
     on_web = origin.platform == "web"
-    if on_web and kind != "env":
-        # The web chat's card holds one named key; files and connections need a chat app.
+    # No card fits here: the person opens the request in the web app.
+    by_link = kind in CONNECT_KINDS and (on_web or origin_place(origin) == "dm")
+    if on_web and kind != "env" and not by_link:
+        # The web chat's card holds one named key; files need a chat app.
         raise ToolError(
             "This can't be set up from the web app. Ask for one named key, "
             "or set this up from a chat app."
@@ -517,7 +518,7 @@ async def _mint_and_post(
     # the only honest thing to print.
     responder_name = origin.responder_name or "Daimon"
     # The card lands in the origin's own conversation, so it is posted from there.
-    origin_place = turn_origin_place(origin)
+    card_place = turn_origin_place(origin)
     async with runtime.session_factory.begin() as session:
         active_origin = await get_active_origin(
             session,
@@ -538,7 +539,7 @@ async def _mint_and_post(
             origin_thread_id=origin.thread_id,
             now=now,
             kind=kind,
-            connection_id=connection_id,
+            connection=(connection_id, mcp_server_url),
         )
         row = await create_credential_request(
             session,
@@ -562,6 +563,12 @@ async def _mint_and_post(
             parent_channel_id=origin.parent_channel_id,
             origin_thread_id=origin.thread_id,
             connection_id=connection_id,
+            shown=None if shown is None else shown.model_dump(mode="json"),
+            own_turn=own_turn,
+        )
+    if by_link:
+        return RequestCredentialResult(
+            kind=kind, target=target, message_id=str(row.idempotency_key), instruction=""
         )
     try:
         if on_web:
@@ -586,11 +593,11 @@ async def _mint_and_post(
                 responder_name=responder_name,
                 mcp_server_url=mcp_server_url,
                 branch=branch,
-                origin=origin_place,
+                origin=card_place,
             )
         elif auth.platform == "teams":
             message_id = await _post_teams_credential_card_impl(
-                runtime, auth, row=row, origin=origin_place
+                runtime, auth, row=row, origin=card_place
             )
         else:
             message_id = await _post_credential_button_impl(
@@ -606,7 +613,8 @@ async def _mint_and_post(
                 responder_name=responder_name,
                 mcp_server_url=mcp_server_url,
                 branch=branch,
-                origin=origin_place,
+                shown=shown,
+                origin=card_place,
             )
     except ToolError as exc:
         # The row already exists (single-use + TTL bound it regardless), but
