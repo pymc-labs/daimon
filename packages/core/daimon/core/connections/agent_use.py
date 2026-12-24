@@ -396,7 +396,14 @@ async def turn_on_record(
         origin = origin.model_copy(
             update={"human_invocation": human, "attended": origin.attended and attended}
         )
-    place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
+    # Without the asker's id nobody can say who they are in this room, so no Space would open.
+    asker = await person_of(session, tenant_id, origin.account_id)
+    place = of_turn(
+        origin,
+        person=origin.account_id,
+        asker_user_id=None if asker is None or platform == "web" else asker.platform_user_id,
+        held=held,
+    )
     return origin, await turn_of(session, origin, place, now=now, shared=shared)
 
 
