@@ -676,6 +676,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _WINDOW + "test_the_window_holds_since_and_leaves_out_until",
         _WINDOW + "test_every_archived_thread_page_is_read_back_to_since",
         _WINDOW + "test_a_mixed_window_withholds_only_sealed_thread_notices",
+        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
     ),
     "Private threads, sealed thread notices and forwarded text are left out": (
         _WINDOW + "test_a_private_thread_is_never_read",

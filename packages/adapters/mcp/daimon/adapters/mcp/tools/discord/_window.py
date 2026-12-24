@@ -1,4 +1,4 @@
-"""`read_window`: every message in some channels and their threads over a time window, whole
+"""`read_window`: permitted messages in some channels and their threads over a time window, whole
 or not at all, for a workflow that reads what happened since its last run."""
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ async def walk_window(
     exclude: frozenset[str],
     threads: bool,
     read_policy: ChannelReadPolicy,
-    bot_read_status: Callable[[Any, Any | None], Awaitable[str | None]] | None = None,
+    bot_read_status: Callable[[Any, Any | None], Awaitable[str | None]],
 ) -> Window:
     """Permitted messages in `parents` and, with `threads`, their public threads that `may_read`
     allows, in `[since, until)`, oldest first. An excluded channel's threads are left out too.
@@ -122,10 +122,14 @@ async def walk_window(
         for parent in parents:
             if not hasattr(parent, "archived_threads"):
                 continue
-            async for t in parent.archived_threads(limit=None):
-                if t.archive_timestamp < since:
-                    break  # newest archived first: the rest ended before the window
-                found[str(t.id)] = t
+            try:
+                async for t in parent.archived_threads(limit=None):
+                    if t.archive_timestamp < since:
+                        break  # newest archived first: the rest ended before the window
+                    found[str(t.id)] = t
+            except discord.Forbidden as exc:
+                missing = await bot_read_status(parent, None)
+                raise _bot_read_error(parent, missing_history=missing != "view") from exc
         for t in await active():
             found[str(t.id)] = t
     kept = [
@@ -144,29 +148,26 @@ async def walk_window(
     parents_by_id = {str(p.id): p for p in parents}
     for place, parent in [*places, *((t, str(t.parent_id)) for t in kept)]:
         saw_message = False
-        async for m in place.history(limit=None, after=since, before=until, oldest_first=True):
-            saw_message = True
-            if m.created_at < since or m.created_at >= until:
-                continue
-            row = _row(m, parent)
-            size += len(row.model_dump_json())
-            count += 1
-            if count > MAX_MESSAGES or size > MAX_BYTES:
-                raise ToolError(TOO_MUCH)
-            if _sealed_thread_named(m, read_policy, parent_id=str(place.id)) is not None:
-                continue
-            if row.forwarded:
-                row = row.model_copy(update={"content": ""})
-            messages.append(row)
-        if (
-            not saw_message
-            and bot_read_status is not None
-            and (
-                missing := await bot_read_status(
-                    place, parents_by_id[parent] if parent is not None else None
-                )
-            )
-        ):
+        parent_room = parents_by_id[parent] if parent is not None else None
+        try:
+            async for m in place.history(limit=None, after=since, before=until, oldest_first=True):
+                saw_message = True
+                if m.created_at < since or m.created_at >= until:
+                    continue
+                row = _row(m, parent)
+                size += len(row.model_dump_json())
+                count += 1
+                if count > MAX_MESSAGES or size > MAX_BYTES:
+                    raise ToolError(TOO_MUCH)
+                if _sealed_thread_named(m, read_policy, parent_id=str(place.id)) is not None:
+                    continue
+                if row.forwarded:
+                    row = row.model_copy(update={"content": ""})
+                messages.append(row)
+        except discord.Forbidden as exc:
+            missing = await bot_read_status(place, parent_room)
+            raise _bot_read_error(place, missing_history=missing != "view") from exc
+        if not saw_message and (missing := await bot_read_status(place, parent_room)):
             raise _bot_read_error(place, missing_history=missing == "history")
     messages.sort(key=lambda r: (r.at, int(r.id)))
     return Window(
@@ -228,7 +229,6 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
         if not (flags.gateway_message_content or flags.gateway_message_content_limited):
             raise ToolError(NO_INTENT)
         guild, member = await _resolve_member(c, guild_id, user)
-
         parents: list[Any] = []
         for channel_id in dict.fromkeys(channels):
             channel = _require_guild_channel(await _resolve_channel(c, channel_id), guild_id)

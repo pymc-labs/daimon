@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from inspect import Parameter, signature
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -34,6 +35,11 @@ class _Place(SimpleNamespace):
     stops at `limit`, as discord.py's does."""
 
     async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+        if getattr(self, "history_forbidden", False):
+            raise discord.Forbidden(
+                cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
+                {"message": "Missing Permissions", "code": 50013},
+            )
         if hasattr(self, "messages"):
             for message in self.messages[:limit]:
                 yield message
@@ -44,6 +50,11 @@ class _Place(SimpleNamespace):
             yield _message(self, at)
 
     async def archived_threads(self, *, limit: int | None, **_: object) -> AsyncIterator[_Place]:
+        if getattr(self, "archive_forbidden", False):
+            raise discord.Forbidden(
+                cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
+                {"message": "Missing Permissions", "code": 50013},
+            )
         for t in self.archived[:limit]:
             yield t
 
@@ -67,6 +78,9 @@ async def _walk(
     async def listed() -> tuple[_Place, ...]:
         return active
 
+    async def readable(_place: _Place, _parent: _Place | None) -> str | None:
+        return None
+
     return await walk_window(
         parents,
         listed,
@@ -76,7 +90,7 @@ async def _walk(
         exclude=exclude,
         threads=True,
         read_policy=read_policy,
-        bot_read_status=bot_read_status,
+        bot_read_status=bot_read_status or readable,
     )
 
 
@@ -202,6 +216,33 @@ async def test_quiet_unreadable_parent_still_fails_the_window() -> None:
 
     with pytest.raises(ToolError, match="can't read #p1"):
         await _walk([parent], bot_read_status=checker.missing)
+
+
+@pytest.mark.parametrize("refusal", ["archive_forbidden", "history_forbidden"])
+async def test_a_refused_parent_page_names_that_room_and_read_permission(refusal: str) -> None:
+    first = _place(1, SINCE)
+    refused = _place(2, **{refusal: True})
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "history" if place.id == refused.id else None
+
+    with pytest.raises(ToolError, match="can't read #p2"):
+        await _walk([first, refused], bot_read_status=status)
+
+
+async def test_a_refused_thread_history_names_the_thread_and_view_permission() -> None:
+    parent = _place(1, SINCE)
+    refused = _place(2, parent=parent.id, history_forbidden=True)
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "view" if place.id == refused.id else None
+
+    with pytest.raises(ToolError, match="can't view #p2"):
+        await _walk([parent], active=(refused,), bot_read_status=status)
+
+
+def test_window_requires_the_bot_permission_check() -> None:
+    assert signature(walk_window).parameters["bot_read_status"].default is Parameter.empty
 
 
 async def test_a_withheld_notice_still_counts_toward_the_message_limit(
