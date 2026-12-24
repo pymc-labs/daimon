@@ -16,11 +16,13 @@ import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core._models import Routine, Tenant
+from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.authz import Subject
 from daimon.core.config import McpIdentitySettings, McpSettings, TeamsSettings
 from daimon.core.connections import declared, move, move_sweep, moved, review
 from daimon.core.connections.deps import build
 from daimon.core.connections.model import Person
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
 from daimon.core.github_credentials import decrypt_token, encrypt_token
@@ -549,6 +551,34 @@ async def test_without_a_public_address_the_agent_keeps_its_server(install: Inst
     [skipped] = [each for each in logs if each["event"] == "connections.move_skipped"]
     assert skipped["reason"] == "DAIMON_MCP__PUBLIC_URL is not set"
     assert install.servers() and not await install.held()
+
+
+@pytest.mark.parametrize("why", ["failed", "isolated"])
+async def test_a_turn_of_an_agent_not_moved_keeps_its_server_and_key(
+    install: Install, why: str
+) -> None:
+    install.agent()
+    await install.key("k")
+    if why == "isolated":
+        install.state.agents[AGENT_ID]["metadata"][MA_METADATA_KEY_ISOLATED] = "true"  # type: ignore[index]
+    install.on_update = lambda: httpx.Response(400, json={"error": {"type": "x", "message": "no"}})
+    agent = await move.before_turn(
+        BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),
+        tenant_id=install.tenant_id,
+        settings=install.deps.settings,
+        sessions=install.sessions,
+        client=install.deps.changes.client,
+        fernet=FERNET,
+    )
+    keys = await resolve_agent_mcp_credentials(
+        sessionmaker=install.sessions,
+        fernet=FERNET,
+        tenant_id=install.tenant_id,
+        agent_id=install.ours(),
+    )
+
+    assert [server.url for server in agent.mcp_servers] == [URL]
+    assert [key.token for key in keys] == ["k"], "the turn's vault is filled from these"
 
 
 async def test_an_edit_at_that_moment_is_kept(install: Install) -> None:
