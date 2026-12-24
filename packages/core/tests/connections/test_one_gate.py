@@ -128,12 +128,14 @@ def _calling(name: str) -> set[str]:
 
 
 #: Who asks what an agent may use. The first four are held against the tables below; a step's
-#: call is in `workflows/test_connected.py`, the tools in the MCP adapter's own tests.
+#: call is in `workflows/test_connected.py`, the tools (and the yes for a routine, which
+#: `standing` reads for one of them) in the MCP adapter's own tests.
 CALLERS = {
     "core/connections/calls.py",
     "core/connections/agent_safety.py",
     "core/connections/turn_line.py",
     "core/connections/given_context.py",
+    "core/connections/standing.py",
     "core/workflows/connected.py",
     "adapters/mcp/tools/connection_use.py",
     "adapters/mcp/tools/connections.py",
@@ -143,13 +145,21 @@ CALLERS = {
 
 def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() -> None:
     """Claims 1 and 4: a caller cannot make up for whom a turn runs or where, and only the
-    press on a card and `use_my_connections` write a yes."""
+    press on a card, `use_my_connections` and `standing` write a yes. `standing` writes one
+    for a routine, watch or workflow, from the person's own act or press."""
     assert _calling("agent_use") == CALLERS
     assert _calling("AgentTurn") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.held") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.allow") == {
         "core/connections/connect.py",
+        "core/connections/standing.py",
         "adapters/mcp/tools/connection_use.py",
+    }
+    assert _calling("standing.allow") == {
+        "core/connections/run_cards.py",
+        "core/workflows/connection_yes.py",
+        "adapters/mcp/tools/connection_use.py",
+        "adapters/mcp/tools/watches.py",
     }
 
 
