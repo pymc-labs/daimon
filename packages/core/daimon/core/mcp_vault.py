@@ -71,7 +71,6 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
-from daimon.core.session_exit import preserving
 from daimon.core.session_seal import format_seal_ids, seal_ids_from_value
 from daimon.core.stores.accounts import account_exists, get_account_with_tenant
 from daimon.core.stores.github_router_sessions import (
@@ -191,12 +190,6 @@ async def _lock_vault_namespace(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": lock_key},
     )
-
-
-async def lock_agent_vault(
-    session: AsyncSession, *, account_id: uuid.UUID, agent_id: uuid.UUID
-) -> None:
-    await _lock_vault_namespace(session, account_id=account_id, agent_id=agent_id)
 
 
 @asynccontextmanager
@@ -888,8 +881,7 @@ async def create_relay_vault(
                 scope=scope,
             )
     except BaseException:
-        with preserving(session_factory):
-            await archive_vault(client, vault.id, scope=scope)
+        await archive_vault(client, vault.id, scope=scope)
         raise
     return vault.id
 

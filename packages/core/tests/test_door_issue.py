@@ -902,38 +902,27 @@ async def test_write_claim_follows_the_live_declaration(read_setup, issuer, case
     (registration,) = eligible_door_registrations(settings)
     assert registration.digest != read_setup.snapshot.declared_receivers[0].digest
 
-    # For allowed changes, issue the card under the live declaration with the old
-    # installation. For removal, the card was approved before the agent lost access.
-    if case != "remove-agent":
-        issuer.update(settings=settings, registration=registration)
+    # Issue the card under the live declaration with the old installation.
+    issuer.update(settings=settings, registration=registration)
     read_setup.queue()
     approval = await issue_approval(read_setup.sessions, **issuer)
     assert isinstance(approval, IssuedApproval)
     await approve_write(read_setup, approval.row)
 
-    if case != "remove-agent":
-        read_setup.queue()
-    with capture_logs() as logs:
-        claim = await claim_write(
-            read_setup.sessions,
-            settings=settings,
-            discord=issuer["discord"],
-            client=issuer["client"],
-            credential=issuer["credential"],
-            registration=registration,
-            tool="revise",
-            arguments=prepare_arguments("tools", "revise", issuer["call"].input),
-            deadline=asyncio.get_running_loop().time() + 60,
-        )
-    if case == "remove-agent":
-        assert isinstance(claim, Refusal)
-        assert any(
-            row["event"] == "door.write_refused" and row["reason"] == "access" for row in logs
-        )
-        assert (await _rows(read_setup))[0].claimed_at is None
-    else:
-        assert isinstance(claim, ClaimedWrite)
-        assert claim.row.id == approval.row.id
+    read_setup.queue()
+    claim = await claim_write(
+        read_setup.sessions,
+        settings=settings,
+        discord=issuer["discord"],
+        client=issuer["client"],
+        credential=issuer["credential"],
+        registration=registration,
+        tool="revise",
+        arguments=prepare_arguments("tools", "revise", issuer["call"].input),
+        deadline=asyncio.get_running_loop().time() + 60,
+    )
+    assert isinstance(claim, ClaimedWrite)
+    assert claim.row.id == approval.row.id
 
 
 async def test_claim_dispatch_uses_the_lease_renewed_during_the_provider_read(read_setup, issuer):

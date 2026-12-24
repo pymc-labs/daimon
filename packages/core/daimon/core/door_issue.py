@@ -551,8 +551,6 @@ async def identify_write(
     p = pin.execution
     if tool not in declared_door_choice(registration, server, private=p.private).writes:
         raise WriteAuthorityRefused("policy_denied")
-    if not (credential.connection or p.agent_name in server.agents):
-        raise WriteAuthorityRefused("access")
     if origin_id is not None and p.origin_id != origin_id:
         raise ExecutionRefused("changed")
     execution = session_write_execution(original, credential)
@@ -697,10 +695,8 @@ async def write_comparison(
             operation=operation,
             settings=settings,
             registration=registration,
-            agent_name=p.agent_name,
             policy=policy,
             live=live,
-            connection=credential.connection,
         )
         if isinstance(candidate, EvidenceRefused):
             raise WriteAuthorityRefused(candidate.reason)

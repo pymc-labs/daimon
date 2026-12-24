@@ -136,7 +136,7 @@ async def _offered_reads(
     ):
         return (), "saved_agent_mismatch"
     if (registration, declaration) not in eligible_agent_doors(
-        settings, saved, provider=pin.binding.provider, any_agent=credential.connection
+        settings, saved, provider=pin.binding.provider
     ):
         return (), "receiver_not_offered"
     connections = await door_connections(

@@ -575,7 +575,7 @@ async def test_complete_credential_walk_rejects_mixed_auth_before_projection(cha
 
 @pytest.mark.parametrize("wire_enabled", [False, "false", 0])
 async def test_saved_agent_selection_uses_returned_scalar_types(wire_enabled):
-    from daimon.core.door_selection import _agent_arrays, _saved_agent_matches
+    from daimon.core.door_selection import agent_arrays, saved_agent_matches
     from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
     from daimon.core.mux_compat import retrieve_agent
     from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -601,11 +601,10 @@ async def test_saved_agent_selection_uses_returned_scalar_types(wire_enabled):
     assert saved.metadata[MA_METADATA_KEY_TENANT] == str(ACCOUNT)
     assert saved.tools[0].default_config.enabled is False
     assert type(saved.version) is int and saved.version == 1
-    assert _agent_arrays(saved) == _agent_arrays(admitted)
-    assert _saved_agent_matches(saved, agent=admitted, tenant_id=ACCOUNT)
-    assert not _saved_agent_matches(
-        saved.model_copy(update={"version": True}), agent=admitted, tenant_id=ACCOUNT
-    )
+    assert agent_arrays(saved) == agent_arrays(admitted)
+    wanted = {"tenant_id": ACCOUNT, "ma_agent_id": admitted.id, "agent_name": admitted.name}
+    assert saved_agent_matches(saved, **wanted)
+    assert not saved_agent_matches(saved.model_copy(update={"version": True}), **wanted)
     for malformed in ("false", 0):
         unchecked = saved.tools[0].model_copy(
             update={
@@ -615,4 +614,4 @@ async def test_saved_agent_selection_uses_returned_scalar_types(wire_enabled):
             }
         )
         with pytest.raises(ValueError, match="^invalid receiver array evidence$"):
-            _agent_arrays(saved.model_copy(update={"tools": [unchecked]}))
+            agent_arrays(saved.model_copy(update={"tools": [unchecked]}))

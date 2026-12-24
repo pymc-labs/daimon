@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
-from daimon.core.features.tool_gate import connections_open
+from daimon.core.features.tool_gate import connections_told
 from daimon.core.platform_words import Place, turn_words, works_in_sentence
 from daimon.core.self_knowledge import connections_hint, controls_hint
 from daimon.core.stores.domain import (
@@ -498,7 +498,7 @@ def render_turn_origin(
     ):
         controls["self_knowledge"] = hint
     if hint := connections_hint(
-        on=features is not None and connections_open(features.features),
+        None if features is None else connections_told(features.features),
         held=held,
         daimon_tools=daimon_tools,
         asked=origin.attended and origin.helper_of is None,

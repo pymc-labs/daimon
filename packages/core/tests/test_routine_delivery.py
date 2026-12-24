@@ -156,32 +156,34 @@ def test_routine_controls_carry_the_knows_daimon_hint_unless_held() -> None:
 
 def test_routine_controls_say_only_that_some_connections_may_work() -> None:
     """Nobody asks in a routine, so nothing says that all of a person's connections work."""
-    from daimon.core.self_knowledge import RUN_CONNECTIONS_HINT
+    from daimon.core.self_knowledge import CONNECTIONS_OFF_HINT, RUN_CONNECTIONS_HINT
 
     row = _row()
     for held in (False, True):
-        text = render_routine_controls(row, platform="discord", connects=True, held=held)
+        text = render_routine_controls(row, platform="discord", connects="on", held=held)
         assert RUN_CONNECTIONS_HINT in text, "the agent learns that some may work"
     assert "onnection" not in render_routine_controls(row, platform="discord")
-    isolated = render_routine_controls(row, platform="discord", connects=True, daimon_tools=False)
+    off = render_routine_controls(row, platform="discord", connects="off")
+    assert CONNECTIONS_OFF_HINT in off, "off is said, not left for the agent to find out"
+    isolated = render_routine_controls(row, platform="discord", connects="on", daimon_tools=False)
     assert "what_can_i_use" in isolated and "call_tool" not in isolated, "by the tools it has"
 
 
 @pytest.mark.parametrize(
     ("connections", "agent", "expected"),
     [
-        ("on", None, True),
-        ("on", "on", True),
-        ("on", "off", False),
-        (None, "on", True),
-        ("off", "on", False),
+        ("on", None, "on"),
+        ("on", "on", "on"),
+        ("on", "off", None),
+        (None, "on", "on"),
+        ("off", "on", "off"),
     ],
 )
 async def test_a_routine_mentions_connections_only_where_its_agent_may_use_them(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     connections: str | None,
     agent: str | None,
-    expected: bool,
+    expected: str | None,
 ) -> None:
     """Claim 10: a blocked agent's routine is not told of connections."""
     async with committing_sessionmaker.begin() as session:
@@ -197,7 +199,7 @@ async def test_a_routine_mentions_connections_only_where_its_agent_may_use_them(
                 )  # fmt: skip
     row = _row(tenant_id=tenant.id, agent_id="agent_analyst")
     found = await routine_connects(committing_sessionmaker, make_settings(), row, "discord")
-    assert found is expected, "both the workspace and the agent must allow connections"
+    assert found == expected, "both the workspace and the agent must allow connections"
 
 
 def test_routine_controls_name_the_destination_and_schedule() -> None:

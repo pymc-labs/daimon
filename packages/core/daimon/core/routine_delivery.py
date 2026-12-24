@@ -71,7 +71,7 @@ from daimon.core.delivery import (
     run_poller,
 )
 from daimon.core.features.snapshot import place_feature_or_none, resolve_features
-from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
+from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_told
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
@@ -259,8 +259,8 @@ async def routine_knows(
 
 async def routine_connects(
     sessions: async_sessionmaker[AsyncSession], settings: Settings, row: RoutineFacts, platform: str
-) -> bool:
-    """Whether a routine's agent may use connections; a failed read says nothing of them."""
+) -> Literal["on", "off"] | None:
+    """What a routine's agent is told of connections; a failed read says nothing of them."""
     from daimon.core.rule_views import routine_feature_place  # imports this module
 
     place = routine_feature_place(row, platform=platform)
@@ -268,8 +268,8 @@ async def routine_connects(
         found = await resolve_features(sessions, settings, place, keys=CONNECTION_KEYS)
     except Exception:  # named boundary: the fire goes on without the hint
         log.warning("routine.connections_read_failed", exc_info=True)
-        return False
-    return connections_open(found.features)
+        return None
+    return connections_told(found.features)
 
 
 #: How a run with nothing to deliver ends, on every destination kind and platform.
@@ -316,7 +316,7 @@ def render_routine_controls(
     direct_post: DirectPost = "allowed",
     web: TenantLinks | None = None,
     knows: bool = False,
-    connects: bool = False,
+    connects: Literal["on", "off"] | None = None,
     held: bool = False,
     daimon_tools: bool = True,
 ) -> str:
@@ -366,7 +366,7 @@ def render_routine_controls(
         controls["web"] = {"url": links.root()}
     if hint := controls_hint(on=knows, held=held, daimon_tools=daimon_tools):
         controls["self_knowledge"] = hint
-    if hint := connections_hint(on=connects, held=held, daimon_tools=daimon_tools, asked=False):
+    if hint := connections_hint(connects, held=held, daimon_tools=daimon_tools, asked=False):
         controls["connections"] = hint
     if row.destination_kind == "dm":
         delivery = (

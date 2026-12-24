@@ -1154,7 +1154,7 @@ async def test_remirror_excludes_original_receiver_addresses(
 
 
 @pytest.mark.parametrize("extra_path", ["pack-14", "../mcp/connectors/reports"])
-async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
+async def test_relay_vault_renews_on_agent_edits(
     committing_sessionmaker,
     monkeypatch,
     extra_path,
@@ -1192,13 +1192,9 @@ async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
         )
 
     try:
-        # Keep one receiver so there is exactly one receiver slot to renew.
-        create.keywords["door_candidates"] = create.keywords["door_candidates"][:1]
         created = await create()
         session_id = created.ma_session_id
-        native = transport.state.sessions[session_id]
-        relay_vault, session_vault, caller_vault = native.vault_ids
-        (receiver,) = created.snapshot.declared_receivers
+        relay_vault = transport.state.sessions[session_id].vault_ids[0]
 
         def slots(vault):
             return {
@@ -1206,10 +1202,9 @@ async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
                 for slot in vaults.credentials[vault]
             }
 
-        receiver_before = slots(session_vault)[receiver.local_url]
-        expiry = datetime.fromisoformat(receiver_before["daimon_chat_expires_at"])
-        now = expiry - timedelta(minutes=1 if ordinary else 55)
         original = slots(relay_vault)
+        expiry = datetime.fromisoformat(next(iter(original.values()))["daimon_chat_expires_at"])
+        now = expiry - timedelta(minutes=1 if ordinary else 55)
 
         async def edit(agent, snapshot):
             result = await apply_update_ops(
@@ -1223,7 +1218,6 @@ async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
                 agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
                 account_id=account_id,
                 mcp=settings.mcp,
-                settings=settings,
                 tool_safety=OPEN_TOOL_SAFETY,
                 fernet=None,
                 github_fallback_pat=None,
@@ -1241,9 +1235,6 @@ async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
         for metadata in after.values():
             assert metadata[RELAY_GRANT_METADATA_KEY] == updated.chat_session_id
             assert metadata[RELAY_SESSION_METADATA_KEY] == str(created.mapping_id)
-        receiver_slot = slots(session_vault)[receiver.local_url]
-        assert set(after).isdisjoint(slots(session_vault))
-        assert receiver.local_url not in slots(caller_vault) and receiver.local_url not in after
         assert scoped_relay_names(
             [extra.url], public_url=public_url, unscoped=settings.mcp_identity.unscoped_names
         ) == (() if ordinary else (extra_path,))
@@ -1257,14 +1248,9 @@ async def test_receiver_and_relay_vaults_renew_independently_on_agent_edits(
         if ordinary:
             for address, prior in original.items():
                 assert after[address]["daimon_chat_jti"] != prior["daimon_chat_jti"]
-            assert receiver_slot["daimon_chat_jti"] != receiver_before["daimon_chat_jti"]
-            assert receiver.local_url in sent
             await edit(root, updated)
             sent = [s["url"] for s in transport.updates[-1]["agent"]["mcp_servers"]]
-            assert receiver.local_url in sent and extra.url not in sent
-        else:
-            assert receiver_slot == receiver_before
-            assert receiver.local_url not in sent
+            assert extra.url not in sent
         assert extra.url in slots(relay_vault)
     finally:
         await deps.anthropic.close()
