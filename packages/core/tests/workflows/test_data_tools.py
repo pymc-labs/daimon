@@ -189,7 +189,7 @@ async def test_data_tools_work_only_on_discord(db_session: AsyncSession) -> None
     step = _agent(tools=["records/get_item"], at="C111")
     world, env = await _world(db_session, step, platform="slack")
     found = _codes(await _validated(env, world))
-    assert f"{_GET}, which works only on Discord" in found, f"it says where they work: {found}"
+    assert f"{_GET}, which workflows can't use in this chat app" in found, f"it says why: {found}"
 
 
 async def test_data_tools_need_a_claude_step(db_session: AsyncSession) -> None:

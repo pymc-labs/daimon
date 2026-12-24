@@ -1126,7 +1126,7 @@ def _check_data_tools(
             label = tool_label(tool)
             problem = None
             if platform not in (None, "discord"):
-                problem = f"{label} uses company data, which works only on Discord"
+                problem = f"{label} uses company data, which workflows can't use in this chat app"
             elif node.at is None:
                 problem = (
                     f"{label} uses company data, so choose the channel or thread this step works in"
