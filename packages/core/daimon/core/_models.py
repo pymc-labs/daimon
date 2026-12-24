@@ -5638,7 +5638,9 @@ class AgentOwner(Base):
     """The one account that may edit an agent without being a server admin.
 
     No row: only server admins may. Recorded when a person creates the agent
-    from chat, or assigned by an admin; never inferred.
+    from chat, or assigned by an admin; never inferred. A row with no owner is an agent whose
+    owner's account was deleted: it stays a member's agent (no owner yet, ask an admin) until
+    an admin gives it an owner.
     """
 
     __tablename__ = "agent_owner"
@@ -5651,8 +5653,8 @@ class AgentOwner(Base):
         ForeignKey("tenants.id", ondelete="CASCADE", name="fk_agent_owner_tenants")
     )
     agent_id: Mapped[uuid.UUID]
-    owner_account_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("accounts.id", ondelete="CASCADE", name="fk_agent_owner_accounts")
+    owner_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL", name="fk_agent_owner_accounts")
     )
     source: Mapped[str]
     recorded_at: Mapped[TsNow]
@@ -8873,7 +8875,8 @@ class Connection(Base):
     sign-in or a signed identity (`signed`). `key` is the short name
     people and tools use, and never changes; two may have one address. `signed_server` names the
     operator entry a `signed` connection uses. `reviewed` is set once an admin decided a tool of
-    it or it was first shared: a later share approves no tool. Erasure only clears who added
+    it or it was first shared: a later share approves no tool. `outside` lets it be used where
+    people from outside read: only while everyone here has it. Erasure only clears who added
     it."""
 
     __tablename__ = "connections"
@@ -8901,6 +8904,7 @@ class Connection(Base):
     skills: Mapped[str] = mapped_column(server_default="review")
     paused: Mapped[FalseFlag]
     reviewed: Mapped[FalseFlag]
+    outside: Mapped[FalseFlag]
     added_by: Mapped[AccountSetNull]
     created_at: Mapped[TsNow]
 
@@ -9123,28 +9127,55 @@ class ConnectionRequest(Base):
     created_at: Mapped[TsNow]
 
 
+#: Where a yes holds: one conversation, or a task or channel it stands for.
+CONSENT_PLACES: Final = ("conversation", "routine", "watch", "workflow", "channel")
+
+
 class ConnectionConsent(Base):
-    """A person let an agent use their connections in one conversation, at `allowed_at`.
-    `agent_id` is the Managed Agents id; `thread_id` is the turn's session thread. The person's
-    erasure deletes it."""
+    """A person's yes to an agent using their connections in one place, at `allowed_at`.
+    `agent_id` is the Managed Agents id; `connection_id` is the one connection it covers, empty
+    for all that need only the question. `kind` and `place_id` name the place: a conversation
+    (`platform` and the turn's session thread), a routine, a watch, a workflow (their ids) or a
+    channel (`platform` and its id). A conversation's yes lasts a day, the others stand. Only a
+    channel's may have no person: it covers people from outside and names its connection. The
+    person's erasure deletes theirs."""
 
     __tablename__ = "connection_consents"
     __table_args__ = (
-        PrimaryKeyConstraint(
+        UniqueConstraint(
             "tenant_id",
             "account_id",
             "agent_id",
+            "connection_id",
+            "kind",
             "platform",
-            "thread_id",
-            name="pk_connection_consents",
+            "place_id",
+            name="uq_connection_consents_place",
+            postgresql_nulls_not_distinct=True,
+        ),
+        _one_of("kind", CONSENT_PLACES, "connection_consents"),
+        CheckConstraint(
+            "account_id IS NOT NULL OR (kind = 'channel' AND connection_id IS NOT NULL)",
+            name="ck_connection_consents_person",
+        ),
+        CheckConstraint(
+            "(kind IN ('conversation', 'channel')) = (platform <> '')",
+            name="ck_connection_consents_platform",
         ),
     )
 
+    id: Mapped[UuidPk]
     tenant_id: Mapped[TenantFK]
-    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
     agent_id: Mapped[str]
-    platform: Mapped[str]
-    thread_id: Mapped[str]
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str]
+    platform: Mapped[str] = mapped_column(server_default="")
+    place_id: Mapped[str]
     allowed_at: Mapped[TsNow]
 
 

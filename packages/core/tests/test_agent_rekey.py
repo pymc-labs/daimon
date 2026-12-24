@@ -9,7 +9,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
-from daimon.core._models import ThreadLease, WriteProof
+from daimon.core._models import ConnectionConsent, ThreadLease, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import record_agent_creator
@@ -24,6 +24,7 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     agent_owners,
     connection_agent_people,
+    connection_consents,
     connection_requests,
     connections,
     ops_events,
@@ -38,6 +39,7 @@ from daimon.core.stores.agent_rekey import (
     open_agent_work,
     rekey_agent,
 )
+from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import (
     make_account,
@@ -191,6 +193,26 @@ async def test_a_connection_given_to_the_agent_follows_it(
         )
     assert [row.agent_id for row in held] == ["agent_other", "dm_x"]
     assert yes == {conn.id} and moved is not None and moved.agent_id == "dm_x"
+
+
+async def test_a_standing_yes_follows_the_agent_it_was_given_to(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    for agent_id in ("agent_old", "agent_other"):
+        await connection_consents.allow(
+            db_session,
+            ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine"),
+        )
+    await db_session.commit()
+
+    async with db_session_factory() as session, session.begin():
+        await rekey_agent(session, tenant_id=tenant.id, old_id="agent_old", new_id="dm_x")
+
+    async with db_session_factory() as session:
+        agents = set(await session.scalars(select(ConnectionConsent.agent_id)))
+    assert agents == {"dm_x", "agent_other"}
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(

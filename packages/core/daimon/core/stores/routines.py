@@ -27,7 +27,7 @@ from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
-from daimon.core.stores import locked_batch_ids
+from daimon.core.stores import connection_consents, locked_batch_ids
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
@@ -690,6 +690,8 @@ async def delete_routine(
         delete(Routine).where(Routine.id == routine_id, Routine.tenant_id == tenant_id)
     )
     rowcount = cast(CursorResult[Any], result).rowcount
+    if rowcount:
+        await connection_consents.end_for_place(session, kind="routine", place_id=str(routine_id))
     await session.flush()
     return rowcount > 0
 
@@ -706,14 +708,15 @@ async def delete_for_principal(
     `created_by_user_id` is a Text column holding the platform `external_id`.
     """
     result = await session.execute(
-        delete(Routine).where(
-            Routine.tenant_id == tenant_id,
-            Routine.created_by_user_id == external_id,
-        )
+        delete(Routine)
+        .where(Routine.tenant_id == tenant_id, Routine.created_by_user_id == external_id)
+        .returning(Routine.id)
     )
-    rowcount = cast(CursorResult[Any], result).rowcount
+    gone = result.scalars().all()
+    for routine_id in gone:
+        await connection_consents.end_for_place(session, kind="routine", place_id=str(routine_id))
     await session.flush()
-    return rowcount
+    return len(gone)
 
 
 async def count_routines_for_principal(

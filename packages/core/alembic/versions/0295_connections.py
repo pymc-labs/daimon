@@ -7,11 +7,15 @@ hold what a server lists, each with a digest so a changed one goes back to waiti
 `connection_agents` records the agents a connection was given to, each with its own name for it;
 `connection_agent_people` who lets such an agent use their own sign-in; `connection_requests`
 holds the decisions admins are asked for; `connection_consents` records that a person let an
-agent use their connections in one conversation.
+agent use their connections in one place: a conversation, a routine, a watch, a workflow or a
+channel. `connections.outside` lets one be used where people from outside read.
+`agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
+without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
 they are for and what a `connect` card showed. It and `task_continuations` record whether the
 person's own turn began them (`own_turn`). Contract only for the replaced check on
-`credential_requests.kind`: it accepts every kind the release still running writes.
+`credential_requests.kind`, which accepts every kind the release still running writes, and the
+owner column that may now be empty, which the release still running reads as no owner.
 
 downgrade: destructive
 schema: contract
@@ -91,6 +95,7 @@ def upgrade() -> None:
         sa.Column("skills", sa.Text(), server_default="review", nullable=False),
         sa.Column("paused", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("reviewed", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("outside", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("added_by", _UUID, nullable=True),
         _now("created_at"),
         sa.PrimaryKeyConstraint("id", name="pk_connections"),
@@ -298,23 +303,51 @@ def upgrade() -> None:
     tenant_column, tenant_key = _tenant("connection_consents")
     op.create_table(
         "connection_consents",
+        _id(),
         tenant_column,
-        sa.Column("account_id", _UUID, nullable=False),
+        sa.Column("account_id", _UUID, nullable=True),
         sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("platform", sa.Text(), nullable=False),
-        sa.Column("thread_id", sa.Text(), nullable=False),
+        sa.Column("connection_id", _UUID, nullable=True),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("platform", sa.Text(), server_default="", nullable=False),
+        sa.Column("place_id", sa.Text(), nullable=False),
         _now("allowed_at"),
-        sa.PrimaryKeyConstraint(
+        sa.PrimaryKeyConstraint("id", name="pk_connection_consents"),
+        tenant_key,
+        _account("connection_consents", "account_id", "CASCADE"),
+        _connection("connection_consents"),
+        sa.UniqueConstraint(
             "tenant_id",
             "account_id",
             "agent_id",
+            "connection_id",
+            "kind",
             "platform",
-            "thread_id",
-            name="pk_connection_consents",
+            "place_id",
+            name="uq_connection_consents_place",
+            postgresql_nulls_not_distinct=True,
         ),
-        tenant_key,
-        _account("connection_consents", "account_id", "CASCADE"),
+        _one_of(
+            "connection_consents",
+            "kind",
+            "'conversation', 'routine', 'watch', 'workflow', 'channel'",
+        ),
+        sa.CheckConstraint(
+            "account_id IS NOT NULL OR (kind = 'channel' AND connection_id IS NOT NULL)",
+            name="ck_connection_consents_person",
+        ),
+        sa.CheckConstraint(
+            "(kind IN ('conversation', 'channel')) = (platform <> '')",
+            name="ck_connection_consents_platform",
+        ),
     )
+
+    op.alter_column("agent_owner", "owner_account_id", nullable=True)
+    op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
+    op.create_foreign_key(
+        "fk_agent_owner_accounts", "agent_owner", "accounts", ["owner_account_id"], ["id"],
+        ondelete="SET NULL",
+    )  # fmt: skip
 
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
@@ -331,6 +364,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("DELETE FROM agent_owner WHERE owner_account_id IS NULL")
+    op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
+    op.create_foreign_key(
+        "fk_agent_owner_accounts", "agent_owner", "accounts", ["owner_account_id"], ["id"],
+        ondelete="CASCADE",
+    )  # fmt: skip
+    op.alter_column("agent_owner", "owner_account_id", nullable=False)
     op.execute("DELETE FROM credential_requests WHERE kind IN ('connect', 'connection_sign_in')")
     for table in _OWN_TURN:
         op.drop_column(table, "own_turn")

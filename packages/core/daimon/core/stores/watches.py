@@ -34,7 +34,7 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.features.registry import limit_int
 from daimon.core.features.snapshot import FeaturePlace, feature_in, feature_in_or_none
-from daimon.core.stores import watch_credentials
+from daimon.core.stores import connection_consents, watch_credentials
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import (
     TaskContinuationRow,
@@ -1292,6 +1292,7 @@ async def delete_watch(session: AsyncSession, watch_id: uuid.UUID, *, now: datet
     """Revoke first. Preserve cancelled queue audit rows without evidence contents."""
     await revoke_capabilities(session, watch_id, now=now)
     await session.execute(delete(Watch).where(Watch.id == watch_id))
+    await connection_consents.end_for_place(session, kind="watch", place_id=str(watch_id))
 
 
 def require_delivery(binding: ContinuationRequest, delivery: WatchDelivery) -> WatchDelivery:

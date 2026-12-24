@@ -1014,6 +1014,7 @@ async def forget_absent(
     and is not in `present` left."""
     held = {s.person_id for s in await store.list_shares(session, tenant_id=tenant_id)}
     held |= await agent_people.list_people(session, tenant_id=tenant_id)
+    held |= await connection_consents.list_people(session, tenant_id=tenant_id)
     held |= {r.requested_by for r in await queue.list_open(session, tenant_id=tenant_id)}
     users = await platform_external_ids(
         session, tenant_id=tenant_id, platform=platform, account_ids={a for a in held if a}

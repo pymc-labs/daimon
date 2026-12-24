@@ -25,7 +25,7 @@ from daimon.core._models import (
 )
 from daimon.core.errors import StoreError
 from daimon.core.stores import connection_agent_people as people
-from daimon.core.stores import locked_batch_ids
+from daimon.core.stores import connection_consents, locked_batch_ids
 from daimon.core.stores.connection_requests import TELL_FOR, drop_for_agent
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import CursorResult, delete, func, select, update
@@ -73,6 +73,7 @@ class ConnectionRow(BaseModel):
     skills: SkillsMode
     paused: bool
     reviewed: bool = False
+    outside: bool = False
     added_by: uuid.UUID | None
     created_at: datetime
 
@@ -279,6 +280,17 @@ async def set_paused(
     return await _update_connection(session, tenant_id, connection_id, paused=paused)
 
 
+async def set_outside(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, outside: bool
+) -> bool:
+    """Let people from outside the team use the connection (or not). Checks nothing: the
+    admin's request does, and the move writes it for less. Off ends the channel yeses with no
+    person."""
+    if not outside:
+        await connection_consents.end_for_outside(session, connection_id=connection_id)
+    return await _update_connection(session, tenant_id, connection_id, outside=outside)
+
+
 async def mark_reviewed(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
 ) -> bool:
@@ -369,12 +381,36 @@ async def approve_share(
 
 
 async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: uuid.UUID) -> bool:
-    result = await session.execute(
-        delete(ConnectionShare).where(
-            ConnectionShare.tenant_id == tenant_id, ConnectionShare.id == share_id
+    """Delete a share. The yeses it let people give end with it, and the outside switch of a
+    connection with no share to everyone is off."""
+    dropped = (
+        await session.execute(
+            delete(ConnectionShare)
+            .where(ConnectionShare.tenant_id == tenant_id, ConnectionShare.id == share_id)
+            .returning(
+                ConnectionShare.connection_id,
+                ConnectionShare.audience,
+                ConnectionShare.person_id,
+                ConnectionShare.state,
+            )
         )
-    )
-    return _changed(result)
+    ).first()
+    if dropped is None:
+        return False
+    connection_id, audience, person_id, state = dropped
+    if connection_id is not None and state == "approved":
+        await connection_consents.end_for_share(
+            session,
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            audience=audience,
+            person_id=person_id,
+        )
+        if audience == "everyone":
+            await set_outside(
+                session, tenant_id=tenant_id, connection_id=connection_id, outside=False
+            )
+    return True
 
 
 async def list_shares(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[ShareRow]:
