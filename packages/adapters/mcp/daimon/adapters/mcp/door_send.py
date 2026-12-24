@@ -79,6 +79,7 @@ async def send_approved_write(
     tool: str,
     utc_now: Callable[[], datetime],
     deadline: float,
+    on_refusal: Callable[[], None] = lambda: None,
 ) -> dict[str, JsonValue]:
     if not may_send_write(credential):
         return _error(refuse_write("ineligible_session").title)
@@ -165,6 +166,8 @@ async def send_approved_write(
         log.warning("door.write_exchange_failed", error_type=type(error).__name__)
         resolution = WriteResolution.LOST if spent else WriteResolution.SUPPRESSED
     await settle_write(sessions, claim.row, resolution)
+    if resolution is WriteResolution.REFUSED:
+        on_refusal()
 
     if isinstance(answer, dict):
         return answer

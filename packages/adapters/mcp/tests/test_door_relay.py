@@ -867,6 +867,15 @@ async def test_hosted_company_reads_through_the_connector_relay(
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
     settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    if case == "private":
+        # These agents are offered no change, so they are never asked to settle a team.
+        (door,) = settings.mcp_identity.doors
+        entry = door.model_dump(mode="json")
+        entry["door"]["tools"].append(["connected_teams", "read"])
+        settings = Settings.model_validate(
+            settings.model_dump() | {"mcp_identity": {"servers": [entry]}}
+        )
+        signed_call.signer = wire.signer_for(settings.mcp_identity.doors[0])
     pack = case in {"unscoped-relay", "scoped-relay"}
     if pack:
         from daimon.core.mcp_identity import relay_url
@@ -1199,7 +1208,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 "result": {
                     "tools": [
                         {"name": name, "inputSchema": {"type": "object"}}
-                        for name in ("read", "google_mail_draft", "revise")
+                        for name in ("read", "google_mail_draft", "revise", "connected_teams")
                     ],
                 },
             }
@@ -1254,6 +1263,13 @@ async def test_hosted_company_reads_through_the_connector_relay(
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
             assert refused["content"][0]["text"] == write_refusal
+        if case == "private":
+            sent = len(wire.calls)
+            refused = await send(
+                CALL | {"params": {"name": "connected_teams", "arguments": {"tool": "note"}}}
+            )
+            assert refused.get("isError") is True
+            assert len(wire.calls) == sent
         stop_reads.clear()
         with capture_logs() as logs:
             result = await send(CALL)

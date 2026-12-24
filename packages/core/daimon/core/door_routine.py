@@ -77,6 +77,7 @@ from daimon.core.door_selection import (
     saved_agent_matches,
 )
 from daimon.core.door_selection import personal_google as is_personal_google
+from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.fire.admit import routine_agent_decision
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -146,7 +147,7 @@ class PrivateReadDecision:
     signed_arguments: str | None = field(default=None, repr=False)
     edit: Attempt | None = field(default=None, repr=False)
     asked: tuple[Conversation, datetime] | None = field(default=None, repr=False)
-    """Where and when a file was asked about, for what the server says of it."""
+    """Where and when a person asked about a file or their teams, to keep the answer by."""
     signing_at: datetime | None = None
 
 
@@ -615,7 +616,8 @@ async def decide_private_read(
             if isinstance(begun, str):
                 raise ReadRefused("access", EDIT_REFUSED[begun])
             recorded.append(begun)
-        if file_tool and not asked:
+        keep_answer = claim is None if tool_name == CONNECTED_TEAMS else file_tool
+        if keep_answer and not asked:
             asked.append(now)
         return deadline
 
@@ -687,7 +689,7 @@ async def _decide_room_routine_read(
         or declaration.channel_scoped is not False
         or not declaration.workspaces
         or len(declaration.workspaces) != 1
-        or (tool_name, "read") not in declaration.door.tools
+        or tool_name not in declared_door_choice(registration, declaration).reads
     ):
         raise ReadRefused("access")
     (workspace,) = declaration.workspaces

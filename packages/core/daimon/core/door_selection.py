@@ -23,6 +23,7 @@ from daimon.core.config import DoorCard, DoorServer, DoorSettings, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_auth import SessionCredential
@@ -131,9 +132,10 @@ def _tool_fits_place(door: DoorSettings, tool: str, *, private: bool) -> bool:
     return private or not personal_google(door, tool)
 
 
-def _read_shown(door: DoorSettings, tool: str, *, private: bool) -> bool:
+def _read_shown(door: DoorSettings, tool: str, *, private: bool, hosted: bool = False) -> bool:
     return (
         tool != PRIVATE_DRAFT
+        and (tool != CONNECTED_TEAMS or (private and not hosted))
         and door.from_apps.get(tool) != "facts"
         and _tool_fits_place(door, tool, private=private)
     )
@@ -158,7 +160,11 @@ def _write_shown(door: DoorSettings, tool: str, kind: ToolKind, *, private: bool
 
 
 def declared_door_choice(
-    registration: DoorRegistration, declaration: DoorServer, *, private: bool = False
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    *,
+    private: bool = False,
+    hosted: bool = False,
 ) -> DoorChoice:
     """Every operation of this declaration that a session in this kind of place may be offered."""
     door = declaration.door
@@ -168,7 +174,7 @@ def declared_door_choice(
         tuple(
             name
             for name, kind in tools
-            if kind == "read" and _read_shown(door, name, private=private)
+            if kind == "read" and _read_shown(door, name, private=private, hosted=hosted)
         ),
         tuple(name for name, kind in tools if _write_shown(door, name, kind, private=private)),
     )
@@ -671,6 +677,7 @@ async def listed_session_tools(
         for name, tool_kind in declaration.door.tools
         if tool_kind == "read"
         and _read_shown(declaration.door, name, private=private)
+        and (name != CONNECTED_TEAMS or credential.hold is None)
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )
 

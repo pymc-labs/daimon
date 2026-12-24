@@ -44,12 +44,21 @@ from daimon.core.door_selection import (
     door_declaration,
     listed_session_tools,
 )
+from daimon.core.door_teams import (
+    CONNECTED_TEAMS,
+    asks_for_team,
+    read_teams,
+    teams_facts,
+    teams_key,
+)
 from daimon.core.mcp_auth import (
     SessionCredential,
 )
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
+from daimon.core.stores import door_offers
 from daimon.core.stores.file_grants import Conversation, forget_offer, save_offer, settle
+from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
 from daimon_door import FileFacts, FileGrantWrite, JsonValue, needs_exact_card
 from starlette.responses import JSONResponse, Response
 
@@ -74,6 +83,7 @@ def _called(body: dict[str, JsonValue]) -> JsonValue:
 
 _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
 _DRAFT_STOPPED = "This run was stopped before saving your draft."
+_KEEP_TEAMS_S = 5
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
 
 
@@ -239,6 +249,59 @@ def build_door_handler(
     monotonic: Callable[[], float] = lambda: asyncio.get_running_loop().time(),
     utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[SessionRequest], Awaitable[Response]]:
+    async def keep_teams(
+        asked: tuple[Conversation, datetime],
+        question: object,
+        answer: dict[str, JsonValue] | None,
+    ) -> None:
+        """Keep the teams for a later approval, with a bounded wait before returning the read."""
+        where, asked_at = asked
+        result = None if answer is None else answer.get("result")
+        if not isinstance(result, dict) or result.get("isError") is True:
+            return
+        found = read_teams(result.get("structuredContent"), tool=question)
+        if found is None:
+            log.warning("door.teams_unreadable", server=where.server)
+            return
+        key = teams_key(
+            tenant_id=where.tenant_id,
+            account_id=where.account_id,
+            conversation=where.id,
+            agent_id=where.agent_id,
+            server=where.server,
+            tool=found.tool,
+        )
+        try:
+            async with asyncio.timeout(_KEEP_TEAMS_S), sessions.begin() as db:
+                await door_offers.save(db, key, facts=teams_facts(found), asked_at=asked_at)
+        except Exception as error:
+            log.warning("door.teams_unsaved", server=where.server, error_type=type(error).__name__)
+
+    async def forget_teams(credential: SessionCredential, server: str, tool: str) -> None:
+        """The server refused this change: its team may no longer be connected. Ask again."""
+        try:
+            async with asyncio.timeout(_KEEP_TEAMS_S), sessions.begin() as db:
+                conversation = await thread_id_for_chat_grant(
+                    db,
+                    tenant_id=credential.tenant_id,
+                    account_id=credential.account_id,
+                    grant=credential.grant,
+                )
+                if conversation is not None:
+                    await door_offers.forget(
+                        db,
+                        teams_key(
+                            tenant_id=credential.tenant_id,
+                            account_id=credential.account_id,
+                            conversation=conversation,
+                            agent_id=credential.agent_id,
+                            server=server,
+                            tool=tool,
+                        ),
+                    )
+        except Exception as error:
+            log.warning("door.teams_unsaved", server=server, error_type=type(error).__name__)
+
     async def list_for_session(request: SessionRequest, deadline: float) -> Response:
         """Answer a session's tool list by its place, and with no tools on any failure.
 
@@ -354,7 +417,11 @@ def build_door_handler(
         registration, declaration = request.registration, request.declaration
         server = declaration.name
         hosted = isinstance(request.credential, HostedCredential)
-        draft_exchange_started = False
+        draft_exchange_started = receiver_refused = False
+
+        def mark_refused() -> None:
+            nonlocal receiver_refused
+            receiver_refused = True
 
         def mark_write_exchange() -> None:
             nonlocal draft_exchange_started
@@ -414,7 +481,14 @@ def build_door_handler(
                             tool=tool,
                             utc_now=utc_now,
                             deadline=request_deadline,
+                            on_refusal=mark_refused,
                         )
+                        if (
+                            receiver_refused
+                            and request.credential.session_kind == "private"
+                            and asks_for_team(declaration, tool)
+                        ):
+                            await forget_teams(request.credential, server, tool)
                         return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
 
                 configured_secret = settings.mcp.jwt_secret
@@ -554,6 +628,7 @@ def build_door_handler(
                         answer = public_door_answer(admitted, buffered)
                     except (ValueError, RecursionError):
                         return refuse(502, "invalid_response")
+                    kept = answer if tool_name == CONNECTED_TEAMS else None
                     try:
                         if answer is not None and "error" in answer:
                             message = rpc_refusal_message(answer["error"])
@@ -597,12 +672,14 @@ def build_door_handler(
                         )
                     if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                         return refuse(503, expiry)
-                if (
-                    facts is not None
-                    and isinstance(dispatch, PrivateReadDecision)
-                    and dispatch.asked is not None
-                ):
-                    await keep_offer(dispatch.asked, facts)
+                if isinstance(dispatch, PrivateReadDecision) and dispatch.asked is not None:
+                    if tool_name == CONNECTED_TEAMS:
+                        # The read has cleared its deadline and release checks. Cache it under
+                        # keep_teams' own limit so a slow save cannot replace a completed read.
+                        timeout.reschedule(None)
+                        await keep_teams(dispatch.asked, arguments.get("tool"), kept)
+                    elif facts is not None:
+                        await keep_offer(dispatch.asked, facts)
                 if call_id_digest is not None:
                     log.info(
                         "door.write_released" if draft_exchange_started else "door.read_released",

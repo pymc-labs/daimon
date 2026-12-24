@@ -36,6 +36,7 @@ from daimon.core.door_issue import (
     write_comparison,
 )
 from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_teams import TEAM_LEFT
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.session_fence_retry import retry_fences
@@ -196,6 +197,7 @@ async def claim_write(
                 {
                     "unavailable": REFUSE_DISCORD_ACCESS_UNAVAILABLE,
                     door_issue.NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+                    "team_left": TEAM_LEFT,
                 }.get(error.reason, _CONFIRM_IN_CHAT),
             )
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
