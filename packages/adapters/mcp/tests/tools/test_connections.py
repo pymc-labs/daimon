@@ -305,7 +305,7 @@ async def test_on_teams_a_person_is_shared_with_by_name(scene: Scene) -> None:
     assert found is None, "the other Sam Lee got nothing"
 
     del teams.rosters["t2"]
-    with pytest.raises(ToolError, match="Teams did not say who is here"):
+    with pytest.raises(ToolError, match="did not say who is here"):
         await share("Ada Lovelace")
     assert teams.violations == []
 

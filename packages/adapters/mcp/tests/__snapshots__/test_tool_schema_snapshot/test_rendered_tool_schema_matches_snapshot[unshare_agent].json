@@ -39,7 +39,7 @@
       },
       "people": {
         "default": [],
-        "description": "User ids as the chat platform writes them. Not mentions or names. On Microsoft Teams, where nobody sees an id: each person's full name or work email address.",
+        "description": "User ids as the chat platform writes them. Not mentions or names. Where people never see an id: each person's full name or work email address.",
         "items": {
           "type": "string"
         },

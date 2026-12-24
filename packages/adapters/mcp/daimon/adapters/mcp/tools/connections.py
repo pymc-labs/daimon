@@ -87,7 +87,7 @@ from pydantic import BaseModel, Field
 _NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 _NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
-_NOBODY_LISTED = "Teams did not say who is here, so nothing was done. Try again in a moment."
+_NOBODY_LISTED = "The chat app did not say who is here, so nothing was done. Try again in a moment."
 _CALLS_SHOWN = 30
 
 
@@ -98,8 +98,8 @@ Handle = Annotated[
 People = Annotated[
     tuple[str, ...],
     Field(
-        description="User ids as the chat platform writes them. Not mentions or names. On "
-        "Microsoft Teams, where nobody sees an id: each person's full name or work email address."
+        description="User ids as the chat platform writes them. Not mentions or names. Where "
+        "people never see an id: each person's full name or work email address."
     ),
 ]
 Everyone = Annotated[bool, Field(description="Everyone, not one person or one Space.")]
