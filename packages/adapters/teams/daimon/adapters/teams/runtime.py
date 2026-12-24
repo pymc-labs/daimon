@@ -26,7 +26,6 @@ from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
-from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
@@ -55,8 +54,6 @@ class TeamsRuntime:
     turn_deps: TurnDeps
     # Bottom tier of the channel→tenant→deployment config cascade.
     deployment_default: DeploymentDefault = field(default_factory=DeploymentDefault)
-    # Pre-save check of a pasted MCP token; production wires `probe_bearer_token`.
-    mcp_token_probe: McpTokenProbe | None = None
     # Owners of the admin team by Entra group id; None (no Graph) admits nobody
     # by team. Production wires `fetch_team_owner_ids`.
     team_owners: GroupMembers | None = None
@@ -225,7 +222,6 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
                     resolver_cache=resolver_cache,
                     turn_deps=turn_deps,
                     deployment_default=deployment_default,
-                    mcp_token_probe=probe_bearer_token,
                     connections=build_connection_deps(
                         sessions=sessionmaker,
                         client=anthropic,

@@ -433,8 +433,6 @@ APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
 # These names are protected even on unrecognised hosts or unrelated servers.
 PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "attach_mcp_server",
-        "detach_mcp_server",
         "share_connection",
         "change_connection",
         "review_connection",

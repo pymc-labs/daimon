@@ -213,13 +213,11 @@ async def hold_agent_vault_lock(
     with a 409 or a 404. Holding one lock makes each read-then-write see the
     other's finished result. The writers that hold it:
 
-    - ``ensure_agent_mcp_vault`` (the daimon-mcp JWT at ``public_url``) and
-      ``add_external_mcp_credential`` (a person's pasted token) take it
-      themselves;
+    - ``ensure_agent_mcp_vault`` (the daimon-mcp JWT at ``public_url``) takes
+      it itself;
     - ``ensure_shared_mcp_vault`` (a shared thread's vault, keyed on its
       synthetic owner) takes it itself;
-    - the OAuth grant (``complete_mcp_oauth_flow`` around
-      ``put_mcp_oauth_credential``), the mirror of the agent's shared tokens
+    - the mirror of the agent's shared tokens and of the caller's grants
       (``create_session`` and ``sync_agent_mcp_credentials`` around
       ``mirror_credentials_into_vault``, and the shared vault's prune and
       mirror in ``sync_shared_mcp_credentials`` and
@@ -243,9 +241,8 @@ async def hold_agent_vault_lock(
       that gap can also start without the JWT. This is a known gap, accepted
       because the sweep is a manual, one-off backfill.
 
-    Never call ``ensure_agent_mcp_vault`` or ``add_external_mcp_credential``
-    inside the block: they take this lock on another connection and would
-    wait on it forever.
+    Never call ``ensure_agent_mcp_vault`` inside the block: it takes this
+    lock on another connection and would wait on it forever.
     """
     async with session_factory() as session, session.begin():
         await _lock_vault_namespace(session, account_id=account_id, agent_id=agent_id)
@@ -1433,7 +1430,7 @@ async def ensure_agent_mcp_vault(
     independently of external credentials, encryption or configuration changes.
 
     We do NOT delete credentials on URL drift. The vault is shared with user-added
-    external MCP credentials (``add_external_mcp_credential``) whose URLs we cannot
+    external MCP credentials whose URLs we cannot
     authenticate as "ours". Deleting any cred that doesn't match the current
     ``public_url`` would silently nuke user data on the first deploy-URL change.
     Cost: O(deploys-with-URL-change) orphan creds per agent, bounded and harmless.
@@ -1613,88 +1610,3 @@ async def add_github_router_credential(
         {"auth": {"type": "static_bearer", "mcp_server_url": router_url, "token": bearer}},
         scope=scope,
     )
-
-
-async def add_external_mcp_credential(
-    client: AsyncAnthropic,
-    *,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    jwt_secret: bytes,
-    public_url: str,
-    now: dt.datetime,
-    mcp_server_url: str,
-    token: str,
-    session_factory: async_sessionmaker[AsyncSession],
-    scope: Scope | None = None,
-) -> None:
-    """Create or replace a `static_bearer` credential in the caller's
-    per-agent vault for an external (user-supplied) MCP server.
-
-    Looks up the vault by ``display_name == f"daimon-mcp:{account_id}:{agent_id}"``.
-    Bootstraps the per-agent vault (creates it + mints the daimon-mcp JWT) when
-    it does not yet exist — no longer raises on missing vault.
-
-    Idempotent on retry: deletes any existing credential at ``mcp_server_url``,
-    a ``static_bearer`` or this person's own ``mcp_oauth`` grant, then creates
-    the new one. A vault holds one credential per URL, so leaving the grant in
-    place would make the create a 409; the person who pastes a token for a
-    server they had signed in to is choosing the token. Mirrors
-    ``add_github_copilot_credential`` but accepts the URL as a parameter
-    (per-user MCP servers each have distinct URLs).
-
-    The entire list-then-create body (including the bootstrap branch) runs
-    inside the same blocking Postgres advisory-transaction lock as
-    ``ensure_agent_mcp_vault``, keyed on ``(account_id, agent_id)`` —
-    it shares the vault get-or-create race with that function and must
-    serialize against it, not just against itself.
-    """
-    scope = scope or Scope.legacy_host_authorized(
-        call_site="daimon.core.mcp_vault:add_external_mcp_credential"
-    )
-    display_name = f"daimon-mcp:{account_id}:{agent_id}"
-    async with session_factory() as session:
-        await _lock_vault_namespace(session, account_id=account_id, agent_id=agent_id)
-        oldest = await _find_vault_by_name(client, display_name=display_name)
-        if oldest is not None:
-            vault_id = oldest.id
-        else:
-            # Bootstrap: create the per-agent vault + daimon-mcp JWT when it
-            # doesn't exist yet. Already holding the lock acquired above —
-            # call the locked-core helper directly, NOT the public
-            # ensure_agent_mcp_vault (which would try to re-acquire the same
-            # lock key from a fresh connection and deadlock against this one).
-            vault_id = await _ensure_agent_mcp_vault_locked(
-                client,
-                session=session,
-                account_id=account_id,
-                agent_id=agent_id,
-                jwt_secret=jwt_secret,
-                public_url=public_url,
-                now=now,
-                scope=scope,
-            )
-
-        # Collect first: deleting while the list paginates can skip an entry.
-        stale = [
-            cred.id
-            async for cred in list_credentials(client, vault_id, scope=scope)
-            if not isinstance(cred.auth, BetaManagedAgentsEnvironmentVariableAuthResponse)
-            and same_server_url(cred.auth.mcp_server_url, mcp_server_url)
-        ]
-        for credential_id in stale:
-            await delete_credential(client, vault_id, credential_id, scope=scope)
-
-        await store_credential(
-            client,
-            vault_id,
-            {
-                "auth": {
-                    "type": "static_bearer",
-                    "mcp_server_url": mcp_server_url,
-                    "token": token,
-                }
-            },
-            scope=scope,
-        )
-        await session.commit()

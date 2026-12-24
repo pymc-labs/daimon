@@ -922,9 +922,8 @@ async def create_mcp_watch(
                 digest = catalogue_digest(entry)
         except CredentialMissing:
             raise ToolError(
-                "This tool reads with your own key, and no read-only key of yours is saved. "
-                "Call request_watch_credential for this server so they can send it privately, "
-                "then make the watch again. Never ask for the key in chat."
+                "This tool reads with your own sign-in, and you have none here. Add its server "
+                "as a connection with add_connection, then make the watch again."
             ) from None
         except SourceRefused as exc:
             raise ValueError(str(exc)) from None
@@ -1438,8 +1437,7 @@ def register_watch_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         destructive); that hint can only refuse, never allow. Its listing is read when
         the watch is made and on every poll, and a change pauses the watch. Servers
         that need each person's own browser sign-in are refused. A tool listed to read
-        with the owner's own key needs that key first: if none is saved, call
-        request_watch_credential so they send it privately, never in chat.
+        with the owner's own key needs its server as a connection: call add_connection.
         Projection supports `.`, `.field.nested`, `.rows[0].field` and one `[]` step
         such as `.rows[].content`; other jq expressions are refused. Polls start with a
         saved baseline and compare change, added array elements, or updated object keys,

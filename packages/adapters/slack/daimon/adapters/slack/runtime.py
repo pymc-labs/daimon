@@ -26,7 +26,6 @@ from daimon.core.dm_debounce import DmBursts
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
-from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.output_delivery import NoticedFiles
@@ -64,9 +63,6 @@ class SlackRuntime:
     # empty (no deployment fallback) so existing construction sites stay valid;
     # build_runtime always parses the real defaults/config.yaml.
     deployment_default: DeploymentDefault = field(default_factory=DeploymentDefault)
-    # The MCP token form's live check; None (tests) means "do not probe".
-    # Production wires `daimon.core.mcp_oauth.probe_bearer_token`.
-    mcp_token_probe: McpTokenProbe | None = None
     # One connection pool for every workspace's per-event AsyncWebClient; None
     # (tests) lets slack_sdk open a throwaway session per call.
     slack_http: aiohttp.ClientSession | None = None
@@ -248,7 +244,6 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
                 resolver_cache=resolver_cache,
                 turn_deps=turn_deps,
                 deployment_default=deployment_default,
-                mcp_token_probe=probe_bearer_token,
                 slack_http=slack_http,
                 connections=build_connection_deps(
                     sessions=sm,

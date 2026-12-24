@@ -54,7 +54,6 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "resume_watch",
             "rotate_watch_key",
             "delete_watch",
-            "request_watch_credential",
             "forget_watch_credential",
         }
     ),

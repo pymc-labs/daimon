@@ -38,7 +38,6 @@ from daimon.core.connections import connect_card
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.credential_requests import (
     build_custom_id,
-    mcp_permission_message,
     split_skill_repo_target,
 )
 from daimon.core.env_file import env_shadow_phrase
@@ -78,15 +77,16 @@ CardState = Literal[
     "superseded",
     "replaced",
 ]
-#: `env_file` is a bulk upload of one .env file; the other four match the
+#: `env_file` is a bulk upload of one .env file; the next two match the
 #: single-value request kinds in `daimon.core.credential_requests`.
 CardKind = Literal[
     "env",
     "env_file",
-    "mcp",
-    "mcp_oauth",
     "repo",
     "skill_repo",
+    #: No longer asked for (`credential_requests.RETIRED_KINDS`): an older card may still expire.
+    "mcp",
+    "mcp_oauth",
     "watch_credential",
     #: A connection's own cards; `connections.connect_card` words them.
     "connect",
@@ -99,17 +99,12 @@ CardKind = Literal[
 RefusalReason = Literal[
     "admin_required",
     "replacement_admin_required",
-    "mcp_permission_required",
     "env_file_invalid",
     #: Nothing was saved because the thing being configured is gone or
     #: misconfigured — the agent no longer resolves, or the request row lost
     #: the server it named. Deliberately not an error string: the person who
     #: filled in the form did nothing wrong, and asking again is the way out.
     "target_unavailable",
-    #: The server answered the token with 401/403 before anything was stored.
-    #: The way out is a different credential — or, for a server that signs
-    #: people in through a browser, the OAuth card.
-    "token_rejected",
     #: The person cancelled at the OAuth provider; nothing was connected.
     "sign_in_declined",
     #: The person pressed Cancel on the card that connects a server.
@@ -150,11 +145,8 @@ ALREADY_USED_MESSAGE: Final[str] = "This request was already used — ask again.
 _BUTTON_LABEL: Final[dict[CardKind, str]] = {
     "env": "🔐 Enter it privately",
     "env_file": "🔐 Upload it privately",
-    "mcp": "🔐 Enter the token privately",
-    "mcp_oauth": "🔗 Connect my account",
     "repo": "🔐 Use my GitHub token",
     "skill_repo": "🔐 Use my GitHub token",
-    "watch_credential": "🔐 Enter it privately",
 }
 
 # Leading emoji → state, for a reader (parity driver, QA script) holding only
@@ -274,7 +266,6 @@ def _requested_content(
     target: str,
     repo_display: str,
     branch: str | None,
-    mcp_server_url: str | None,
     skill_repo_isolated: bool,
 ) -> tuple[str, tuple[str, ...]]:
     if kind == "env":
@@ -286,30 +277,6 @@ def _requested_content(
         return (
             f"🔑 {agent_name} needs keys from a .env file",
             (f"{ENV_FILE_KEPT_LINE} Anyone using {agent_name} can use them.",),
-        )
-    if kind == "mcp":
-        if mcp_server_url is None:
-            raise ValueError("kind='mcp' requires mcp_server_url")
-        return (
-            f"🔌 Connect {agent_name} to {target}",
-            (f"{mcp_server_url} needs a token. Anyone using {agent_name} can use it.",),
-        )
-    if kind == "watch_credential":
-        if mcp_server_url is None:
-            raise ValueError("kind='watch_credential' requires mcp_server_url")
-        return (
-            f"🔑 Your read-only key for {target}",
-            (
-                f"Only your own watches use it, to check {mcp_server_url}. "
-                "It is never shown in chat.",
-            ),
-        )
-    if kind == "mcp_oauth":
-        if mcp_server_url is None:
-            raise ValueError("kind='mcp_oauth' requires mcp_server_url")
-        return (
-            f"🔌 Connect {agent_name} to {target}",
-            (f"Sign in through {mcp_server_url}. Only you can use this connection.",),
         )
     if branch is None:
         raise ValueError(f"kind={kind!r} requires branch")
@@ -356,9 +323,7 @@ def _expired_fact(
         phrase = f"add keys to {agent_name} from a file"
     elif kind in ("mcp", "mcp_oauth"):
         phrase = f"connect {agent_name} to {target}"
-    elif kind == "watch_credential":
-        phrase = f"set up your watch key for {target}"
-    elif kind == "connect":
+    elif kind in ("connect", "watch_credential"):
         phrase = f"connect {target}"
     elif kind == "connection_sign_in":
         phrase = f"sign you in to {target}"
@@ -406,12 +371,6 @@ def _refusal_content(
     refusal_lines: Sequence[str],
     replaces: str | None = None,
 ) -> tuple[str, ...]:
-    if refusal == "mcp_permission_required":
-        return (
-            f"🛡️ {target} was not connected to {agent_name}.",
-            mcp_permission_message(agent_name),
-            "Nothing was saved.",
-        )
     if refusal == "admin_required":
         return (
             f"🛡️ {agent_name}'s working repo was not changed.",
@@ -452,13 +411,6 @@ def _refusal_content(
             f"🛡️ Nothing was changed for {target}.",
             f"Ask {responder_name} to try again.",
         )
-    if refusal == "token_rejected":
-        return (
-            f"🛡️ {target} did not accept that token for {agent_name}.",
-            "Nothing was saved.",
-            f"If {target} signs people in through a browser, ask {responder_name} to "
-            "connect it with your account instead.",
-        )
     if not refusal_lines:
         raise ValueError("refusal='env_file_invalid' requires refusal_lines")
     return (f"🛡️ No keys were saved for {agent_name}.", *refusal_lines)
@@ -483,7 +435,6 @@ def build_posted_card(
     requester_platform_user_id: str,
     expires_at: datetime,
     token: str,
-    mcp_server_url: str | None = None,
     repo: str | None = None,
     branch: str | None = None,
     skill_repo_isolated: bool = False,
@@ -498,7 +449,7 @@ def build_posted_card(
     """Build the card for one posted control in one state.
 
     `target` is the per-kind subject the request row already carries: the key
-    name for `env`, the server name for `mcp`, `owner/repo` for the two repo
+    name for `env`, `owner/repo` for the two repo
     kinds (`repo` overrides it for display when the row holds a full URL), and
     nothing meaningful for `env_file`. `replaces` names the held key an `env`
     alias would have retargeted, for a `replacement_admin_required` refusal. `shown` is what a
@@ -506,9 +457,8 @@ def build_posted_card(
     `refusal`.
 
     Raises `ValueError` for a combination that cannot exist: an outcome state
-    without an `outcome`, a `refused` state without a `refusal`, an `mcp`
-    request without its URL, a repo request without a branch, or an outcome
-    whose availability is `ready_now`.
+    without an `outcome`, a `refused` state without a `refusal`, a repo request
+    without a branch, or an outcome whose availability is `ready_now`.
     """
     of_connection = kind in connect_card.CONNECT_KINDS
     if of_connection and state == "refused":
@@ -539,7 +489,6 @@ def build_posted_card(
                 target=target,
                 repo_display=repo_display,
                 branch=branch,
-                mcp_server_url=mcp_server_url,
                 skill_repo_isolated=skill_repo_isolated,
             )
         if state == "received":
@@ -641,7 +590,6 @@ def card_for_request(
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
-        mcp_server_url=row.mcp_server_url,
         repo=repo,
         branch=branch,
         outcome=outcome,

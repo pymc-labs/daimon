@@ -26,7 +26,6 @@ from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
-from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
@@ -238,10 +237,6 @@ class DiscordRuntime:
     # Each production process holds this advisory key on a dedicated connection.
     owner_key: int = field(default_factory=lambda: randbits(63))
     ownership_lost: asyncio.Event = field(default_factory=asyncio.Event)
-    # The MCP token form's live check. None means "do not probe" — the seam
-    # tests use so a form submit never leaves the process; production wires
-    # `daimon.core.mcp_oauth.probe_bearer_token`.
-    mcp_token_probe: McpTokenProbe | None = None
     # Decides which Discord process may hold the gateway during a deploy overlap.
     # None means "no lease to take" (tests, tools that never connect).
     gateway_lease: GatewayLease | None = None
@@ -321,7 +316,6 @@ async def build_runtime(
                     deployment_default=deployment_default,
                     resolver_cache=resolver_cache,
                     turn_deps=turn_deps,
-                    mcp_token_probe=probe_bearer_token,
                     gateway_lease=gateway_lease,
                     connections=build_connection_deps(
                         sessions=sessionmaker,

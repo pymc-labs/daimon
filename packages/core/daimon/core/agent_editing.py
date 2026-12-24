@@ -66,8 +66,8 @@ from daimon.core.features.snapshot import resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
-from daimon.core.mcp_attach import replaced_server_url
 from daimon.core.mcp_connection_names import definition_refusal, server_pairs
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -158,8 +158,7 @@ def check_connection_limit(merged_mcp_count: int, label: str) -> None:
         raise AgentEditError(
             f"Cannot attach connections: the merged set ({merged_mcp_count}) "
             f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
-            f"Nothing was changed on '{label}'. Attach fewer, or use "
-            "detach_mcp_server before adding more.",
+            f"Nothing was changed on '{label}'. Attach fewer.",
             kind="invalid",
         )
 
@@ -435,7 +434,6 @@ async def write_agent_patch(
     agent: BetaManagedAgentsAgent,
     patch: AgentPatch,
     label: str,
-    mcp_replace_allowed: bool,
     expected_version: int | None = None,
 ) -> BetaManagedAgentsAgent:
     """Write ``patch`` to ``agent`` under one version retry. The caller has authorized it.
@@ -503,23 +501,22 @@ async def write_agent_patch(
         if patch.mcp_servers is not None:
             # Every edit path writes here: a connection the agent already has under a name
             # reserved since stays, and a new one may not take that name.
-            current = {str(server.name) for server in fresh.mcp_servers or []}
+            current = {str(server.name): server.url for server in fresh.mcp_servers or []}
             for entry in patch.mcp_servers:
                 name = str(entry.get("name") or "")
                 if name not in current and (rejection := get_mcp_server_name_rejection(name)):
                     raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
-            if not mcp_replace_allowed and any(
-                replaced_server_url(
-                    fresh, server_name=str(entry.get("name")), url=str(entry.get("url"))
-                )
-                for entry in patch.mcp_servers
-            ):
-                # Attached under this name at another URL since the caller checked.
-                raise AgentEditError(
-                    f"'{label}' now has one of these server names at another URL; repointing "
-                    "it needs an admin. Nothing was changed.",
-                    kind="forbidden",
-                )
+                held = current.get(name)
+                if (
+                    not replace
+                    and held is not None
+                    and not same_mcp_url(held, str(entry.get("url")))
+                ):
+                    # Adding is no way to move a server everyone here uses to another address.
+                    raise AgentEditError(
+                        f"'{label}' already has '{name}' at another address. Nothing was changed.",
+                        kind="forbidden",
+                    )
             body["mcp_servers"] = (
                 list(patch.mcp_servers)
                 if replace
@@ -755,14 +752,12 @@ async def update_agent(
         if rejection is not None:
             raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     agent = await load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
-    # The owner or an admin passed above, which is who may repoint a server.
     return await write_agent_patch(
         deps,
         actor=actor,
         agent=agent,
         patch=patch,
         label=agent.name,
-        mcp_replace_allowed=True,
         expected_version=expected_version,
     )
 

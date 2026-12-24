@@ -15,7 +15,6 @@ from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, Final, Literal, cast
 
-import anthropic
 import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
@@ -67,7 +66,6 @@ from daimon.core.agent_lifecycle import (
     archive_agent_and_cleanup,
     archive_sealed_refusal,
 )
-from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import (
     lock_agent_names,
     lock_member_copies,
@@ -79,7 +77,7 @@ from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.defaults.ma_index import list_agents_by_tenant
-from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
+from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_SETUP_HIDDEN,
@@ -88,15 +86,7 @@ from daimon.core.defaults.skills import resolve_custom_skill_titles, resolve_ski
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features import model_input
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_attach import (
-    McpServerReplaceRefusedError,
-    attach_mcp_server_to_agent,
-    decide_mcp_replacement,
-    replaced_server_url,
-)
 from daimon.core.mcp_connection_names import (
-    DOOR_CONNECTION_REFUSAL,
-    DoorConnectionRefused,
     definition_refusal,
     server_pairs,
 )
@@ -990,9 +980,9 @@ async def start_copy_on_source_backend(
 def _reject_reserved_servers(
     runtime: McpRuntime, mcp_servers: list[BetaManagedAgentsURLMCPServerParams]
 ) -> None:
-    """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`. The
-    name reserved for Daimon actions is judged where every edit writes, against the fresh
-    agent (`agent_editing.write_agent_patch`): a connection it has stays, a new one does not."""
+    """The reserved-name guard for `update_agent`. The name reserved for Daimon actions is judged
+    where every edit writes, against the fresh agent (`agent_editing.write_agent_patch`): a
+    connection it has stays, a new one does not."""
     for server in mcp_servers:
         name = str(server.get("name") or "")
         if name == DAIMON_ACTIONS_SERVER:
@@ -1122,16 +1112,6 @@ async def _update_agent_impl(
         await reachability.require_admin_for_reachable_agent(
             runtime, auth, agent_name=name, agent=agent
         )
-    mcp_replace_allowed = (
-        await _require_mcp_replace_allowed(
-            runtime,
-            auth,
-            agent,
-            [(str(entry.get("name")), str(entry.get("url"))) for entry in mcp_servers],
-        )
-        if mcp_servers is not None
-        else False
-    )
 
     # Resolve skill names outside the closure — name resolution does not depend on
     # the agent's current state and must not be repeated on each retry attempt.
@@ -1192,7 +1172,6 @@ async def _update_agent_impl(
                     skills=resolved_skills,
                 ),
                 label=name,
-                mcp_replace_allowed=mcp_replace_allowed,
             )
         )
     except agent_editing.AgentEditError as exc:
@@ -1236,131 +1215,14 @@ async def require_agent_setup_change(
     agent: BetaManagedAgentsAgent,
     *,
     agent_name: str,
-    connection_editor: bool,
 ) -> None:
-    """The checks before a chat tool changes an agent's setup: not a seeded agent, the
-    asker may edit connections when `connection_editor` (attaching one), the agent is not
-    pinned against them, and it is not reachable beyond what they may change."""
+    """The checks before a chat tool changes an agent's setup: not a seeded agent, not
+    pinned against the asker, and not reachable beyond what they may change."""
     _reject_system_agent(agent)
-    if connection_editor:
-        await _require_connection_editor(runtime, auth, agent)
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
     await reachability.require_admin_for_reachable_agent(
         runtime, auth, agent_name=agent_name, agent=agent
     )
-
-
-async def _require_mcp_replace_allowed(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    agent: BetaManagedAgentsAgent,
-    servers: list[tuple[str, str]],
-) -> bool:
-    """Gate repointing an existing server name at another URL (`mcp_replace`).
-
-    Returns whether a replacement is authorized, for the fresh-agent re-check
-    in the write. Refuses here when one is needed and the caller may not make
-    it; the attachment rules count handoff threads and personal defaults as
-    shared, which the plain reachability gate does not.
-    """
-    replaced = [
-        name for name, url in servers if replaced_server_url(agent, server_name=name, url=url)
-    ]
-    if not replaced:
-        return False
-    outcome = await decide_mcp_replacement(
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        platform=auth.platform or "",
-        agent=agent,
-        caller=reachability.admin_caller(auth),
-        default=runtime.deployment_default,
-        owned=await caller_owns_agent(runtime, auth, agent.id),
-    )
-    if outcome != "allow":
-        raise ToolError(
-            f"'{agent.name}' already has {', '.join(repr(n) for n in replaced)} at another URL "
-            f"and is shared, so repointing it needs its owner or {admin_noun(auth.platform)}, "
-            "and the caller "
-            "is not one. Nothing was changed. Do not retry under another name."
-        )
-    return True
-
-
-async def _attach_mcp_server_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    agent_name: str,
-    server_name: str,
-    url: str,
-    expected_ma_agent_id: str | None = None,
-    origin_context_id: str | None = None,
-) -> AgentInfo:
-    # Guard the reserved daimon-mcp entry before even looking at the agent.
-    # Also reject any URL that points at the deployment's own public_url under a
-    # different name — that would make the next reconcile append a second daimon-mcp.
-    public_url = (
-        str(runtime.settings.mcp.public_url)
-        if runtime.settings.mcp.public_url is not None
-        else None
-    )
-    rejection = get_mcp_server_name_rejection(server_name) or get_reserved_mcp_rejection(
-        server_name=server_name, url=url, public_url=public_url
-    )
-    if rejection is not None:
-        raise ToolError(rejection)
-    origin = await get_chat_origin(runtime, auth, origin_context_id)
-    agent = await resolve_setup_agent(
-        runtime,
-        auth,
-        name=agent_name,
-        expected_ma_agent_id=expected_ma_agent_id,
-        location_channel_id=origin_channel_id(origin),
-    )
-    await require_agent_setup_change(
-        runtime, auth, agent, agent_name=agent_name, connection_editor=True
-    )
-
-    existing = list(agent.mcp_servers or [])
-    # No-op check on the initially-found agent (acceptable: a concurrent change
-    # between this check and the update is exactly what the version-retry covers).
-    for s in existing:
-        if s.name == server_name and s.url == url:
-            return await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
-    # The spec recompute lives in core.mcp_attach so the Discord
-    # credential modal performs the identical write — it must attach the server
-    # it just stored a vault credential for, and cannot import this module.
-    try:
-        # Serialized with the token forms' attach-then-publish for this agent.
-        async with agent_mcp_write_lock(
-            runtime.session_factory,
-            tenant_id=auth.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id),
-        ):
-            replace_allowed = await _require_mcp_replace_allowed(
-                runtime, auth, agent, [(server_name, url)]
-            )
-            if server_name in runtime.settings.mcp_identity.door_names:
-                raise ToolError(DOOR_CONNECTION_REFUSAL)
-            updated = await attach_mcp_server_to_agent(
-                runtime.client,
-                agent.id,
-                server_name=server_name,
-                door_names=runtime.settings.mcp_identity.door_names,
-                url=url,
-                replace_allowed=replace_allowed,
-                records=runtime.session_factory,
-            )
-    except McpServerReplaceRefusedError as exc:
-        raise ToolError(str(exc)) from exc
-    except DoorConnectionRefused as exc:
-        raise ToolError(str(exc)) from exc
-    except anthropic.ConflictError as exc:
-        # Residual conflict after the one retry — surface as a clean ToolError.
-        raise ToolError("the agent was modified concurrently — please retry the operation") from exc
-    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
-    return info.for_member() if _setup_hidden(updated, auth) else info
 
 
 async def _require_member_copy_room(runtime: McpRuntime, auth: AuthIdentity) -> None:
@@ -2498,7 +2360,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``claude-opus-5-5`` for Opus and ``claude-haiku-5-5`` for the cheapest
         Claude unless an older version is explicitly requested. List fields
         (``tools``, ``mcp_servers``, ``skills``) are added to, never replaced; shorter
-        lists remove nothing. Use ``remove_skill`` or ``detach_mcp_server`` to remove.
+        lists remove nothing. Use ``remove_skill`` to remove a skill and
+        ``add_connection`` for a service's own server.
         Daimon requires ``fork_agent`` first. Needs the agent's owner (whoever created it
         in chat, or whom an admin named) or an admin.
 
@@ -2557,36 +2420,6 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             name,
             tool=tool,
             enabled=enabled,
-            expected_ma_agent_id=expected_ma_agent_id,
-            origin_context_id=origin_context_id,
-        )
-
-    @mcp.tool
-    async def attach_mcp_server(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        agent_name: str,
-        server_name: str,
-        url: str,
-        expected_ma_agent_id: str | None = None,
-        origin_context_id: str | None = None,
-    ) -> AgentInfo:
-        """Add an MCP server that needs no token, such as Context7, to an agent.
-
-        For Linear or other bearer-authenticated endpoints, use
-        ``request_mcp_token`` instead;
-        ``detach_mcp_server`` disconnects it. Fork Daimon with ``fork_agent`` before
-        directly changing its setup. Needs the agent's owner or an admin.
-
-        Connects the server; its tools are available from the agent's next message,
-        not the one running now. Reusing a server name replaces the URL; the same
-        name and URL is a no-op. Other connections are preserved.
-        Pass this turn's ``origin_context_id`` so its channel counts."""
-        return await _attach_mcp_server_impl(
-            runtime,
-            await _auth(ctx),
-            agent_name=agent_name,
-            server_name=server_name,
-            url=url,
             expected_ma_agent_id=expected_ma_agent_id,
             origin_context_id=origin_context_id,
         )

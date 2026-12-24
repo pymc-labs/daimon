@@ -11,17 +11,17 @@ from contextlib import suppress
 
 import structlog
 from daimon.adapters.discord.bot import admission_refusal_message
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.credential_modals import (
     _text_input_of,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.adapters.discord.credential_oauth import build_invite_card
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import connect
 from daimon.core.connections.model import Actor, Person
+from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores.domain import CredentialRequestRow
@@ -35,6 +35,12 @@ _log = structlog.get_logger()
 
 _UNAVAILABLE = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
 _FAILED = "Something went wrong. Nothing was saved. Try again."
+
+
+def build_invite_card(text: str, url: str) -> discord.ui.LayoutView:
+    """The sign-in notice with its link button inside the card."""
+    button = discord.ui.Button[discord.ui.LayoutView](label=INVITE_BUTTON_LABEL, url=url)
+    return card_view(text, controls=card_rows([button]), timeout=None)
 
 
 async def _say(interaction: discord.Interaction, text: str) -> None:

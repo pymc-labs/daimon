@@ -75,7 +75,7 @@ They are not independent history, so they are kept out of the calibration table
 above.
 
 - **Sign-in lost to a concurrent mirror** (`GrantVsMirror`, violates
-  `SignInNeverLost`; fixed on main by #230). Before #230, `put_mcp_oauth_credential` lists the vault, deletes the
+  `SignInNeverLost`; fixed on main by #230). Before #230, the grant write lists the vault, deletes the
   credential at the URL and creates the grant, with no lock. A turn for the same
   person and agent can mirror the agent's shared token for that URL inside that
   window: it sees the slot empty and creates the static credential. The grant's
@@ -132,10 +132,8 @@ above.
 - VaultSlot: one vault slot (one URL), two concurrent mirrors (three in
   `GrantRetryThreeMirrors` and `GrantLocked`), one grant
   write, and (for the vault configs) two concurrent session creates. Each MA
-  call is atomic; list results are snapshots. `add_external_mcp_credential`
-  (holds the lock), the Copilot writer and the operator credential sweep write
-  other URLs or run under the lock and are not modelled; a paste racing a grant
-  write on the same URL has the same shape as the mirror race.
+  call is atomic; list results are snapshots. The Copilot writer and the operator credential sweep write
+  other URLs or run under the lock and are not modelled.
 - SlackInstall: one uninstall producing two teardowns, one reinstall; each
   transaction is atomic. The model's guard compares install generations; the
   code compares the stored token's `updated_at` with the event's `event_time`

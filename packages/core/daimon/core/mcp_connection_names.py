@@ -6,7 +6,6 @@ from collections.abc import Iterable, Mapping
 from typing import Final
 
 from daimon.core.config import Settings
-from daimon.core.errors import DaimonError
 from daimon.core.mcp_server_url import (
     GITHUB_COPILOT_MCP_URL,
     github_router_url,
@@ -15,10 +14,6 @@ from daimon.core.mcp_server_url import (
 )
 
 DOOR_CONNECTION_REFUSAL: Final = "This connection isn’t ready yet. Nothing was changed."
-
-
-class DoorConnectionRefused(DaimonError):
-    """A new or repointed attachment uses a reserved connection name."""
 
 
 def definition_may_hold(url: str, settings: Settings | None) -> bool:
@@ -70,19 +65,8 @@ def server_pairs(servers: Iterable[Mapping[str, object]] | None) -> list[tuple[s
     return [(str(server["name"]), str(server["url"])) for server in servers or ()]
 
 
-def adds_or_repoints_door(
-    existing: Iterable[tuple[str, str]],
-    resulting: Iterable[tuple[str, str]],
-    door_names: frozenset[str],
-) -> bool:
-    previous = set(existing)
-    return any(name in door_names for name, url in resulting if (name, url) not in previous)
-
-
 __all__ = [
-    "adds_or_repoints_door",
     "DOOR_CONNECTION_REFUSAL",
-    "DoorConnectionRefused",
     "definition_may_hold",
     "definition_refusal",
     "server_pairs",

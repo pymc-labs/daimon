@@ -18,7 +18,7 @@ and — for the `repo` kind — a shared-agent admin gate, run once as a
 pre-filter before the modal opens and once more at submission before the
 consume. The `skill_repo` kind is gated at submission only; the MCP mint
 already refused it for a member on a shared agent. There is deliberately NO
-admin gate for the env/mcp kinds; see `tools/credential_requests.py` in the
+admin gate for the env kind; see `tools/credential_requests.py` in the
 MCP adapter for the documented trade.
 """
 
@@ -27,7 +27,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, cast
 
-import anthropic
 from daimon.adapters.slack.connection_cards import press_connection_card, run_connect_submission
 from daimon.adapters.slack.credential_forms import (
     CRED_CALLBACK_PREFIX,
@@ -40,36 +39,28 @@ from daimon.adapters.slack.credential_submissions import (
     ContinuationTrigger,
     post_ephemeral,
     refuse_if_shared_and_not_admin_for_request,
+    refuse_retired_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
     run_repo_bind_credential_submission,
     run_skill_repo_credential_submission,
 )
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.agent_pins import (
-    FormPinRefused,
-    request_pin_refusal,
-)
 from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.credential_requests import (
     CredentialRequestKind,
+    is_expired,
     read_button_value,
 )
-from daimon.core.credential_submit import begin_oauth_submit
-from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL, invite_copy, start_url
 from daimon.core.posted_controls import (
     ALREADY_USED_MESSAGE,
     NO_LONGER_VALID_MESSAGE,
     WRONG_REQUESTER_MESSAGE,
 )
 from daimon.core.stores import credential_requests as credential_requests_store
-from daimon.core.stores.domain import CredentialRequestRow
-from slack_sdk.web.async_client import AsyncWebClient
 
 __all__ = [
     "CRED_CALLBACK_PREFIX",
@@ -78,10 +69,10 @@ __all__ = [
     "build_credential_modal",
     "evaluate_credential_submission",
     "handle_credential_request_click",
+    "refuse_retired_submission",
     "run_connect_submission",
     "run_env_credential_submission",
     "run_env_file_credential_submission",
-    "run_mcp_credential_submission",
     "run_repo_bind_credential_submission",
     "run_skill_repo_credential_submission",
 ]
@@ -89,124 +80,6 @@ __all__ = [
 _WRONG_WORKSPACE = (
     "This request isn't for this workspace — ask again from the workspace it was posted in."
 )
-
-
-_UNCONFIGURED_OAUTH = (
-    "Sign-in isn't set up yet. Ask whoever runs Daimon to finish it, "
-    "then ask again. Nothing was saved."
-)
-
-
-async def start_mcp_oauth_from_click(
-    runtime: SlackRuntime,
-    client: AsyncWebClient,
-    *,
-    row: CredentialRequestRow,
-    channel_id: str,
-    user_id: str,
-) -> None:
-    """Answer an `mcp_oauth` click with the requester's private sign-in link.
-
-    The request row is spent atomically (a second click gets "already used")
-    and the link rides an ephemeral only the requester sees; the card itself
-    is edited by the mcp process once sign-in completes.
-    """
-    thread_ts = row.origin_thread_id
-    mcp = runtime.settings.mcp
-    app_root_url = mcp.app_root_url
-    # A superset of the route mount's predicate: never hand out a dead link.
-    if app_root_url is None or mcp.jwt_secret is None or runtime.turn_deps.fernet is None:
-        await post_ephemeral(
-            client,
-            channel_id=channel_id,
-            user_id=user_id,
-            text=_UNCONFIGURED_OAUTH,
-            thread_ts=thread_ts,
-            error=True,
-        )
-        return
-    try:
-        agent = await find_agent_by_derived_uuid(
-            runtime.anthropic,
-            tenant_id=row.tenant_id,
-            agent_id=row.agent_id,
-            records=runtime.sessionmaker,
-        )
-    except anthropic.APIError:
-        await post_ephemeral(
-            client,
-            channel_id=channel_id,
-            user_id=user_id,
-            text="I couldn't verify this agent. Nothing was saved; please try again.",
-            thread_ts=thread_ts,
-            error=True,
-        )
-        return
-    async with runtime.sessionmaker() as session:
-        pin_refusal = await request_pin_refusal(session, row=row, agent=agent)
-    if pin_refusal is not None:
-        await post_ephemeral(
-            client,
-            channel_id=channel_id,
-            user_id=user_id,
-            text=pin_refusal,
-            thread_ts=thread_ts,
-            error=True,
-        )
-        return
-    now = datetime.now(UTC)
-    try:
-        consumed, flow = await begin_oauth_submit(
-            runtime.sessionmaker,
-            row=row,
-            agent=agent,
-            app_root_url=app_root_url,
-            now=now,
-            door_names=runtime.settings.mcp_identity.door_names,
-        )
-    except FormPinRefused as refused:
-        await post_ephemeral(
-            client,
-            channel_id=channel_id,
-            user_id=user_id,
-            text=refused.refusal,
-            thread_ts=thread_ts,
-            error=True,
-        )
-        return
-    if consumed is None or flow is None:
-        await post_ephemeral(
-            client,
-            channel_id=channel_id,
-            user_id=user_id,
-            text=NO_LONGER_VALID_MESSAGE,
-            thread_ts=thread_ts,
-            error=True,
-        )
-        return
-    # Same as Discord: the spent row's card stops offering a live button.
-    await edit_posted_card(client, row=consumed, state="received")
-    text = invite_copy(server_name=consumed.target, agent_name=consumed.target_name or "the agent")
-    await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-        channel=channel_id,
-        user=user_id,
-        thread_ts=thread_ts,
-        text=text,
-        blocks=[
-            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": INVITE_BUTTON_LABEL},
-                        "url": start_url(app_root_url, state=flow.state),
-                        "action_id": "mcp_oauth_open",
-                    }
-                ],
-            },
-        ],
-    )
 
 
 async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
@@ -245,7 +118,7 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
         row = await credential_requests_store.peek_credential_request(session, token=token)
 
     refusal: str | None = None
-    is_expired = False
+    expired = False
     if row is None:
         refusal = NO_LONGER_VALID_MESSAGE
     elif derive_tenant_uuid(platform="slack", workspace_id=team_id) != row.tenant_id:
@@ -264,9 +137,9 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
         refusal = NO_LONGER_VALID_MESSAGE
     elif user_id != row.requester_platform_user_id:
         refusal = WRONG_REQUESTER_MESSAGE
-    elif row.expires_at < datetime.now(UTC):
+    elif is_expired(row, now=datetime.now(UTC)):
         refusal = expired_refusal(row)
-        is_expired = True
+        expired = True
     elif row.used_at is not None:
         refusal = ALREADY_USED_MESSAGE
     if refusal is not None or row is None:
@@ -277,7 +150,7 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             text=refusal or NO_LONGER_VALID_MESSAGE,
             error=True,
         )
-        if is_expired and row is not None:
+        if expired and row is not None:
             # Opportunistic, and the only sweep there is: nothing walks
             # expired rows, so the first late click is the one chance to stop
             # the card advertising a form that can no longer open. Only the
@@ -301,21 +174,6 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
         )
         return
 
-    if row.kind == "watch_credential":
-        # A watch's key form is Discord only; Slack never opens it.
-        await post_ephemeral(
-            client, channel_id=channel_id, user_id=user_id, text=NO_LONGER_VALID_MESSAGE
-        )
-        return
-
-    if row.kind == "mcp_oauth":
-        # No modal: the value is a browser sign-in. The requester gets a
-        # private link and the mcp process finishes the rest.
-        await start_mcp_oauth_from_click(
-            runtime, client, row=row, channel_id=channel_id, user_id=user_id
-        )
-        return
-
     if row.kind == "repo" and await refuse_if_shared_and_not_admin_for_request(
         runtime,
         client,
@@ -336,6 +194,5 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             message_ts=message_ts,
             target=row.target,
             agent_name=row.target_name or "the agent",
-            mcp_server_url=row.mcp_server_url,
         ),
     )

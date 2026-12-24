@@ -92,10 +92,10 @@ from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continu
 from daimon.adapters.slack.credential_requests import (
     evaluate_credential_submission,
     handle_credential_request_click,
+    refuse_retired_submission,
     run_connect_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
     run_repo_bind_credential_submission,
     run_skill_repo_credential_submission,
 )
@@ -760,8 +760,6 @@ class SlackApp:
                     token=decision.token,
                     value=decision.value,
                 )
-            elif decision.kind == "mcp":
-                await run_mcp_credential_submission(self.runtime, value=decision.value, **common)
             elif decision.kind == "skill_repo":
                 await run_skill_repo_credential_submission(
                     self.runtime, value=decision.value, **common
@@ -771,7 +769,14 @@ class SlackApp:
                     self.runtime, value=decision.value, **common
                 )
             else:
-                log.info("slack.on_request.unknown_credential_kind", kind=decision.kind)
+                await refuse_retired_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    token=decision.token,
+                    kind=decision.kind,
+                )
 
         return decision.response_payload, job
 

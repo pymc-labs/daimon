@@ -1013,9 +1013,10 @@ class AgentGoogleBinding(Base):
 
 
 class AgentMcpCredential(Base):
-    """Agent-scoped bearer token for an external MCP server attached to an agent.
+    """Agent-scoped bearer token for an external MCP server still on an agent's definition.
 
-    The MCP server itself is attached to the agent (`mcp_attach`), so every
+    Nothing new is stored: `connections/move.py` makes such a server a connection, and this
+    table goes the release after. Until then every
     caller who mentions the agent gets its toolset. MA resolves the credential
     from the vault mounted on the session, and that vault is per
     (account, agent) — so a token written into only the attacher's vault leaves

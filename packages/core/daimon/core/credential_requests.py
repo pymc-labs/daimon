@@ -26,9 +26,8 @@ environment variable's key name, for `env_file` it is the fixed
 `ENV_FILE_TARGET` sentinel (a whole-file import names no single key, and the
 column is NOT NULL), for `mcp` it is the MCP server name, and for `repo` and
 `skill_repo` it is the repo URL, optionally packed with a branch and path by
-`build_skill_repo_target`. `mcp_oauth` carries the MCP server name like
-`mcp`, but its click starts a per-person browser authorization instead of
-opening a token form.
+`build_skill_repo_target`. The kinds in `RETIRED_KINDS` are only read: a card
+of one still posted is answered as an expired one.
 """
 
 from __future__ import annotations
@@ -67,14 +66,17 @@ CredentialRequestKind = Literal[
     "connection_sign_in",
 ]
 
+#: Forms that put a service's server on an agent, or kept a person's own key for a watch.
+#: Such a server is a connection now, so nothing posts one of these any more.
+RETIRED_KINDS: Final = frozenset({"mcp", "mcp_oauth", "watch_credential"})
+
 # How a request actually ended, recorded on the row once it is spent.
 # "applied" — the write landed. "stale_replacement" — the compare-and-set
 # precondition the card promised no longer held (someone else wrote, or the
 # key was removed). "write_failed" — the write itself raised.
-# "policy_refused" — mutation ownership refused a new MCP connection.
 # "replaced_by_newer" — nobody clicked it: the same person asked again in the
 # same thread for the same agent, and the newer form retired this one so the
-# thread never holds two live buttons for one intent. "token_rejected" — the
+# thread never holds two live buttons for one intent. "token_rejected" (older rows) — the
 # server refused the pasted token before anything was written. "declined" —
 # the person cancelled an OAuth sign-in at the provider. "expired" — nobody
 # clicked it before its deadline, and the expiry poller retired its card.
@@ -205,14 +207,14 @@ def build_button_label(
     return f"{prefix}{truncated}"
 
 
+def is_expired(row: CredentialRequestRow, *, now: dt.datetime) -> bool:
+    """Whether the form can no longer be used: its time is up, or nothing answers its kind."""
+    return row.kind in RETIRED_KINDS or row.expires_at <= now
+
+
 def availability_for_request(row: CredentialRequestRow) -> ChangeAvailability:
     """A private-form save is 'saved' when nothing was waiting on it, else 'next_message'."""
     return "saved" if row.requested_work is None else "next_message"
-
-
-def mcp_permission_message(agent_name: str) -> str:
-    """Shared permission wording for a refused MCP mint or new connection."""
-    return f"Only an admin can add or change connections on '{agent_name}'."
 
 
 def discord_card_channel(row: CredentialRequestRow) -> str | None:

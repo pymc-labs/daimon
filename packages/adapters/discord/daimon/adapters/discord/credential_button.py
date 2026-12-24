@@ -75,12 +75,9 @@ from daimon.adapters.discord.connection_forms import press_connection_card
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
-    McpCredentialModal,
     RepoBindModal,
     SkillRepoModal,
-    WatchCredentialModal,
 )
-from daimon.adapters.discord.credential_oauth import start_mcp_oauth_from_click
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.credential_repo_bind import (
     refuse_if_shared_and_not_admin_for_request,
@@ -93,6 +90,7 @@ from daimon.core.credential_requests import (
     CredentialRequestKind,
     build_button_label,
     build_custom_id,
+    is_expired,
     split_skill_repo_target,
 )
 from daimon.core.github_repo_auth import normalize_owner_repo
@@ -256,7 +254,7 @@ class CredentialRequestButton(
                     view=notice_card(NO_LONGER_VALID_MESSAGE), ephemeral=True
                 )
                 return False
-            if request_row.expires_at < datetime.now(UTC):
+            if is_expired(request_row, now=datetime.now(UTC)):
                 await interaction.response.send_message(
                     view=notice_card(_expired_message_for_row(request_row)), ephemeral=True
                 )
@@ -311,33 +309,16 @@ class CredentialRequestButton(
                 await interaction.response.send_modal(
                     EnvFileModal(runtime=bot.runtime, request_row=request_row)
                 )
-            elif request_row.kind == "mcp_oauth":
-                # No modal: the value is a browser sign-in. The requester gets
-                # a private link and the mcp process finishes the rest.
-                await start_mcp_oauth_from_click(interaction, runtime=bot.runtime, row=request_row)
             elif request_row.kind == "skill_repo":
-                # Explicit branch, not a fall-through: the `else` below is the
-                # MCP modal, so a kind added without a branch here silently
-                # opens the wrong modal rather than failing.
-                #
                 # No click-time pre-filter, unlike the repo kind: the mint
                 # already refused a member on a shared agent, and the modal's
                 # submit re-checks before anything is spent.
                 await interaction.response.send_modal(
                     SkillRepoModal(runtime=bot.runtime, request_row=request_row)
                 )
-            elif request_row.kind == "watch_credential":
-                # The requester's own read key for their watches; changes no agent.
-                await interaction.response.send_modal(
-                    WatchCredentialModal(runtime=bot.runtime, request_row=request_row)
-                )
             elif request_row.kind in CONNECT_KINDS:
                 await press_connection_card(
                     interaction, runtime=bot.runtime, row=request_row, choice=self.choice
-                )
-            else:
-                await interaction.response.send_modal(
-                    McpCredentialModal(runtime=bot.runtime, request_row=request_row)
                 )
         except Exception as err:
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own

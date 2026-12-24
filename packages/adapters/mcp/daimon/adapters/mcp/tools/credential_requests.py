@@ -1,10 +1,10 @@
-"""Post requester-only private forms for agent keys, MCP tokens and GitHub access.
+"""Post requester-only private forms for agent keys, connections and GitHub access.
 
 These tools create single-use, expiring request rows and post a target-naming
 card through the caller's platform. Secret values never enter tool arguments.
 Submission checks requester identity. Adding a new key is a contribution;
-MCP connections and skill imports also mutate the shared agent spec, so they
-require server-admin rights. Replacing an existing key also requires admin rights.
+skill imports also mutate the shared agent spec, so they require server-admin
+rights. Replacing an existing key also requires admin rights.
 `daimon.core.operation_policy` decides these here, *before* the mint. A refusal
 posts no card at all —
 nobody is asked for a secret they were never going to be allowed to save. A
@@ -18,7 +18,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Final
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -26,7 +26,6 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._owner import caller_owns_agent
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
 from daimon.adapters.mcp.tools.discord import (
     _post_credential_button_impl,  # pyright: ignore[reportPrivateUsage]
@@ -35,7 +34,6 @@ from daimon.adapters.mcp.tools.discord._credential_button import (
     edit_card_replaced as edit_discord_card_replaced,
 )
 from daimon.adapters.mcp.tools.reachability import (
-    admin_caller,
     target_facts,
 )
 from daimon.adapters.mcp.tools.setup_target import (
@@ -58,18 +56,13 @@ from daimon.adapters.mcp.tools.teams._send import (
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.agent_servers import reached_by, usable_by
-from daimon.core.config import PollableTool, load_watches_settings
 from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
 from daimon.core.credential_requests import (
     DEFAULT_TTL,
     ENV_FILE_TARGET,
     CredentialRequestKind,
-    mcp_permission_message,
     mint_request_token,
-)
-from daimon.core.defaults.mcp_merge import (
-    get_reserved_mcp_rejection,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.env_file import (
@@ -80,10 +73,7 @@ from daimon.core.env_file import (
 )
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_attach import decide_mcp_connect
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_host
-from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
+from daimon.core.mcp_server_url import ascii_mcp_url
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.operation_policy import (
@@ -103,7 +93,7 @@ from daimon.core.stores.domain import CredentialRequestRow, TurnOriginRow
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.stores.watch_credentials import forget_watch_credential
 from daimon.core.stores.web_notices import WebCredentialNotice, send_web_notice
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, get_mcp_server_name_rejection
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn_keys import list_turn_key_names
 from daimon.core.turn_origin import origin_place
 from fastmcp import Context, FastMCP
@@ -361,44 +351,6 @@ async def _require_key_replacement_allowed(
         )
 
 
-async def _require_mcp_replacement_allowed(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    ma_agent: BetaManagedAgentsAgent,
-    agent_id: uuid.UUID,
-    server_name: str,
-    url: str,
-    shares_token: bool,
-) -> None:
-    """Raise before the mint when this connection would replace what a non-admin may not.
-
-    `mcp_replace` is an attachment operation: repointing an existing server
-    name, or overwriting the agent's shared token for a URL, on an agent that
-    answers somewhere in the tenant (or a defaults-managed one) needs an admin.
-    The submit path decides it again against the person who submits.
-    """
-    decision = await decide_mcp_connect(
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        agent=ma_agent,
-        agent_id=agent_id,
-        server_name=server_name,
-        url=url,
-        platform=auth.platform or "",
-        caller=admin_caller(auth),
-        default=runtime.deployment_default,
-        shares_token=shares_token,
-        owned=await caller_owns_agent(runtime, auth, str(ma_agent.id)),
-    )
-    if decision.refused:
-        raise ToolError(
-            f"{mcp_permission_message(ma_agent.name)} Nothing changed and no card was posted. "
-            f"Tell the person in one line that an admin can say: connect {server_name} "
-            f"to {ma_agent.name}. Do not retry under another name."
-        )
-
-
 async def _supersede_live_siblings(
     session: AsyncSession,
     *,
@@ -432,13 +384,13 @@ async def _supersede_live_siblings(
     )
     retired: list[CredentialRequestRow] = []
     for row in live:
-        # A watch key and a connection's form are the person's own, not the agent's: none
-        # retires another kind. A connection's form is retired only by one of the same kind
-        # for the same connection, or address where there is none yet.
-        if row.kind in CONNECT_KINDS or kind in CONNECT_KINDS:
-            if (row.kind, row.connection_id, row.mcp_server_url) != (kind, *connection):
-                continue
-        elif (row.kind == "watch_credential") != (kind == "watch_credential"):
+        # A connection's form is the person's own, not the agent's: it is retired only by one
+        # of the same kind for the same connection, or address where there is none yet.
+        if (row.kind in CONNECT_KINDS or kind in CONNECT_KINDS) and (
+            row.kind,
+            row.connection_id,
+            row.mcp_server_url,
+        ) != (kind, *connection):
             continue
         if await supersede_credential_request(session, token=row.token, now=now) is not None:
             retired.append(row)
@@ -451,7 +403,6 @@ async def _mint_and_post(
     *,
     kind: CredentialRequestKind,
     target: str,
-    watch_server: str | None,
     mcp_server_url: str | None,
     agent_id: uuid.UUID,
     ma_agent: BetaManagedAgentsAgent,
@@ -468,18 +419,6 @@ async def _mint_and_post(
     shown: Shown | None = None,
     own_turn: bool = False,
 ) -> RequestCredentialResult:
-    if kind in ("mcp", "mcp_oauth"):
-        if mcp_server_url is None:
-            raise ValueError("a connection form needs its server URL")
-        await _require_mcp_replacement_allowed(
-            runtime,
-            auth,
-            ma_agent=ma_agent,
-            agent_id=agent_id,
-            server_name=target,
-            url=mcp_server_url,
-            shares_token=kind == "mcp",
-        )
     if is_eval_tenant(auth.tenant_id):
         # An eval caller is answered by the fake world before it gets here; a real card or
         # credential row must never come of one.
@@ -496,7 +435,7 @@ async def _mint_and_post(
             "This can't be set up from the web app. Ask for one named key, "
             "or set this up from a chat app."
         )
-    # A watch key is the requester's own and changes nothing on the agent.
+    # A connection is the requester's own and changes nothing on the agent.
     if changes_agent:
         await require_pin_write_access(
             runtime,
@@ -505,16 +444,6 @@ async def _mint_and_post(
             origin=origin,
             action=None,
         )
-    if kind == "watch_credential":
-        if watch_server is None:
-            raise ValueError("a watch form needs its requested server")
-        name = watch_server
-    elif kind in ("mcp", "mcp_oauth"):
-        name = target
-    else:
-        name = None
-    if name is not None and name in runtime.settings.mcp_identity.door_names:
-        raise ToolError(DOOR_CONNECTION_REFUSAL)
     # A tool-supplied channel cannot redirect a private-input request.
     # A private conversation's thread is its scope ("dm:<uuid>"): its chat is the parent.
     channel_id = (
@@ -757,7 +686,6 @@ async def _request_agent_key_impl(
         auth,
         kind=kind,
         target=target,
-        watch_server=None,
         mcp_server_url=None,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -768,118 +696,6 @@ async def _request_agent_key_impl(
         origin=origin,
         requested_work=_bounded_pending_task(pending_task, echoes=(agent_name, target)),
         replaces_updated_at=replaces_updated_at,
-    )
-
-
-def _reject_reserved_server(runtime: McpRuntime, *, server_name: str, url: str) -> None:
-    """The deployment's own daimon-mcp entry can never be the target of a credential.
-
-    Same gate as `attach_mcp_server`: a grant or token stored at the public URL
-    would take the slot the per-agent JWT needs, and the vault bootstrap
-    would 409 on every session create with nothing to heal it.
-    """
-    public_url = runtime.settings.mcp.public_url
-    rejection = get_mcp_server_name_rejection(server_name) or get_reserved_mcp_rejection(
-        server_name=server_name,
-        url=url,
-        public_url=str(public_url) if public_url is not None else None,
-    )
-    if rejection is not None:
-        raise ToolError(rejection)
-
-
-async def _request_mcp_token_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    agent_name: str,
-    server_name: str,
-    url: str,
-    channel_id: str,
-    pending_task: str | None = None,
-    origin_context_id: str | None = None,
-    expected_ma_agent_id: str | None = None,
-) -> RequestCredentialResult:
-    requester = _require_requestable_platform(auth)
-    if urlparse(url).scheme not in ("http", "https"):
-        raise ToolError("connection URL must be http or https")
-    try:
-        assert_public_host(url, what="connection URL")
-    except McpUrlError as err:
-        raise ToolError(str(err)) from err
-    _reject_reserved_server(runtime, server_name=server_name, url=url)
-    # Normalise the trailing slash once, here, before the URL is persisted.
-    # The vault stores it as the credential's `auth.mcp_server_url` and
-    # mcp_vault's idempotent replace matches on that string exactly, so
-    # `…/mcp/` and `…/mcp` are two credentials for one server — a re-paste
-    # would stack rather than replace. Observed live: request row held the
-    # slashed form while the vault held the bare one.
-    url = url.rstrip("/")
-    origin = await _require_origin(runtime, auth, origin_context_id)
-    agent_id, ma_agent = await _resolve_agent_uuid(
-        runtime, auth, agent_name, expected_ma_agent_id, origin
-    )
-    return await _mint_and_post(
-        runtime,
-        auth,
-        kind="mcp",
-        target=server_name,
-        watch_server=None,
-        mcp_server_url=url,
-        agent_id=agent_id,
-        ma_agent=ma_agent,
-        requester_platform_user_id=requester,
-        agent_name=agent_name,
-        purpose=f"connecting '{server_name}'",
-        channel_id=channel_id,
-        origin=origin,
-        requested_work=_bounded_pending_task(pending_task, echoes=(agent_name, server_name)),
-    )
-
-
-async def _request_mcp_oauth_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    agent_name: str,
-    server_name: str,
-    url: str,
-    channel_id: str,
-    pending_task: str | None = None,
-    origin_context_id: str | None = None,
-    expected_ma_agent_id: str | None = None,
-) -> RequestCredentialResult:
-    requester = _require_requestable_platform(auth)
-    # OAuth only ever happens over TLS: the code and the tokens travel in the
-    # browser and the callback, and no authorization server accepts a plain
-    # http redirect target.
-    if urlparse(url).scheme != "https":
-        raise ToolError("an OAuth connection URL must be https")
-    try:
-        assert_public_host(url, what="connection URL")
-    except McpUrlError as err:
-        raise ToolError(str(err)) from err
-    _reject_reserved_server(runtime, server_name=server_name, url=url)
-    url = url.rstrip("/")
-    origin = await _require_origin(runtime, auth, origin_context_id)
-    agent_id, ma_agent = await _resolve_agent_uuid(
-        runtime, auth, agent_name, expected_ma_agent_id, origin
-    )
-    return await _mint_and_post(
-        runtime,
-        auth,
-        kind="mcp_oauth",
-        target=server_name,
-        watch_server=None,
-        mcp_server_url=url,
-        agent_id=agent_id,
-        ma_agent=ma_agent,
-        requester_platform_user_id=requester,
-        agent_name=agent_name,
-        purpose=f"connecting '{server_name}' with your account",
-        channel_id=channel_id,
-        origin=origin,
-        requested_work=_bounded_pending_task(pending_task, echoes=(agent_name, server_name)),
     )
 
 
@@ -903,65 +719,6 @@ async def _watch_server_url(
     if len(attached) != 1 or server == DAIMON_SERVER_NAME:
         raise ToolError("This agent has no such server. Ask me to list its servers.")
     return ascii_mcp_url(attached[0].address), ma_agent
-
-
-def _owner_key_entry(server_url: str) -> PollableTool | None:
-    """A watch-list entry on this exact URL that reads with each owner's own key."""
-    for entry in load_watches_settings().pollable_tools:
-        if (
-            entry.credential == "owner"
-            and entry.server != DAIMON_SERVER_NAME
-            and same_ascii_mcp_url(entry.server, server_url)
-        ):
-            return entry
-    return None
-
-
-async def _request_watch_credential_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    server: str,
-    origin_context_id: str | None,
-) -> RequestCredentialResult:
-    requester = _require_requestable_platform(auth)
-    if auth.platform != "discord":
-        raise ToolError("This chat app can't collect a watch key yet.")
-    if runtime.fernet is None:
-        raise ToolError(
-            "This Daimon cannot store keys yet, so no form was posted. "
-            "Ask whoever runs this Daimon."
-        )
-    origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
-    if not origin.attended:
-        raise ToolError("Ask for this in your own conversation with me.")
-    named_url, ma_agent = await _watch_server_url(runtime, auth, origin, server)
-    entry = _owner_key_entry(named_url)
-    if entry is None:
-        raise ToolError(
-            "No watch here reads that server with your own key, so no form was posted. "
-            "Ask an admin or an owner."
-        )
-    # The listed URL exactly, so the key is stored under the URL every poll uses.
-    server_url = entry.server
-    host = urlsplit(server_url).hostname or server_url
-    return await _mint_and_post(
-        runtime,
-        auth,
-        kind="watch_credential",
-        target=host,
-        watch_server=server,
-        mcp_server_url=server_url,
-        agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
-        ma_agent=ma_agent,
-        requester_platform_user_id=requester,
-        agent_name=ma_agent.name,
-        purpose=f"your watch key for {host}",
-        channel_id=origin.thread_id,
-        origin=origin,
-        requested_work=None,
-        changes_agent=False,
-    )
 
 
 class ForgetWatchCredentialResult(BaseModel):
@@ -1033,8 +790,8 @@ def register_credential_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None
 
         Never accept secret values in chat; ask for rotation if pasted. One named key
         → pass `key`. To load, upload or import a whole `.env` file of several keys at
-        once, omit it. For MCP credentials use ``request_mcp_token``; GitHub access
-        uses ``github_connect``, never a token.
+        once, omit it. To connect a service's own server use ``add_connection``; GitHub
+        access uses ``github_connect``, never a token.
 
         Posts a card naming the agent and the key. Only the requester can open its
         private form; it expires in 30 minutes. Values never appear in chat. Anyone
@@ -1053,128 +810,6 @@ def register_credential_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None
             pending_task=pending_task,
             origin_context_id=origin_context_id,
             expected_ma_agent_id=expected_ma_agent_id,
-        )
-
-    @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
-    async def request_mcp_token(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        agent_name: str,
-        server_name: Annotated[
-            str,
-            Field(description="Connection name; reuse at a new URL replaces it (admin if shared)."),
-        ],
-        url: Annotated[
-            str,
-            Field(
-                description="MCP endpoint URL accepting bearer authentication, e.g. https://mcp.example.com/mcp."
-            ),
-        ],
-        channel_id: Annotated[
-            str,
-            Field(description="Compatibility field; origin controls the posting destination."),
-        ],
-        origin_context_id: str,
-        expected_ma_agent_id: str,
-        pending_task: Annotated[str | None, Field(description=_PENDING_TASK_DESCRIPTION)] = None,
-    ) -> RequestCredentialResult:
-        """Connect an agent such as research-bot to Linear through an MCP endpoint
-        with a bearer token, not browser OAuth. GitHub repos use github_connect.
-        For a server that only signs people in through a browser (Notion,
-        Atlassian) use
-        ``request_mcp_oauth`` instead; such servers reject a pasted key.
-        Match supported authentication; an API key is not automatically an MCP token.
-
-        Use ``attach_mcp_server`` for public servers without tokens. Never accept
-        credentials in chat. Connecting requires an admin.
-        This applies to new servers and replacements.
-
-        Posts a requester-only card naming the agent and the server, opening a private
-        form, expiring in 30 minutes. Submission attaches the server to the agent, not
-        this session's toolset. Check tool availability before promising use here.
-        Values never appear in chat; everyone talking to the agent can use the
-        connection. Pass the waiting task as `pending_task` so it resumes after the
-        value is saved."""
-        return await _request_mcp_token_impl(
-            runtime,
-            await _auth(ctx),
-            agent_name=agent_name,
-            server_name=server_name,
-            url=url,
-            channel_id=channel_id,
-            pending_task=pending_task,
-            origin_context_id=origin_context_id,
-            expected_ma_agent_id=expected_ma_agent_id,
-        )
-
-    @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
-    async def request_mcp_oauth(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        agent_name: str,
-        server_name: Annotated[
-            str,
-            Field(description="Connection name; reuse at a new URL replaces it (admin if shared)."),
-        ],
-        url: Annotated[
-            str,
-            Field(
-                description="MCP endpoint URL that signs people in through OAuth, e.g. https://mcp.notion.com/mcp."
-            ),
-        ],
-        channel_id: Annotated[
-            str,
-            Field(description="Compatibility field; origin controls the posting destination."),
-        ],
-        origin_context_id: str,
-        expected_ma_agent_id: str,
-        pending_task: Annotated[str | None, Field(description=_PENDING_TASK_DESCRIPTION)] = None,
-    ) -> RequestCredentialResult:
-        """Connect an agent to an MCP server that signs people in through the browser,
-        such as Notion or Atlassian. Each person connects their own account:
-        the grant is theirs alone, and other members connect separately when asked.
-
-        Use ``request_mcp_token`` for servers that take a pasted bearer token and
-        ``attach_mcp_server`` for public servers. Members can use this on shared
-        agents and built-in Daimon; repointing an existing server name at another
-        URL needs an admin there.
-
-        Posts a requester-only card; its button opens a private sign-in link that
-        expires in ten minutes. Finishing sign-in stores the grant for that person
-        and attaches the server to the agent, not this session's toolset. Check
-        tool availability before promising use here. Pass the waiting task as
-        `pending_task` so it resumes after the connection is made."""
-        return await _request_mcp_oauth_impl(
-            runtime,
-            await _auth(ctx),
-            agent_name=agent_name,
-            server_name=server_name,
-            url=url,
-            channel_id=channel_id,
-            pending_task=pending_task,
-            origin_context_id=origin_context_id,
-            expected_ma_agent_id=expected_ma_agent_id,
-        )
-
-    @mcp.tool(tags={"discord"})
-    async def request_watch_credential(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        origin_context_id: str,
-        server: Annotated[
-            str,
-            Field(description="The server's https URL, or its name on this agent."),
-        ],
-    ) -> RequestCredentialResult:
-        """Ask the person for their own read-only key for a server their watches check.
-
-        Use it when create_watch says the tool reads with the owner's own key and none
-        is saved. The server must be on this deployment's watch list with credential
-        owner. Posts a card in this conversation; only the requester can open its
-        private form, and it expires in 30 minutes. The key never appears in chat or in
-        tool arguments. It is stored encrypted, used only by that person's own watches,
-        and sent only to that exact server URL. It should be read-only: for example a
-        read-scoped API key the person creates on that server. Sending a new key replaces
-        the old one from the next check. Needs an attended conversation where watches run."""
-        return await _request_watch_credential_impl(
-            runtime, await _auth(ctx), server=server, origin_context_id=origin_context_id
         )
 
     @mcp.tool(tags={"discord"})

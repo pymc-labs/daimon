@@ -1,37 +1,28 @@
 """Authorization-code flow for MCP servers that only accept OAuth (Notion, Slack, …).
 
-Managed Agents holds the tokens (an `mcp_oauth` vault credential, refreshed by
-Anthropic) and connects to the server at session time; daimon's only job is
-the browser half — discovery, dynamic client registration, PKCE, the code
-exchange — and writing the result into the caller's vault. Grants are per
-person: each member connects their own account, and the credential lands in
-that member's per-agent vault only.
+The browser half: discovery, dynamic client registration, PKCE and the code exchange. Grants
+are per person: each member connects their own account, and `connector_tokens` holds and
+refreshes what they got.
 
-`models` and `flow.build_authorization_url` are pure; `discovery`, `flow`'s
-HTTP calls and `vault` are the shell, with the `httpx.AsyncClient` and the
-Anthropic client injected.
+`models` and `flow.build_authorization_url` are pure; `discovery` and `flow`'s HTTP calls are
+the shell, with the `httpx.AsyncClient` injected.
 """
 
-from daimon.core.mcp_oauth.complete import (
-    McpOAuthCompletion,
-    McpOAuthIncompleteFlowError,
-    complete_mcp_oauth_flow,
-)
 from daimon.core.mcp_oauth.discovery import (
     McpProbe,
-    McpTokenProbe,
     OAuthDiscovery,
     discover_authorization_server,
-    probe_bearer_token,
     probe_mcp_server,
 )
 from daimon.core.mcp_oauth.flow import (
+    McpOAuthIncompleteFlowError,
     McpOAuthTokenRefusedError,
     Pkce,
     build_authorization_url,
     exchange_authorization_code,
     generate_pkce,
     register_client,
+    registered_client,
 )
 from daimon.core.mcp_oauth.handshake import (
     FLOW_TTL,
@@ -41,7 +32,6 @@ from daimon.core.mcp_oauth.handshake import (
     begin_mcp_oauth_flow,
     callback_url,
     flow_uses_configured_client,
-    invite_copy,
     prepare_authorization,
     start_url,
 )
@@ -52,7 +42,6 @@ from daimon.core.mcp_oauth.models import (
     TokenResponse,
 )
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_host, assert_public_https_url
-from daimon.core.mcp_oauth.vault import put_mcp_oauth_credential
 
 __all__ = [
     "FLOW_TTL",
@@ -60,11 +49,9 @@ __all__ = [
     "AuthorizationServerMetadata",
     "ClientRegistration",
     "McpOAuthClientConfigError",
-    "McpOAuthCompletion",
     "McpOAuthIncompleteFlowError",
     "McpOAuthTokenRefusedError",
     "McpProbe",
-    "McpTokenProbe",
     "McpUrlError",
     "OAuthDiscovery",
     "Pkce",
@@ -76,16 +63,13 @@ __all__ = [
     "begin_mcp_oauth_flow",
     "build_authorization_url",
     "callback_url",
-    "complete_mcp_oauth_flow",
     "discover_authorization_server",
     "exchange_authorization_code",
     "flow_uses_configured_client",
     "generate_pkce",
-    "invite_copy",
     "prepare_authorization",
-    "probe_bearer_token",
     "probe_mcp_server",
-    "put_mcp_oauth_credential",
     "register_client",
+    "registered_client",
     "start_url",
 ]

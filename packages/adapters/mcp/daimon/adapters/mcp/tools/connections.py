@@ -462,7 +462,7 @@ async def _agent_to_edit(
 ) -> BetaManagedAgentsAgent:
     """The agent, when the asker may change its settings: what `update_agent` requires."""
     agent = await _agent(runtime, auth, name, expected_ma_agent_id, origin_context_id)
-    await require_agent_setup_change(runtime, auth, agent, agent_name=name, connection_editor=False)
+    await require_agent_setup_change(runtime, auth, agent, agent_name=name)
     return agent
 
 

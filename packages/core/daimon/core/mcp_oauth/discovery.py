@@ -12,7 +12,6 @@ nothing here retries or swallows — a server that cannot be discovered raises
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urljoin, urlparse
@@ -53,19 +52,7 @@ class McpProbe:
         return self.status_code in (401, 403)
 
 
-McpTokenProbe = Callable[[str, str], Awaitable[McpProbe]]
 """`(mcp_server_url, bearer_token) -> McpProbe`; the token forms' injectable check."""
-
-
-async def probe_bearer_token(mcp_server_url: str, bearer_token: str) -> McpProbe:
-    """The production `McpTokenProbe`: one short-lived pinned client per check."""
-    # Imported here: mcp_tool_call imports this package's urls module.
-    from daimon.core.mcp_tool_call import pinned_http_client
-
-    async with pinned_http_client() as http:
-        return await probe_mcp_server(
-            http, mcp_server_url=mcp_server_url, bearer_token=bearer_token
-        )
 
 
 @dataclass(frozen=True, slots=True)

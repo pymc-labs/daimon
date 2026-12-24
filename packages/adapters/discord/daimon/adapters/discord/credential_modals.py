@@ -1,17 +1,16 @@
 """The private forms a posted control's button opens.
 
-Five separate forms, not one type-dispatching form: an env secret, a whole
-`.env` file, an MCP auth token, a skill repo and a repo binding are different
-resources with different write paths (`put_agent_file_if_unchanged` vs
-`add_external_mcp_credential` vs `set_skill_repo_credential` vs
-`agent_repo_binding.set_binding`), mirroring the forms that already exist
-for the same writes on the setup panel (`agent_setup/credentials.py`'s
-`PasteSecretModal`, `agent_setup/modals_mcp.py`'s `AddMcpModal`,
-`agent_setup/modals.py`'s `RepoAuthModal`).
+Four separate forms, not one type-dispatching form: an env secret, a whole
+`.env` file, a skill repo and a repo binding are different resources with
+different write paths (`put_agent_file_if_unchanged` vs
+`set_skill_repo_credential` vs `agent_repo_binding.set_binding`), mirroring the
+forms that already exist for the same writes on the setup panel
+(`agent_setup/credentials.py`'s `PasteSecretModal`, `agent_setup/modals.py`'s
+`RepoAuthModal`).
 
 Every one of them asks for exactly ONE thing, above a `TextDisplay` line that
 restates the facts the card already showed. Nothing else is asked, because
-every routing field — the agent, the key name, the server name, the repo and
+every routing field — the agent, the key name, the repo and
 its branch — is already fixed by the consumed `credential_requests` row and
 must never be retyped: what the person holds and the card does not is the
 value alone. The one input is wrapped in a `discord.ui.Label`, which is where
@@ -21,8 +20,8 @@ discord.py 2.6+), and the title is built by `_title` so it fits Discord's
 
 Secret hygiene, matching the structural guarantees `PasteSecretModal` already
 documents:
-- the value never reaches a log record (env logs the key name only; MCP and
-  repo log a masked tail only),
+- the value never reaches a log record (env logs the key name only; repo
+  logs a masked tail only),
 - the value never reaches a `custom_id` (the button's custom_id carries only
   the opaque request token, minted before any modal exists),
 - the value never reaches a container/embed (a form input has no render
@@ -119,21 +118,17 @@ from daimon.core.continuity.messages import (
 )
 from daimon.core.credential_flow import (
     CardEdit,
-    McpConnectConfig,
     submit_env,
     submit_env_file,
-    submit_mcp,
 )
 from daimon.core.credential_requests import (
     CredentialRequestOutcome,
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
-    apply_watch_credential_submit,
     consume_credential_submit,
     guard_credential_save,
     prepare_env_submit,
-    prepare_mcp_submit,
     settle_credential_submit,
     write_repo_submit,
     write_skill_repo_submit,
@@ -154,14 +149,6 @@ from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.github_visibility import pat_can_access_repo
 from daimon.core.ma import update_agent_with_version_retry
-from daimon.core.mcp_attach import (
-    McpConnectDecision,
-    decide_mcp_connect,
-)
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_token_connect import (
-    connect_mcp_server_with_token,
-)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
 from daimon.core.operation_policy import PolicyOutcome, decide_operation
@@ -342,40 +329,6 @@ async def _decide_key_replacement(
         "key_replace",
         is_admin=False,
         target=facts,
-    )
-
-
-async def _decide_mcp_connect_at_submit(
-    interaction: discord.Interaction, *, runtime: DiscordRuntime, row: CredentialRequestRow
-) -> McpConnectDecision:
-    """Re-decide an MCP token submission against the person submitting it.
-
-    Repointing a server the agent already has, or overwriting the agent-wide
-    token for its URL, is an `mcp_replace` attachment write: on a shared agent
-    it needs a live guild admin. Read before the consume, like a key
-    replacement, so no row lock is held across the MA listing. A target that
-    cannot be resolved is left to the unavailable-target path after the
-    consume, and nothing may be replaced for it.
-    """
-    agent = await find_agent_by_derived_uuid(
-        runtime.anthropic,
-        tenant_id=row.tenant_id,
-        agent_id=row.agent_id,
-        records=runtime.sessionmaker,
-    )
-    if agent is None or row.mcp_server_url is None:
-        return McpConnectDecision(replaces=False, replace_allowed=False)
-    return await decide_mcp_connect(
-        runtime.sessionmaker,
-        tenant_id=row.tenant_id,
-        agent=agent,
-        agent_id=row.agent_id,
-        server_name=row.target,
-        url=row.mcp_server_url,
-        platform="discord",
-        caller=admin_caller(interaction.user),
-        default=runtime.deployment_default,
-        shares_token=True,
     )
 
 
@@ -587,172 +540,6 @@ class EnvFileModal(discord.ui.Modal):
             row=self._row,
             agent=agent,
             entries=entries,
-        )
-
-
-class McpCredentialModal(discord.ui.Modal):
-    """Connect a server: one token, atomic consume, existing vault write."""
-
-    def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
-        agent = _agent_name(request_row)
-        super().__init__(
-            title=_title(
-                request_row.target, agent, f"{request_row.target} token"[:_MAX_TITLE_CHARS]
-            )
-        )
-        self._runtime = runtime
-        self._row = request_row
-        self.add_item(
-            discord.ui.TextDisplay(
-                f"-# For {request_row.mcp_server_url}. "
-                f"Anyone who talks to {agent} can use this connection."
-            )
-        )
-        token_label: discord.ui.Label[McpCredentialModal] = discord.ui.Label(
-            text="Token",
-            component=discord.ui.TextInput(required=True, max_length=4000),
-        )
-        self.token_input = _text_input_of(token_label)
-        self.add_item(token_label)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
-            return
-        token_value = str(self.token_input.value or "")
-
-        if not token_value.strip():
-            await interaction.followup.send(
-                view=notice_card("Connection token cannot be empty — try again."),
-                ephemeral=True,
-            )
-            return
-
-        public_url_setting = self._runtime.settings.mcp.public_url
-        jwt_secret_setting = self._runtime.settings.mcp.jwt_secret
-        if public_url_setting is None or jwt_secret_setting is None:
-            await interaction.followup.send(
-                view=notice_card(
-                    "Daimon isn't fully set up yet. Ask the operator to finish setup, "
-                    "then try again. Nothing was saved."
-                ),
-                ephemeral=True,
-            )
-            return
-
-        agent = await resolve_credential_target(interaction, runtime=self._runtime, row=self._row)
-        if agent is None:
-            return
-        if self._row.target in self._runtime.settings.mcp_identity.door_names:
-            await interaction.followup.send(
-                view=notice_card(DOOR_CONNECTION_REFUSAL), ephemeral=True
-            )
-            return
-        connect, now = await prepare_mcp_submit(
-            decide=lambda: _decide_mcp_connect_at_submit(
-                interaction, runtime=self._runtime, row=self._row
-            ),
-            clock=lambda: datetime.now(UTC),
-        )
-        await submit_mcp(
-            _DiscordCredentialPort(self._runtime, interaction),
-            row=self._row,
-            agent=agent,
-            value=token_value,
-            connect=connect,
-            config=McpConnectConfig(
-                anthropic=self._runtime.anthropic,
-                fernet=self._runtime.turn_deps.fernet,
-                probe=self._runtime.mcp_token_probe,
-                jwt_secret=jwt_secret_setting.get_secret_value().encode(),
-                public_url=str(public_url_setting),
-                connect=connect_mcp_server_with_token,
-            ),
-            door_names=self._runtime.settings.mcp_identity.door_names,
-            now=now,
-        )
-
-
-class WatchCredentialModal(discord.ui.Modal):
-    """The requester's own read-only key for one server, used only by their watches.
-
-    Requester-only like every form here (`interaction_check`), and the store
-    keys it by the row's tenant, requester account and exact server URL. It
-    changes no agent, so no admin or pin gate applies. The value is never
-    logged, echoed or put in an exception message.
-    """
-
-    def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
-        super().__init__(title=f"Your watch key for {request_row.target}"[:_MAX_TITLE_CHARS])
-        self._runtime = runtime
-        self._row = request_row
-        self.add_item(
-            discord.ui.TextDisplay(
-                f"-# Only your own watches use it, to check {request_row.mcp_server_url}. "
-                "Use a read-only key."
-            )
-        )
-        key_label: discord.ui.Label[WatchCredentialModal] = discord.ui.Label(
-            text="Key",
-            component=discord.ui.TextInput(required=True, max_length=4000),
-        )
-        self.key_input = _text_input_of(key_label)
-        self.add_item(key_label)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        # Requester, install, platform and card, rechecked at submit.
-        if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(_NO_LONGER_VALID, ephemeral=True)
-            return
-        value = str(self.key_input.value or "").strip()
-        if not value:
-            await interaction.followup.send("The key cannot be empty. Try again.", ephemeral=True)
-            return
-        if len(value.encode()) > MAX_SECRET_VALUE_BYTES:
-            await interaction.followup.send(
-                f"That key is too long. The most is {MAX_SECRET_VALUE_BYTES} bytes.",
-                ephemeral=True,
-            )
-            return
-        fernet = self._runtime.turn_deps.fernet
-        if fernet is None:
-            await interaction.followup.send(
-                "Daimon cannot store keys yet. Ask whoever runs this Daimon. Nothing was saved.",
-                ephemeral=True,
-            )
-            return
-        try:
-            consumed = await apply_watch_credential_submit(
-                self._runtime.sessionmaker,
-                row=self._row,
-                fernet=fernet,
-                value=value,
-                now=datetime.now(UTC),
-            )
-        except Exception as err:
-            # Class name only: the exception may carry the submitted value.
-            _log.warning("credential_modal.watch_key_failed", err_type=type(err).__name__)
-            await interaction.followup.send(
-                "Something went wrong. Nothing was saved. Try again.", ephemeral=True
-            )
-            return
-        if consumed is None:
-            await interaction.followup.send(_NO_LONGER_VALID, ephemeral=True)
-            return
-        _log.info("credential_modal.watch_key.submit", outcome="applied")
-        await edit_posted_card(interaction.client, row=consumed, state="received")
-        await edit_posted_card(
-            interaction.client,
-            row=consumed,
-            state="applied",
-            outcome=ConfigurationChange(
-                target_name=_agent_name(consumed),
-                kind="watch_key",
-                availability="saved",
-                detail=consumed.target,
-            ),
         )
 
 

@@ -1,12 +1,11 @@
 """A person signs in to a connection with their own account.
 
-The sign-in reuses the agent OAuth handshake (`daimon.core.mcp_oauth`). The connection stands
-where the agent would: its id is the flow's holder, so the grant lands in `connector_tokens`
-under this person, this connection and its address, and under nobody else.
+The handshake is `daimon.core.mcp_oauth`'s. The connection's id is the flow's holder, so the
+grant lands in `connector_tokens` under this person, this connection and its address, and
+under nobody else.
 
-Unlike an agent's sign-in, nothing is attached to an agent and no pin applies: the grant is
-only stored. A flow is finished only while the connection still exists at the address it
-began with.
+Nothing is put on an agent: the grant is only stored. A flow is finished only while the
+connection still exists at the address it began with.
 """
 
 from __future__ import annotations
@@ -21,9 +20,8 @@ from daimon.core.connections.model import Person
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.errors import DaimonError
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow, exchange_authorization_code, start_url
-from daimon.core.mcp_oauth.complete import registered_client
 from daimon.core.mcp_oauth.connector_tokens import store_connector_grant
-from daimon.core.mcp_oauth.flow import refresh_scope
+from daimon.core.mcp_oauth.flow import refresh_scope, registered_client
 from daimon.core.mcp_oauth.handshake import FLOW_TTL
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as connections_store

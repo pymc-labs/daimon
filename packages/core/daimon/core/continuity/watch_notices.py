@@ -105,7 +105,7 @@ def notice_text(watch: WatchRow, kind: str) -> str:
     if kind == "credential_missing":
         return (
             f"{label} paused: your read-only key for its server is gone.\n"
-            "Ask me for a watch key form, then ask me to resume it."
+            "Ask me to add its server as a connection, then to make a new watch."
         )
     if kind == "access_revoked":
         return f"{label} paused: owner access was revoked."

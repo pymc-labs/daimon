@@ -111,7 +111,6 @@ async def _post(
         # The name is what people read; the id and the address find the server again when the
         # card is pressed.
         target=card.name,
-        watch_server=None,
         mcp_server_url=card.url,
         connection_id=card.connection_id,
         agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id)),

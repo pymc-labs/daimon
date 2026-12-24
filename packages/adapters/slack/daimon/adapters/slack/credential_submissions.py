@@ -9,7 +9,7 @@ Authorization mirrors the Discord modals exactly: requester-only for every
 kind, expiry and single-use re-checked here rather than trusted from the
 click, and — for the `repo` kind only — a shared-agent admin gate run again
 immediately before the consume. There is deliberately NO admin gate for the
-env/mcp/skill_repo kinds; see `tools/credential_requests.py` in the MCP
+env/skill_repo kinds; see `tools/credential_requests.py` in the MCP
 adapter for the documented trade.
 
 The atomic consume runs BEFORE every write and permits one in-flight attempt.
@@ -55,20 +55,18 @@ from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_env_import_rejected
 from daimon.core.credential_flow import (
     CardEdit,
-    McpConnectConfig,
     submit_env,
     submit_env_file,
-    submit_mcp,
 )
 from daimon.core.credential_requests import (
     CredentialRequestKind,
+    is_expired,
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
     consume_credential_submit,
     guard_credential_save,
     prepare_env_submit,
-    prepare_mcp_submit,
     settle_credential_submit,
     write_repo_submit,
     write_skill_repo_submit,
@@ -89,14 +87,6 @@ from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.github_visibility import is_public_repo, pat_can_access_repo
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.mcp_attach import (
-    McpConnectDecision,
-    decide_mcp_connect,
-)
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_token_connect import (
-    connect_mcp_server_with_token,
-)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
 from daimon.core.observability import capture_exception_with_scope
@@ -119,9 +109,9 @@ __all__ = [
     "ContinuationTrigger",
     "post_ephemeral",
     "refuse_if_shared_and_not_admin_for_request",
+    "refuse_retired_submission",
     "run_env_credential_submission",
     "run_env_file_credential_submission",
-    "run_mcp_credential_submission",
     "run_repo_bind_credential_submission",
     "run_skill_repo_credential_submission",
 ]
@@ -355,43 +345,6 @@ async def _replacement_refused_at_submit(
     return outcome != "allow"
 
 
-async def _decide_mcp_connect_at_submit(
-    runtime: SlackRuntime,
-    client: AsyncWebClient,
-    *,
-    row: CredentialRequestRow,
-    user_id: str,
-) -> McpConnectDecision:
-    """Re-decide an MCP token submission against the person submitting it.
-
-    Repointing a server the agent already has, or setting the agent-wide token
-    for a URL it already uses, is an `mcp_replace` attachment write: on a
-    shared agent it needs a live workspace admin. Decided before the consume.
-    A target that cannot be resolved is left to the agent-gone path, and
-    nothing may be replaced for it.
-    """
-    agent = await find_agent_by_derived_uuid(
-        runtime.anthropic,
-        tenant_id=row.tenant_id,
-        agent_id=row.agent_id,
-        records=runtime.sessionmaker,
-    )
-    if agent is None or row.mcp_server_url is None:
-        return McpConnectDecision(replaces=False, replace_allowed=False)
-    return await decide_mcp_connect(
-        runtime.sessionmaker,
-        tenant_id=row.tenant_id,
-        agent=agent,
-        agent_id=row.agent_id,
-        server_name=row.target,
-        url=row.mcp_server_url,
-        platform="slack",
-        caller=await admin_caller(client, user_id=user_id),
-        default=runtime.deployment_default,
-        shares_token=True,
-    )
-
-
 async def _validate_submission(
     runtime: SlackRuntime,
     client: AsyncWebClient,
@@ -424,7 +377,7 @@ async def _validate_submission(
             error=True,
         )
         return None
-    if row.used_at is not None or row.expires_at <= datetime.now(UTC):
+    if row.used_at is not None or is_expired(row, now=datetime.now(UTC)):
         await post_ephemeral(
             client,
             channel_id=row.parent_channel_id or channel_id,
@@ -463,6 +416,28 @@ async def _validate_submission(
         )
         return None
     return row, agent
+
+
+async def refuse_retired_submission(
+    runtime: SlackRuntime,
+    *,
+    team_id: str,
+    user_id: str,
+    channel_id: str,
+    token: str,
+    kind: CredentialRequestKind,
+) -> None:
+    """Answer a form opened before its kind was retired (`credential_requests.RETIRED_KINDS`)."""
+    if (client := await resolve_web_client(runtime, team_id=team_id)) is not None:
+        await _validate_submission(
+            runtime,
+            client,
+            token=token,
+            team_id=team_id,
+            user_id=user_id,
+            channel_id=channel_id,
+            kind=kind,
+        )
 
 
 async def run_env_credential_submission(
@@ -639,83 +614,6 @@ async def run_env_file_credential_submission(
         row=request,
         agent=agent,
         entries=entries,
-    )
-
-
-async def run_mcp_credential_submission(
-    runtime: SlackRuntime,
-    *,
-    team_id: str,
-    user_id: str,
-    channel_id: str,
-    message_ts: str,
-    token: str,
-    value: str,
-    dispatch_continuations: ContinuationTrigger,
-) -> None:
-    """Post-ack: consume, then the vault write and the agent attach.
-
-    The configuration check precedes the consume — an unconfigured daimon-mcp
-    must not spend the request. Partial states after the consume are reported
-    truthfully: token stored but not attached is not success, so it lands on
-    the card as `partial` and its continuation is recorded with no requested
-    work — the click is in the audit trail, and no turn is promised for a
-    connection that is not usable yet.
-    """
-    client = await resolve_web_client(runtime, team_id=team_id)
-    if client is None:
-        return
-    validated = await _validate_submission(
-        runtime,
-        client,
-        token=token,
-        team_id=team_id,
-        user_id=user_id,
-        channel_id=channel_id,
-        kind="mcp",
-    )
-    if validated is None:
-        return
-    request, agent = validated
-    port = _port(
-        runtime,
-        client,
-        request,
-        channel_id=channel_id,
-        user_id=user_id,
-        dispatch_continuations=dispatch_continuations,
-    )
-
-    if request.target in runtime.settings.mcp_identity.door_names:
-        return await port.reply(DOOR_CONNECTION_REFUSAL)
-
-    mcp = runtime.settings.mcp
-    if mcp.public_url is None or mcp.jwt_secret is None:
-        return await port.reply(
-            "Daimon isn't fully set up yet. Ask the operator to finish "
-            "setup, then try again. Nothing was saved."
-        )
-
-    connect, now = await prepare_mcp_submit(
-        decide=lambda: _decide_mcp_connect_at_submit(runtime, client, row=request, user_id=user_id),
-        clock=lambda: datetime.now(UTC),
-    )
-    await submit_mcp(
-        port,
-        row=request,
-        agent=agent,
-        value=value,
-        connect=connect,
-        config=McpConnectConfig(
-            anthropic=runtime.anthropic,
-            fernet=runtime.turn_deps.fernet,
-            probe=runtime.mcp_token_probe,
-            jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
-            public_url=str(mcp.public_url),
-            connect=connect_mcp_server_with_token,
-        ),
-        door_names=runtime.settings.mcp_identity.door_names,
-        now=now,
     )
 
 
