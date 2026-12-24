@@ -295,7 +295,7 @@ class TeamsApiFake:
     posted: int = 0
     channels: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     """Every team's channels, by id, as its conversation listing names them."""
-    kinds: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    kinds: dict[str, str | None] = dataclasses.field(default_factory=dict[str, str | None])
     """The kind of each of `channels` that is not a standard one."""
     names: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
     """Roster names by Entra object id; a member lookup answers with the person's name."""

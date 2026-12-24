@@ -503,6 +503,7 @@ class TeamsApp:
         self._renewals: asyncio.Task[None] | None = None
         # Lists each team's channels under it every few hours; None lists nothing.
         self._team_listing = team_listing
+        self._asked_channels: set[str] = set()
         self._channel_listing: asyncio.Task[None] | None = None
         # Reads who is in each team, and who is a guest; None leaves it unrecorded.
         self._members = members
@@ -1386,6 +1387,7 @@ class TeamsApp:
                     self._team_listing,
                     inbound,
                     tenant_id=self._tenant_id,
+                    asked=self._asked_channels,
                 ),
                 name="teams.learn-channel",
             )

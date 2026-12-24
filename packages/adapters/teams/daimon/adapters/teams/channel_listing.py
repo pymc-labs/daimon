@@ -89,22 +89,31 @@ async def learn_channel(
     inbound: TeamsInbound,
     *,
     tenant_id: uuid.UUID,
+    asked: set[str],
 ) -> None:
-    """List the team of the channel written in, when nothing has said the channel's kind yet."""
+    """List the team of the channel written in, when nothing has said the channel's kind yet.
+
+    `asked` holds the channels Teams already answered for: it may list one without a kind,
+    and later messages there must not ask again.
+    """
     if inbound.kind != "channel" or inbound.team_id is None or inbound.channel_type is not None:
+        return
+    if inbound.channel_id in asked:
         return
     async with sessionmaker() as session:
         row = await get_channel_row(
             session, tenant_id=tenant_id, platform="teams", channel_id=inbound.channel_id
         )
     if row is None or row.kind is None:
-        await _list_team(
+        listed = await _list_team(
             sessionmaker,
             team_listing,
             tenant_id=tenant_id,
             team_id=inbound.team_id,
             team_name=inbound.team_name,
         )
+        if listed is not None:
+            asked.add(inbound.channel_id)
 
 
 async def list_all_once(

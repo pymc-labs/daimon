@@ -137,14 +137,15 @@ async def test_a_message_sighting_without_a_team_keeps_the_listed_team(
 
 
 @pytest.mark.usefixtures("entra_env", "stub_bot_token")
-@pytest.mark.parametrize("kind", ["standard", "shared"])
+@pytest.mark.parametrize("kind", ["standard", "shared", None])
 async def test_a_message_in_a_channel_no_round_listed_says_what_kind_it_is(
     db_session: AsyncSession,
     service_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
-    kind: str,
+    kind: str | None,
 ) -> None:
-    """Teams names no kind on the message, so the bot asks for the team's channels, once."""
+    """Teams names no kind on the message, so the bot asks for the team's channels: once,
+    also when Teams lists the channel without a kind."""
     teams_api_fake.channels[CHANNEL_ID], teams_api_fake.kinds[CHANNEL_ID] = "Plans", kind
     await provision_tenant(service_session_factory, platform="teams", workspace_id=ENTRA_TENANT_ID)
     async with running_service(
