@@ -105,7 +105,7 @@ Who reads the room also counts:
 
 Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin asks an agent in chat to let a connection work in rooms that people from outside read. Anyone there can then use it. Such a room uses nobody's own account.
 
-A routine, a watch or a workflow has nobody there to ask. It uses what needs no question, and asks its owner once, by private message, for each connection of theirs it needs. That yes lasts until the owner stops it, and a change to the task asks again. A watch is made on a connection only in its owner's own message, a workflow gets its yes when published, and a timer you set yourself keeps your answer. If the owner loses the connection or leaves, the task stops using it and the owner, or the admins, are told once.
+A routine, a watch or a workflow has nobody there to ask. It asks its owner once, privately, for each connection of theirs it needs. That yes lasts until the owner stops it, in chat or on the task's page, and a change to the task asks again. A watch is made on a connection only in its owner's own message, a workflow gets its yes when published, and a timer you set yourself keeps your answer. If the owner loses the connection or leaves, the task stops using it and the owner, or the admins, are told once.
 
 <!-- knowledge: web -->
 A routine's or a workflow's page lists what it uses, with **Stop**. The owner's own change on the web keeps the yes.
