@@ -83,6 +83,8 @@ class Install:
     """The status the outside server answers with instead."""
     down: bool = False
     asked_with: list[str | None] = field(default_factory=list[str | None])
+    asked_provider: set[str] = field(default_factory=set[str])
+    """What the provider was asked about: the first part of each path."""
     on_update: Callable[[], httpx.Response | None] = lambda: None
     """What happens as the provider is asked to change the definition."""
 
@@ -101,6 +103,7 @@ class Install:
         fake = make_fake_ma_handler(self.state)
 
         def provider(request: httpx.Request) -> httpx.Response:
+            self.asked_provider.add(request.url.path.split("/")[2])
             if request.method == "POST":
                 if (answer := self.on_update()) is not None:
                     return answer
@@ -324,6 +327,9 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
         "wipe": "off",
     }, "tools are approved as they are, and what was off stays off"
     assert install.servers() == [], "the server left the definition"
+    assert install.asked_provider == {"agents"}, (
+        "a turn or an approval card in progress keeps its session's own servers and sign-ins"
+    )
     assert install.asked_with[-1] == "Bearer s3cret"
     async with install.sessions() as session:
         asked = await connection_requests.list_open(session, tenant_id=install.tenant_id)
