@@ -7,7 +7,7 @@ from daimon.adapters.web.agent_audit import recorded
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_tool_rule_admin
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.agent_tool_rule_admin import AgentRule
+from daimon.core.agent_tool_rule_admin import AgentRule, RuleChoice
 from daimon.core.channel_settings import connection_urls
 from daimon.core.stores.agent_tool_rules import Rule, Scope
 from fastapi import APIRouter
@@ -16,10 +16,12 @@ from pydantic import BaseModel
 
 class RulesDoc(BaseModel):
     """`active` is false while tool safety is off: only the rules of a connection's tools,
-    whose addresses are `connection_urls`, can then be changed."""
+    whose addresses are `connection_urls`, can then be changed. `choices` are the tools of the
+    workspace's connections a rule can name."""
 
     active: bool
     connection_urls: list[str]
+    choices: list[RuleChoice]
     rules: list[AgentRule]
 
 
@@ -50,7 +52,12 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
             raise edit_refusal(exc) from exc
         async with runtime.sessionmaker() as session:
             urls = await connection_urls(session, tenant_id=caller.person.tenant_id)
-        return RulesDoc(active=switched_on(), connection_urls=sorted(urls), rules=rows)
+        choices = await agent_tool_rule_admin.connection_choices(
+            change_deps(runtime).edit, actor=actor_of(caller)
+        )
+        return RulesDoc(
+            active=switched_on(), connection_urls=sorted(urls), choices=choices, rules=rows
+        )
 
     @router.put("/{agent_id}/tool-rules")
     async def put_rule(caller: Editor, agent_id: str, body: RuleBody) -> AgentRule:  # pyright: ignore[reportUnusedFunction]
