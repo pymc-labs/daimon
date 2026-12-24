@@ -25,7 +25,7 @@ from daimon.core.mux_backend import (
     TurnRuntime,
 )
 from daimon.core.pricing import ProviderPrice
-from daimon.core.session_compat import ReplaceSession
+from daimon.core.session_compat import ReplaceSession, space_binding_changed
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -57,6 +57,7 @@ from daimon.core.turn.replace_binding import (
     ENV_REF,
     BindingFacts,
     OldSession,
+    adopt_space_binding,
     binding_decision,
     recorded_facts,
     replace_binding,
@@ -597,6 +598,8 @@ async def _prepare_with_runtime(
     downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
+    if binding is not None and request.space_binding is None:
+        request = replace(request, space_binding=binding.native_refs.get("space_binding"))
     continuity = CONTINUED
     # Mounted when the session is created; a changed file replaces the session.
     env = await turn_env_file(request) if revision.profile in _MOUNTING_PROFILES else None
@@ -748,7 +751,9 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            carry=old.native_refs.get("space_binding") == request.space_binding,
+            carry=not space_binding_changed(
+                old.native_refs.get("space_binding"), request.space_binding
+            ),
             create=successor,
             now=request.now(),
             model_id=revision.model or "",
@@ -794,6 +799,11 @@ async def _prepare_with_runtime(
         native, published = await publishable(created, binding_id, era)
         await tell_skill_notices(request, split, created.native)
         binding = await store.put_binding(published, expected_generation=0)
+        backend = driver(runtime, revision, request.scope, binding)
+    if reused:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
         backend = driver(runtime, revision, request.scope, binding)
     assert native is not None and backend is not None
     if native.state == "terminated":
@@ -881,6 +891,7 @@ async def _prepare_with_runtime(
             else binding.native_refs.get("daimon_chat_session_id")
         ),
         continuity=continuity,
+        space_binding=binding.native_refs.get("space_binding"),
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
         env_sha256=binding.native_refs.get(ENV_REF),

@@ -484,6 +484,31 @@ async def test_native_preparation_binding_and_reuse(composed):
     assert len([r for r in wire.requests if r.method == "POST"]) == 1
 
 
+@pytest.mark.parametrize("final_space", ["south", ""])
+async def test_openai_adopts_room_space_without_losing_its_session(composed, final_space):
+    request, _, store, _, _ = composed
+    before = await prepare_openai(request)
+    after = await prepare_openai(replace(request, space_binding="north"))
+    assert after.reused and after.session_ref == before.session_ref
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    stale = await prepare_openai(request)
+    assert stale.session_ref == before.session_ref
+    stale_binding = await store.get_binding(slot)
+    assert stale_binding is not None and stale_binding.generation == binding.generation
+    moved = await prepare_openai(replace(request, space_binding=final_space))
+    south = await store.get_binding(slot)
+    assert not moved.reused and south is not None
+    assert south.generation == binding.generation + 1
+    assert south.native_refs["space_binding"] == final_space
+    assert moved.continuity.user_prefix == ""
+    assert moved.continuity.transfer_kind is None
+
+
 async def test_creation_unknown_is_never_resent(composed):
     request, wire, _, _, _ = composed
     wire.fail_create = True

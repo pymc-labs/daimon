@@ -779,12 +779,13 @@ def test_a_room_space_change_replaces_the_session_but_legacy_rooms_without_space
     south = make_snapshot(space_binding="south")
     assert "space_binding" not in legacy.model_dump(mode="json")
     assert _decide_session_compatibility(recorded=legacy, desired=legacy) == ReuseAsIs()
-    assert _decide_session_compatibility(recorded=legacy, desired=north) == ReplaceSession(
-        reasons=("space_binding",)
-    )
+    assert _decide_session_compatibility(recorded=legacy, desired=north) == ReuseAsIs()
     assert _decide_session_compatibility(recorded=north, desired=south) == ReplaceSession(
         reasons=("space_binding",)
     )
+    assert _decide_session_compatibility(
+        recorded=north, desired=make_snapshot(space_binding="")
+    ) == ReplaceSession(reasons=("space_binding",))
     assert fingerprint_identity(north) != fingerprint_identity(south)
 
 

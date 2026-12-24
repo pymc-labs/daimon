@@ -234,6 +234,7 @@ class Placed:
     all_readers_internal: bool = False
     fits: bool = False
     thread_confirmed: bool = False
+    room_space: str | None = None
     private_coverage: Unknown = Unknown.NOT_COLLECTED
     """Why a private answer would cover more (its history, what is elsewhere): not built yet."""
 
@@ -250,6 +251,7 @@ class Unplaced:
     trying again later may place the call. Never a refusal that stays."""
     restrictions: tuple[Restriction, ...]
     """Deny and ask only: the rules that narrow where nothing is open."""
+    room_space: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +387,7 @@ async def _decide_on(
             found.reason,
             established=found.reason not in _FOR_NOW,
             restrictions=await calculation.restrictions_in(session, operation),
+            room_space=calculation.room_space,
         )
     return Placed(
         caller,
@@ -404,6 +407,7 @@ async def _decide_on(
         all_readers_internal=found.all_readers_internal,
         fits=found.fits,
         thread_confirmed=found.thread_confirmed,
+        room_space=calculation.room_space,
     )
 
 
@@ -416,6 +420,7 @@ class PlaceCalculation:
     place: Place
     room: str | None
     discord: str | None
+    room_space: str | None
 
     async def restrictions_in(
         self, session: AsyncSession, operation: Operation
@@ -480,7 +485,8 @@ async def calculate_place_in(
         place = replace(place, standing=Standing((), found.reason), outside_room=True)
     else:
         place = place.decided(found)
-    return PlaceCalculation(facts, found, rules, workspace, place, room, discord)
+    room_space = spaces.room_space_name(facts, call, stored_named_pins=stored_named_pins)
+    return PlaceCalculation(facts, found, rules, workspace, place, room, discord, room_space)
 
 
 def _effective_room(caller: CallPlace) -> str | None:

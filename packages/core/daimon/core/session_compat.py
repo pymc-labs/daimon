@@ -240,9 +240,14 @@ def identity_change_reasons(
         # Independent of the store ids: a held place whose store failed to
         # provision mounts nothing, yet the session is still that place's.
         (recorded.memory_scope != desired.memory_scope, "memory_scope"),
-        (recorded.space_binding != desired.space_binding, "space_binding"),
+        (space_binding_changed(recorded.space_binding, desired.space_binding), "space_binding"),
     )
     return tuple(reason for differs, reason in checks if differs)
+
+
+def space_binding_changed(recorded: str | None, desired: str | None) -> bool:
+    """Only two known room states can prove a Space boundary was crossed."""
+    return recorded is not None and desired is not None and recorded != desired
 
 
 def _token_scopes_changed(

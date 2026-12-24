@@ -272,6 +272,33 @@ async def hold_slot(
         await asyncio.shield(_release(store, lease))
 
 
+async def adopt_space_binding(
+    store: StateStore,
+    slot: Slot,
+    binding: ProviderBinding,
+    space: str | None,
+    *,
+    now: datetime,
+) -> ProviderBinding:
+    """Stamp an old provider binding in place, keeping its native session and work."""
+    if space is None or binding.native_refs.get("space_binding") is not None:
+        return binding
+    async with hold_slot(store, slot, now):
+        current = await store.get_binding(slot)
+        if current != binding:
+            raise _busy(now, "binding_changed")
+        adopted = binding.model_copy(
+            update={
+                "generation": binding.generation + 1,
+                "native_refs": {**binding.native_refs, "space_binding": space},
+            }
+        )
+        try:
+            return await store.put_binding(adopted, expected_generation=binding.generation)
+        except BindingConflict as error:
+            raise _busy(now, "binding_changed") from error
+
+
 async def read_turns(scope: Scope, old: OldSession) -> OldConversation | None:
     """The old conversation's tail, or None when it cannot be read."""
     if old.backend is None or old.ref is None:

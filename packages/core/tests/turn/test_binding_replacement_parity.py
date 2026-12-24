@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from daimon.core.session_compat import ReplaceSession, UpdateInPlace
+from daimon.core.session_compat import ReplaceSession, ReuseAsIs, UpdateInPlace
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.replace_binding import (
     BINDING_FIELDS,
@@ -161,9 +161,9 @@ def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) ->
     recorded = _facts(profile)
     binding = _binding(recorded)
     assert recorded_facts(binding).space_binding is None
-    assert isinstance(
-        binding_decision(recorded_facts(binding), replace(recorded, space_binding="north")),
-        ReplaceSession,
+    assert (
+        binding_decision(recorded_facts(binding), replace(recorded, space_binding="north"))
+        == ReuseAsIs()
     )
     north = binding.model_copy(
         update={"native_refs": {**binding.native_refs, "space_binding": "north"}}
@@ -171,6 +171,10 @@ def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) ->
     assert recorded_facts(north).space_binding == "north"
     assert isinstance(
         binding_decision(recorded_facts(north), replace(recorded, space_binding="south")),
+        ReplaceSession,
+    )
+    assert isinstance(
+        binding_decision(recorded_facts(north), replace(recorded, space_binding="")),
         ReplaceSession,
     )
 
@@ -241,6 +245,15 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
     store = MemoryStateStore()
     await store.put_binding(old, expected_generation=0)
     backend = _Backend(archive_supported=True)
+    file_reads = 0
+
+    async def files(*args: object, **kwargs: object) -> object:
+        nonlocal file_reads
+        file_reads += 1
+        raise AssertionError("old files must not be read across Spaces")
+
+    backend.artifacts = SimpleNamespace(list=files)
+    uploads = SimpleNamespace(upload=files)
     ref = ResourceRef(
         id="old-session", kind="session", provider="openai", account_scope_id="scope-1"
     )
@@ -252,9 +265,10 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
         store=store, slot=SLOT, scope=SCOPE,
         old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
         reasons=("space_binding",), create=create, now=datetime.now(UTC),
-        model_id="gpt-5", agent_name="Daimon", carry=False,
+        model_id="gpt-5", agent_name="Daimon", carry=False, target_artifacts=uploads,
     )  # fmt: skip
     assert backend.reads == 0
+    assert file_reads == 0
     assert backend.ended == ["old-session"]
     assert replaced.continuity.user_prefix == ""
     assert replaced.continuity.system_blocks == ()

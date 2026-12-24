@@ -1,1 +1,1 @@
-- **Room answers follow the current Space.** Daimon stops an answer when the fitting Space changes, checks room reads again before using them, and starts a clean conversation for the room's current Space.
+- **Room answers follow the current Space.** Daimon keeps open conversations when it first records their room's Space or briefly cannot read room facts. A known Space change stops the answer and starts a clean conversation on the next turn. Room reads are checked again before the agent uses them.

@@ -325,7 +325,7 @@ class DeliveryGate:
             of_routine(row, platform=self.platform, owner=principal.account_id),
             clock=lambda: datetime.now(UTC),
         )
-        return current != expected
+        return current is not None and current != expected
 
 
 async def delivery_gate(

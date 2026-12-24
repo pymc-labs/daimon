@@ -447,6 +447,98 @@ async def test_room_space_binding_follows_the_fitting_space(certified_room: Cert
     assert await current() == ""
 
 
+async def test_room_space_binding_belongs_to_the_room_for_staff_and_guest(
+    certified_room: CertifiedRoom,
+) -> None:
+    from daimon.core.session_compat import ReuseAsIs
+    from daimon.core.turn.replace_binding import BindingFacts, binding_decision
+
+    room = certified_room
+    raw = replace(
+        room.raw,
+        roles={**room.raw.roles, "91": VR},
+        members=tuple(
+            replace(member, role_ids=("91",)) if member.id == OTHER else member
+            for member in room.raw.members
+        ),
+    )
+    room = await room.republish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+    await _set_spaces(
+        room,
+        {"north": {"member_roles": [TEAM], "guest_roles": ["91"], "rooms": [GENERAL, SMALL]}},
+    )
+    staff = await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3))
+    guest = await room_space_binding(
+        room.sessions, replace(room.caller, asker_user_id=OTHER), clock=lambda: _at(3)
+    )
+    assert (staff, guest) == ("north", "north")
+    same_session = BindingFacts(
+        "openai.persistent_workspace",
+        "openai",
+        1,
+        "agent",
+        "scope",
+        "model",
+        "plan",
+        space_binding=staff,
+    )
+    assert binding_decision(same_session, replace(same_session, space_binding=guest)) == ReuseAsIs()
+
+
+async def test_stale_room_facts_do_not_change_its_space_binding(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == "north"
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(200)) is None
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == "north"
+
+
+async def test_missing_or_unreadable_room_facts_do_not_set_a_space_binding(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    absent = replace(
+        room.raw,
+        channels=tuple(
+            channel for channel in room.raw.channels if channel.id not in (GENERAL, THREAD)
+        ),
+    )
+    await room.publish(absent, _ordinary(absent))
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) is None
+
+    class UnreadableSessions:
+        kw: dict[str, object] = {}
+
+        def __call__(self, *args: object, **kwargs: object) -> object:
+            raise ConnectionError("room facts unavailable")
+
+    assert (
+        await room_space_binding(
+            UnreadableSessions(),
+            room.caller,
+            clock=lambda: _at(3),  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+async def test_room_loses_its_space_when_an_outside_reader_has_no_guest_role(
+    certified_room: CertifiedRoom,
+) -> None:
+    room = certified_room
+    raw = replace(
+        room.raw,
+        roles={**room.raw.roles, "91": VR},
+        members=tuple(
+            replace(member, role_ids=("91",)) if member.id == OTHER else member
+            for member in room.raw.members
+        ),
+    )
+    room = await room.republish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+    assert await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3)) == ""
+
+
 @pytest.mark.parametrize("unpinned", [False, True])
 async def test_ordinary_placement_does_not_establish_a_signed_audience(
     certified_room: CertifiedRoom, unpinned: bool

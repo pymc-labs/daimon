@@ -2094,7 +2094,14 @@ async def bind_session_impl(
                 raise ScopeViolation("preparation", "provider returned a foreign prepared session")
             if runtimes is not None:
                 result = replace(result, runtime=result.runtime or runtimes.resolved)
-            return replace(result, space_binding=selected.space_binding)
+            return replace(
+                result,
+                space_binding=(
+                    result.space_binding
+                    if result.space_binding is not None
+                    else selected.space_binding
+                ),
+            )
 
         try:
             timeout = remaining_s(effective_deadline, now=now(), refuse_expired=False)

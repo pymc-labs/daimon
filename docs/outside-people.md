@@ -80,8 +80,12 @@ Everything listed for a guest room can reach its guests, including progress text
 Writes and staff-only tools stay closed in rooms with outside viewers.
 After taking away someone's Space role, also remove their view of the room and start new
 threads there, since an open thread can still show earlier messages to its viewers.
+
 If the fitting Space changes during an answer, Daimon stops posting it. The next
-request starts a clean conversation for the room's current Space. A room read is
+request starts a clean conversation for the room's current Space. A conversation
+with no Space recorded keeps its earlier work and takes the room's current Space
+on its next turn. While room facts are unavailable, Daimon keeps that conversation;
+its usual checks still decide whether a read or post may finish. A room read is
 checked again before its result reaches the agent.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow

@@ -6130,6 +6130,95 @@ async def _receiver_creation_world(
     return deps, create, transport, vaults, watch_id
 
 
+@pytest.mark.parametrize("final_room", ["south", "outside"])
+async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_moves_cleanly(
+    committing_sessionmaker, monkeypatch, final_room
+) -> None:
+    from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+    from daimon.core.spaces import from_yaml_spaces
+    from daimon.core.stores import audience_facts, discord_raw_facts
+    from daimon.core.stores.access_policy import load_access_policy
+    from daimon.core.stores.spaces import put_named_spaces
+    from daimon.core.turn.prepare import bind_session
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    admission = create.args[1]
+    kwargs = {
+        key: create.keywords[key]
+        for key in ("tenant_id", "platform", "thread_id", "session_account_id")
+    }
+    kwargs.update(external_user_id=_RECEIVER_USER, reuse_existing=True, now=lambda: _NOW)
+    try:
+        before = await create(space_binding=None)
+        after = await bind_session(deps, admission, **kwargs)
+        assert after.ma_session_id == before.ma_session_id
+        assert after.snapshot is not None and after.snapshot.space_binding == "team"
+        assert after.continuity.user_prefix == ""
+
+        stale = await bind_session(
+            deps, admission, **(kwargs | {"now": lambda: _NOW + timedelta(minutes=4)})
+        )
+        assert stale.ma_session_id == before.ma_session_id
+        assert stale.snapshot is not None and stale.snapshot.space_binding == "team"
+        fresh_again = await bind_session(deps, admission, **kwargs)
+        assert fresh_again.ma_session_id == before.ma_session_id
+
+        tenant_id = kwargs["tenant_id"]
+        async with committing_sessionmaker.begin() as db:
+            if final_room == "south":
+                policy = await load_access_policy(db, tenant_id=tenant_id)
+                changed = from_yaml_spaces(
+                    {"south": {"member_roles": [_RECEIVER_TEAM], "rooms": [_RECEIVER_ROOM]}}
+                )
+                await set_access_policy(
+                    db,
+                    tenant_id=tenant_id,
+                    policy=TenantAccessPolicy.model_validate(
+                        {**changed, "internal_role_ids": policy.internal_role_ids}
+                    ),
+                )
+                await put_named_spaces(db, tenant_id=tenant_id, rooms={"south": (_RECEIVER_ROOM,)})
+            else:
+                outsider = "730000000000000090"
+                raw = discord_raw_facts.RawFacts(
+                    _RECEIVER_GUILD,
+                    "730000000000000009",
+                    {
+                        _RECEIVER_GUILD: 0,
+                        _RECEIVER_TEAM: DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY,
+                        "91": DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY,
+                    },
+                    (
+                        discord_raw_facts.Channel(_RECEIVER_ROOM, 0),
+                        discord_raw_facts.Channel(_RECEIVER_THREAD, 11, _RECEIVER_ROOM),
+                    ),
+                    (
+                        discord_raw_facts.Member(_RECEIVER_USER, (_RECEIVER_GUILD, _RECEIVER_TEAM)),
+                        discord_raw_facts.Member(outsider, ("91",)),
+                    ),
+                )
+                generation = await audience_facts.publish_facts(
+                    db,
+                    tenant_id=tenant_id,
+                    rooms={},
+                    now=_NOW,
+                    fresh_until=_NOW + timedelta(minutes=3),
+                )
+                await discord_raw_facts.replace_raw_facts(
+                    db, tenant_id=tenant_id, facts=raw, generation=generation, now=_NOW
+                )
+        moved = await bind_session(deps, admission, **kwargs)
+        assert moved.ma_session_id != before.ma_session_id
+        assert moved.snapshot is not None
+        assert moved.snapshot.space_binding == ("south" if final_room == "south" else "")
+        assert moved.continuity.user_prefix == ""
+        assert moved.continuity.transfer_kind is None
+    finally:
+        await deps.anthropic.close()
+
+
 @pytest.mark.parametrize("management", [True, False], ids=["management", "receiver-only"])
 @pytest.mark.parametrize("outcome", ["mounted", "no-selection", "rejected", "uncertain"])
 async def test_receiver_sessions_with_signed_relays(

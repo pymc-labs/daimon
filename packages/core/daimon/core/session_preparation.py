@@ -69,6 +69,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    space_binding_changed,
     tightens_shared_memory,
 )
 from daimon.core.session_exit import ReleaseFailed
@@ -1145,6 +1146,9 @@ async def _prepare_session_for_turn_locked(
             memory_hold=admission.hold,
             model_effort=admission.model_effort,
         )
+        if space_binding is None and recorded is not None:
+            # Missing room facts cannot move an existing conversation.
+            space_binding = recorded.space_binding
         desired = desired.model_copy(update={"space_binding": space_binding})
         if fresh_start:
             decision = ReplaceSession(reasons=())
@@ -1313,7 +1317,7 @@ async def _prepare_session_for_turn_locked(
             relay_source = recorded is not None and (recorded.mcp_hold or "").endswith(":relay")
             carry = (
                 recorded is not None
-                and recorded.space_binding == desired.space_binding
+                and not space_binding_changed(recorded.space_binding, desired.space_binding)
                 and (
                     not handed_over
                     or (
@@ -1393,9 +1397,12 @@ async def _prepare_session_for_turn_locked(
 
         assert recorded is not None, "an in-place path always has a recorded snapshot"
         before = recorded
+        adopting_space = before.space_binding is None and desired.space_binding is not None
+        if adopting_space:
+            recorded = recorded.model_copy(update={"space_binding": desired.space_binding})
         confirmed = offers.confirmed
         if confirmed or isinstance(decision, ReuseAsIs):
-            recorded = record_receiver_offers(before, agent=admission.agent, markers=confirmed)
+            recorded = record_receiver_offers(recorded, agent=admission.agent, markers=confirmed)
         history_changed = recorded is not before
         applying: tuple[UpdateOp, ...] = decision.ops if isinstance(decision, UpdateInPlace) else ()
         if not any(isinstance(op, RemirrorVaultCredentials) for op in applying):
@@ -1447,12 +1454,21 @@ async def _prepare_session_for_turn_locked(
             # finished its decision; do not keep a pooled connection checked
             # out for that network round trip on every compatible turn.
             if history_changed:
-                await update_mutable_fingerprint(
-                    db,
-                    id=row.id,
-                    snapshot=recorded,
-                    mutable_fingerprint=fingerprint_mutable(recorded),
-                )
+                if adopting_space:
+                    await record_snapshot(
+                        db,
+                        id=row.id,
+                        snapshot=recorded,
+                        identity_fingerprint=fingerprint_identity(recorded),
+                        mutable_fingerprint=fingerprint_mutable(recorded),
+                    )
+                else:
+                    await update_mutable_fingerprint(
+                        db,
+                        id=row.id,
+                        snapshot=recorded,
+                        mutable_fingerprint=fingerprint_mutable(recorded),
+                    )
             await db.commit()
             try:
                 await run_ops()
@@ -1475,13 +1491,13 @@ async def _prepare_session_for_turn_locked(
                 or current_row.identity_fingerprint
                 != (
                     fingerprint_identity(recorded)
-                    if row.effective_config is None
+                    if row.effective_config is None or adopting_space
                     else row.identity_fingerprint
                 )
                 or current_row.mutable_fingerprint
                 != (
                     fingerprint_mutable(recorded)
-                    if row.effective_config is None
+                    if row.effective_config is None or adopting_space
                     else row.mutable_fingerprint
                 )
                 or current_row.fresh_start_requested_at != row.fresh_start_requested_at
@@ -1529,7 +1545,8 @@ async def _prepare_session_for_turn_locked(
                 id=row.id,
                 snapshot=result.snapshot,
                 identity_changed=(
-                    result.snapshot.repo_urls != recorded.repo_urls
+                    adopting_space
+                    or result.snapshot.repo_urls != recorded.repo_urls
                     or result.snapshot.token_repo_urls != recorded.token_repo_urls
                 ),
             )

@@ -239,11 +239,15 @@ async def test_a_changed_space_stops_the_answer_before_a_post(world: _World) -> 
     send = AsyncMock(return_value="sent")
     world.facts["room-1"] = OPEN
     await gate.guarded_output(send)()
+    current = None  # The room's Space facts are temporarily stale.
+    await gate.guarded_output(send)()
+    current = "north"
+    await gate.guarded_output(send)()
     current = "south"
     with pytest.raises(AdmissionDenied) as denied:
         await gate.guarded_output(send)()
     assert denied.value.detail == "audience_contained"
-    assert send.await_count == 1
+    assert send.await_count == 3
 
 
 async def test_an_outsider_added_between_the_internal_read_and_the_post_blocks_the_post(

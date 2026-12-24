@@ -16,7 +16,7 @@ from uuid import NAMESPACE_URL, uuid5
 import structlog
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, provider_cost_of
-from daimon.core.session_compat import ChangeReason, ReplaceSession
+from daimon.core.session_compat import ChangeReason, ReplaceSession, space_binding_changed
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
@@ -42,6 +42,7 @@ from daimon.core.turn.provider_env import PATH, turn_env_file
 from daimon.core.turn.replace_binding import (
     BindingFacts,
     OldSession,
+    adopt_space_binding,
     binding_decision,
     end_session,
     recorded_facts,
@@ -220,6 +221,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
     prior = await store.get_binding(slot)
+    if prior is not None and request.space_binding is None:
+        request = replace(request, space_binding=prior.native_refs.get("space_binding"))
     derived_id = (
         str(shared)
         if shared is not None
@@ -358,7 +361,9 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            carry=old.binding.native_refs.get("space_binding") == request.space_binding,
+            carry=not space_binding_changed(
+                old.binding.native_refs.get("space_binding"), request.space_binding
+            ),
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -474,6 +479,10 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     prior.native_refs["session"], "Gemini session differs from persisted binding"
                 )
             session_ref = session.ref
+    if prior is not None and binding is prior:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
     current = await reauthorize(request.deps, admission)
     if (
         current.origin_seal_ids != admission.origin_seal_ids
@@ -528,7 +537,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         ma_session_id=session_ref.id,
         mapping_id=None,
         watermark=None,
-        reused=prior is not None and binding is prior,
+        reused=prior is not None and continuity.state == "continued",
         session_account_id=request.session_account_id,
         _scope=scope if shared is not None else None,
         _record=record,
@@ -539,7 +548,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         # Revokes a per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
         continuity=continuity,
-        _builtins_withheld=withheld and not (prior is not None and binding is prior),
+        space_binding=binding.native_refs.get("space_binding"),
+        _builtins_withheld=withheld and not (prior is not None and continuity.state == "continued"),
         env_sha256=env.sha256 if env is not None and placed else None,
     )
 
