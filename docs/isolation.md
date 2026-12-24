@@ -131,8 +131,8 @@ A bundle needs an isolated agent. On a provider other than Claude, the first
 message carries it as a file in the agent's uploads folder, up to 10 MiB.
 
 Otherwise an isolated agent's only Daimon tools are its own memory's and, where
-open to it, the six for [connections](connections.md). It cannot ask for a yes,
-so what needs one stays closed.
+open to it, the seven for [connections](connections.md). It asks for a yes on the
+same card as any other agent.
 
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.

@@ -16,9 +16,17 @@ While it is off, Daimon offers nobody a connection or a connection tool.
 
 Anyone in the workspace can add a connection. Ask an agent in chat, with the server's address and what you want done.
 
-Daimon asks the server how people sign in, then posts one card. The card shows the server's name and address and who can use it. Only the person who asked can press it. The press adds the connection for that person alone, and opens the key form or the sign-in page if the server needs one. In a private chat it also lets the agent use the connection there. The agent then goes on with the work by itself.
+Daimon asks the server how people sign in, then posts one card. The card shows the server's name and address, and in a channel who can read the answers. Only the person who asked can press it, and they pick who the connection is for:
 
-If someone already added the address, Daimon says so to those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it.
+| Button | What happens |
+| --- | --- |
+| **For everyone here** | An admin's press shares it at once and approves the tools the card names. Anyone else's connects it for them and asks the admins to share it. In a public thread of one Space the button names the Space and shares with its people. |
+| **Only for me** | It is connected for that person, and nobody else is asked. |
+| **Cancel** | Nothing is connected. |
+
+If the server needs a key or a sign-in, the form or the link follows the press. The same press lets the agent use the connection in that conversation until tomorrow, and the agent goes on with the work by itself. Where people from outside read, there is no card: the agent says to ask it in a private chat.
+
+If someone already added the address, Daimon says so to those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it. One the person can already use needs no card.
 
 A coding tool adds a connection for the person alone, without a card.
 
@@ -95,15 +103,17 @@ An agent uses the connections of the person it works for, and only the tools an 
 
 The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
-The agent asks the person first, once in each conversation. It does not ask for a shared connection that uses nobody's own account, where only admins can change the agent or all its owners have the connection too. The answer lasts 24 hours.
+The agent asks the person first, on a card that names one connection. A yes covers that connection, for that person, in that conversation, for 24 hours. It does not ask for a shared connection that uses nobody's own account, where only admins can change the agent or all its owners have the connection too.
 
 Who reads the room also counts:
 
 | Who has the connection | Private chat | A public thread of one Space | Other rooms of the workspace |
 | --- | --- | --- | --- |
 | Everyone here | Works | Works | Works |
-| That Space | Works | Works | Does not work yet |
-| You alone, named people or another Space | Works | Does not work yet | Does not work yet |
+| That Space | Works | Works | Works after your yes |
+| You alone, named people or another Space | Works | Works after your yes | Works after your yes |
+
+In a room the agent never says that you have a connection others there do not. Name it, or ask in a private chat, to use one.
 
 Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin asks an agent in chat to let a connection work in rooms that people from outside read. Anyone there can then use it. Such a room uses nobody's own account.
 
@@ -117,7 +127,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 
 - **Ask first** (default): the agent asks that person as above.
 - **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
-- **On**: the agent does not ask in a person's own conversation with it. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. Daimon admins can still change such an agent. People who can push to a repository the agent reads can still influence it.
+- **On**: the agent does not ask in a person's own private chat with it. In a room it still asks for a connection not everyone there has. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. Daimon admins can still change such an agent. People who can push to a repository the agent reads can still influence it.
 
 <!-- knowledge: web -->
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
@@ -125,7 +135,7 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 
 Whatever this setting says, a tool set to Ask first shows the person a card before each use. The card names the tool and the connection and shows what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask, so it runs only tools with Full access. A workflow can also run a change its reviewer approved.
 
-In a room, the agent lists and names only the connections that work there.
+In a room, the agent lists only the connections that work there.
 
 Company data an operator set up for the agent is already in its conversation as tools of their own.
 
