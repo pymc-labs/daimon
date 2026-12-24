@@ -23,7 +23,7 @@ from daimon.core.connections.model import Person, Reach
 from daimon.core.permissions import agent_permissions
 from daimon.core.place_decision import Operation, Placed, decide_operation
 from daimon.core.spaces import WORKSPACE
-from daimon.core.stores import agent_owners, web_people
+from daimon.core.stores import agent_owners, web_people, workspace_members
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.connections import ShareRow
@@ -64,8 +64,10 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
     Not an account from another organisation (`foreign_home_id`, recorded once Slack or Teams
     shows one asking: a Slack Connect or other-organisation user), and not a person who only
     visits the web app. Where the Discord server names internal roles, the person must hold
-    one now (`person_standing`); a standing nobody can read counts as no. A guest inside the
-    same Slack or Teams workspace is not recorded anywhere, so they count as the team."""
+    one now (`person_standing`); a standing nobody can read counts as no. On Slack the member
+    list must say the person is not a guest (single-channel guests included): not listed, or
+    not recorded, counts as no. A guest inside the same Teams workspace is not recorded
+    anywhere yet, so they count as the team; Teams' member list comes in a later part."""
     async with sessions() as session:
         tenant_id, account_id = person.tenant_id, person.account_id
         if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
@@ -76,8 +78,23 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
         if visitor is not None and visitor.kind == "visitor":
             return False
         tenant = await get_tenant(session, tenant_id)
-        if tenant is None or tenant.platform != "discord":
-            return tenant is not None
+        if tenant is None:
+            return False
+        if tenant.platform == "slack":
+            users = await platform_external_ids(
+                session, tenant_id=tenant_id, platform="slack", account_ids=[account_id]
+            )
+            user_id = users.get(account_id)
+            guest = (
+                None
+                if user_id is None
+                else await workspace_members.member_is_guest(
+                    session, tenant_id=tenant_id, user_id=user_id
+                )
+            )
+            return guest is False
+        if tenant.platform != "discord":
+            return True
         policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
         if not policy.internal_role_ids:
             return True
