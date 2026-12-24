@@ -9,14 +9,13 @@
   organisation, a web guest or a Slack guest), on a card in chat or in the web
   app, and the first one approves the tools its card names. People add Daimon to their
   coding tool once, with one address shown in chat and on the Connections tab, and use
-  every connection they reach there. Each connection has a sign-in kind, a changes
-  setting (reads only, ask first, allowed), and tools and skills that wait for an
-  admin's review. An agent can be shared the same way. It is never given a
+  every connection they reach there. Each connection has a sign-in kind, and tools and skills that wait for an admin.
+  Each tool has a level only an admin sets: no access, ask first or full access. An agent can be shared the same way. It is never given a
   connection: it reaches what the person it works for reaches, also in their workflows, watches
   and routines and in the context asked for before each message. In a room it uses only what
   everyone there has. Where people from outside read, only what an admin opened to them works. A
   setting per agent (`agent_connections`) says whether it uses people's connections: On, Ask
-  first or Blocked. Each change waits for that person's press on a card. In chat, so does managing connections, such as sharing or
+  first or Blocked. A tool that asks first waits for that person's press on a card. In chat, so does managing connections, such as sharing or
   reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`

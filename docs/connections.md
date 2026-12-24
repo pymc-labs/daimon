@@ -61,23 +61,25 @@ In the web app, admins also decide requests on the Connections tab.
 
 Taking a share back applies at once.
 
-## Decide what a connection may change
+## Say what each tool may do
 
-Each connection has one changes setting. It starts at Reads only, or at Changes ask first when an agent added it.
+Each tool of a connection has one level, for agents and coding tools alike:
 
-| Setting | What it allows |
+| Level | What happens |
 | --- | --- |
-| Reads only | Tools reviewed as reads. Daimon refuses a tool that changes something. |
-| Changes ask first | Every reviewed tool. Daimon tells the coding tool to get the person's OK before a change. |
-| Changes allowed | Every reviewed tool, with no extra step. |
+| No access | Nobody can use the tool. |
+| Ask first | An agent asks the person on a card before each use. A coding tool is told to ask the person. |
+| Full access | The tool runs without a question. |
 
-A looser setting needs an admin, and a member's request for one waits like a share. A tighter setting applies at once.
+Only an admin sets a level, higher or lower. A tool waits until an admin does, and nobody can use it before. A tool that only reads starts with Full access, and one that changes things with Ask first. Daimon goes by what the server says, else by the tool's name.
 
-## Review tools and skills
+A tool whose text changes waits again, with its old level proposed. So does one that turns from a read into a change, with the stricter level. No access holds for every wording. The first approved share approves the tools its card names, with the levels it shows. A later share approves none.
 
-Daimon hides each tool a server lists until an admin reviews it as a read or a change, or turns it off. A server may word a tool differently for each person: each wording is reviewed once, a new or changed one waits, and approved ones stay offered. A tool turned off stays off in every wording. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
+An agent's or a channel's [tool rule](permissions.md) can only make a level stricter.
 
-A server's instructions, its notes on using its tools, are reviewed like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
+## Review instructions and skills
+
+A server's instructions, its notes on using its tools, wait like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -89,7 +91,7 @@ Removing a connection deletes it with its shares, reviews, saved key and people'
 
 ## Use connections through an agent
 
-An agent uses the connections of the person it works for, and only the tools an admin approved. While a connection is yours alone, the agent can use all its tools for you. No agent is given a connection, and none keeps its address or key.
+An agent uses the connections of the person it works for, and only the tools an admin allowed. While a connection is yours alone, the agent can use all its tools for you. No agent is given a connection, and none keeps its address or key.
 
 The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
@@ -121,7 +123,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-Each change asks the person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. A connection set to Changes allowed does not ask, unless it uses the person's own account. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. In a routine or a workflow, [tool safety](permissions.md) decides what may change.
+Whatever this setting says, a tool set to Ask first shows the person a card before each use. The card names the tool and the connection and shows what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask, so it runs only tools with Full access. A workflow can also run a change its reviewer approved.
 
 In a room, the agent lists and names only the connections that work there.
 
@@ -147,7 +149,7 @@ In the web app, the **Use from a coding tool** button on the Connections tab sho
 
 The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. For company data, ask an agent from the coding tool. [The hub](plugin.md) page says how.
 
-`find_tools` searches their tools. `use_tool` runs a tool an admin reviewed as a read, or one the server marks as a read while only you reach the connection. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
+`find_tools` searches their tools. `use_tool` runs a tool that only reads. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
 
 ## Sign in to a connection
 
