@@ -51,6 +51,7 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.agent_servers import named
 from daimon.core.authz import Subject
+from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
@@ -148,6 +149,10 @@ async def _tool_rule_target(
     return tenant_id, agent, url, str(principal.id)
 
 
+def _rules_on(rt: CliRuntime) -> bool:
+    return rt.settings.tool_safety.enabled and rt.settings.tool_safety.agent_rules
+
+
 @tool_rules_app.command("list")
 def tool_rules_list_command(
     ctx: typer.Context,
@@ -165,13 +170,19 @@ def tool_rules_list_command(
                 rows = await tool_rules_store.list_rules(
                     session, tenant_id=tenant_id, agent_id=agent.id, channel_id=channel
                 )
+                urls = await connection_urls(session, tenant_id=tenant_id)
+            idle = [
+                row
+                for row in rows
+                if not rule_counts(urls, row.server_url, tool_safety=_rules_on(rt))
+            ]
             emit_rows(
                 console,
                 rows,
                 columns=("tool_key", "channel_id", "rule", "scope", "server_url", "revision"),
                 as_json=as_json,
             )
-            if not rt.settings.tool_safety.agent_rules:
+            if idle:
                 console.print(
                     "Agent tool rules are inactive until "
                     "DAIMON_TOOL_SAFETY__AGENT_RULES is enabled."
@@ -212,11 +223,16 @@ def tool_rules_set_command(
                     set_by=actor,
                     actor=Subject(is_admin=True, operator=True),
                 )
+                counts = rule_counts(
+                    await connection_urls(session, tenant_id=tenant_id),
+                    url,
+                    tool_safety=_rules_on(rt),
+                )
             console.print(
                 f"{agent_name} {tool_key} channel={channel or 'all'}: "
                 f"{row.rule} ({row.scope}), revision {row.revision}"
             )
-            if not rt.settings.tool_safety.agent_rules:
+            if not counts:
                 console.print("Inactive until DAIMON_TOOL_SAFETY__AGENT_RULES is enabled.")
 
     run_cli(_run(), console=console)

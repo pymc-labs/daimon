@@ -25,3 +25,4 @@
   Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,
   and add `use_my_connections` and `make_change` where you pin Daimon's tools by name.
+  An agent's tool rules for a connection's tools now count even with tool safety or agent rules off, so rules saved earlier for these tools take effect.

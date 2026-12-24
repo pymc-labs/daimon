@@ -57,6 +57,7 @@ from daimon.core.rule_views import binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import SkillRef
 from daimon.core.stores import agent_tool_rules as tool_rules
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores import mux_state
 from daimon.core.stores import thread_agent_bindings as bindings
 from daimon.core.stores.access_policy import (
@@ -285,6 +286,18 @@ async def tool_server_url(
     raise ChannelChangeRefused(_BAD_TOOL, kind="invalid", reason="bad_tool")
 
 
+async def connection_urls(session: AsyncSession, *, tenant_id: uuid.UUID) -> frozenset[str]:
+    """The addresses of the workspace's connections, read once for `rule_counts`."""
+    rows = await connection_store.list_connections(session, tenant_id=tenant_id)
+    return frozenset(c.url for c in rows)
+
+
+def rule_counts(urls: frozenset[str], server_url: str, *, tool_safety: bool) -> bool:
+    """Whether a rule for the server at `server_url` can be kept: tool safety and agent rules
+    are on, or the address is one of the connections' `urls`, whose rules always count."""
+    return tool_safety or server_url in urls
+
+
 async def set_tool_rule(
     sessionmaker: async_sessionmaker[AsyncSession],
     actor: ChannelActor,
@@ -299,11 +312,9 @@ async def set_tool_rule(
 ) -> tool_rules.AgentToolRule:
     """Set (None: clear) `agent`'s rule for `tool_key` in this channel.
 
-    Refused while tool safety is off; `expected_revision` is the rule's own compare.
-    The rule's history table records it.
+    While tool safety is off only a connection's rule can be set or cleared; any other is
+    refused. `expected_revision` is the rule's own compare. The rule's history table records it.
     """
-    if not tool_safety:
-        raise ChannelChangeRefused(_TOOL_SAFETY_OFF, kind="invalid", reason="tool_safety_off")
     async with sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=actor.tenant_id)
     decision = authorize(
@@ -323,13 +334,22 @@ async def set_tool_rule(
             tool_key=tool_key,
             channel_id=channel_id,
         )
-        url = (
-            existing.server_url
-            if existing is not None and rule is None
-            else await tool_server_url(
-                session, tenant_id=actor.tenant_id, agent=agent, tool_key=tool_key
+        url: str | None
+        try:
+            url = (
+                existing.server_url
+                if existing is not None and rule is None
+                else await tool_server_url(
+                    session, tenant_id=actor.tenant_id, agent=agent, tool_key=tool_key
+                )
             )
-        )
+        except ChannelChangeRefused:
+            if tool_safety:
+                raise
+            url = None
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
+        if url is None or not rule_counts(urls, url, tool_safety=tool_safety):
+            raise ChannelChangeRefused(_TOOL_SAFETY_OFF, kind="invalid", reason="tool_safety_off")
         try:
             row = await tool_rules.set_rule(
                 session,

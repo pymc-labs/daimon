@@ -24,7 +24,7 @@ beforeEach(() => {
 
 describe("ToolRulesPanel", () => {
   it("changes a rule's scope with the revision it read", async () => {
-    vi.mocked(api.get).mockResolvedValue({ active: true, rules: [{ tool: "notes/write", rule: "ask", scope: "chat", revision: 2 }] } as never)
+    vi.mocked(api.get).mockResolvedValue({ active: true, connection_urls: [], rules: [{ tool: "notes/write", rule: "ask", scope: "chat", revision: 2, active: true }] } as never)
     vi.mocked(api.put).mockResolvedValue({} as never)
     render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
     await userEvent.click((await screen.findAllByRole("combobox", { name: "Applies to" }))[0]!)
@@ -32,11 +32,39 @@ describe("ToolRulesPanel", () => {
     await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/agents/ag_w/tool-rules", { tool: "notes/write", rule: "ask", scope: "chat_and_routines", expected_revision: 2 }))
   })
 
-  it("only reads while tool safety is off", async () => {
-    vi.mocked(api.get).mockResolvedValue({ active: false, rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1 }] } as never)
+  it("only reads other servers' rules while tool safety is off", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: [], rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1, active: false }] } as never)
     render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
     expect(await screen.findByText("Read only")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Clear" })).toBeDisabled()
     expect(screen.queryByRole("button", { name: "Add" })).toBeNull()
+  })
+
+  it("still changes a connection's rule while tool safety is off, without offering allow", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: ["https://notes.example.com/mcp"], rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1, active: true }] } as never)
+    vi.mocked(api.put).mockResolvedValue({} as never)
+    const withUrl = { ...agent, mcp_servers: [{ key: "notes", name: "Notes", url: "https://notes.example.com/mcp", tools: [{ name: "write" }] }] } as unknown as Agent
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} agent={withUrl} config={withUrl} /></QueryClientProvider>)
+    await userEvent.click(await screen.findByRole("button", { name: "Clear" }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/agents/ag_w/tool-rules", { tool: "notes/write", rule: null, scope: "chat", expected_revision: 1 }))
+    const rules = screen.getAllByRole("combobox", { name: "Rule" })
+    await userEvent.click(rules[rules.length - 1]!)
+    expect(await screen.findByRole("option", { name: "Ask" })).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: "Allow" })).toBeNull()
+  })
+
+  it("shows a stored allow on a connection's row while tool safety is off", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: ["https://notes.example.com/mcp"], rules: [{ tool: "notes/write", rule: "allow", scope: "chat", revision: 1, active: true }] } as never)
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
+    await userEvent.click((await screen.findAllByRole("combobox", { name: "Rule" }))[0]!)
+    expect(await screen.findByRole("option", { name: "Allow" })).toBeInTheDocument()
+  })
+
+  it("offers no allow on a row that has none while tool safety is off", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: ["https://notes.example.com/mcp"], rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1, active: true }] } as never)
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
+    await userEvent.click((await screen.findAllByRole("combobox", { name: "Rule" }))[0]!)
+    expect(await screen.findByRole("option", { name: "Ask" })).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: "Allow" })).toBeNull()
   })
 })

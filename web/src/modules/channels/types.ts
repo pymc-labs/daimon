@@ -149,7 +149,7 @@ export type ChannelApprovals = {
 }
 export type CostFooter = { shown: boolean; editable: boolean }
 export type ThreadOverrideKind = "participation" | "progress_plans" | "thread_rule" | "handoff"
-export type ToolRule = { agent: string; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number }
+export type ToolRule = { agent: string; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
 /** `key` is a day (YYYY-MM-DD), an agent id or a person id; null when unknown. */
 export type SpendAmount = { key: string | null; name: string | null; usd: number; estimated?: boolean }
 
@@ -159,8 +159,8 @@ export type ChannelSettings = {
   progress_plans: ChannelSwitch
   approvals: ChannelApprovals
   skills: { skill_id: string; name: string }[]
-  /** `editable` is false while tool safety is off, or for members. */
-  tool_rules: { editable: boolean; rules: ToolRule[] }
+  /** `editable` is false for members. `active` is tool safety with agent rules; while it is off only rules for the connections' `connection_urls` count and can be changed. */
+  tool_rules: { editable: boolean; active: boolean; connection_urls: string[]; rules: ToolRule[] }
   provider_pin: { backend: string; model: string | null; model_label: string | null; local: number } | null
   /** The models an admin may pin, `value` as `provider:id`; empty for a member. */
   pin_choices: { value: string; label: string; provider: string; group: string; price: string | null }[]

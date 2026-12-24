@@ -8,15 +8,18 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_tool_rule_admin
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_tool_rule_admin import AgentRule
+from daimon.core.channel_settings import connection_urls
 from daimon.core.stores.agent_tool_rules import Rule, Scope
 from fastapi import APIRouter
 from pydantic import BaseModel
 
 
 class RulesDoc(BaseModel):
-    """`active` is false while tool safety is off: the rules can be read, not changed."""
+    """`active` is false while tool safety is off: only the rules of a connection's tools,
+    whose addresses are `connection_urls`, can then be changed."""
 
     active: bool
+    connection_urls: list[str]
     rules: list[AgentRule]
 
 
@@ -31,15 +34,23 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/agents")
     safety = runtime.settings.tool_safety
 
+    def switched_on() -> bool:
+        return safety.enabled and safety.agent_rules
+
     @router.get("/{agent_id}/tool-rules")
     async def rules(caller: Viewer, agent_id: str) -> RulesDoc:  # pyright: ignore[reportUnusedFunction]
         try:
             rows = await agent_tool_rule_admin.list_agent_rules(
-                change_deps(runtime).edit, actor=actor_of(caller), ma_agent_id=agent_id
+                change_deps(runtime).edit,
+                actor=actor_of(caller),
+                ma_agent_id=agent_id,
+                enabled=switched_on(),
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        return RulesDoc(active=safety.enabled and safety.agent_rules, rules=rows)
+        async with runtime.sessionmaker() as session:
+            urls = await connection_urls(session, tenant_id=caller.person.tenant_id)
+        return RulesDoc(active=switched_on(), connection_urls=sorted(urls), rules=rows)
 
     @router.put("/{agent_id}/tool-rules")
     async def put_rule(caller: Editor, agent_id: str, body: RuleBody) -> AgentRule:  # pyright: ignore[reportUnusedFunction]
@@ -52,7 +63,7 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
                 rule=body.rule,
                 scope=body.scope,
                 expected_revision=body.expected_revision,
-                enabled=safety.enabled and safety.agent_rules,
+                enabled=switched_on(),
                 audited=recorded(runtime, caller, "Changed tool rule", body.tool),
             )
         except AgentEditError as exc:

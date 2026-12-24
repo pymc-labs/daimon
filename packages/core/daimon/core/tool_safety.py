@@ -727,7 +727,8 @@ class ToolSafetyPolicy(BaseModel):
         description=(
             "Apply workspace-admin tool rules for individual agents and MCP tools: third-party "
             "tools, and Daimon's own daimon-mcp/<tool> (ask and deny). "
-            "Off by default; stored rules remain editable but inactive until enabled."
+            "Off by default; stored rules remain editable but inactive until enabled, "
+            "except for a connection's tools, whose ask and deny rules always count."
         ),
     )
     effects: dict[str, ToolEffect] = Field(

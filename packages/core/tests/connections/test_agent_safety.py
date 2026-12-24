@@ -380,3 +380,96 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
         agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
     )
     assert await decide(renamed, READ, {}) != "allow", "a rule nobody can read does not allow"
+
+
+# --- The agent's rules for a connection hold with the switches off -------------------------
+
+OFF = ToolSafetyPolicy(enabled=False)
+RULES_OFF = ToolSafetyPolicy(enabled=True, agent_rules=False)
+RULES_ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+
+async def _keep(asking: World, key: str, rule: str, *, url: str | None = None) -> None:
+    async with asking.sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session, tenant_id=asking.tenant.id, agent_id=AGENT, agent_name="Analyst",
+            tool_key=key, server_url=url or connection().url, rule=rule,  # type: ignore[arg-type]
+            set_by="admin", actor=Subject(is_admin=True),
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("policy", [OFF, RULES_OFF], ids=["safety_off", "agent_rules_off"])
+@pytest.mark.parametrize(
+    ("key", "rule", "attended", "verdict"),
+    [
+        ("tracker/list_issues", "deny", True, "deny"),
+        ("tracker/list_issues", "ask", True, "ask"),
+        ("tracker/list_issues", "ask", False, "deny"),
+        ("tracker/*", "deny", True, "deny"),
+        ("tracker/*", "ask", True, "ask"),
+        ("tracker/*", "ask", False, "deny"),
+        ("tracker/list_issues", "allow", True, "allow"),
+        ("tracker/*", "allow", True, "allow"),
+    ],
+    ids=["deny", "ask", "ask_unattended", "all_deny", "all_ask", "all_ask_unattended",
+         "allow", "all_allow"],
+)  # fmt: skip
+async def test_an_agent_rule_for_a_connection_counts_with_both_switches_off(
+    asking: World, policy: ToolSafetyPolicy, key: str, rule: str, attended: bool, verdict: str
+) -> None:
+    """Claim 6: "ask" and "deny" for the tool or for all of the connection hold at once."""
+    await _keep(asking, key, rule)
+    decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
+    assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+@pytest.mark.parametrize(("policy", "verdict"), [(OFF, "allow"), (RULES_OFF, "ask")])
+async def test_a_stored_allow_takes_no_card_away_while_the_switches_are_off(
+    asking: World, policy: ToolSafetyPolicy, verdict: str
+) -> None:
+    """Claim 6: an "allow" that never counted does not start to; a change still has its card."""
+    await _keep(asking, "tracker/create_issue", "allow")
+    decide = inner_verdict(asking.sessions, policy, asking.turn())
+    assert await decide(_tracker(connection()), WRITE, {}) == verdict
+
+
+@pytest.mark.parametrize(
+    ("tool", "every", "verdict"),
+    [("allow", "deny", "deny"), ("ask", "deny", "deny"), ("deny", "ask", "deny"),
+     ("allow", "ask", "ask"), ("deny", "allow", "deny")],
+)  # fmt: skip
+@pytest.mark.parametrize("policy", [OFF, RULES_ON], ids=["switches_off", "switches_on"])
+async def test_the_stricter_of_the_tool_s_and_the_connection_s_rule_wins(
+    asking: World, policy: ToolSafetyPolicy, tool: str, every: str, verdict: str
+) -> None:
+    """Claim 6: a rule for the tool and one for `tracker/*` at once."""
+    await _keep(asking, "tracker/list_issues", tool)
+    await _keep(asking, "tracker/*", every)
+    decide = inner_verdict(asking.sessions, policy, asking.turn())
+    assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+async def test_a_rule_for_another_address_does_not_count_while_the_switches_are_off(
+    asking: World,
+) -> None:
+    """Claim 6: the name alone is not enough; the rule is for one address."""
+    await _keep(asking, "tracker/*", "deny", url="https://other.example.com/mcp")
+    decide = inner_verdict(asking.sessions, OFF, asking.turn())
+    assert await decide(_tracker(connection()), READ, {}) == "allow"
+
+
+class _Down:
+    """A session source whose database cannot be reached."""
+
+    def __call__(self) -> Any:
+        raise RuntimeError("down")
+
+
+@pytest.mark.parametrize("policy", [OFF, RULES_OFF], ids=["safety_off", "agent_rules_off"])
+@pytest.mark.parametrize(("attended", "verdict"), [(True, "ask"), (False, "deny")])
+async def test_a_rule_nobody_can_read_refuses_with_the_switches_off(
+    asking: World, policy: ToolSafetyPolicy, attended: bool, verdict: str
+) -> None:
+    """Claim 6: an unreadable rule never lets a call through."""
+    decide = inner_verdict(_Down(), policy, asking.turn(asked=attended))  # type: ignore[arg-type]
+    assert await decide(_tracker(connection()), READ, {}) == verdict
