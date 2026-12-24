@@ -140,7 +140,7 @@ def request_card(
     (`connections.move`): the admin lets everyone here use it, or picks people in the web app."""
     rid = entry.request.id
     if used_by:
-        url = None if web is None else web.mcp_server()
+        url = None if web is None else web.connections()
         choose = () if url is None else (CardButton(label="Choose", style="link", url=url),)
         everyone = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
         return _card(
@@ -160,7 +160,7 @@ def request_card(
         if entry.first_share
         else (CardButton(label="Approve", style="primary", custom_id=_id(rid, "approve")),)
     )
-    url = None if web is None else web.mcp_server()
+    url = None if web is None else web.connections()
     return _card(
         f"🔐 {_ask(entry)}",
         tuple(_facts(entry, asker=asker, who=who, owner=owner)),

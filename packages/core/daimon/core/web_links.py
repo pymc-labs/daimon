@@ -42,7 +42,7 @@ LinkKey = Literal[
     "credits",
     "spend",
     "allowance",
-    "mcp_server",
+    "connections",
     "connection_request",
     "integrations",
     "github",
@@ -76,9 +76,11 @@ DEEP_LINKS: Final[Mapping[LinkKey, DeepLink]] = {
     "credits": DeepLink("/credits", None, "credits", "credits.view_own"),
     "spend": DeepLink("/credits/spend", None, "credits", "credits.view_own"),
     "allowance": DeepLink("/credits/allowances", "allowance", "credits", "credits.manage"),
-    "mcp_server": DeepLink("/integrations/mcp", "server", "integrations", "integrations.view"),
+    "connections": DeepLink(
+        "/integrations/connections", "connection", "integrations", "connections.use"
+    ),
     "connection_request": DeepLink(
-        "/integrations/mcp", "request", "integrations", "connections.use"
+        "/integrations/connections", "request", "integrations", "connections.use"
     ),
     "integrations": DeepLink("/integrations", None, "integrations", "integrations.view"),
     "github": DeepLink("/integrations/github", None, "integrations", "integrations.view"),
@@ -186,8 +188,9 @@ class TenantLinks:
     def allowance(self, allowance_id: str | None = None) -> str | None:
         return self._url("allowance", None, allowance_id)
 
-    def mcp_server(self, server_key: str | None = None) -> str | None:
-        return self._url("mcp_server", None, server_key)
+    def connections(self, connection_id: str | None = None) -> str | None:
+        """The Connections page, or one connection's panel on it."""
+        return self._url("connections", None, connection_id)
 
     def connection_request(self, request_id: uuid.UUID | str) -> str | None:
         """A person's own open request about a connection, in Connections."""

@@ -32,3 +32,6 @@
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,
   and add `use_my_connections` and `make_change` where you pin Daimon's tools by name.
   An agent's tool rules for a connection's tools now count even with tool safety or agent rules off, so rules saved earlier for these tools take effect.
+  In the web app the Tool servers tab is now Connections, and the old address opens it. An agent
+  has one Connections card in place of adding servers, where a person sets On, Ask first or
+  Blocked (only a server admin picks On); the profile lists sign-ins to connections.

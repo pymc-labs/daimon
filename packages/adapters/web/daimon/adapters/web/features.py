@@ -73,6 +73,8 @@ class FeatureChangeBody(BaseModel):
 class FeaturesDoc(BaseModel):
     platform: str
     features: list[dict[str, Any]]
+    server_admin: bool = False
+    """Whether the caller may set a server-admin-only value (`admin_for` with no action) here."""
 
 
 def features_router(runtime: WebRuntime) -> APIRouter:
@@ -144,6 +146,18 @@ def features_router(runtime: WebRuntime) -> APIRouter:
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
 
+    async def admin_of(
+        caller: WebCaller, needed: str | None, action: DelegatedAction | None
+    ) -> bool:
+        """A workspace owner or admin may do a delegated action; with no action only a
+        server admin (a platform admin or the chat workspace's own admin) may."""
+        workspace_admin = needed in caller.capabilities and is_admin(caller.role)
+        if not workspace_admin:
+            return False
+        async with runtime.sessionmaker() as db:
+            platform_admin = await server_admin(db, caller.person)
+        return admin_for_action(platform_admin=platform_admin, daimon_admin=True, action=action)
+
     @router.get("/schema")
     async def schema(caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
         return feature_schema()
@@ -168,6 +182,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
         return FeaturesDoc(
             platform=place.platform,
             features=[view_json(v, place.platform) for v in present(views)],
+            server_admin=await admin_of(caller, _NEEDED["agent"], None),
         )
 
     @router.put("")
@@ -207,14 +222,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
         account = caller.person.account_id
 
         async def admin_for(action: DelegatedAction | None) -> bool:
-            """A workspace owner or admin may do a delegated action; with no action only a
-            server admin (a platform admin or the chat workspace's own admin) may."""
-            workspace_admin = needed in caller.capabilities and is_admin(caller.role)
-            if not workspace_admin:
-                return False
-            async with runtime.sessionmaker() as db:
-                platform_admin = await server_admin(db, caller.person)
-            return admin_for_action(platform_admin=platform_admin, daimon_admin=True, action=action)
+            return await admin_of(caller, needed, action)
 
         async def owns(agent_id: str) -> bool:
             async with runtime.sessionmaker() as db:

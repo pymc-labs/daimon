@@ -33,7 +33,8 @@ export type FeatureView = {
   fallback?: "backend"
 }
 
-export type FeaturesDoc = { platform: string; features: FeatureView[] }
+/** `server_admin`: whether the caller may set a value only a server admin may pick, such as On for an agent's connections. */
+export type FeaturesDoc = { platform: string; features: FeatureView[]; server_admin?: boolean }
 
 /** Where to read or change: nothing is the workspace; an agent, a channel or a thread of a channel. */
 export type FeaturePlace = { agent?: string; channel?: string; thread?: string }

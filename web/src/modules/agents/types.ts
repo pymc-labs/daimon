@@ -127,7 +127,7 @@ export type AgentVersion = { version: number; at: string; by: PersonRef; note: s
 /** The files of a custom skill version; a null `content` is a binary or large file, kept as is. */
 export type SkillFiles = { skill_id: string; version: string; files: { path: string; size: number; content: string | null }[] }
 
-export type Template = { id: string; name: string; purpose: string; icon: string; skills: number; servers: number; model: string }
+export type Template = { id: string; name: string; purpose: string; icon: string; skills: number; model: string }
 
 export type Catalog = { models: CatalogModel[]; skills: Skill[]; channels: Place[]; tools: { name: string; label: string }[] }
 

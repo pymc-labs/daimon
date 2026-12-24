@@ -20,6 +20,7 @@ vi.mock("../usePendingPreview", () => ({ usePendingPreview: () => ({ data: undef
 const agent = { id: "ag_w", model: { backend: "managed", id: "m" }, nodes: [] } as unknown as Agent
 const props = { node: "features", agent, config: agent as unknown as AgentConfig, ro: false, changed: new Set<string>(), update: vi.fn(), select: vi.fn() }
 const KEYS = [["monitor_direct_messages", "Monitor direct messages"], ["monitor_mcp", "Monitor coding tools"]]
+const ALL = [...KEYS, ["agent_connections", "Connections for this agent"]]
 const schema = ([key, name]: string[]) => ({
   key, name, category: "guardrails", categoryName: "Guardrails", values: [{ value: "on", label: "On" }, { value: "off", label: "Off" }],
   default: "off", tiers: ["deployment", "workspace", "agent"], lockable: [], platforms: [], threadAnyone: false, native: false, doc: "",
@@ -28,8 +29,8 @@ const view = ([key]: string[]) => ({ key, tiers: [{ tier: "agent", value: "defau
 
 function serve(reads: boolean) {
   vi.mocked(api.get).mockImplementation(async (path: string) => {
-    if (path === "/api/features/schema") return KEYS.map(schema)
-    if (path.startsWith("/api/features")) return { platform: "discord", features: KEYS.map(view) }
+    if (path === "/api/features/schema") return ALL.map(schema)
+    if (path.startsWith("/api/features")) return { platform: "discord", features: ALL.map(view) }
     if (!reads) throw new ApiError(403, "Only workspace admins can read monitored conversations.")
     return { id: "ag_w", name: "W", direct_messages: { on: true, since: "2026-05-01T09:00:00Z" }, coding_tools: { on: false, since: null } }
   })
@@ -51,6 +52,13 @@ describe("Inspector features panel monitoring rows", () => {
     for (const [, name] of KEYS) expect(await screen.findByRole("combobox", { name })).toBeInTheDocument()
     expect(await screen.findByText(/^Since /)).toBeInTheDocument()
     expect(await screen.findByRole("link", { name: "View activity" })).toHaveAttribute("href", "/admin/monitoring?agent=ag_w")
+  })
+
+  it("leaves the agent's connections setting to its own card", async () => {
+    serve(true)
+    show()
+    await screen.findByRole("combobox", { name: "Monitor coding tools" })
+    expect(screen.queryByText("Connections for this agent")).toBeNull()
   })
 
   it("shows the switches without the admin extras to an agent owner who is no workspace admin", async () => {

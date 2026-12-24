@@ -92,18 +92,6 @@ export function useApplyUpdate(agentId: string) {
   })
 }
 
-/** Store or remove the token an agent's MCP server is called with. */
-export function useServerToken(agentId: string, key: string) {
-  const qc = useQueryClient()
-  const done = () => { void qc.invalidateQueries({ queryKey: ["agents", agentId], exact: true }); void qc.invalidateQueries({ queryKey: ["agents", agentId, "draft"] }) }
-  const fail = (e: Error) => toast.error(e.message)
-  const path = `/api/agents/${agentId}/mcp/${encodeURIComponent(key)}/token`
-  return {
-    save: useMutation({ mutationFn: (token: string) => api.put(path, { token }), onSuccess: done, onError: fail }),
-    remove: useMutation({ mutationFn: () => api.del(path), onSuccess: done, onError: fail }),
-  }
-}
-
 const nodeKey = (agentId: string, kind: string) => ["agents", agentId, "nodes", kind] as const
 const nodePath = (agentId: string, kind: string) => `/api/agents/${agentId}/nodes/${kind}`
 

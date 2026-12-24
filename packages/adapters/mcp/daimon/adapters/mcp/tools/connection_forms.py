@@ -228,7 +228,7 @@ async def sign_in_to_connection_impl(
             raise ToolError(conn.text)
         conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
-        gone = await calls.end_sign_in(deps, actor.person, conn.id)
+        gone = await calls.end_sign_in(deps.upstream.sessions, actor.person, conn.id)
         return (
             f"You are signed out of {conn.name}."
             if gone

@@ -86,7 +86,7 @@ class Scene:
         )
 
     def link(self, row: CredentialRequestRow) -> str:
-        page = f"https://app.example.com/w/{self.turns.tenant.id}/integrations/mcp"
+        page = f"https://app.example.com/w/{self.turns.tenant.id}/integrations/connections"
         return f"{page}?request={row.idempotency_key}"
 
     async def add(
