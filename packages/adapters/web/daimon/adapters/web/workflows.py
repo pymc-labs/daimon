@@ -30,6 +30,7 @@ from daimon.adapters.web.routines import reachable_channels_of
 from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.channel_audience import channels_with_outsiders
+from daimon.core.door_selection import declared_policy
 from daimon.core.routine_files import FileGone, read_file
 from daimon.core.stores import tenants
 from daimon.core.stores import web_chat as chat_store
@@ -184,21 +185,25 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         async with runtime.sessionmaker() as db:
             tenant = await tenants.get_tenant(db, tenant_id)
             platform = tenant.platform if tenant is not None else ""
+            workspace = f"{platform}:{tenant.external_id}" if tenant is not None else ""
             people = await catalog.people(db, tenant_id)
             shared = await channels_with_outsiders(db, tenant_id=tenant_id, platform=platform)
             reachable = await reachable_channels_of(runtime, db, caller, platform)
+        policy = declared_policy(runtime.settings)
         agents: list[catalog.AgentOption] = []
         tools: dict[str, catalog.ToolOption] = {}
         for agent in sorted(await usable_agents(caller), key=lambda a: a.name.lower()):
             # `server/*` names no tool to pick; a spec may still name one under it.
             ids = [t for t in catalog.agent_tool_ids(agent) if not t.endswith("/*")]
+            data = catalog.data_tool_ids(runtime.settings, agent, workspace)
+            ids += [t for t in data if policy.data_tools[t] != "unusable"]
             for tool_id in ids:
                 tools.setdefault(
                     tool_id,
                     catalog.ToolOption(
                         id=tool_id,
                         label=tool_label(tool_id),
-                        writes=tool_facts(runtime.settings.tool_safety, tool_id).writes,
+                        writes=tool_facts(policy, tool_id).writes,
                     ),
                 )
             agents.append(
