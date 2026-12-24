@@ -34,7 +34,7 @@ from daimon.core.purge import purge_account
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_owners, connection_consents, connector_tokens, web_roles
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import set_role
+from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -717,3 +717,19 @@ async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(wo
     ids = {"tenant_id": world.tenant.id, "agent_id": AGENT}
     assert await rule.member_owners(world.sessions, **ids) == frozenset()
     assert await rule.member_owners(_unreadable(), **ids) is None, "nobody can say, so it asks"
+
+
+async def test_an_owner_with_two_logins_on_the_platform_still_ends_on(world: World) -> None:
+    """Their going ends On for their agents, however many logins they had."""
+    who = await _own(world, "owner", Role.ADMIN)
+    async with world.sessions.begin() as s:
+        account = await get_account(s, who)
+        assert account is not None
+        await make_platform_principal(
+            s, platform="discord", external_id="u3", tenant=world.tenant, account=account
+        )
+    await world.set("agent_connections", "on")
+    assert _open(await world.ready())
+    async with world.sessions.begin() as s:
+        await rule.end_on_for_owner(s, account_id=who)
+    assert not _open(await world.ready()), "On was cleared, so the agent asks first"

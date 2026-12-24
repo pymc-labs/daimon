@@ -40,7 +40,7 @@ from daimon.core.place_decision import (
 )
 from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_consents import ConsentKey, PlaceKind
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.connector_tokens import get_connector_token
@@ -698,7 +698,7 @@ async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> N
     """Before an owner's account goes: an agent they own asks first again. A co-owner's going
     could leave only admins, and a primary owner's leaves the agent with no owner yet, which
     `member_owners` cannot name; this makes either wait for a new decision."""
-    account = await get_account_with_tenant(session, account_id=account_id)
+    account = await get_account(session, account_id)
     if account is None:
         return
     tenant_id = account.tenant_id
