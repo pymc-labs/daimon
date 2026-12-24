@@ -89,7 +89,7 @@ def migrate_flat_layout(
         if path.is_symlink() or not path.is_dir():
             continue
         if _is_notebook_tree(path):
-            # Already so for every tree the host made; hides anything ambiguous.
+            # Hides anything ambiguous; a real notebook gets its mode back at its next open.
             os.chmod(path, SLUG_TREE_MODE)
         else:
             shutil.rmtree(path, ignore_errors=True)
@@ -177,16 +177,18 @@ def _is_notebook_tree(path: Path) -> bool:
     """Whether a folder named ``*_workspace`` is a notebook, not flat scratch.
 
     A slug may end in ``_workspace``. The flat layout made ``<slug>_workspace/``
-    with links to the notebook's files, ``data -> ../<slug>.data`` among them. A
-    nested tree holds the real files. A folder that could be either is kept:
-    deleting a notebook loses its source and attachments.
+    with two links, ``data -> ../<slug>.data`` and ``<slug>.py -> ../<slug>.py``;
+    either one is proof. A nested tree holds the real files. A folder that could
+    be either is kept: deleting a notebook loses its source and attachments.
     """
-    source, data = path / "notebook.py", path / "data"
+    source, slug = path / "notebook.py", path.name.removesuffix("_workspace")
     if source.is_file() and not source.is_symlink():
         return True
-    flat_link = Path("..") / f"{path.name.removesuffix('_workspace')}.data"
-    if data.is_symlink() and data.readlink() == flat_link:
-        return False
+    flat_links = {"data": f"{slug}.data", f"{slug}.py": f"{slug}.py"}
+    for name, target in flat_links.items():
+        link = path / name
+        if link.is_symlink() and link.readlink() == Path("..") / target:
+            return False
     return any(os.path.lexists(path / name) for name in ("data", "workspace", "home"))
 
 

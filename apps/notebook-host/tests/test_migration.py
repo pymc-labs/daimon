@@ -252,7 +252,10 @@ def test_migrate_moves_a_notebook_onto_the_name_of_another_ones_scratch(
         (tmp_path / f"{name}.py").write_bytes(name.encode())
     (tmp_path / f"{slug}.data").mkdir()
     (tmp_path / f"{slug}.data" / "x.csv").write_bytes(b"kept")
-    _flat_scratch(tmp_path, slug)
+    # A cell can replace one link by a real folder; the other still tells.
+    scratch = _flat_scratch(tmp_path, slug)
+    (scratch / "data").unlink()
+    (scratch / "data").mkdir()
     _flat_scratch(tmp_path, f"{slug}_workspace")
 
     assert _migrate(tmp_path) == [slug, f"{slug}_workspace"]
