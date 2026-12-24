@@ -192,7 +192,12 @@ async def change(
             return await retrieve_agent(client, agent_id, scope=scope, records=sessions)
         payload = _payload(fresh, without, plus)
         return await update_agent(
-            client, agent_id, version=fresh.version, payload=payload, scope=scope
+            client,
+            agent_id,
+            version=fresh.version,
+            payload=payload,
+            scope=scope,
+            records=sessions,
         )
 
     try:
