@@ -71,7 +71,7 @@ export function ConnectionTools({ c }: { c: Connection }) {
 function Tool({ t, level, onPick, disabled, waiting }: { t: ConnectionTool; level: Level | null; onPick?: (k: Level) => void; disabled?: boolean; waiting?: boolean }) {
   return (
     <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.level === "none" && "opacity-60")}>
-      {t.instructions ? <Notes text={t.description} /> : (
+      {t.instructions ? <Notes title={t.level === null ? t.name : undefined} text={t.description} /> : (
         <div className="min-w-0 flex-1 basis-40">
           <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
           <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
@@ -92,12 +92,13 @@ function Tool({ t, level, onPick, disabled, waiting }: { t: ConnectionTool; leve
   )
 }
 
-/** A server's instructions: the first lines, and the rest behind Show more. */
-function Notes({ text }: { text: string }) {
+/** A server's instructions: the first lines, and the rest behind Show more. Among the waiting tools they carry a title. */
+function Notes({ title, text }: { title?: string; text: string }) {
   const [all, setAll] = useState(false)
   const long = text.length > 240 || text.split("\n").length > 3
   return (
     <div className="min-w-0 flex-1 basis-60">
+      {title && <div className="text-sm font-medium">{title}</div>}
       <div className={cn("text-sm break-words whitespace-pre-line", long && !all && "line-clamp-3")}>{text}</div>
       {long && <Button variant="ghost" size="xs" className="-ml-2 text-muted-foreground" onClick={() => setAll(!all)}>{all ? <>Show less<ChevronUp /></> : <>Show more<ChevronDown /></>}</Button>}
     </div>
