@@ -35,6 +35,8 @@ from .test_company_data_changes import pinned_identity as pinned_identity
 from .test_company_data_changes import sessions as sessions
 from .test_company_data_changes import sql, switch
 from .test_file_edits import FILE, OTHER, Receiver
+from .test_own_app_changes import Own
+from .test_own_app_changes import own as own
 
 ALLOWED = 'Daimon can edit "Q4 plan" for 30 more minutes, up to 100 more edits.'
 OVER = 'The permission to edit "Q4 plan" is over.'
@@ -423,3 +425,19 @@ async def test_the_agent_sees_the_file_tools_and_never_the_one_that_reads_its_fa
 def public_pem(key: Ed25519PrivateKey) -> str:
     encoding, form = serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     return key.public_key().public_bytes(encoding, form).decode()
+
+
+async def test_a_file_opens_with_one_yes_for_the_person_s_own_apps(app: App, own: Own) -> None:
+    for name in ("doc_outline", "doc_facts", "doc_edit"):
+        await own.level(name, "ask")
+    edit = {"file": FILE, "text": "Beta"}
+    refused, said = await own.change("doc_edit", **edit)
+    assert refused and "allow_document_edits" in said and "From your own apps" in said
+    assert (await own.change("doc_outline", file=FILE))[0], "a read needs the same yes"
+    assert await app.yes() == (False, ALLOWED)
+    assert not (await own.change("doc_outline", file=FILE))[0]
+    assert not (await own.change("doc_edit", **edit))[0]
+    assert (await app.edit())[0], "a conversation of an agent asks for itself"
+    await app.hub("stop_document_edits")
+    refused, said = await own.change("doc_edit", **edit)
+    assert refused and "allow_document_edits" in said
