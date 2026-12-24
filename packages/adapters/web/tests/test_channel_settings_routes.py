@@ -9,8 +9,11 @@ from pathlib import Path
 import pytest
 from daimon.adapters.web import channels as channels_module
 from daimon.core import routine_service
+from daimon.core.authz import Subject
 from daimon.core.config import Settings, TurnSettings
 from daimon.core.routine_service import RoutineRefused
+from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.builders import new_routine
@@ -58,6 +61,36 @@ async def test_the_channel_settings_carry_a_link_and_the_tool_rule_state(
     assert settings["tool_rules"]["editable"] is True, (
         "an admin may keep rules for a connection with tool safety off"
     )
+
+
+async def test_the_channel_settings_say_which_tool_rules_count_with_tool_safety_off(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Claim 6: the rule of a connection's address counts, any other does not."""
+    notes, plain = "https://notes.example.com/mcp", "https://plain.example.com/mcp"
+    async with _channels(web_client, db_session_factory, tmp_path) as admin:
+        tenant_id = admin.ws.tenant_id
+        async with db_session_factory.begin() as db:
+            await create_connection(
+                db, tenant_id=tenant_id, key="notes", name="Notes", sign_in="none", url=notes,
+                signed_server=None, added_by=None,
+            )  # fmt: skip
+            for key, url in (("notes/write", notes), ("plain/read", plain)):
+                await agent_tool_rules.set_rule(
+                    db, tenant_id=tenant_id, agent_id=str(AGENT_ID), agent_name="helper",
+                    tool_key=key, channel_id="c1", server_url=url, rule="deny",
+                    set_by="admin", actor=Subject(is_admin=True),
+                )  # fmt: skip
+        settings = (await admin.client.get("/api/channels/c1/settings")).json()
+
+    rules = settings["tool_rules"]
+    assert rules["editable"] is True and rules["active"] is False
+    assert rules["connection_urls"] == [notes]
+    assert {r["tool"]: r["active"] for r in rules["rules"]} == {
+        "notes/write": True, "plain/read": False,
+    }  # fmt: skip
 
 
 async def test_workspace_defaults_give_value_and_source_apart(

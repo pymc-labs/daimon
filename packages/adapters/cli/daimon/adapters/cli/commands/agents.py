@@ -51,7 +51,7 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.agent_servers import named
 from daimon.core.authz import Subject
-from daimon.core.channel_settings import rule_counts
+from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
@@ -170,16 +170,12 @@ def tool_rules_list_command(
                 rows = await tool_rules_store.list_rules(
                     session, tenant_id=tenant_id, agent_id=agent.id, channel_id=channel
                 )
-                idle = [
-                    row
-                    for row in rows
-                    if not await rule_counts(
-                        session,
-                        tenant_id=tenant_id,
-                        server_url=row.server_url,
-                        tool_safety=_rules_on(rt),
-                    )
-                ]
+                urls = await connection_urls(session, tenant_id=tenant_id)
+            idle = [
+                row
+                for row in rows
+                if not rule_counts(urls, row.server_url, tool_safety=_rules_on(rt))
+            ]
             emit_rows(
                 console,
                 rows,
@@ -227,8 +223,10 @@ def tool_rules_set_command(
                     set_by=actor,
                     actor=Subject(is_admin=True, operator=True),
                 )
-                counts = await rule_counts(
-                    session, tenant_id=tenant_id, server_url=url, tool_safety=_rules_on(rt)
+                counts = rule_counts(
+                    await connection_urls(session, tenant_id=tenant_id),
+                    url,
+                    tool_safety=_rules_on(rt),
                 )
             console.print(
                 f"{agent_name} {tool_key} channel={channel or 'all'}: "

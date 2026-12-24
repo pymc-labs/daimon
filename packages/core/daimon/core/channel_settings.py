@@ -286,17 +286,16 @@ async def tool_server_url(
     raise ChannelChangeRefused(_BAD_TOOL, kind="invalid", reason="bad_tool")
 
 
-async def rule_counts(
-    session: AsyncSession, *, tenant_id: uuid.UUID, server_url: str, tool_safety: bool
-) -> bool:
+async def connection_urls(session: AsyncSession, *, tenant_id: uuid.UUID) -> frozenset[str]:
+    """The addresses of the workspace's connections, read once for `rule_counts`."""
+    rows = await connection_store.list_connections(session, tenant_id=tenant_id)
+    return frozenset(c.url for c in rows)
+
+
+def rule_counts(urls: frozenset[str], server_url: str, *, tool_safety: bool) -> bool:
     """Whether a rule for the server at `server_url` can be kept: tool safety and agent rules
-    are on, or the address is a connection's, whose rules always count."""
-    if tool_safety:
-        return True
-    return any(
-        c.url == server_url
-        for c in await connection_store.list_connections(session, tenant_id=tenant_id)
-    )
+    are on, or the address is one of the connections' `urls`, whose rules always count."""
+    return tool_safety or server_url in urls
 
 
 async def set_tool_rule(
@@ -348,9 +347,8 @@ async def set_tool_rule(
             if tool_safety:
                 raise
             url = None
-        if url is None or not await rule_counts(
-            session, tenant_id=actor.tenant_id, server_url=url, tool_safety=tool_safety
-        ):
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
+        if url is None or not rule_counts(urls, url, tool_safety=tool_safety):
             raise ChannelChangeRefused(_TOOL_SAFETY_OFF, kind="invalid", reason="tool_safety_off")
         try:
             row = await tool_rules.set_rule(

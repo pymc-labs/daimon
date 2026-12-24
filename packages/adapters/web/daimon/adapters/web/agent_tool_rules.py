@@ -8,7 +8,7 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_tool_rule_admin
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_tool_rule_admin import AgentRule
-from daimon.core.stores import connections
+from daimon.core.channel_settings import connection_urls
 from daimon.core.stores.agent_tool_rules import Rule, Scope
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -49,13 +49,8 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
         async with runtime.sessionmaker() as session:
-            urls = [
-                c.url
-                for c in await connections.list_connections(
-                    session, tenant_id=caller.person.tenant_id
-                )
-            ]
-        return RulesDoc(active=switched_on(), connection_urls=urls, rules=rows)
+            urls = await connection_urls(session, tenant_id=caller.person.tenant_id)
+        return RulesDoc(active=switched_on(), connection_urls=sorted(urls), rules=rows)
 
     @router.put("/{agent_id}/tool-rules")
     async def put_rule(caller: Editor, agent_id: str, body: RuleBody) -> AgentRule:  # pyright: ignore[reportUnusedFunction]

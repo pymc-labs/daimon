@@ -12,7 +12,7 @@ from daimon.core.agent_admin import require_admin
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
-from daimon.core.channel_settings import rule_counts, tool_server_url
+from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
 from daimon.core.stores import agent_tool_rules as store
 from pydantic import BaseModel, ConfigDict
 
@@ -45,13 +45,9 @@ async def list_agent_rules(
         rows = await store.list_rules(
             session, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
         )
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
         return [
-            _doc(
-                r,
-                active=await rule_counts(
-                    session, tenant_id=actor.tenant_id, server_url=r.server_url, tool_safety=enabled
-                ),
-            )
+            _doc(r, active=rule_counts(urls, r.server_url, tool_safety=enabled))
             for r in rows
             if r.channel_id is None
         ]
@@ -94,9 +90,8 @@ async def set_agent_rule(
             if enabled:
                 raise AgentEditError(str(exc), kind="invalid") from exc
             url = None
-        if url is None or not await rule_counts(
-            session, tenant_id=actor.tenant_id, server_url=url, tool_safety=enabled
-        ):
+        urls = await connection_urls(session, tenant_id=actor.tenant_id)
+        if url is None or not rule_counts(urls, url, tool_safety=enabled):
             raise AgentEditError(_OFF, kind="invalid")
         try:
             row = await store.set_rule(
