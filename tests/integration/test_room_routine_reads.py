@@ -213,10 +213,6 @@ async def _finished(world: World, routine: RoutineRow) -> RoutineRow:
     return finished
 
 
-def _asked(world: World) -> int:
-    return sum(envelope["method"] == "tools/call" for envelope, _, _ in world.wire.calls)
-
-
 def _during_the_fire(world: World, work: Callable[[], Awaitable[None]]) -> list[object]:
     """The agent does `work` as the prompt reaches it, then answers. How `work` ended."""
     world.next_stream = session_turn_sse(
@@ -237,7 +233,7 @@ async def _assert_refused(
 ) -> None:
     """The decision about the call says why; nothing reaches the server."""
     (registration,) = eligible_door_registrations(world.settings)
-    before = _asked(world)
+    before = world.asked()
     with pytest.raises(ReadRefused) as refused:
         await decide_read(
             world.sessions,
@@ -253,7 +249,7 @@ async def _assert_refused(
     if own:
         answer = await world.through_connection("use_tool", tool, {})
         assert answer["isError"] is True
-    assert _asked(world) == before
+    assert world.asked() == before
 
 
 @pytest.mark.parametrize(
@@ -489,7 +485,7 @@ async def test_second_room_read_obeys_current_agent_pin(world: World) -> None:
     await _tick(world)
     _done_once(ended)
     assert (await _finished(world, routine)).delivery_payload == "There are 28."
-    assert _asked(world) == 1
+    assert world.asked() == 1
 
 
 @pytest.mark.parametrize("scenario", ["guest", "paused", "edited", "moved"])
@@ -562,7 +558,7 @@ async def test_room_routine_refuses_when_access_changes(world: World, scenario: 
     await _tick(world)
     finished = await _finished(world, routine)
     _done_once(ended)
-    assert _asked(world) == 0
+    assert world.asked() == 0
     if scenario == "moved":
         assert finished.destination_id == SMALL and finished.delivery_payload is None
     elif scenario == "guest":
