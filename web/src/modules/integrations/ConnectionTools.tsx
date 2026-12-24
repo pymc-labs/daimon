@@ -32,7 +32,7 @@ export function ConnectionTools({ c }: { c: Connection }) {
     <>
       {waiting.length > 0 && (
         <Block title="Waiting for approval">
-          <div className="-mx-2 divide-y">{waiting.map((t) => <Tool key={t.name} t={t} level={proposed(t)} onPick={(k) => setPicked({ ...picked, [t.name]: k })} disabled={approve.isPending} />)}</div>
+          <div className="-mx-2 divide-y">{waiting.map((t, i) => <Tool key={`${t.name}-${i}`} t={t} level={proposed(t)} onPick={(k) => setPicked({ ...picked, [t.name]: k })} disabled={approve.isPending} />)}</div>
           <div className="mt-3 flex justify-end max-sm:[&>button]:w-full">
             <Button size="sm" disabled={approve.isPending} onClick={() => approve.mutate(Object.fromEntries(waiting.map((t) => [t.name, proposed(t)])))}>{approve.isPending ? "Approving" : "Approve"}</Button>
           </div>
@@ -44,7 +44,7 @@ export function ConnectionTools({ c }: { c: Connection }) {
             const levels = new Set(ts.map((t) => level(t)))
             return (
               <div key={kind} className="mb-3 last:mb-0">
-                <div className="flex min-h-8 items-center gap-2 border-b pb-1">
+                <div className="-mx-2 flex min-h-8 items-center gap-2 border-b px-2 pb-1">
                   <span className="text-sm font-medium">{KIND[kind]}</span>
                   <span className="text-xs text-muted-foreground">{ts.length}</span>
                   {review && (
@@ -55,14 +55,14 @@ export function ConnectionTools({ c }: { c: Connection }) {
                   )}
                 </div>
                 <div className="-mx-2 divide-y">
-                  {ts.map((t) => <Tool key={t.name} t={t} level={level(t)} onPick={review ? (k) => save.mutate({ [t.name]: k }) : undefined} disabled={save.isPending} waiting={t.level === null && (c.shares.length > 0)} />)}
+                  {ts.map((t, i) => <Tool key={`${t.name}-${i}`} t={t} level={level(t)} onPick={review ? (k) => save.mutate({ [t.name]: k }) : undefined} disabled={save.isPending} waiting={t.level === null && (c.shares.length > 0)} />)}
                 </div>
               </div>
             )
           })}
         </Block>
       )}
-      {notes.length > 0 && <Block title="Server instructions"><div className="-mx-2 divide-y">{notes.map((t) => <Tool key={t.name} t={t} level={level(t)} onPick={review ? (k) => save.mutate({ [t.name]: k }) : undefined} disabled={save.isPending} />)}</div></Block>}
+      {notes.length > 0 && <Block title="Server instructions"><div className="-mx-2 divide-y">{notes.map((t, i) => <Tool key={`${t.name}-${i}`} t={t} level={level(t)} onPick={review ? (k) => save.mutate({ [t.name]: k }) : undefined} disabled={save.isPending} />)}</div></Block>}
     </>
   )
 }
@@ -80,7 +80,7 @@ function Tool({ t, level, onPick, disabled, waiting }: { t: ConnectionTool; leve
       <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
         {waiting && <WaitingPill />}
         {t.chat_only && <Pill>Only in chat</Pill>}
-        {!t.instructions && t.highest === "ask" && <span className="text-xs text-muted-foreground">Always asks a person</span>}
+        {onPick && !t.instructions && t.highest === "ask" && <span className="text-xs text-muted-foreground">Always asks a person</span>}
         {onPick ? (
           <Select value={level ?? ""} onValueChange={(v) => onPick(v as Level)} disabled={disabled}>
             <SelectTrigger size="sm" aria-label={`${t.name} level`} className="w-32"><SelectValue /></SelectTrigger>

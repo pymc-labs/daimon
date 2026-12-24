@@ -182,7 +182,6 @@ class Can(BaseModel):
 
 class Connection(Row):
     url: str | None
-    signed_server: str | None
     skills: SkillsMode
     created_at: datetime
     has_key: bool
@@ -443,7 +442,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Connection(
             **known.row(found.entry).model_dump(),
             url=shown_address(actor, conn),
-            signed_server=conn.signed_server,
             skills=conn.skills,
             created_at=conn.created_at,
             has_key=conn.key_ciphertext is not None,

@@ -267,8 +267,8 @@ export type KnowledgeStores = { shared: boolean; channels: MemoryPlace[] }
 
 /** An agent's own rule on one tool (`connection/tool`), for every channel; `revision` 0 is no rule yet. */
 export type AgentToolRule = { tool: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
-/** `active` is tool safety with agent rules; while it is off only rules for the connections' `connection_urls` can be kept. */
-/** `choices` are the tools of the workspace's connections a rule can name. */
+/** `active` is tool safety with agent rules; while it is off only rules for the connections' `connection_urls` can be kept.
+ * `choices` are the tools of the workspace's connections a rule can name. */
 export type AgentToolRules = { active: boolean; connection_urls: string[]; choices: { tool: string; label: string }[]; rules: AgentToolRule[] }
 
 /** The Google Workspace identity bound to an agent by its operator; shown, never changed here. */

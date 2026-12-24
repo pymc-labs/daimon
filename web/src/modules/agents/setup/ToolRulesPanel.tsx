@@ -3,6 +3,7 @@ import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Mono } from "@/components/common"
+import { Picker } from "@/components/picker"
 import { Pill } from "../bits"
 import { Section, type Props } from "../inspector/parts"
 import type { AgentToolRule } from "../types"
@@ -57,7 +58,7 @@ export function ToolRulesPanel({ agent, config }: Props) {
         {data.data?.rules.some((r) => !r.active) && <div className="text-xs text-muted-foreground">Read only</div>}
         {tools.length > 0 && (
           <div className="space-y-1.5">
-            <Pick value={draft.tool} options={tools.filter(([k]) => !data.data?.rules.some((r) => r.tool === k && r.rule))} label="Tool" onChange={(tool) => setDraft({ ...draft, tool })} />
+            <Picker label="Tool" items={tools.filter(([k]) => !data.data?.rules.some((r) => r.tool === k && r.rule)).map(([id, label]) => ({ id, label }))} value={draft.tool} onPick={(tool) => setDraft({ ...draft, tool })} />
             <div className="flex flex-wrap items-center gap-1.5">
               <Pick value={draft.rule} options={ruleOptions(active)} label="Rule" className="w-24" onChange={(rule) => setDraft({ ...draft, rule })} />
               <Pick value={draft.scope} options={Object.entries(SCOPES) as [AgentToolRule["scope"], string][]} label="Applies to" className="w-44" onChange={(scope) => setDraft({ ...draft, scope })} />

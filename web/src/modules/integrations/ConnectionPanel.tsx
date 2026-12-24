@@ -100,7 +100,6 @@ function Details({ c }: { c: Connection }) {
       )}
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
       {c.sign_in === "person" && <Row label="Your sign-in"><SignInRow c={c} /></Row>}
-      {c.signed_server && <Row label="Server">{c.signed_server}</Row>}
       {c.can.review && (
         <Row label="Skills">
           <Select value={c.skills} onValueChange={(v) => change.mutate(v as SkillsMode)} disabled={change.isPending}>
@@ -152,7 +151,7 @@ function Outside({ c }: { c: Connection }) {
   return (
     <Block title="People from outside">
       <label className="flex min-h-8 items-center justify-between gap-3 text-sm">
-        <span className="min-w-0">Anyone who asks in a room people from outside read may use it</span>
+        <span className="min-w-0">Anyone can use it in rooms people from outside read</span>
         <Switch checked={on} disabled={set.isPending} onCheckedChange={(v) => set.mutate(v)} aria-label="People from outside" />
       </label>
     </Block>
@@ -195,9 +194,9 @@ function SignInRow({ c }: { c: Connection }) {
   )
 }
 
-/** Requests about this connection, decided without leaving the drawer. */
+/** Requests to share this connection, decided without leaving the drawer. New tools and skills are approved where they are listed. */
 function PanelRequests({ c }: { c: Connection }) {
-  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id)
+  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
   if (!mine.length) return null
   return (
     <Block title="Requests">

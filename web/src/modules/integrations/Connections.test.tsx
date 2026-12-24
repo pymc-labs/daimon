@@ -19,7 +19,7 @@ const list: Connections = { connections: [row("docs", "Docs search"), { ...row("
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 const open: Connection = {
-  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), has_key: false,
+  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", skills: "review", created_at: new Date().toISOString(), has_key: false,
   signed_in: true, outside: false, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, review: true, outside: false }, note: null,
 }
 

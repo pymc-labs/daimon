@@ -87,7 +87,6 @@ export type Connections = {
 export type Connection = ConnectionRow & {
   /** The whole address; null unless the reader manages the connection, and for an operator's signed server. */
   url: string | null
-  signed_server: string | null
   skills: SkillsMode
   created_at: string
   /** The shared key is saved; never the key itself. */

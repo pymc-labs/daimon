@@ -1,4 +1,4 @@
-import { Check, Plus, X } from "lucide-react"
+import { Check, ChevronDown, Plus, X } from "lucide-react"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -8,6 +8,43 @@ import { cn } from "@/lib/utils"
 
 /** `node` replaces the icon and label in a chip, e.g. a link. */
 export type PickItem = { id: string; label: string; icon?: React.ReactNode; node?: React.ReactNode }
+
+/** One item from a list too long for a select: it looks like one, and the list can be searched. */
+export function Picker({ items, value, onPick, label, placeholder = "Search", disabled, className }: {
+  items: PickItem[]; value: string; onPick: (id: string) => void
+  /** Names the field, and stands in it while nothing is picked. */
+  label: string
+  placeholder?: string; disabled?: boolean; className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const picked = items.find((i) => i.id === value)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button variant="outline" size="sm" role="combobox" aria-expanded={open} aria-label={label} disabled={disabled} className={cn("w-full justify-between px-2.5 font-normal", !picked && "text-muted-foreground", className)}>
+          <span className="truncate">{picked?.label ?? label}</span><ChevronDown className="size-4 text-muted-foreground" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="w-(--radix-popover-trigger-width) min-w-64 p-0" align="start">
+        <Command>
+          <CommandInput placeholder={placeholder} />
+          <CommandList className="max-h-64">
+            <CommandEmpty>No match</CommandEmpty>
+            <CommandGroup>
+              {items.map((i) => (
+                <CommandItem key={i.id} value={`${i.label} ${i.id}`} onSelect={() => { onPick(i.id); setOpen(false) }}>
+                  {i.icon}
+                  <span className="truncate">{i.label}</span>
+                  <Check className={cn("ml-auto", i.id !== value && "invisible")} />
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  )
+}
 
 /**
  * Picked items as removable chips, then `+ Add`: a searchable list where picking an item toggles it.

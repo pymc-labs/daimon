@@ -248,7 +248,7 @@ function detail(r: Rec): Connection {
   const mine = r.added_by?.id === m.id
   const all = writer() || (mine && !approved(r))
   return {
-    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
+    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: all ? r.tools : r.tools.filter((t) => t.level && t.level !== "none" && !t.instructions), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
     knowledge: r.knowledge, outside: !!r.outside,
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer(), outside: !!writer() && !r.kept && !r.withdrawn },
