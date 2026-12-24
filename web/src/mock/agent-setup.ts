@@ -4,6 +4,7 @@ import { http, HttpResponse } from "msw"
 import { CODING_CLIENTS } from "@/modules/agents/setup/clients"
 import type { AgentKey, AgentToolRule, CodingKey, ConnectBatch, ConnectStatus, MintedCodingKey } from "@/modules/agents/types"
 import { roster } from "./agents"
+import { ruleChoices } from "./integrations"
 import { forbidden, notFound, unauthorized, wait } from "./util"
 import { PEOPLE } from "./world"
 
@@ -130,7 +131,7 @@ export const agentSetupHandlers = [
     await wait()
     if (!isAdmin()) return forbidden("Tool rules are for admins.")
     if (!roster.find(String(params.id))) return notFound()
-    return HttpResponse.json({ active: true, connection_urls: [], rules: RULES.get(String(params.id)) ?? [] })
+    return HttpResponse.json({ active: true, connection_urls: [], choices: ruleChoices(), rules: RULES.get(String(params.id)) ?? [] })
   }),
   http.put("/api/agents/:id/tool-rules", async ({ params, request }) => {
     await wait()

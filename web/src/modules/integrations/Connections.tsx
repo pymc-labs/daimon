@@ -66,16 +66,20 @@ function CodingToolAddress({ address }: { address: string }) {
 function List({ d }: { d: Data }) {
   const [search, setSearch] = useParam("find")
   const [status, setStatus] = useListParam("status")
+  const [space, setSpace] = useListParam("space")
   const [, open] = useParam("connection")
   const needle = (search ?? "").toLowerCase()
-  const shown = d.connections.filter((c) => (!needle || `${c.name} ${c.host}`.toLowerCase().includes(needle)) && (!status.length || status.includes(c.status)))
+  // A Space's view: what its members reach, the connections kept to it and the ones everyone here has.
+  const spaces = [...new Map(d.connections.flatMap((c) => c.spaces).map((s) => [s.id, s])).values()]
+  const shown = d.connections.filter((c) => (!needle || `${c.name} ${c.host}`.toLowerCase().includes(needle)) && (!status.length || status.includes(c.status)) && (!space.length || c.everyone || c.spaces.some((s) => space.includes(s.id))))
   return (
     <>
       {d.connections.length > 0 && (
         <FilterBar className="px-0 pt-0">
           <SearchInput value={search} onChange={(v) => setSearch(v || null)} className="w-48" />
           <Facet label="Status" value={status} onChange={setStatus} options={Object.entries(STATUS).map(([value, label]) => ({ value, label }))} />
-          <span className="ml-auto text-xs text-muted-foreground tabular max-sm:hidden">{status.length || needle ? `${shown.length} of ${d.connections.length}` : plural(shown.length, "connection")}</span>
+          {spaces.length > 0 && <Facet single label="Space" value={space} onChange={setSpace} options={spaces.map((s) => ({ value: s.id, label: s.name }))} />}
+          <span className="ml-auto text-xs text-muted-foreground tabular max-sm:hidden">{status.length || space.length || needle ? `${shown.length} of ${d.connections.length}` : plural(shown.length, "connection")}</span>
         </FilterBar>
       )}
       {!d.connections.length ? (

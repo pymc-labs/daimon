@@ -47,7 +47,13 @@ export type Ref = { id: string; name: string }
 /** `person` or `space` names who the share is for; both are null for everyone. */
 export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null; state: "pending" | "approved" }
 /** One wording of a tool, or the server's instructions (`instructions`). `level` is null while it waits for an admin; `suggested` is then the level an approval gives it. */
-export type ConnectionTool = { name: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean }
+export type ConnectionTool = {
+  name: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean
+  /** The most an admin may give it: `ask` for a tool that always asks a person. */
+  highest: Level
+  /** It never runs from a person's own app. */
+  chat_only: boolean
+}
 export type ConnectionSkill = { uri: string; name: string; state: "waiting" | "approved" }
 
 /** One row of the list. `shares` holds approved and waiting shares; `waiting` counts what an admin still has to review. */
@@ -62,6 +68,9 @@ export type ConnectionRow = {
   shares: Share[]
   /** Only a Space can have it, never everyone or one person. */
   spaces_only: boolean
+  /** Who has it, among what the reader may know: every approved share for who manages it, else those that give it to them. */
+  everyone: boolean
+  spaces: Ref[]
   /** Null for a server the operator set up. */
   added_by: Ref | null
   mine: boolean
@@ -85,10 +94,13 @@ export type Connection = ConnectionRow & {
   has_key: boolean
   /** The reader's own sign-in, for "Each person signs in". */
   signed_in: boolean
+  /** People from outside use it where they read. */
+  outside: boolean
   tools: ConnectionTool[]
   skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]
-  can: { edit: boolean; resume: boolean; review: boolean }
+  /** `outside`: the reader may switch it for people from outside, which only an admin may and never for a connection kept to Spaces. */
+  can: { edit: boolean; resume: boolean; review: boolean; outside: boolean }
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }

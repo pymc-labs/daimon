@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Globe, User, Users } from "lucide-react"
 import { useState } from "react"
 
+import { PanelSection } from "@/components/panel"
 import { MultiPicker, type PickItem } from "@/components/picker"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -47,5 +48,18 @@ export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [], 
       }}
       onRemove={(id) => { const s = byKey.get(id); if (s) onRemove(s) }}
     />
+  )
+}
+
+/** A titled block of the drawer with room for one control at the title's right. */
+export function Block({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <PanelSection>
+      <div className={cn("mb-2 flex items-center gap-2", action && "min-h-7")}>
+        <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
+        <div className="ml-auto">{action}</div>
+      </div>
+      {children}
+    </PanelSection>
   )
 }

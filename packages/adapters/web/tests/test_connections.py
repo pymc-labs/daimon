@@ -28,6 +28,7 @@ from daimon.core.stores import security_audit
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow, WebPersonRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.web_people import list_people
 from daimon.testing.connect_contract import CONTRACT, Card, Places, Told, Who
@@ -51,10 +52,21 @@ ROOT = "https://daimon.example.com"
 _DB = {"url": "postgresql+asyncpg://u:p@h/db"}
 
 
+LEDGER: dict[str, Any] = {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
+    "audience": "ledger", "workspaces": ["discord:g-1"],
+    "door": {
+        "tools": [["summary", "read"], ["book", "needs_a_person"], ["post", "write"]],
+        "from_apps": {"book": "chat_only", "post": "everyday"},
+    },
+}  # fmt: skip
+
+
 def _settings(*, on: bool = True) -> Settings:
     features = {"connections": "on"} if on else {}
     mcp = {"public_url": f"{ROOT}/mcp"}
-    return Settings(_env_file=None, database=_DB, features=features, mcp=mcp)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    identity = {"servers": [LEDGER]}
+    return Settings(_env_file=None, database=_DB, features=features, mcp=mcp, mcp_identity=identity)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.fixture(autouse=True)
@@ -472,3 +484,121 @@ async def test_the_card_does_what_it_does_in_every_chat(
             "member": Person(owner.tenant_id, other.account_id, "discord", str(other.id)),
         }
         await rule(_Chat({"admin": admin, "member": member}, people, deps, server))
+
+
+async def _ledger(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> uuid.UUID:
+    """The operator's data server as a connection kept to its Spaces, with three tools waiting."""
+    async with factory.begin() as session:
+        await store.upsert_signed(
+            session, tenant_id=tenant_id, server="ledger", url=LEDGER["url"],
+            answers_per_person=True, kept_to_spaces=True,
+        )  # fmt: skip
+        conn = next(
+            c
+            for c in await store.list_connections(session, tenant_id=tenant_id)
+            if c.key == "ledger"
+        )
+        await store.note_tools(
+            session, tenant_id=tenant_id, connection_id=conn.id,
+            listed=[
+                store.ToolNote("summary", "d1", "read", {}),
+                store.ToolNote("book", "d2", "change", {}),
+                store.ToolNote("post", "d3", "change", {}),
+            ],
+        )  # fmt: skip
+    return conn.id
+
+
+async def test_a_declared_tool_says_the_most_it_may_have_and_where_it_works(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _ledger(db_session_factory, owner.tenant_id)
+        path = f"{BASE}/{conn}"
+        shown = {t["name"]: t for t in (await admin.get(path)).json()["tools"]}
+        asked = await admin.put(
+            f"{path}/tools", json={"levels": {"summary": "full", "book": "full"}}, headers=OWN
+        )
+        within = await admin.put(
+            f"{path}/tools", json={"levels": {"summary": "full", "book": "ask"}}, headers=OWN
+        )
+        by_member = await member.put(
+            f"{path}/tools", json={"levels": {"summary": "none"}}, headers=OWN
+        )
+        after = {t["name"]: t["level"] for t in (await admin.get(path)).json()["tools"]}
+    assert {n: (t["highest"], t["chat_only"], t["suggested"]) for n, t in shown.items()} == {
+        "summary": ("full", False, "full"),
+        "book": ("ask", True, "ask"),
+        "post": ("full", False, "ask"),
+    }, "a tool that always asks a person stops at ask first, and one declared chat only says so"
+    assert asked.status_code == 422 and "always asks a person" in asked.json()["detail"], asked.text
+    assert [t["level"] for t in within.json()] == ["full", "ask"], within.text
+    assert by_member.status_code == 403, "only an admin sets levels, one or many"
+    assert after == {"summary": "full", "book": "ask", "post": None}, "a refusal changed nothing"
+
+
+async def test_a_group_of_tools_is_set_in_one_review_or_not_at_all(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _member, owner):
+        conn = await _ledger(db_session_factory, owner.tenant_id)
+        refused = await admin.put(
+            f"{BASE}/{conn}/tools", json={"levels": {"summary": "none", "gone": "ask"}}, headers=OWN
+        )
+        levels = {
+            t["name"]: t["level"] for t in (await admin.get(f"{BASE}/{conn}")).json()["tools"]
+        }
+    assert refused.status_code == 422, refused.text
+    assert levels["summary"] is None, "the tool that was listed did not change either"
+
+
+async def test_only_an_admin_opens_a_connection_to_people_from_outside_and_only_after_everyone_has_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _add(member)
+        path = f"{BASE}/{conn['id']}"
+        early = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        await admin.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
+        by_member = await member.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        on = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        seen = {
+            who: (await c.get(path)).json() for who, c in (("admin", admin), ("member", member))
+        }
+        ledger = await _ledger(db_session_factory, owner.tenant_id)
+        kept = await admin.put(f"{BASE}/{ledger}/outside", json={"outside": True}, headers=OWN)
+        kept_doc = (await admin.get(f"{BASE}/{ledger}")).json()
+        listed = (await admin.get(BASE)).json()["connections"]
+    assert early.status_code == 422, "it needs everyone here first"
+    assert by_member.status_code == 403, "the person who added it is no admin"
+    assert on.status_code == 200 and on.json()["outside"] is True, on.text
+    assert seen["admin"]["can"]["outside"] and not seen["member"]["can"]["outside"]
+    assert kept.status_code == 422 and not kept_doc["can"]["outside"], "a Space-only one has none"
+    assert {c["name"]: c["everyone"] for c in listed} == {"Docs": True, "ledger": False}, listed
+
+
+async def test_a_member_never_learns_that_a_space_they_are_not_in_has_a_connection(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        tenant_id = owner.tenant_id
+        async with db_session_factory.begin() as session:
+            await put_named_spaces(session, tenant_id=tenant_id, rooms={"north": ()})
+        north = named_space_id(tenant_id, "north")
+        conn = await _add(admin)
+        await admin.post(
+            f"{BASE}/{conn['id']}/shares",
+            json={"audience": "space", "space_id": str(north)},
+            headers=OWN,
+        )
+        seen = {
+            who: (await c.get(BASE)).json() for who, c in (("admin", admin), ("member", member))
+        }
+        read = await member.get(f"{BASE}/{conn['id']}")
+        options = {who: (await c.get(f"{BASE}/audience")).json()["spaces"] for who, c in (("admin", admin), ("member", member))}  # fmt: skip
+    (row,) = seen["admin"]["connections"]
+    assert [s["name"] for s in row["spaces"]] == ["north"] and row["everyone"] is False, row
+    assert seen["member"]["connections"] == [], "not in north: no row, no name"
+    assert read.status_code == 404, read.text
+    assert options["admin"] == [{"id": str(north), "name": "north"}]
+    assert options["member"] == [], "a member is offered only the Spaces they belong to"
