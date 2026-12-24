@@ -61,7 +61,7 @@ when the agent has none.
 daimon features set dm_approvals on --tier workspace --reason "DMs follow approvals"
 ```
 
-On Discord the card appears in the DM, and only the sender can answer. Slack and Teams
+On Discord and Slack the card appears in the DM, and only the sender can answer. Teams
 DMs have no card, so a write that needs approval is refused there. Only a native
 platform admin or the operator can change this setting. See
 [Direct messages](direct-messages.md).
