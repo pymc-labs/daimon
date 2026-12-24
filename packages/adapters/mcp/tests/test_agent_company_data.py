@@ -357,6 +357,7 @@ async def chat(
             **desk,
         )
 
+    await _approve_listed(room, settings, tools, by=person.account_id)
     hub = make_hub()
     agent = derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id=AGENT_ID)
     stamp = {
@@ -389,7 +390,6 @@ async def chat(
         "daimon.adapters.mcp.server.parse_deployment_default",
         lambda _root: DeploymentDefault(agent_name=AGENT_NAME, environment_name="test-env"),
     )
-    await _approve_listed(room, settings, tools, by=person.account_id)
     log = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
     app = create_mcp_app(
         settings=settings, sessionmaker=room.sessions, call_log=log, anthropic=client
@@ -415,6 +415,7 @@ async def chat(
         settings=settings,
         signer=signer,
         decide=app.state.decide_personal,
+        allowed=app.state.change_desk._allowed,
     )
     hub = make_hub(desk=app.state.change_desk, files=app.state.file_desk)
     yield Setup(
@@ -767,7 +768,10 @@ async def test_a_persons_own_app_reads_by_connection_as_that_person(chat: Setup)
     assert signer is not None
     log = CallLog(chat.room.sessions)
     sender = DoorSender(chat.settings, signer, log)
-    sender.routes = Routes(cast("Any", None), cast("Any", None), chat.app.state.decide_personal)
+    state = chat.app.state
+    no: Any = None
+    desks = state.change_desk, state.file_desk
+    sender.routes = Routes(no, no, state.decide_personal, *desks, lambda: 5.0)
     chat.hub = chat.make_hub(
         connections=build_connection_deps(
             sessions=chat.room.sessions, client=cast("Any", None), fernet=None,

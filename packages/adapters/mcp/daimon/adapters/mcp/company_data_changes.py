@@ -1,10 +1,10 @@
-"""Prepare, confirm and check a change to company data from a person's own app."""
+"""Prepare, confirm and check a change to company data from a person's own app, or make one."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -32,6 +32,8 @@ from daimon.adapters.mcp.personal_relay import note_refused, refusal_answer
 from daimon.core.company_data_calls import note
 from daimon.core.company_data_line import NotShowable, change_words
 from daimon.core.config import DoorServer, Settings
+from daimon.core.connections.calls import ONLY_IN_CHAT
+from daimon.core.connections.model import Person
 from daimon.core.door_arguments import ExactArguments, prepare_arguments, validate_argument_text
 from daimon.core.door_registration import (
     PersonalRegistration,
@@ -58,7 +60,7 @@ CONFIRM_TOOLS: Final[dict[Kind, str]] = {
 }
 NOTHING: Final = "Nothing changed."
 OFF: Final = f"{NOTHING} Changes from your own app are switched off. Ask in a Daimon chat."
-CHAT: Final = f"{NOTHING} This change can only be made in a Daimon chat."
+CHAT: Final = ONLY_IN_CHAT
 TOOL_DENIED: Final = f"{NOTHING} This person can't use this tool here."
 BAD_TEAM: Final = f"{NOTHING} Name the team exactly: it is missing, blank or has spaces around it."
 EXPIRED: Final = f"{NOTHING} This request expired. Ask the Daimon to prepare the change again."
@@ -72,6 +74,7 @@ NOT_FOUND: Final = (
 DIFFERENT: Final = (
     f"{NOTHING} This isn't the exact change Daimon prepared. Send every value exactly as given."
 )
+TOO_LATE: Final = f"{NOTHING} This took too long to start. Try again."
 READ_S: Final = 125.0
 """The receiver stops a call after 120 seconds and says so. Wait for that answer."""
 _FOR_AGENT: Final = "For you, not to pass on:"
@@ -92,6 +95,21 @@ class _Decide(Protocol):
         approved: CardWrite | None = None,
         step: Step | None = None,
     ) -> PersonalDecision: ...
+
+
+type Allowed = Callable[[Person, str, str], Awaitable[str | None]]
+"""Why the connection of this server refuses one of its tools to this person now; None: it does
+not. It reads the share, the Space and the tool's level afresh."""
+
+
+def person_in(entrance: Entrance, target: PersonalRegistration) -> Person:
+    return Person(
+        entrance.tenant_id,
+        entrance.account_id,
+        target.platform,
+        entrance.platform_user_id,
+        target.workspace_id,
+    )
 
 
 class WriteExchange(Protocol):
@@ -129,6 +147,12 @@ def outcome(change: Change) -> str:
             return "\n".join(filter(None, ("Only part of this was done.", change.result)))
         case "unknown":
             return "\n".join(filter(None, (UNKNOWN, change.result)))
+
+
+def values_of(change: Change) -> dict[str, str]:
+    """What an app reads of a change beside its words."""
+    values = {"request": change.code, "state": change.state}
+    return values if change.data is None else {**values, "data": change.data}
 
 
 def _before(earlier: Change | None) -> str:
@@ -179,6 +203,21 @@ def _for_person(said: str | None) -> str | None:
     return None if said is None else said.partition(_FOR_AGENT)[0].strip() or None
 
 
+def _redo(row: Change) -> str:
+    """How a change that no longer fits is asked for again."""
+    return "Try again." if row.conversation is None else "Ask the Daimon to prepare it again."
+
+
+@dataclass(frozen=True, slots=True)
+class _Kept:
+    """The stored change. One made at once has its `claim`; `again` is when a change that was
+    made a moment ago may be made once more."""
+
+    change: Change
+    claim: uuid.UUID | None = None
+    again: datetime | None = None
+
+
 def plain(text: str | None) -> str:
     return "" if text is None else text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
@@ -191,18 +230,27 @@ class ChangeDesk:
         settings: Settings,
         signer: IdentitySigner,
         decide: _Decide,
+        allowed: Allowed,
         exchange: WriteExchange = exchange_guarded,
     ) -> None:
         self._sessions = sessions
         self._settings = settings
         self._signer = signer
         self._decide = decide
+        self._allowed = allowed
         self._write_exchange = exchange
         self._running: set[asyncio.Task[None]] = set()
 
     async def enabled(self) -> bool:
         async with self._sessions() as db:
             return (await store.read_switch(db)).enabled
+
+    async def check(self, entrance: Entrance, target: PersonalRegistration, tool: str) -> None:
+        """Refuse a tool the server's connection does not let this person use now."""
+        why = await self._allowed(person_in(entrance, target), target.registration.name, tool)
+        if why is not None:
+            note("refused", "tool")
+            raise ChangeRefused(f"{NOTHING} {why}")
 
     async def prepare(
         self,
@@ -215,6 +263,43 @@ class ChangeDesk:
         retry_of: str | None,
     ) -> Change:
         """The stored change: a new one that waits, or an earlier one that already answers."""
+        kept = await self._keep(driver, token, target, tool, arguments, retry_of)
+        return kept.change
+
+    async def send_now(
+        self,
+        *,
+        person: HubPerson,
+        token: str,
+        target: PersonalRegistration,
+        tool: str,
+        arguments: dict[str, JsonValue],
+        wait_left: Callable[[], float],
+    ) -> tuple[Change, str]:
+        """Make a change the person's own app sent, once: the change as it is after at most
+        `wait_left` seconds, and its words. The same change is not sent again while it runs,
+        while nobody knows how it ended, or right after it was made."""
+        kept = await self._keep(person, token, target, tool, arguments, None)
+        row = kept.change
+        if kept.claim is not None:
+            row = await self._sent(row, kept.claim, token, person.expires_at, wait_left)
+        if kept.again is None:
+            return row, outcome(row)
+        until = f"To do it again, wait until {kept.again.astimezone(UTC):%H:%M} UTC."
+        return row, f"{outcome(row)}\n{_before(row)}{until}"
+
+    async def _keep(
+        self,
+        driver: AgentChatDriver | HubPerson,
+        token: str,
+        target: PersonalRegistration,
+        tool: str,
+        arguments: dict[str, JsonValue],
+        retry_of: str | None,
+    ) -> _Kept:
+        """Store a change an agent prepared, to wait for its person, or one its person's own app
+        sends (a `HubPerson`), which is claimed in the same step."""
+        conversation = driver.grant if isinstance(driver, AgentChatDriver) else None
         if not await self.enabled():
             raise ChangeRefused(OFF)
         server = target.registration.name
@@ -222,9 +307,10 @@ class ChangeDesk:
             exact = prepare_arguments(server, tool, arguments)
         except (ArithmeticError, LookupError, RecursionError, TypeError, ValueError):
             raise ChangeRefused(f"{NOTHING} These values can't be shown exactly.") from None
+        await self.check(driver, target, tool)
         change_id = uuid.uuid4()
         workspace = await self.workspace(driver)
-        kept: list[Change] = []
+        kept: list[_Kept] = []
 
         async def keep(db: AsyncSession, decision: PersonalDecision) -> None:
             if not (await store.read_switch(db)).enabled:
@@ -245,7 +331,7 @@ class ChangeDesk:
                 account_id=driver.account_id,
                 platform_user_id=driver.platform_user_id,
                 agent_id=driver.agent_id,
-                conversation=driver.grant,
+                conversation=conversation,
                 server=server,
                 registration=registration_digest(decision.server),
                 tool=tool,
@@ -256,15 +342,20 @@ class ChangeDesk:
                 details=None,
             )
             earlier = await store.earlier_same(db, change, exact)
-            if earlier is not None and (
+            if earlier is not None and conversation is None:
+                again = await store.again_at(db, earlier)
+                if again is not None or earlier.state in ("running", "unknown"):
+                    kept.append(_Kept(earlier, again=again))
+                    return
+            elif earlier is not None and (
                 earlier.state in ("waiting", "running")
                 or (earlier.state in ("unknown", "partial") and retry_of != earlier.code)
             ):
-                kept.append(earlier)
+                kept.append(_Kept(earlier))
                 return
-            if earlier is not None:
+            if earlier is not None and conversation is not None:
                 waiting = await store.waiting_in(
-                    db, conversation=driver.grant, account_id=driver.account_id
+                    db, conversation=conversation, account_id=driver.account_id
                 )
                 for row in waiting:
                     if (
@@ -278,7 +369,7 @@ class ChangeDesk:
                             prepare_arguments(row.server, row.tool, row.arguments.encode())
                         )
                     ):
-                        kept.append(row)
+                        kept.append(_Kept(row))
                         return
             try:
                 words = change_words(
@@ -288,10 +379,8 @@ class ChangeDesk:
                     workspace=workspace,
                     before=_before(earlier),
                 )
-                kept.append(
-                    await store.store(
-                        db, replace(change, change=words.change, details=words.details)
-                    )
+                stored = await store.store(
+                    db, replace(change, change=words.change, details=words.details)
                 )
             except NotShowable as refused:
                 raise ChangeRefused(f"{NOTHING} {refused}") from None
@@ -302,11 +391,13 @@ class ChangeDesk:
                     f"{NOTHING} {store.MAX_WAITING} changes already wait for this person. They "
                     "confirm those, or let them expire."
                 ) from None
+            claim = await self._claim(db, stored) if conversation is None else None
+            kept.append(_Kept(stored, claim))
 
         await self._admit(driver, token, target, tool, arguments, change_id, exact, keep)
         return kept[0]
 
-    async def workspace(self, driver: AgentChatDriver) -> str | None:
+    async def workspace(self, driver: Entrance) -> str | None:
         """The workspace's name, when this person has more than one."""
         tenants = {
             t.id: t for t in await list_tenants_by_platform(self._sessions, platform="discord")
@@ -405,26 +496,43 @@ class ChangeDesk:
             raise ChangeRefused(f"{NOTHING} This change needs {right}.")
         if plain(change) != plain(row.change) or plain(details) != plain(row.details):
             raise ChangeRefused(DIFFERENT)
+        async with self._sessions.begin() as db:
+            claim = await self._claim(db, row)
+        return await self._sent(row, claim, token, expires_at, wait_left)
+
+    @staticmethod
+    async def _claim(db: AsyncSession, row: Change) -> uuid.UUID | None:
         try:
-            async with self._sessions.begin() as db:
-                claim = await store.claim(db, row)
+            return await store.claim(db, row)
         except store.SwitchedOff:
             raise ChangeRefused(OFF) from None
         except store.TooMany:
             raise ChangeRefused(
-                f"{NOTHING} You confirmed {store.PER_HOUR[kind]} changes of this kind in the "
+                f"{NOTHING} You made {store.PER_HOUR[row.kind]} changes of this kind in the "
                 "last hour. Try again later."
             ) from None
+
+    async def _sent(
+        self,
+        row: Change,
+        claim: uuid.UUID | None,
+        token: str,
+        expires_at: datetime,
+        wait_left: Callable[[], float],
+    ) -> Change:
+        """Send what this call claimed, and read the change as it then is."""
         if claim is not None:
             task = asyncio.create_task(self._send(row, claim, token, expires_at))
             self._running.add(task)
             task.add_done_callback(self._finished)
             # The task goes on when the app disconnects or this wait ends.
             await asyncio.wait({task}, timeout=wait_left())
-        row = await self.find(code, platform_user_id=platform_user_id, accounts=accounts)
-        if row is None:
+        found = await self.find(
+            row.code, platform_user_id=row.platform_user_id, accounts=[row.account_id]
+        )
+        if found is None:
             raise ChangeRefused(NOT_FOUND)
-        return row
+        return found
 
     def _finished(self, task: asyncio.Task[None]) -> None:
         self._running.discard(task)
@@ -456,6 +564,7 @@ class ChangeDesk:
         person = HubPerson(
             row.tenant_id, row.account_id, row.platform_user_id, row.agent_id, expires_at
         )
+        await self.check(person, target, row.tool)
         first = await self._admit(person, token, target, row.tool, arguments, row.id, exact)
         server = first.server
         card = server.door.cards.get(row.tool)
@@ -464,7 +573,7 @@ class ChangeDesk:
             or card is None
             or server.door.from_apps.get(row.tool) != row.kind
         ):
-            raise ChangeRefused("The connection changed. Ask the Daimon to prepare it again.")
+            raise ChangeRefused(f"The connection changed. {_redo(row)}")
         document = first.document
         assert document is not None and server.workspaces is not None
         (workspace,) = server.workspaces
@@ -484,13 +593,13 @@ class ChangeDesk:
             # Everything is decided again under the erasure, tenant and person locks, and this
             # mark commits with that decision.
             if last.document != document or last.server != server:
-                raise ChangeRefused("Your access changed. Ask the Daimon to prepare it again.")
+                raise ChangeRefused(f"Your access changed. {_redo(row)}")
             try:
                 started = await store.start_dispatch(db, row.id, claim)
             except store.SwitchedOff:
                 raise ChangeRefused(OFF) from None
             if not started:
-                raise ChangeRefused(EXPIRED)
+                raise ChangeRefused(TOO_LATE if row.conversation is None else EXPIRED)
 
         @asynccontextmanager
         async def guard(_deadline: float) -> AsyncGenerator[None]:

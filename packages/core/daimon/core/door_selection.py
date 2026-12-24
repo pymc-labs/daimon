@@ -66,8 +66,9 @@ _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 CallWhere = Literal["private", "hosted", "room", "run", "app", "own_app", "nowhere"]
 """Where a connection is used: a private chat (`hosted`: with an agent another provider runs), a
 room, a routine's run, a conversation with an agent asked from an app, or a person's own app."""
-ToolFit = Literal["runs", "prepared", "no"]
-"""`prepared`: listed, for its inputs, though only the tools that prepare a change start it."""
+ToolFit = Literal["runs", "prepared", "in_chat", "no"]
+"""`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
+`in_chat`: a change that is made only in a chat, never from an app."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,11 +154,13 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
     if kind is None or where == "nowhere" or (app and not door.personal_claims):
         return "no"
     use = door.from_apps.get(tool)
-    if where == "app" and use in ("file", "everyday", "sensitive"):
-        if kind == "read":
-            return "runs"
-        # Without a card there is nothing for the person to confirm.
-        return "prepared" if use == "file" or tool in door.cards else "no"
+    if app and use == "chat_only":
+        return "in_chat"
+    if app and use in ("file", "everyday", "sensitive"):
+        # Without a card there are no words for what the change does.
+        if use != "file" and tool not in door.cards:
+            return "no"
+        return "prepared" if where == "app" and kind != "read" else "runs"
     if app and use is not None:
         return "no"
     if kind != "read":

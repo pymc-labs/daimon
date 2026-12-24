@@ -22,8 +22,8 @@ without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
 they are for and what a `connect` card showed. It and `task_continuations` record whether the
 person's own turn began them (`own_turn`). `write_proofs.allowed_by` marks a write an admin's
-full access allowed, with no card; `company_data_changes` leaves out the agent and conversation
-of a change a person's own app sent itself. Contract only for the replaced checks on
+full access allowed, with no card; `company_data_changes` and `file_grants` leave out the agent
+and conversation of what a person's own app does itself. Contract only for the replaced checks on
 `credential_requests.kind` and `write_proofs`, which accept everything the release still running
 writes, and the columns that may now be empty, which that release reads as no owner or never
 looks for.
@@ -58,7 +58,11 @@ AND (status NOT IN ('approved','denied','claimed','done','failed','unconfirmed')
      OR (answered_at IS NOT NULL AND {posted}))
 """
 _POSTED = "card->'posted' = 'true'::jsonb"
-_BY_AGENT = ("agent_id", "conversation")
+_BY_AGENT = [
+    (table, column)
+    for table in ("company_data_changes", "file_grants")
+    for column in ("agent_id", "conversation")
+]
 
 
 def _now(name: str) -> sa.Column[datetime]:
@@ -414,14 +418,14 @@ def upgrade() -> None:
         "ck_write_proofs_allowed_by", "write_proofs", "allowed_by IS NULL OR allowed_by IN ('rule')"
     )
     _proof_states(f"({_POSTED} OR allowed_by IS NOT NULL)")
-    for column in _BY_AGENT:
-        op.alter_column("company_data_changes", column, nullable=True)
+    for table, column in _BY_AGENT:
+        op.alter_column(table, column, nullable=True)
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM company_data_changes WHERE agent_id IS NULL OR conversation IS NULL")
-    for column in _BY_AGENT:
-        op.alter_column("company_data_changes", column, nullable=False)
+    for table, column in _BY_AGENT:
+        op.execute(f"DELETE FROM {table} WHERE {column} IS NULL")
+        op.alter_column(table, column, nullable=False)
     op.execute("DELETE FROM write_proofs WHERE allowed_by IS NOT NULL")
     _proof_states(_POSTED)
     op.drop_column("write_proofs", "allowed_by")

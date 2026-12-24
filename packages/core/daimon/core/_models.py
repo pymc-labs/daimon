@@ -9357,8 +9357,9 @@ class DoorOffer(Base):
 class FileGrant(Base):
     """One person's permission to edit one file for a while, from one conversation.
 
-    `chat`: a card in a private chat asks first. `app`: the person's own app asked. Only
-    `stores.file_grants` writes it.
+    `chat`: a card in a private chat asks first. `app`: the person's own app asked, for an agent
+    it talks to or, with no agent and no conversation, for itself. Only `stores.file_grants`
+    writes it.
     """
 
     __tablename__ = "file_grants"
@@ -9407,8 +9408,8 @@ class FileGrant(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[AccountFK]
-    conversation: Mapped[str]
-    agent_id: Mapped[uuid.UUID]
+    conversation: Mapped[str | None]
+    agent_id: Mapped[uuid.UUID | None]
     server: Mapped[str]
     platform_user_id: Mapped[str]
     origin: Mapped[str]
