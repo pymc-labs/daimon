@@ -63,7 +63,7 @@ LEDGER: dict[str, Any] = {
 
 
 def _settings(*, on: bool = True) -> Settings:
-    features = {"connections": "on"} if on else {}
+    features = {} if on else {"connections": "off"}
     mcp = {"public_url": f"{ROOT}/mcp"}
     identity = {"servers": [LEDGER]}
     return Settings(_env_file=None, database=_DB, features=features, mcp=mcp, mcp_identity=identity)  # pyright: ignore[reportCallIssue, reportArgumentType]
