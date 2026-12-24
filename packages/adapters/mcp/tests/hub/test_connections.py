@@ -147,13 +147,13 @@ async def _workspace(
             session, platform=platform, workspace_id=f"g-{uuid.uuid4().hex[:8]}"
         )
         accounts = [await make_account(session, tenant=tenant) for _ in range(members)]
-        if on:
+        if not on:
             await set_feature_value(
                 session,
                 tenant_id=tenant.id,
                 target=FeatureTarget("workspace"),
                 key="connections",
-                value="on",
+                value="off",
                 set_by=None,
                 surface="chat",
             )

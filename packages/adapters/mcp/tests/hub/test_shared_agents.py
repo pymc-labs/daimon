@@ -173,13 +173,13 @@ async def _member(
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
-    if connections:
+    if not connections:
         await set_feature_value(
             db_session,
             tenant_id=tenant.id,
             target=FeatureTarget("workspace"),
             key="connections",
-            value="on",
+            value="off",
             set_by=None,
             surface="chat",
         )
