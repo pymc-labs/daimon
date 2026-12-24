@@ -140,6 +140,7 @@ from daimon.adapters.mcp.tools.thread_model import register_thread_model_tools
 from daimon.adapters.mcp.tools.thread_overrides import register_thread_override_tools
 from daimon.adapters.mcp.tools.tidy import register_tidy_tools
 from daimon.adapters.mcp.tools.timers import register_timer_tools
+from daimon.adapters.mcp.tools.tool_usage import register_tool_usage
 from daimon.adapters.mcp.tools.web_invites import register_web_invite_tools
 from daimon.adapters.mcp.tools.web_people import register_web_people_tools
 from daimon.adapters.mcp.tools.web_workspace_settings import (
@@ -717,6 +718,7 @@ def create_mcp_app(
     register_skill_library_edit_tools(mcp, runtime)  # library skill files and versions
     register_server_skill_tools(mcp, runtime)  # the data server node's skills
     register_credit_report_tools(mcp, runtime)  # own credits, overview, spend, feedback
+    register_tool_usage(mcp, runtime)
     register_never_tag_tools(mcp, runtime)  # a person opts out of being tagged
     register_channel_budget_tools(mcp, runtime)  # per-channel spend budgets
     register_support_tools(mcp, runtime)  # support limits for Ask a person

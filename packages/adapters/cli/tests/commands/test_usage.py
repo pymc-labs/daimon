@@ -1,7 +1,9 @@
 """The operator query validates filters and emits typed measurements."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -11,11 +13,99 @@ from uuid import uuid4
 import pytest
 from daimon.adapters.cli.commands import usage
 from daimon.adapters.cli.main import app
+from daimon.core.stores.company_data_calls import Call, add_calls
 from daimon.core.stores.turn_usage import ChannelUsageRow, TurnUsageRow
 from daimon.core.usage_sweep import BacklogReceipt, BacklogTotal
+from daimon.testing.db import preflight_test_database
+from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.no_cli_local_seed
+
+
+async def test_usage_tools_prints_calls_per_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_schema: str,
+) -> None:
+    # The command opens its own connection. Pass the worker schema to asyncpg
+    # through its DSN so the command reads the same isolated tables as the seed.
+    url = make_url(preflight_test_database(db_schema).url).update_query_dict(
+        {"dsn": f"postgresql:///?search_path={db_schema},public"}
+    )
+    monkeypatch.setenv("DAIMON_DATABASE__URL", url.render_as_string(hide_password=False))
+    note = "Calls made while the database was unavailable may be missing."
+    empty = await asyncio.to_thread(
+        CliRunner().invoke, app, ["usage", "tools", str(uuid4()), "--json"]
+    )
+    assert empty.exit_code == 0, empty.output
+    assert json.loads(empty.stdout) == {"days": 30, "tools": [], "total_tools": 0, "note": note}
+
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        other = await make_tenant(session)
+        stored: dict[str, Call] = {}
+        for workspace, tool in [(tenant, "search"), (other, "other_workspace_tool")]:
+            account = await make_account(session, tenant=workspace)
+            stored[tool] = Call(
+                id=uuid4(),
+                at=datetime.now(UTC),
+                tenant_id=workspace.id,
+                account_id=account.id,
+                agent_id=None,
+                server="data",
+                tool=tool,
+                place="room",
+                entry="chat",
+                routine_id=None,
+                platform="slack",
+                outcome="answered",
+                reason=None,
+                sitting_id=None,
+                ms=40,
+                server_ms=25,
+            )
+        await add_calls(session, list(stored.values()))
+
+    result = await asyncio.to_thread(
+        CliRunner().invoke, app, ["usage", "tools", str(tenant.id), "--days", "30", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "days": 30,
+        "tools": [
+            {
+                "tool": "search",
+                "calls": 1,
+                "people": 1,
+                "former_member_calls": 0,
+                "by_place": {"room": 1},
+                "by_entry": {"chat": 1},
+                "outcomes": [["answered", None, 1]],
+                "p50_ms": 40,
+                "p95_ms": 40,
+                "server_p50_ms": 25,
+                "server_p95_ms": 25,
+            }
+        ],
+        "total_tools": 1,
+        "note": note,
+    }
+
+    table = await asyncio.to_thread(CliRunner().invoke, app, ["usage", "tools", str(tenant.id)])
+    assert table.exit_code == 0, table.output
+    assert "search" in table.stdout
+    assert note in table.stdout
+    assert "Showing" not in table.stdout
+
+    async with committing_sessionmaker.begin() as session:
+        await add_calls(session, [replace(stored["search"], id=uuid4(), tool="another")])
+    cut = await asyncio.to_thread(
+        CliRunner().invoke, app, ["usage", "tools", str(tenant.id), "--limit", "1"]
+    )
+    assert "Showing 1 of 2 tools." in cut.stdout
 
 
 @pytest.mark.parametrize("summary", [False, True])

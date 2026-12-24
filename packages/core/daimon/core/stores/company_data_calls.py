@@ -8,9 +8,10 @@ caller cannot store them by mistake. Deleting an account clears its id from its 
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import Account, CompanyDataCall, CompanyDataChange, Tenant
@@ -32,7 +33,7 @@ from sqlalchemy import (
     select,
 )
 from sqlalchemy import cast as cast_as
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import array, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -177,3 +178,97 @@ async def prune_calls(session: AsyncSession, *, before: datetime, limit: int = P
     gone = delete(CompanyDataCall).where(address == func.any(func.array(old.scalar_subquery())))
     result = await session.execute(gone.execution_options(synchronize_session=False))
     return cast(CursorResult[Any], result).rowcount
+
+
+TOOL_USAGE_MAX_DAYS: Final = 90
+TOOL_USAGE_MAX_TOOLS: Final = 200
+_TOOL_USAGE_NOTE: Final = "Calls made while the database was unavailable may be missing."
+
+
+@dataclass(frozen=True, slots=True)
+class ToolUsageLine:
+    tool: str
+    calls: int
+    people: int
+    former_member_calls: int
+    by_place: dict[str, int]
+    by_entry: dict[str, int]
+    outcomes: list[tuple[str, str | None, int]]
+    p50_ms: float | None
+    p95_ms: float | None
+    server_p50_ms: float | None
+    server_p95_ms: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolUsage:
+    days: int
+    tools: list[ToolUsageLine]
+    total_tools: int
+    note: str
+
+
+async def tool_usage(
+    session: AsyncSession, *, tenant_id: uuid.UUID, days: int, limit: int
+) -> ToolUsage:
+    """Report a workspace's tool calls of the last `days` days. Give it a session that reads one
+    snapshot (`read_only_snapshot`), or a call stored between the two queries is in only one."""
+    since = datetime.now(UTC) - timedelta(days=days)
+    call = CompanyDataCall
+    window = (call.tenant_id == tenant_id, call.at >= since)
+    calls = func.count()
+    fractions = array([0.5, 0.95])
+    totals = (
+        await session.execute(
+            select(
+                call.tool,
+                calls,
+                func.count(call.account_id.distinct()),
+                calls.filter(call.account_id.is_(None)),
+                func.percentile_cont(fractions).within_group(call.ms),
+                func.percentile_cont(fractions).within_group(call.server_ms),
+                func.count().over(),
+            )
+            .where(*window)
+            .group_by(call.tool)
+            .order_by(calls.desc(), call.tool)
+            .limit(limit)
+        )
+    ).all()
+    if not totals:
+        return ToolUsage(days, [], 0, _TOOL_USAGE_NOTE)
+
+    details = await session.execute(
+        select(call.tool, call.place, call.entry, call.outcome, call.reason, calls)
+        .where(*window, call.tool.in_([row[0] for row in totals]))
+        .group_by(call.tool, call.place, call.entry, call.outcome, call.reason)
+        .order_by(call.outcome, call.reason)
+    )
+    places: dict[str, Counter[str]] = {row[0]: Counter() for row in totals}
+    entries: dict[str, Counter[str]] = {row[0]: Counter() for row in totals}
+    outcomes: dict[str, Counter[tuple[str, str | None]]] = {row[0]: Counter() for row in totals}
+    for tool, place, entry, outcome, reason, count in details:
+        places[tool][place or "unknown"] += count
+        entries[tool][entry] += count
+        outcomes[tool][outcome, reason] += count
+
+    lines: list[ToolUsageLine] = []
+    for tool, count, people, former, latencies, server_latencies, _ in totals:
+        p50, p95 = latencies if latencies is not None else (None, None)
+        server_p50, server_p95 = server_latencies if server_latencies is not None else (None, None)
+        lines.append(
+            ToolUsageLine(
+                tool=tool,
+                calls=count,
+                people=people,
+                former_member_calls=former,
+                by_place=dict(places[tool]),
+                by_entry=dict(entries[tool]),
+                outcomes=[(outcome, reason, n) for (outcome, reason), n in outcomes[tool].items()],
+                p50_ms=p50,
+                p95_ms=p95,
+                server_p50_ms=server_p50,
+                server_p95_ms=server_p95,
+            )
+        )
+    return ToolUsage(days, lines, totals[0][-1], _TOOL_USAGE_NOTE)
