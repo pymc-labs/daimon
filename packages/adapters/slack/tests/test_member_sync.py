@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from daimon.adapters.slack.member_sync import SlackMemberSync, member_entry
+from daimon.core.member_reloads import MemberState
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import list_tenants_by_platform
@@ -35,10 +36,23 @@ def test_only_people_of_the_workspace_are_members() -> None:
             _user("U4", deleted=True),
             _user("USLACKBOT"),
             {"id": "U5", "team_id": "T_OTHER"},
+            _user("U6", is_restricted=True, is_ultra_restricted=False),
+            _user("U7", is_restricted=False, is_ultra_restricted=True),
+            _user("U8", is_restricted=False, is_ultra_restricted=False),
         )
     ]
 
-    assert entries == [("U1", True), ("U2", False), None, None, None, None]
+    assert entries == [
+        ("U1", MemberState(True)),
+        ("U2", MemberState(False)),
+        None,
+        None,
+        None,
+        None,
+        ("U6", MemberState(False, is_guest=True)),
+        ("U7", MemberState(False, is_guest=True)),
+        ("U8", MemberState(False, is_guest=False)),
+    ]
 
 
 def _client() -> Any:
