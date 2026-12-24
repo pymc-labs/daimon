@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -81,7 +81,7 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
-from daimon_door import needs_exact_card
+from daimon_door import may_run_under_sitting, needs_exact_card
 from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon.core.stores.platform_names import KnownName
+    from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
     from mux.state.lease import Lease
@@ -472,6 +473,8 @@ class RoomWriteHost:
     discord: DiscordAdmission
     requester: KnownName
     wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
+    file_edits: FileEditCards | None = None
+    """Set in a private chat: the cards that ask once before edits to one file."""
 
 
 def declared_write(
@@ -595,13 +598,17 @@ def installed_read_pause(
     policy: ToolSafetyPolicy,
     private_draft: bool = False,
     private: bool = False,
+    file_edit: bool = False,
 ) -> ToolConfirmationResult:
-    """Filter the provider pause for a bound receiver. The relay authorizes the call."""
+    """Filter the provider pause for a bound receiver. The relay authorizes the call.
+
+    `file_edit`: the caller asks the person about the file next, before the call goes on."""
     from daimon.core.door_selection import (
         PRIVATE_DRAFT,
         installed_door_choice,
         operator_permits_door_read,
         private_draft_permitted,
+        private_write_permitted,
     )
 
     if (
@@ -629,6 +636,15 @@ def installed_read_pause(
             private_draft
             and PRIVATE_DRAFT in choice.writes
             and private_draft_permitted(policy, server=slot.name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if may_run_under_sitting(dict(declaration.door.tools).get(call.tool_name)):
+        if (
+            file_edit
+            and private
+            and call.tool_name in choice.writes
+            and private_write_permitted(policy, server=slot.name, tool=call.tool_name)
         ):
             return ToolConfirmationResult(allow=True)
         return _DOOR_ACCESS
@@ -721,6 +737,19 @@ def door_posture(
         return await posture.decide(call)
 
     return PolicyApproval(decide=decide_call, observe=posture.observe)
+
+
+def refuse_routine_file_edits(
+    posture: PolicyApproval, edits: frozenset[tuple[str, str]]
+) -> PolicyApproval:
+    """Explain a refused edit even if the provider remembered a tool now hidden from it."""
+
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if (call.server_name, call.tool_name) in edits:
+            return DOOR_WRITE_DENIED
+        return await posture.decide(call)
+
+    return replace(posture, decide=decide_call)
 
 
 async def read_pause_stamp(

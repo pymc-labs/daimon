@@ -258,7 +258,7 @@ class World:
         self.shared_auth = None
         self.while_creating = self.while_running = None
         self.while_routine_running = None
-        self.next_stream = None
+        self.next_stream = self.allowed_call = None
         self.refuse_receivers = False
         self.lose_first_send = False
         self.discovered = []
@@ -281,6 +281,7 @@ class World:
         reads=("read",),
         writes=(),
         cards=None,
+        file_edits=(),
         other_servers=(),
         dm=False,
         guest=False,
@@ -290,13 +291,19 @@ class World:
         declared_tools = [
             *((name, "read") for name in reads),
             *((name, "write") for name in writes),
+            *((name, "file_edit") for name in file_edits),
         ]
+        from_apps = dict.fromkeys(writes, "chat_only") | dict.fromkeys(
+            ("read", *file_edits), "file"
+        )
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
             workspaces=[f"discord:{workspace}"],
             agents=list(agents),
-            door={"tools": declared_tools} | ({"cards": cards} if cards else {}),
+            door={"tools": declared_tools}
+            | ({"cards": cards} if cards else {})
+            | ({"from_apps": from_apps, "personal_claims": True} if file_edits else {}),
             other_servers=other_servers,
         )
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))
@@ -411,6 +418,7 @@ class World:
                 if event["type"] == "user.message" and self.while_routine_running is not None:
                     await asyncio.create_task(self.while_routine_running(), context=Context())
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
+                    self.allowed_call = event["tool_use_id"]
                     if self.while_running is not None:
                         await asyncio.create_task(self.while_running(), context=Context())
                     if not self.own_connector_call:

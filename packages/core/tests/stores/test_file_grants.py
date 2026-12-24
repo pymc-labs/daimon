@@ -313,6 +313,104 @@ async def test_sweep_skips_the_permission_an_erasure_locked_first(
         assert await db.scalar(select(func.count()).select_from(FileGrantAttempt)) == 0
 
 
+async def _ask_once(
+    db: AsyncSession, where: Conversation, *, file: str = "1AbC", waiting: Any = (), **change: Any
+) -> Any:
+    now = await database_clock(db)
+    given = {"message_id": "m1", "sent_at": now, "asked_by": "bot-1", "wait": timedelta(minutes=10)}
+    asking = grants.Asking("19", "77", **(given | change))
+    return await grants.ask_once(db, where, asking, tool="doc_edit", file=file, waiting=waiting)
+
+
+async def test_one_question_per_file_and_five_per_message(db_session: AsyncSession) -> None:
+    where = await _place(db_session, "chat")
+    assert await _ask_once(db_session, where) == "unread"
+    now = await database_clock(db_session)
+    for number in range(6):
+        await grants.save_offer(db_session, where, replace(FACTS, id=f"file{number}"), now)
+    await grants.save_offer(db_session, where, replace(FACTS, id="theirs", can_edit=False), now)
+    assert await _ask_once(db_session, where, file="theirs") == "view_only"
+    first = await _ask_once(db_session, where, file="file0")
+    assert isinstance(first, uuid.UUID)
+    assert await _ask_once(db_session, where, file="file0", waiting={first}) == first
+    # Nobody waits on it any more, so the person is asked afresh.
+    second = await _ask_once(db_session, where, file="file0")
+    assert isinstance(second, uuid.UUID) and second != first
+    for number in (1, 2, 3):
+        assert isinstance(await _ask_once(db_session, where, file=f"file{number}"), uuid.UUID)
+    assert await _ask_once(db_session, where, file="file4") == "too_many"
+    asked = await _ask_once(db_session, where, file="file4", message_id="m2")
+    assert isinstance(asked, uuid.UUID)
+    allowed = await grants.allow(
+        db_session, second, account_id=where.account_id, asked_by="bot-1", opened_by="900"
+    )
+    assert allowed is not None
+    assert await _ask_once(db_session, where, file="file0") == allowed
+    assert not await grants.close_question(
+        db_session, second, "unanswered", account_id=where.account_id
+    ), "a press that came first keeps its answer"
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "stopped", "expired"])
+async def test_a_no_holds_until_a_later_message(db_session: AsyncSession, reason: Any) -> None:
+    where = await _place(db_session, "chat")
+    before = await database_clock(db_session)
+    await grants.save_offer(db_session, where, FACTS, before)
+    question = await _ask_once(db_session, where)
+    assert await grants.end(db_session, question, reason, account_id=where.account_id)
+    again = await _ask_once(db_session, where, sent_at=before)
+    assert again == reason if reason != "expired" else isinstance(again, uuid.UUID)
+    assert isinstance(await _ask_once(db_session, where, message_id="m2"), uuid.UUID)
+
+
+async def test_what_a_card_needs_next(db_session: AsyncSession) -> None:
+    where = await _place(db_session, "chat")
+    allowed = await _pressed(db_session, where)
+    offered = [("records", "doc_edit")]
+
+    async def due(process: str = "bot-1", tools: Any = offered) -> list[grants.End | None]:
+        return [
+            d.reason for d in await grants.cards_due(db_session, process=process, offered=tools)
+        ]
+
+    assert await due() == [], "no message yet, so nothing to draw"
+    await db_session.execute(update(FileGrant).values(message_id="44"))
+    assert await due() == [None] and await due(tools=[]) == ["switched_off"]
+    card = await grants.read_card(db_session, allowed.id)
+    assert card is not None and card.edits == {}
+    await grants.card_not_drawn(db_session, allowed.id)
+    assert await due() == [], "it waits before the next try"
+    await _late(db_session, "next_refresh_at", timedelta(seconds=3))
+    assert await due() == [None]
+    await grants.card_drawn(db_session, allowed.id, card.version)
+    await grants.card_drawn(db_session, allowed.id, 1)
+    assert await due() == []
+    attempt = await grants.begin_attempt(db_session, where, **EDIT)
+    assert isinstance(attempt, Attempt)
+    await grants.settle(db_session, attempt, "uncertain")
+    assert await due() == [None], "every settled edit is drawn"
+    await _late(db_session, "expires_at", grants.LASTS)
+    assert await due() == ["expired"]
+    await grants.card_lost(db_session, allowed.id, account_id=where.account_id)
+    assert await due() == [], "nothing is drawn on a card that is gone"
+    asked = await _ask(db_session, where)
+    assert await due("bot-2") == ["unanswered"] and await due() == []
+    assert asked is not None and not await grants.end(
+        db_session, allowed.id, "stopped", account_id=where.account_id
+    )
+
+    second = await _ask(db_session, replace(where, id="dm:78"))
+    elsewhere = await _ask(db_session, replace(where, id="dm:79"), workspace_id="20")
+    assert second is not None and elsewhere is not None
+    local = {"process": "bot-2", "offered": offered, "workspace_ids": {"19"}, "limit": 1}
+    (first,) = await grants.cards_due(db_session, **local)
+    (last,) = await grants.cards_due(db_session, **local, after=first.id)
+    assert [first.id, last.id] == sorted((asked, second))
+    assert not await grants.cards_due(db_session, **local, after=last.id)
+    (other,) = await grants.cards_due(db_session, **(local | {"workspace_ids": {"20"}}))
+    assert other.id == elsewhere
+
+
 async def test_the_offer_for_a_file_is_kept_and_forgotten(db_session: AsyncSession) -> None:
     where = await _place(db_session, "chat")
     asked = await database_clock(db_session)
@@ -340,6 +438,31 @@ async def test_the_database_refuses_an_app_row_with_a_chats_parts(
     await grants.open_from_app(db_session, where, FACTS, **APP)
     with pytest.raises(IntegrityError):
         await db_session.execute(update(FileGrant).values(**wrong))
+
+
+async def test_losing_workspace_access_closes_only_that_members_permissions(
+    db_session: AsyncSession,
+) -> None:
+    mine = await _place(db_session, "chat")
+    other_workspace = await _place(db_session, "chat")
+    other_member = replace(mine, platform_user_id="901")
+    live = await _pressed(db_session, mine)
+    asking = await _ask(db_session, replace(mine, id="dm:78"))
+    app = await grants.open_from_app(db_session, replace(mine, origin="app"), FACTS, **APP)
+    other_question = await _ask(db_session, other_member)
+    other_live = await _pressed(db_session, other_workspace)
+
+    await grants.end_for_member(
+        db_session, tenant_id=mine.tenant_id, platform_user_id=mine.platform_user_id
+    )
+    rows = (await db_session.execute(select(FileGrant.id, FileGrant.end_reason))).all()
+    assert dict(rows) == {
+        live.id: "access_lost",
+        asking: "access_lost",
+        app.id: "access_lost",
+        other_question: None,
+        other_live.id: None,
+    }
 
 
 async def test_erasing_a_person_removes_their_permissions_and_no_one_elses(

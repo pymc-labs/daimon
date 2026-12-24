@@ -16,6 +16,7 @@ import discord
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.file_edit_card import FileEditCards
 from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.mcp import door_relay
 from daimon.adapters.scheduler.main import _build_fire
@@ -181,9 +182,17 @@ def opened(offered, monkeypatch):
     monkeypatch.setattr("daimon.core.door_issue.PRIVATE_WRITES_OPEN", True)
 
 
-async def _start(world: World, *, management=True):
+async def _start(world: World, *, management=True, file_edits=()):
     writes = (PRIVATE_DRAFT, *WRITES)
-    await world.start(dm=True, reads=("read",), writes=writes, cards=CARDS, management=management)
+    reads = ("read", "report") if file_edits else ("read",)
+    await world.start(
+        dm=True,
+        reads=reads,
+        writes=writes,
+        cards=CARDS,
+        file_edits=file_edits,
+        management=management,
+    )
     world.catalogue = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -191,7 +200,7 @@ async def _start(world: World, *, management=True):
             "result": {
                 "tools": [
                     {"name": name, "inputSchema": {"type": "object"}}
-                    for name in ("read", *writes, "unlisted")
+                    for name in (*reads, *writes, *file_edits, "unlisted")
                 ]
             },
         }
@@ -996,11 +1005,11 @@ async def test_a_private_write_carries_every_space_of_the_person(world):
     assert [space.name for space in verified.document.place.spaces] == ["member", "second"]
 
 
-@pytest.mark.usefixtures("opened")
-async def test_a_routine_in_a_private_chat_can_ask_for_no_write(world):
+async def _run_private_routine(world: World, during_the_fire, stream):
+    """Run the asker's own routine in their private chat. `during_the_fire` runs inside it."""
     from daimon.core.ma_resolver import new_resolver_cache
 
-    await _start(world)
+    world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
     tenant_id = world.room.tenant_id
     async with world.sessions.begin() as db:
         routine = await create_routine(
@@ -1028,6 +1037,38 @@ async def test_a_routine_in_a_private_chat_can_ask_for_no_write(world):
     world.monkeypatch.setattr("daimon.adapters.scheduler.main.open_discord_dm", open_dm)
     checked = []
 
+    async def reported():
+        await during_the_fire()
+        checked.append(True)
+
+    world.while_routine_running = reported
+    world.next_stream = stream
+    fire = await _build_fire(
+        client=world.deps.anthropic,
+        sm=world.sessions,
+        settings=world.deps.settings,
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+        membership_resolver=world.deps.membership_resolver,
+        dm_turn_deps=world.deps,
+    )
+    await run_one_tick(
+        now=datetime.now(UTC),
+        sm=world.sessions,
+        fire=fire,
+        max_age=timedelta(minutes=5),
+        max_concurrent_fires=1,
+        dispatch_timeout_s=30,
+        dispatcher=RoutineDispatcher(1),
+        wait_for_completion=True,
+    )
+    assert checked
+
+
+@pytest.mark.usefixtures("opened")
+async def test_a_routine_in_a_private_chat_can_ask_for_no_write(world):
+    await _start(world)
+
     async def during_the_fire():
         credential = await _verified_dm_credential(world)
         assert credential.session_kind == "private" and credential.routine_execution is not None
@@ -1052,30 +1093,9 @@ async def test_a_routine_in_a_private_chat_can_ask_for_no_write(world):
                 deadline=asyncio.get_running_loop().time() + 10,
             )
             assert isinstance(claim, Refusal)
-        checked.append(True)
 
-    world.while_routine_running = during_the_fire
-    world.next_stream = _asks("share")
-    fire = await _build_fire(
-        client=world.deps.anthropic,
-        sm=world.sessions,
-        settings=world.deps.settings,
-        deployment_default=DeploymentDefault(),
-        resolver_cache=new_resolver_cache(),
-        membership_resolver=world.deps.membership_resolver,
-        dm_turn_deps=world.deps,
-    )
-    await run_one_tick(
-        now=datetime.now(UTC),
-        sm=world.sessions,
-        fire=fire,
-        max_age=timedelta(minutes=5),
-        max_concurrent_fires=1,
-        dispatch_timeout_s=30,
-        dispatcher=RoutineDispatcher(1),
-        wait_for_completion=True,
-    )
-    assert checked and [item["result"] for item in _decisions(world)] == ["deny"]
+    await _run_private_routine(world, during_the_fire, _asks("share"))
+    assert [item["result"] for item in _decisions(world)] == ["deny"]
     assert not await _rows(world) and not _sent(world)
     # The document itself cannot say that a routine pressed a card.
     private = Placed("private", None, None, 1, (), History())
@@ -1153,6 +1173,7 @@ class DiscordHTTP:
         self.messages: dict[str, dict] = {}
         self.enabled = asyncio.Event()
         self.replies: list[dict] = []
+        self.callback_error: Exception | None = None
         self.client.http.request = self.request
         monkeypatch.setattr("discord.webhook.async_.AsyncWebhookAdapter.request", self.callback)
 
@@ -1209,6 +1230,8 @@ class DiscordHTTP:
 
     async def callback(self, route, session, *, payload=None, **_):
         self.replies.append(payload)
+        if self.callback_error is not None:
+            raise self.callback_error
         return {"interaction": {"id": "1", "type": 3}}
 
     def button(self, answer):
@@ -1218,7 +1241,7 @@ class DiscordHTTP:
                 item for box in message["components"] for item in box.get("components", ())
             ):
                 for control in row.get("components", ()):
-                    name = control["custom_id"]
+                    name = control.get("custom_id", "")
                     if name.startswith("room-write:") and name.endswith(f":{answer}"):
                         return message, name
         return None
@@ -1277,6 +1300,13 @@ async def private_chat(world, monkeypatch) -> Callable:
         )
         bot._room_write_cards = RoomWriteApprovals()
         bot._room_write_admission = world.discord.reader
+        bot._file_edit_cards = FileEditCards(
+            http.client,
+            world.sessions,
+            process="bot-1",
+            servers=lambda: world.settings.mcp_identity.doors,
+            may_draw=lambda: True,
+        )
         bot.write_host = partial(DaimonBot.write_host, bot)
         cog = DirectMessageCog(bot)
         built.append(cog)

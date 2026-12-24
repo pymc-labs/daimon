@@ -8,12 +8,18 @@ Every time is the database's own. The person's account row is locked before a pe
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
-from daimon.core._models import Account, FileGrant, FileGrantAttempt
+from daimon.core._models import (
+    Account,
+    FileGrant,
+    FileGrantAttempt,
+    WorkspaceMember,
+    WorkspaceMemberSync,
+)
 from daimon.core.stores import door_offers
 from daimon.core.stores.door_offers import OfferKey
 from daimon_door import FILE_KEY, FileFacts, read_file_facts
@@ -28,6 +34,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    tuple_,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -38,6 +45,9 @@ MAX_ATTEMPTS: Final = 100
 OPEN_FOR: Final = timedelta(seconds=120)
 """Longer than the relay's own 70 seconds, so no live process can still settle an open attempt."""
 KEPT: Final = timedelta(hours=24)
+CARDS_PER_MESSAGE: Final = 5
+DRAWN_FOR: Final = timedelta(hours=1)
+"""How long after the end a card is still brought up to date."""
 
 type Origin = Literal["chat", "app"]
 type Settled = Literal["confirmed", "failed", "uncertain"]
@@ -76,6 +86,50 @@ class Permission:
     id: uuid.UUID
     until: datetime
     title: str
+
+
+@dataclass(frozen=True, slots=True)
+class Asking:
+    """Where a question in a private chat goes, and what the person said when it came up."""
+
+    workspace_id: str
+    channel_id: str
+    message_id: str
+    sent_at: datetime
+    asked_by: str
+    wait: timedelta
+
+
+type NotAsked = Literal["unread", "view_only", "cancelled", "stopped", "too_many"]
+
+
+@dataclass(frozen=True, slots=True)
+class Card:
+    """One permission as its card shows it, with its edits counted now."""
+
+    id: uuid.UUID
+    account_id: uuid.UUID
+    platform_user_id: str
+    channel_id: str
+    message_id: str | None
+    status: str
+    end_reason: End | None
+    file_id: str
+    file_kind: str
+    title: str
+    expires_at: datetime | None
+    version: int
+    shown_version: int
+    edits: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Due:
+    """A card that needs something: the reason to end it now, or only to be drawn again."""
+
+    id: uuid.UUID
+    account_id: uuid.UUID
+    reason: End | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +207,7 @@ async def ask(
     asked_by: str,
     wait: timedelta,
     title_asked_at: datetime | None = None,
+    ask_message_id: str | None = None,
 ) -> uuid.UUID | None:
     """A question in a private chat, before its card is posted. None: one is open already."""
     if where.origin != "chat":
@@ -172,11 +227,77 @@ async def ask(
     grant = _row(where, facts, tool=tool, title_asked_at=title_asked_at)
     grant.status = "asking"
     grant.workspace_id, grant.channel_id, grant.asked_by = workspace_id, channel_id, asked_by
+    grant.ask_message_id = ask_message_id
     now = await _clock(db)
     grant.created_at, grant.ask_until = now, now + wait
     db.add(grant)
     await db.flush()
     return grant.id
+
+
+async def ask_once(
+    db: AsyncSession,
+    where: Conversation,
+    asking: Asking,
+    *,
+    tool: str,
+    file: str,
+    waiting: Collection[uuid.UUID],
+) -> Permission | uuid.UUID | NotAsked:
+    """The permission for this file here, or the one question that asks for it.
+
+    `waiting` are the questions this process still waits on: an open one outside it has lost its
+    process, so it ends and the person is asked afresh."""
+    await _hold(db, where.account_id)
+    found = await usable(db, where, tool=tool, file=file)
+    if isinstance(found, Permission):
+        return found
+    this_file = and_(_here(where), FileGrant.file_id == file, _covers(tool))
+    open_question = await db.scalar(
+        select(FileGrant.id).where(
+            this_file, FileGrant.status == "asking", FileGrant.ask_until > _now()
+        )
+    )
+    if open_question is not None and open_question in waiting:
+        return open_question
+    await _end(db, "unanswered", this_file, FileGrant.status == "asking")
+    refused = await db.scalar(
+        select(FileGrant.end_reason)
+        .where(
+            this_file,
+            FileGrant.end_reason.in_(("cancelled", "stopped")),
+            FileGrant.ended_at >= asking.sent_at,
+        )
+        .order_by(FileGrant.ended_at.desc())
+        .limit(1)
+    )
+    if refused is not None:
+        return "cancelled" if refused == "cancelled" else "stopped"
+    facts = await fresh_offer(db, where, file)
+    if facts is None or not facts.can_edit:
+        return "unread" if facts is None else "view_only"
+    asked = await db.scalar(
+        select(func.count()).where(
+            FileGrant.account_id == where.account_id,
+            FileGrant.conversation == where.id,
+            FileGrant.ask_message_id == asking.message_id,
+        )
+    )
+    if (asked or 0) >= CARDS_PER_MESSAGE:
+        return "too_many"
+    question = await ask(
+        db,
+        where,
+        facts,
+        tool=tool,
+        workspace_id=asking.workspace_id,
+        channel_id=asking.channel_id,
+        asked_by=asking.asked_by,
+        wait=asking.wait,
+        ask_message_id=asking.message_id,
+    )
+    assert question is not None
+    return question
 
 
 async def allow(
@@ -345,12 +466,29 @@ async def settle(db: AsyncSession, attempt: Attempt, state: Settled) -> bool:
 # --- ending one -------------------------------------------------------------------------------
 
 
-async def end(db: AsyncSession, grant_id: uuid.UUID, reason: End, *, account_id: uuid.UUID) -> bool:
-    """End one, asked or live, from its row alone. False: it had ended already."""
+async def end(
+    db: AsyncSession,
+    grant_id: uuid.UUID,
+    reason: End,
+    *,
+    account_id: uuid.UUID,
+    only_live: bool = False,
+) -> bool:
+    """End one from its row alone, asked or live, or only if live. False: it ended nothing."""
     await _hold(db, account_id)
-    return bool(
-        await _end(db, reason, FileGrant.id == grant_id, FileGrant.account_id == account_id)
-    )
+    where = [FileGrant.id == grant_id, FileGrant.account_id == account_id]
+    if only_live:
+        where.append(FileGrant.status == "live")
+    return bool(await _end(db, reason, *where))
+
+
+async def close_question(
+    db: AsyncSession, grant_id: uuid.UUID, reason: End, *, account_id: uuid.UUID
+) -> bool:
+    """End one that still asks. A press that came first keeps its answer."""
+    await _hold(db, account_id)
+    mine = FileGrant.id == grant_id, FileGrant.account_id == account_id
+    return bool(await _end(db, reason, *mine, FileGrant.status == "asking"))
 
 
 async def end_conversation(
@@ -359,6 +497,28 @@ async def end_conversation(
     await _hold(db, where.account_id)
     one = () if file is None else (FileGrant.file_id == file,)
     return bool(await _end(db, reason, _here(where), *one))
+
+
+async def end_for_member(db: AsyncSession, *, tenant_id: uuid.UUID, platform_user_id: str) -> None:
+    """Close every open permission belonging to this person in this workspace."""
+    await _end_for_access_loss(
+        db,
+        FileGrant.tenant_id == tenant_id,
+        FileGrant.platform_user_id == platform_user_id,
+    )
+
+
+async def end_for_tenant(db: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+    """Close every open file permission when the workspace loses its install."""
+    await _end_for_access_loss(db, FileGrant.tenant_id == tenant_id)
+
+
+async def _end_for_access_loss(db: AsyncSession, *where: ColumnElement[bool]) -> None:
+    accounts = select(FileGrant.account_id).where(*where, FileGrant.status != "ended")
+    await db.execute(
+        select(Account.id).where(Account.id.in_(accounts)).order_by(Account.id).with_for_update()
+    )
+    await _end(db, "access_lost", *where)
 
 
 async def stop_app(db: AsyncSession, *, accounts: Sequence[uuid.UUID], user: str) -> list[str]:
@@ -413,6 +573,153 @@ async def _advance_version(db: AsyncSession, grant_id: uuid.UUID, settled: int) 
         .values(version=FileGrant.version + settled)
         .execution_options(synchronize_session=False)
     )
+
+
+# --- the card in a private chat ----------------------------------------------------------------
+
+
+async def read_card(db: AsyncSession, grant_id: uuid.UUID) -> Card | None:
+    row = (
+        await db.execute(
+            select(
+                FileGrant.id,
+                FileGrant.account_id,
+                FileGrant.platform_user_id,
+                FileGrant.channel_id,
+                FileGrant.message_id,
+                FileGrant.status,
+                FileGrant.end_reason,
+                FileGrant.file_id,
+                FileGrant.file_kind,
+                FileGrant.title,
+                FileGrant.expires_at,
+                FileGrant.version,
+                FileGrant.shown_version,
+            ).where(FileGrant.id == grant_id, FileGrant.origin == "chat")
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    counted = await db.execute(
+        select(FileGrantAttempt.state, func.count())
+        .where(FileGrantAttempt.grant_id == grant_id)
+        .group_by(FileGrantAttempt.state)
+    )
+    return Card(*cast("tuple[Any, ...]", row), edits=dict(counted.tuples().all()))
+
+
+async def save_card(db: AsyncSession, grant_id: uuid.UUID, message_id: str) -> bool:
+    """The posted card's message. False: the question ended meanwhile."""
+    return bool(
+        await _changed(
+            db,
+            update(FileGrant)
+            .where(FileGrant.id == grant_id, FileGrant.message_id.is_(None))
+            .where(FileGrant.status == "asking")
+            .values(message_id=message_id),
+        )
+    )
+
+
+async def card_drawn(db: AsyncSession, grant_id: uuid.UUID, version: int) -> None:
+    await db.execute(
+        update(FileGrant)
+        .where(FileGrant.id == grant_id)
+        .values(
+            shown_version=func.greatest(FileGrant.shown_version, version),
+            refresh_failures=0,
+            next_refresh_at=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def card_not_drawn(db: AsyncSession, grant_id: uuid.UUID) -> None:
+    """Try again after 2, 4, 8 and up to 60 seconds."""
+    wait = func.least(60, func.power(2, func.least(FileGrant.refresh_failures + 1, 6)))
+    await db.execute(
+        update(FileGrant)
+        .where(FileGrant.id == grant_id)
+        .values(
+            refresh_failures=FileGrant.refresh_failures + 1,
+            next_refresh_at=_now() + wait * timedelta(seconds=1),
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def card_lost(db: AsyncSession, grant_id: uuid.UUID, *, account_id: uuid.UUID) -> None:
+    """The card is gone, and Stop with it, so the permission ends. Nothing is drawn any more."""
+    await end(db, grant_id, "card_lost", account_id=account_id)
+    await db.execute(
+        update(FileGrant)
+        .where(FileGrant.id == grant_id, FileGrant.account_id == account_id)
+        .values(shown_version=func.greatest(FileGrant.shown_version, FileGrant.version))
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def cards_due(
+    db: AsyncSession,
+    *,
+    process: str,
+    offered: Collection[tuple[str, str]],
+    workspace_ids: Collection[str] | None = None,
+    after: uuid.UUID | None = None,
+    limit: int = 50,
+) -> list[Due]:
+    """Cards to end or to draw again. `offered` are the servers and tools that still edit files,
+    `workspace_ids` limits the scan to the workspaces this bot serves."""
+    still = tuple_(FileGrant.server, FileGrant.tool).in_(list(offered))
+    asking, live = FileGrant.status == "asking", FileGrant.status == "live"
+    member_list_loaded = (
+        select(WorkspaceMemberSync.tenant_id)
+        .where(
+            WorkspaceMemberSync.tenant_id == FileGrant.tenant_id,
+            WorkspaceMemberSync.synced_at >= FileGrant.created_at,
+        )
+        .exists()
+    )
+    member_listed = (
+        select(WorkspaceMember.platform_user_id)
+        .where(
+            WorkspaceMember.tenant_id == FileGrant.tenant_id,
+            WorkspaceMember.platform_user_id == FileGrant.platform_user_id,
+        )
+        .exists()
+    )
+    reason = case(
+        (and_(or_(asking, live), member_list_loaded, ~member_listed), "access_lost"),
+        (and_(live, FileGrant.expires_at <= _now()), "expired"),
+        (
+            and_(asking, or_(FileGrant.ask_until <= _now(), FileGrant.asked_by != process)),
+            "unanswered",
+        ),
+        (and_(FileGrant.status != "ended", ~still), "switched_off"),
+        else_=None,
+    )
+    undrawn = and_(
+        FileGrant.message_id.is_not(None),
+        FileGrant.shown_version != FileGrant.version,
+        or_(FileGrant.next_refresh_at.is_(None), FileGrant.next_refresh_at <= _now()),
+        or_(FileGrant.ended_at.is_(None), FileGrant.ended_at > _now() - DRAWN_FOR),
+    )
+    query = (
+        select(FileGrant.id, FileGrant.account_id, reason)
+        .where(
+            FileGrant.origin == "chat",
+            FileGrant.workspace_id.is_not(None),
+            or_(reason.is_not(None), undrawn),
+        )
+        .order_by(FileGrant.id)
+        .limit(limit)
+    )
+    if workspace_ids is not None:
+        query = query.where(FileGrant.workspace_id.in_(workspace_ids))
+    if after is not None:
+        query = query.where(FileGrant.id > after)
+    rows = await db.execute(query)
+    return [Due(*cast("tuple[Any, ...]", row)) for row in rows]
 
 
 async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:

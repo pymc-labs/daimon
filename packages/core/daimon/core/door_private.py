@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _NO_SPACE = CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
+_NOT_A_MEMBER = CallerRefused("not_a_member", REFUSE_NO_ELIGIBLE_SPACE)
 _UNAVAILABLE = CallerRefused("discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
 
 
@@ -334,6 +335,8 @@ async def private_scope_in(
         (member for member in publication.members if member.id == place.asker_user_id), None
     )
     if asker is None or asker.is_bot is not False:
+        if asker is None and keep_rules and proof.caller_kind == "live":
+            return _NOT_A_MEMBER
         return _NO_SPACE
     bot = next((member for member in publication.members if member.id == live.bot_user_id), None)
     if bot is None or bot.is_bot is not True:

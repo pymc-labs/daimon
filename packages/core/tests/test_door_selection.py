@@ -1912,8 +1912,8 @@ def test_a_file_tool_is_personal_and_its_facts_are_for_daimon_alone() -> None:
     assert room.writes == (), "an edit of one file is for a private chat alone"
     choice = declared_door_choice(registration, server, private=True)
     assert choice.reads == ("report", "file_outline"), "no agent is shown the facts"
-    assert choice.writes == (), "file edit tools need working permission first"
-    assert private_writes(choice, server) == ()
+    assert choice.writes == ("file_insert",), "a private chat is offered the edit of one file"
+    assert private_writes(choice, server) == choice.writes
     personal = {name for name, _ in server.door.tools if personal_google(server.door, name)}
     assert personal == {"file_outline", "file_facts", "file_insert"}, "a plain change is not"
 

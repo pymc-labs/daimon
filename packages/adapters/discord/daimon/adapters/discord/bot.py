@@ -54,9 +54,11 @@ from daimon.adapters.discord.errors import (
     SETUP_OUT_OF_DATE_NOTICE,
     bound_request_id,
     generate_request_id,
+    log_bg_task_exception,
     render_error,
 )
 from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
+from daimon.adapters.discord.file_edit_card import FileEditCards
 from daimon.adapters.discord.gating import (
     HintCooldown,
     bot_message_answerable,
@@ -588,16 +590,6 @@ async def _resolve_agent_display_name(
     return "the previous agent"
 
 
-def _log_bg_task_exception(task: asyncio.Task[Any]) -> None:
-    """Done-callback: surface escaped background-task exceptions immediately
-    instead of asyncio's GC-time 'Task exception was never retrieved'."""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        log.error("bg_task_failed", task_name=task.get_name(), exc_info=exc)
-
-
 def _build_welcome_card() -> discord.ui.LayoutView:
     """The first message of an install, edited into the ready state. Pure, no I/O."""
     return card_view("Getting ready. This takes a moment.", title="⏳ Setting up…")
@@ -847,6 +839,22 @@ class DaimonBot(commands.Bot):
         self._room_write_recovery_started = False
         self._room_write_recovery_task: asyncio.Task[None] | None = None
         self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
+        workspace_ids = None
+        if runtime.settings.environment.name:
+            discord_settings = runtime.settings.discord
+            workspace_ids = (
+                tuple(str(guild) for guild in discord_settings.command_guild_ids)
+                if discord_settings is not None
+                else ()
+            )
+        self._file_edit_cards = FileEditCards(
+            self,
+            runtime.sessionmaker,
+            process=str(runtime.owner_key),
+            servers=lambda: runtime.settings.mcp_identity.doors,
+            may_draw=self._may_edit_write_cards,
+            workspace_ids=workspace_ids,
+        )
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
@@ -1008,7 +1016,7 @@ class DaimonBot(commands.Bot):
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
-        task.add_done_callback(_log_bg_task_exception)
+        task.add_done_callback(log_bg_task_exception)
         return task
 
     def _report_shed(self, tenant_id: uuid.UUID, thread_id: int, reason: str) -> None:
@@ -1410,6 +1418,9 @@ class DaimonBot(commands.Bot):
         """Arm orphan recovery and load command Cogs before on_ready syncs the tree."""
         self.start_orphan_recovery()
         await self._start_room_write_card_recovery()
+        self._spawn(
+            self._file_edit_cards.watch(should_stop=lambda: self.draining or self.is_closed())
+        )
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
@@ -1986,7 +1997,10 @@ class DaimonBot(commands.Bot):
             )
 
         return RoomWriteHost(
-            self._room_write_admission, KnownName(author.display_name, author.name), wait
+            self._room_write_admission,
+            KnownName(author.display_name, author.name),
+            wait,
+            file_edits=self._file_edit_cards if isinstance(place, discord.DMChannel) else None,
         )
 
     def _may_edit_write_cards(self) -> bool:
@@ -3409,7 +3423,7 @@ class DaimonBot(commands.Bot):
         )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Remember the clicker's name for /billing and take a press on a write approval card.
+        """Remember the clicker's name for /billing and take a press on a data change's card.
 
         The command tree handles the rest.
         """
@@ -3421,7 +3435,8 @@ class DaimonBot(commands.Bot):
         remember_guild_channels(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, channels=[interaction.channel]
         )
-        await self._room_write_cards.handle_press(interaction)
+        if not await self._file_edit_cards.handle_press(interaction):
+            await self._room_write_cards.handle_press(interaction)
 
     def _forget_if_edited(self, payload: discord.RawMessageUpdateEvent) -> None:
         """Stop treating a message as original, unless this update proves nobody edited it.
