@@ -60,15 +60,17 @@ Model:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from types import CoroutineType
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
@@ -85,6 +87,7 @@ from sqlalchemy.exc import ArgumentError, DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
+    AsyncResult,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -103,6 +106,7 @@ _WIPE_ATTEMPTS = 3
 _CREATE_CHUNK_SIZE = 8
 _DROP_CHUNK_SIZE = 4
 _LOCK_TIMEOUT = "60s"
+_SQLALCHEMY_EXIT_TIMEOUT_S = 2.0
 
 
 @contextmanager
@@ -682,7 +686,10 @@ async def db_nullpool_engine(
         require_owned_sessionmaker(engine)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -719,7 +726,10 @@ async def db_committing_pool(
         await _record_session_baseline(engine, db_schema)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -1096,6 +1106,41 @@ async def _drain_background_tasks() -> None:
     await drain_budget_notices()
     await platform_names.settle()
     platform_names.forget_all()
+    await _wait_for_sqlalchemy_exits()
+
+
+_SQLALCHEMY_EXIT_COROUTINES = {
+    AsyncSession.close.__code__,
+    AsyncConnection.close.__code__,
+    AsyncResult.close.__code__,  # pyright: ignore[reportUnknownMemberType]
+}
+_SQLALCHEMY_SESSION_FILE = AsyncSession.__aexit__.__code__.co_filename
+# A stuck exit fails the test that left it, once. Later tests share the event loop.
+_reported_exits: WeakSet[asyncio.Task[Any]] = WeakSet()
+
+
+async def _wait_for_sqlalchemy_exits() -> None:
+    """Wait for shielded SQLAlchemy exits that can outlive their cancelled callers."""
+    closing: dict[asyncio.Task[Any], str] = {}
+    for task in asyncio.all_tasks():
+        coroutine = task.get_coro()
+        if not isinstance(coroutine, CoroutineType) or task in _reported_exits:
+            continue
+        code = coroutine.cr_code
+        # sessions.begin() shields go(), which ends the transaction and then
+        # awaits its own session close. A streaming connection shields result.close().
+        if code in _SQLALCHEMY_EXIT_COROUTINES or (
+            code.co_filename == _SQLALCHEMY_SESSION_FILE
+            and code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go"
+        ):
+            closing[task] = f"{task.get_name()} ({code.co_qualname})"
+    if not closing:
+        return
+    _, pending = await asyncio.wait(closing, timeout=_SQLALCHEMY_EXIT_TIMEOUT_S)
+    if pending:
+        _reported_exits.update(pending)
+        names = ", ".join(sorted(closing[task] for task in pending))
+        raise AssertionError(f"SQLAlchemy context exit did not finish: {names}")
 
 
 # What the fingerprint covers in one schema: columns (type, nullability, default,
