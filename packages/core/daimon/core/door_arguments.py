@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from typing import cast
+from typing import Final, cast
 
 import regex
 from daimon.core.config import SignedServerName
@@ -15,7 +16,7 @@ from daimon.core.confirmation import is_control_or_format
 from daimon.core.observability import is_approval_secret_name
 from daimon.core.stores.agent_tool_rules import valid_tool_name
 from daimon.core.tool_safety import WILDCARD_TOOL
-from daimon_door import digest, strict_json
+from daimon_door import FILE_ID, digest, strict_json
 from pydantic import TypeAdapter, ValidationError
 
 _SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
@@ -189,3 +190,57 @@ def prepare_arguments(server: str, tool: str, value: object = Missing.ARGUMENTS)
     return ExactArguments(
         ordered, comparison.encode(), digest(comparison), digest(f"{server}\n{tool}\n{ordered}")
     )
+
+
+@dataclass(frozen=True, slots=True)
+class EditArguments:
+    """The signed form of one edit's arguments, and the file it names."""
+
+    ordered: str
+    file: str
+    op: str
+
+
+MAX_EDIT_BYTES: Final = 131_072
+_MAX_EDIT_DEPTH: Final = 32
+
+
+def prepare_edit_arguments(server: str, tool: str, value: bytes) -> EditArguments:
+    """An edit made under one permission for its file. No person reads it, so it may be longer
+    and deeper than an approved change, but it carries no text that hides or reorders itself."""
+    if len(value) > MAX_EDIT_BYTES:
+        raise ValueError("this edit is too large")
+    arguments = strict_json(value.decode("utf-8"))
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments must be a JSON object")
+    waiting: list[tuple[object, int]] = [(arguments, 0)]
+    while waiting:
+        item, depth = waiting.pop()
+        if depth > _MAX_EDIT_DEPTH:
+            raise ValueError("arguments nested too deeply")
+        if isinstance(item, dict):
+            members = cast("dict[str, object]", item)
+            waiting += [(part, depth + 1) for pair in members.items() for part in pair]
+        elif isinstance(item, list):
+            waiting += [(part, depth + 1) for part in cast("list[object]", item)]
+        elif isinstance(item, str) and _HIDDEN.search(item):
+            raise ValueError("the text hides or reorders characters")
+    file = arguments.get("file")
+    if not isinstance(file, str) or FILE_ID.fullmatch(file) is None:
+        raise ValueError("file must be a file id")
+    ordered = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    if strict_json(ordered) != arguments:
+        raise ValueError("receiver would read different arguments")
+    return EditArguments(ordered, file, digest(f"{server}\n{tool}\n{ordered}"))
+
+
+_HIDDEN: Final = re.compile("[\U000e0000-\U000e007f\u202a-\u202e\u2066-\u2069]")
+
+
+def edit_words(wrong: Exception) -> str:
+    """Say why an edit was refused before it was sent."""
+    if "edit is too large" in str(wrong):
+        return "This edit is too large. Split it into smaller edits."
+    if "file id" in str(wrong):
+        return "Use the file id that you read."
+    return "Nothing changed. I can't send this edit exactly as written."

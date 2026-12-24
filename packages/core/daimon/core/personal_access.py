@@ -89,6 +89,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon_door import (
     CardWrite,
     Document,
+    FileGrantWrite,
     History,
     JsonValue,
     Person,
@@ -541,7 +542,7 @@ def personal_read_document(
 
 
 def personal_write_document(
-    evidence: ConfirmedPersonalScope, approved: CardWrite
+    evidence: ConfirmedPersonalScope, approved: CardWrite | FileGrantWrite
 ) -> Document | PersonalEvidenceRefusal:
     """The same person, place and Spaces as a read, for one approved write."""
     if type(cast(object, evidence)) is not ConfirmedPersonalScope:
@@ -551,7 +552,7 @@ def personal_write_document(
 
 def _checked_document(
     scope: PersonalScope,
-    operation: Read | CardWrite = _READ,
+    operation: Read | CardWrite | FileGrantWrite = _READ,
 ) -> Document | PersonalEvidenceRefusal:
     try:
         document = _build_document(scope, operation)
@@ -572,7 +573,9 @@ def _checked_document(
         return "invalid"
 
 
-def _build_document(scope: PersonalScope, operation: Read | CardWrite = _READ) -> Document:
+def _build_document(
+    scope: PersonalScope, operation: Read | CardWrite | FileGrantWrite = _READ
+) -> Document:
     if not scope.spaces:
         raise ValueError("personal member attachment required")
     if type(scope.policy_rev) is not int or scope.policy_rev < 0:

@@ -69,6 +69,7 @@ from daimon.core.door_selection import (
     declared_door_choice,
     door_connections,
     door_declaration,
+    personal_google,
     write_may_be_asked,
 )
 from daimon.core.door_write_face import (
@@ -774,6 +775,7 @@ async def _private_write_comparison(
             guild_id=guild_id,
             tool_name=tool,
             now=await mux_state.database_clock(db),
+            personal_file=personal_google(server.door, tool),
         )
 
     live = await discord.read(tenant_id=p.tenant_id, guild_id=guild_id, ready_by=deadline)

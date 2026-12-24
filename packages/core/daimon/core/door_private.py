@@ -50,6 +50,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import (
     CardWrite,
     Document,
+    FileGrantWrite,
     GateOff,
     History,
     LiveCaller,
@@ -418,7 +419,7 @@ _READ = Read()
 
 
 def private_read_document(
-    scope: PrivateReadScope, operation: Read | GateOff | CardWrite = _READ
+    scope: PrivateReadScope, operation: Read | GateOff | CardWrite | FileGrantWrite = _READ
 ) -> Document:
     """Describe a private caller's call to the attached data server."""
     caller = (
