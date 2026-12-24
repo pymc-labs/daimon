@@ -34,11 +34,18 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens as token_store
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    mark_principal_foreign,
+)
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -450,6 +457,33 @@ async def test_a_call_to_one_connection_lists_no_other(
 
     assert (answer, failed) == ("ran search", False)
     assert set(hub.server.listed_paths) == {"/mcp/beta"}, "only the called connection was listed"
+
+
+async def test_a_guest_signed_in_to_the_hub_reaches_nothing_shared_with_everyone(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    """Claim 2 on the hub: signing in as a member of the chat server is not being on the team."""
+    ana, guest = await _workspace(sessionmaker, "Acme", members=2)
+    conn = await _connect(sessionmaker, ana)
+    await _share(sessionmaker, conn, ana)
+    async with sessionmaker.begin() as session:
+        tenant = await get_tenant(session, ana.tenant_id)
+        account = await get_account(session, guest.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            session, platform="discord", external_id="guest1", tenant=tenant, account=account
+        )
+        await mark_principal_foreign(session, account_id=guest.account_id)
+    hub.people |= {"ana": [ana], "guest": [guest]}
+
+    async with hub.serving():
+        await hub.names("ana")  # a listing records the tools, which an admin then approves
+        await _approve(sessionmaker, conn, "read", "search")
+        team, outside = _direct(await hub.names("ana")), _direct(await hub.names("guest"))
+        refused = await hub.call("guest", "docs__search")
+
+    assert (team, outside) == ({"docs__search"}, set()), f"got {team} and {outside}"
+    assert refused[1] and hub.server.called == [], "nothing was run for the guest"
 
 
 async def test_a_workspace_with_connections_off_offers_and_runs_nothing(

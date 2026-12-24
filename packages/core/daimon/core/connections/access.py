@@ -1,9 +1,10 @@
 """Who reaches a connection, and which agents are shared with whom. The only rule for both.
 
-A person reaches a connection they added, and one an approved share names them for: everyone,
-that person, or a Space they belong to. A paused connection stays in reach, so the person
-is told it is paused: the gate (`decide`) refuses its every use. Where Spaces cannot say
-who belongs (off, or a read failed) a Space share reaches no one.
+A person reaches a connection they added, and one an approved share names them for: everyone
+here, that person, or a Space they belong to. "Everyone here" is the team (`on_the_team`), so
+a guest reaches what is shared with them by name and nothing more. A paused connection stays
+in reach, so the person is told it is paused: the gate (`decide`) refuses its every use.
+Where Spaces cannot say who belongs (off, or a read failed) a Space share reaches no one.
 """
 
 from __future__ import annotations
@@ -17,13 +18,18 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.call_place import of_personal
+from daimon.core.channel_audience import person_standing
 from daimon.core.connections.model import Person, Reach
 from daimon.core.permissions import agent_permissions
 from daimon.core.place_decision import Operation, Placed, decide_operation
 from daimon.core.spaces import WORKSPACE
+from daimon.core.stores import agent_owners, web_people
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.spaces import space_ids
+from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -52,19 +58,56 @@ async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozen
     return frozenset(found)
 
 
+async def on_the_team(sessions: Sessions, person: Person) -> bool:
+    """Whether "everyone here" includes the person: they are on the team, not a guest.
+
+    Not an account from another organisation (`foreign_home_id`, recorded once Slack or Teams
+    shows one asking: a Slack Connect or other-organisation user), and not a person who only
+    visits the web app. Where the Discord server names internal roles, the person must hold
+    one now (`person_standing`); a standing nobody can read counts as no. A guest inside the
+    same Slack or Teams workspace is not recorded anywhere, so they count as the team."""
+    async with sessions() as session:
+        tenant_id, account_id = person.tenant_id, person.account_id
+        if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
+            return False
+        visitor = await web_people.get_person_for_account(
+            session, tenant_id=tenant_id, account_id=account_id
+        )
+        if visitor is not None and visitor.kind == "visitor":
+            return False
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None or tenant.platform != "discord":
+            return tenant is not None
+        policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
+        if not policy.internal_role_ids:
+            return True
+        users = await platform_external_ids(
+            session, tenant_id=tenant_id, platform="discord", account_ids=[account_id]
+        )
+        user_id = users.get(account_id)
+        return (
+            user_id is not None
+            and await person_standing(session, tenant_id=tenant_id, user_id=user_id) == "internal"
+        )
+
+
 async def _reaching(
     sessions: Sessions, person: Person, approved: Sequence[ShareRow], now: datetime
 ) -> list[ShareRow]:
-    """Which of the approved shares name the person. Spaces are asked only when one does."""
+    """Which of the approved shares name the person. Spaces and the team are asked only when a
+    share needs them."""
     spaces = (
         await spaces_of(sessions, person, now)
         if any(share.audience == "space" for share in approved)
         else frozenset[uuid.UUID]()
     )
+    team = any(share.audience == "everyone" for share in approved) and await on_the_team(
+        sessions, person
+    )
     return [
         share
         for share in approved
-        if share.audience == "everyone"
+        if (share.audience == "everyone" and team)
         or (share.audience == "person" and share.person_id == person.account_id)
         or (share.audience == "space" and share.space_id in spaces)
     ]
@@ -114,4 +157,4 @@ def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -
     return None
 
 
-__all__ = ["agents_shared", "reachable", "shareable_agent", "spaces_of"]
+__all__ = ["agents_shared", "on_the_team", "reachable", "shareable_agent", "spaces_of"]

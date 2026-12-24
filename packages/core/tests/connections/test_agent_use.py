@@ -38,7 +38,12 @@ from daimon.core.stores.connections import Audience, ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    mark_principal_foreign,
+)
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -313,6 +318,20 @@ async def test_before_the_yes_every_name_gets_the_same_answer(world: World) -> N
     use = await world.ready()
     assert (_keys(use), use.note) == (["all", "held", "mine"], None)
     assert _says(use, "nothing") == rule.UNKNOWN
+
+
+async def test_a_guest_of_another_organisation_gets_nothing_shared_with_everyone(
+    any_world: World,
+) -> None:
+    """Claim 2 in chat: what is shared with everyone here is the team's, not a guest's."""
+    world = any_world
+    await world.allow()
+    assert "all" in _keys(await world.ready()), "the team asks"
+    async with world.sessions.begin() as s:
+        await mark_principal_foreign(s, account_id=world.asker.id)
+    use = await world.ready()
+    assert _keys(use) == ["held", "mine"], "their own and the agent's, not the team's"
+    assert _says(use, "all") == rule.UNKNOWN, "nor is its name known to them"
 
 
 async def test_a_room_never_names_what_only_the_person_has(any_world: World) -> None:

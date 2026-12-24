@@ -5,7 +5,8 @@
   agent, takes the key or the sign-in, and asks an admin where one must approve; the agent
   then goes on with the work that waited. In the web app's chat a link opens the same
   request. An admin approves
-  each share with named people, a Space or everyone, on a card in chat or in the web
+  each share with named people, a Space or everyone (the team: not a person from another
+  organisation or a web guest), on a card in chat or in the web
   app, and the first one approves the tools its card names. People add Daimon to their
   coding tool once, with one address shown in chat and on the Connections tab, and use
   every connection they reach there. Each connection has a sign-in kind, a changes
