@@ -977,12 +977,13 @@ def build_identity_relay_route(
         held_ms = round(held * 1000)
         tool = _tool_name(parsed)
         run_ids = {
-            **({"routine_id": str(binding.routine_id)} if binding.routine_id is not None else {}),
-            **(
-                {"workflow_run_id": str(binding.workflow_run_id)}
-                if binding.workflow_run_id is not None
-                else {}
-            ),
+            name: str(value)
+            for name, value in (
+                ("routine_id", binding.routine_id),
+                ("workflow_run_id", binding.workflow_run_id),
+                ("watch_id", binding.watch_id),
+            )
+            if value is not None
         }
         if response.status_code >= 500:
             log.warning(

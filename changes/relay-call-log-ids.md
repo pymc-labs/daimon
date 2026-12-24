@@ -1,1 +1,1 @@
-- **Relayed calls name their tool and agent in the log.** Each successful call and upstream server error records the called tool and agent id. Routine calls include the routine id, and workflow steps include the workflow run id. Listings record no tool name.
+- **Relayed calls name their tool and agent in the log.** `mcp_identity.request_relayed`, and `mcp_identity.relay_failed` for an upstream server error, carry `tool` and `agent_id`. Unattended calls also carry `routine_id`, `workflow_run_id` or `watch_id`. Listings record no tool name, and arguments are never logged.

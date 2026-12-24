@@ -1189,7 +1189,9 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     )
     assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
     assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
-    assert '"text"' not in json.dumps(relayed), "never a tool's input"
+    fields = {"event", "log_level", "server", "tenant_id", "tool", "agent_id", "status"}
+    fields |= {"person", "auth", "http", "method", "held_ms"}
+    assert all(set(line) == fields for line in relayed), "never a tool's input"
     many = [{"method": f"m{n}" + "x" * 60} for n in range(9)]
     assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
         [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]

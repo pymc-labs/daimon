@@ -878,7 +878,7 @@ async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
     fx.transport.expected_wire = [SIGNED_WATCH_WIRE]
     body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture_counter_read","arguments":{}}}'
     engine = fx.runtime.session_factory.kw["bind"]
-    with statements(engine) as seen:
+    with statements(engine) as seen, structlog.testing.capture_logs() as logs:
         async with httpx.AsyncClient(transport=relay, base_url="https://os.example") as client:
             response = await client.post(
                 "/mcp-identity/internal",
@@ -890,6 +890,8 @@ async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
                 },
             )
     assert response.status_code == 200 and len(fx.transport.requests) == 1
+    line = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
+    assert (line["tool"], line["watch_id"]) == ("fixture_counter_read", str(watch.id))
     compare_wire(fx.transport.requests[0], SIGNED_WATCH_WIRE)
     claims = pyjwt.decode(
         fx.transport.requests[0].headers["authorization"].removeprefix("Bearer "),
