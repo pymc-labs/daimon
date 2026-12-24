@@ -10,6 +10,8 @@ import asyncio
 import os
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
@@ -203,14 +205,91 @@ async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled
     if not isinstance(pool, QueuePool):
         pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
     baseline = pool.checkedout()
-    conn = await db_committing_pool.connect()
+    session = AsyncSession(db_committing_pool)
     try:
-        await conn.execute(text("SELECT 1"))  # begins a transaction nobody ends
-        with pytest.raises(AssertionError, match="still checked out"):
+        await session.execute(text("SELECT 1"))  # begins a transaction nobody ends
+        await _drain_background_tasks()
+        with pytest.raises(AssertionError) as error:
             await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+        assert str(error.value) == (
+            "test left db_committing_engine dirty: 1 pooled connection(s) are still checked out; "
+            "close its sessions and release its fences, or use db_nullpool_engine"
+        )
     finally:
-        await conn.close()
+        await session.close()
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+@asynccontextmanager
+async def _expire_during_context_exit(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> AsyncIterator[tuple[asyncio.Task[Any], asyncio.Event]]:
+    """Hold the real driver's transaction end and expire the context owner's deadline."""
+    deadline = asyncio.timeout(None)
+    release = asyncio.Event()
+    closing: asyncio.Task[Any] | None = None
+    ready = False
+    command = "COMMIT;" if context == "sessionmaker.begin" else "ROLLBACK;"
+    execute = asyncpg.Connection.execute
+
+    async def hold(connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal closing
+        if ready and query == command and closing is None:
+            closing = asyncio.current_task()
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await release.wait()
+        return await execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncpg.Connection, "execute", hold)
+        try:
+            sessions = async_sessionmaker(engine)
+            manager = {
+                "session": sessions(),
+                "sessionmaker.begin": sessions.begin(),
+                "connection": engine.connect(),
+            }[context]
+            with pytest.raises(TimeoutError):
+                async with deadline, manager as db:
+                    await db.execute(text("SELECT 1"))
+                    ready = True
+            assert closing is not None and not closing.done()
+            yield closing, release
+        finally:
+            release.set()
+            if closing is not None:
+                await closing
+
+
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin", "connection"])
+async def test_committing_pool_guard_waits_for_a_context_exit_after_timeout(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
+    baseline = pool.checkedout()
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, context) as (
+        _,
+        release,
+    ):
+        assert pool.checkedout() == baseline + 1
+        # Give the fixture a chance to see the connection while its exit task is still running.
+        asyncio.get_running_loop().call_soon(release.set)
+        await _drain_background_tasks()
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_db_teardown_reports_a_context_exit_that_does_not_finish(
+    db_committing_pool: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_fixtures, "_SQLALCHEMY_EXIT_TIMEOUT_S", 0.01)
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, "session") as (task, _):
+        with pytest.raises(AssertionError, match="AsyncSession.close") as error:
+            await _drain_background_tasks()
+        assert task.get_name() in str(error.value)
+        await _drain_background_tasks()  # reported once, so later tests don't fail for it
+        assert not task.done()
 
 
 async def test_committing_pool_guard_rejects_a_session_fence_permit_never_released(
