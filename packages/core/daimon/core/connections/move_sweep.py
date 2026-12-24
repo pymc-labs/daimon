@@ -211,7 +211,10 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool:
     async with sessions() as lock, lock.begin():
         await allow_provider_transaction_idle(lock)
         alone = await lock.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+            text(
+                "SELECT pg_try_advisory_xact_lock("
+                "hashtextextended(current_schema() || ':' || :key, 0))"
+            ),
             {"key": "connections-move"},
         )
         if not alone:
