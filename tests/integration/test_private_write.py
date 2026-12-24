@@ -32,7 +32,7 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings
 from daimon.core.connections import standing
-from daimon.core.connections.agent_use import NOBODY, UNKNOWN
+from daimon.core.connections.agent_use import NOBODY, PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
@@ -863,11 +863,11 @@ async def test_private_chat_checks_current_access(
         assert result.get("isError") is True
         refusal = {
             "workspace_archived": REFUSE_WRITE_RETRY,
-            # These take the connection itself, so its name says nothing any more.
-            "source_narrow": UNKNOWN,
-            "source_facts_expired": UNKNOWN,
-            "source_outsider": UNKNOWN,
-            "lost_internal_role": UNKNOWN,
+            # Nobody can say who is in the Space until the facts are read again.
+            "source_narrow": SPACES_UNREAD,
+            "source_facts_expired": SPACES_UNREAD,
+            "source_outsider": SPACES_UNREAD,
+            "lost_internal_role": SPACES_UNREAD,
             "foreign_home": NOBODY,
         }.get(change, approval_refusal_message(reply_refusal))
         assert result["content"] == [{"type": "text", "text": refusal}]
@@ -1067,7 +1067,7 @@ async def test_a_private_card_is_refused_in_a_room(world):
     assert isinstance(issued[0].approval, ThreadApproval)
     refused = await run("share")
     assert refused["result"] == "deny"
-    assert refused["deny_message"] == NOT_IN_THIS_PLACE.format(name="tools")
+    assert refused["deny_message"] == PRIVATE_ONLY
     assert len(issued) == 1 and [row.tool for row in await _rows(world)] == ["revise"]
     assert (await _send(world, "share"))["isError"] and not _sent(world)
 

@@ -22,6 +22,7 @@ from daimon.adapters.discord.member_sync import MemberSync
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
 )
+from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.door_approval import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.door_registration import eligible_door_registrations
@@ -339,19 +340,16 @@ async def test_one_press_allows_one_file_and_the_card_counts(chat):
     assert await chat.rows() == [("ended", "stopped")]
 
 
-@pytest.mark.xfail(
-    strict=True, reason="a connection shared with a Space closes until the stored facts are renewed"
-)
-async def test_a_live_permission_works_while_the_stored_discord_facts_are_expired(chat):
+async def test_while_the_stored_discord_facts_are_out_of_date_the_answer_says_so(chat):
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(chat.turn([EDIT]))
         (buttons,) = await chat.asked()
         await chat.press(buttons["allow"])
     async with _stale_discord_facts(chat.world):
-        bot_reads = chat.world.discord.bot_reads
-        assert await chat.turn([EDIT], read=()) == ["allowed"]
-        assert chat.edits() == ["plan"] * 2
-        assert chat.world.discord.bot_reads > bot_reads
+        assert await chat.turn([EDIT], read=()) == [SPACES_UNREAD]
+        assert chat.edits() == ["plan"]
+    assert await chat.turn([EDIT], read=()) == ["allowed"]
+    assert chat.edits() == ["plan"] * 2
 
 
 async def test_after_stop_or_cancel_the_same_message_asks_no_more(chat):

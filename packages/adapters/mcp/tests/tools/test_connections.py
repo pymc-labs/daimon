@@ -17,6 +17,7 @@ from daimon.adapters.mcp.tools import connections as tool
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
+from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
@@ -25,11 +26,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores import workspace_members as members
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_connections import share_with_an_unread_space
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
 from fastmcp.exceptions import ToolError
@@ -130,6 +134,29 @@ async def test_a_member_cannot_name_a_connection_they_do_not_reach(scene: Scene)
         await tool.show_connection_impl(scene.runtime, scene.member, handle)
     with pytest.raises(ToolError, match="no connection by that name"):
         await tool.remove_connection_impl(scene.runtime, scene.member, "Docs")
+
+
+async def test_a_member_hears_why_a_connection_may_be_missing_for_now(scene: Scene) -> None:
+    sessions = scene.runtime.session_factory
+    async with sessions.begin() as session:
+        await make_platform_principal(
+            session, platform="discord", external_id="720000000000000001",
+            tenant=await get_tenant(session, scene.tenant_id),
+            account=await get_account(session, scene.member.account_id),
+        )  # fmt: skip
+        conn = await store.create_connection(
+            session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL, sign_in="none",
+            signed_server=None, added_by=scene.admin.account_id,
+        )  # fmt: skip
+    await share_with_an_unread_space(sessions, conn)
+
+    shown = await tool.list_connections_impl(scene.runtime, scene.member)
+    assert (shown.connections, shown.note) == ([], SPACES_UNREAD)
+    with pytest.raises(ToolError) as refused:
+        await tool.show_connection_impl(scene.runtime, scene.member, "docs")
+    assert str(refused.value) == SPACES_UNREAD
+    everything = await tool.list_connections_impl(scene.runtime, scene.admin)
+    assert [c.handle for c in everything.connections] == ["docs"] and everything.note is None
 
 
 async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: Scene) -> None:

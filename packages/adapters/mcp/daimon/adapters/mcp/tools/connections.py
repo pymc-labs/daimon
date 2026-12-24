@@ -485,6 +485,8 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
     ]
     address = hub_address(deps.settings, actor.person.platform)
     coding_tool = None if address is None else CodingTool(address=address)
+    if only is None:
+        note = await views.unread_note(deps.upstream.sessions, actor, now=deps.upstream.clock())
     if not actor.admin or only is not None:
         return ConnectionList(connections=lines, coding_tool=coding_tool, note=note)
     tenant_id, platform = actor.person.tenant_id, actor.person.platform

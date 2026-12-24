@@ -27,7 +27,7 @@ from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience, teams_audience
 from daimon.core.config import Settings
 from daimon.core.connections import moved
-from daimon.core.connections.access import Sessions, on_the_team, reachable
+from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
 from daimon.core.connections.model import Person, Reach, Refused, own_account
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
@@ -102,7 +102,7 @@ SIGN_IN_FIRST: Final = (
     "They are not signed in to it yet. Call sign_in_to_connection: its card asks for both."
 )
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
-TRY_AGAIN: Final = "I can't check who reads this room. Try again in a moment."
+TRY_AGAIN: Final = "I can't check who would read this. Try again in a moment."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
 IN_A_RUN: Final = (
     "Only what the person this runs for has, and allowed for it, works here. Ask them, or an admin."
@@ -117,7 +117,13 @@ OUTSIDERS: Final = (
 NOBODY: Final = "I can't tell whom this is for, so no connection works here. Ask an admin."
 OFF: Final = "Connections are off for this agent. Ask an admin."
 UNCHECKED: Final = "I couldn't check your connections. Nothing was done. Try again in a moment."
-UNKNOWN: Final = "You have no connection by that name. Check the list of connections."
+UNKNOWN: Final = (
+    "You have no connection by that name, or can't use it any more. Check the list of connections."
+)
+SPACES_UNREAD: Final = (
+    "I couldn't check your Spaces, so what is shared with them is missing here for now. "
+    "Try again in a moment."
+)
 
 #: Asks only who reads the room: no server's settings or rules are involved.
 _ROOM: Final = Operation(agent="", server="connections", server_url="", listing=True)
@@ -487,12 +493,13 @@ class AgentUse:
     why nothing more of the person's can be used now, the same whatever they have. `lacking` is
     what the person's yes for one connection would open here: of a task's, only the task's
     owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list never
-    shows it."""
+    shows it. `spaces_unread` is `Reached`'s."""
 
     room: Room
     usable: tuple[Reach, ...]
     closed: str | None
     lacking: tuple[Reach, ...] = field(default=(), repr=False)
+    spaces_unread: bool = False
 
     def find(self, key: str) -> Reach | Refused:
         """The connection to read or call by its handle, or why not."""
@@ -502,7 +509,12 @@ class AgentUse:
     def missing(self) -> str:
         """The answer to a name that is not among `usable`: the same for a connection hidden
         here and for one that does not exist."""
-        return self.closed or UNKNOWN
+        return self.closed or self.unknown
+
+    @property
+    def unknown(self) -> str:
+        """Why a name is nobody's here, once a yes was given or none is needed."""
+        return SPACES_UNREAD if self.spaces_unread else UNKNOWN
 
 
 class Named(Protocol):
@@ -580,7 +592,8 @@ async def _read(
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
     on = on and features.get("agent_connections").value == "on"
-    reaches = _called(await reachable(sessions, person, now=now), rows, own)
+    have = await reached(sessions, person, now=now)
+    reaches = _called(have.reaches, rows, own)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_only_reads(reach, room))
@@ -613,7 +626,8 @@ async def _read(
             and not (turn.common and reach.own_account)
         )
     )
-    return AgentUse(room, (*usable, *more), _closed(turn, room, on=on), lacking)
+    closed = _closed(turn, room, on=on)
+    return AgentUse(room, (*usable, *more), closed, lacking, have.spaces_unread)
 
 
 def _called(
@@ -652,11 +666,11 @@ def named_for_yes(use: AgentUse, wanted: str) -> Reach | Refused:
     """The connection a person's yes is asked for in their own turn, by its name or its server's
     address. In a room every other name gets one answer, so no refusal tells what they have."""
     if use.closed not in (None, ASK_FIRST):
-        return Refused(use.closed or UNKNOWN)
+        return Refused(use.missing)
     mine = (*use.usable, *use.lacking)
     if at := next((r for r in mine if same_mcp_url(r.connection.url, wanted.strip())), None):
         return at
-    found = pick(mine, wanted, missing=UNKNOWN)
+    found = pick(mine, wanted, missing=use.unknown)
     if isinstance(found, Refused) and use.room.kind != "private":
         return Refused(PRIVATE_ONLY)
     return found

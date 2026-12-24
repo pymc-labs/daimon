@@ -11,17 +11,21 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings
 from daimon.core.connections import review
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account
@@ -65,6 +69,25 @@ def tool(name: str, *, reads: bool, **properties: str) -> dict[str, Any]:
     schema = {"type": "object", "properties": {k: {"type": v} for k, v in properties.items()}}
     listed = {"name": name, "description": name, "inputSchema": schema}
     return listed | ({"annotations": {"readOnlyHint": True}} if reads else {})
+
+
+async def share_with_an_unread_space(sessions: Sessions, conn: store.ConnectionRow) -> None:
+    """Spaces are on and the connection is shared with one, and Daimon holds no facts now to say
+    who belongs to it."""
+    named = from_yaml_spaces({"north": {"member_roles": ["710000000000000001"]}})
+    async with sessions.begin() as session:
+        tenant_id = conn.tenant_id
+        policy = TenantAccessPolicy.model_validate(named)
+        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        await put_named_spaces(session, tenant_id=tenant_id, rooms={"north": ()})
+        await set_feature_value(
+            session, tenant_id=tenant_id, target=FeatureTarget("workspace"), key="spaces",
+            value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=tenant_id, connection_id=conn.id, audience="space",
+            space_id=named_space_id(tenant_id, "north"), state="approved", requested_by=None,
+        )  # fmt: skip
 
 
 def moved_row(**given: Any) -> connection_moves.MoveRow:  # noqa: ANN401 - MoveRow's fields

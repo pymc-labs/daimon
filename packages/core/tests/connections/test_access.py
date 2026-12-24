@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 from daimon.core._models import FeatureValue, Space, Tenant, WebPerson
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.connections.access import agents_shared, reachable, shareable_agent
+from daimon.core.connections.access import agents_shared, reachable, reached, shareable_agent
 from daimon.core.connections.decide import decide_read
 from daimon.core.connections.model import Person
 from daimon.core.spaces import from_yaml_spaces
@@ -376,3 +376,24 @@ def test_an_agent_that_belongs_to_a_channel_or_to_roles_cannot_be_shared() -> No
     assert shareable_agent(policy, runs_in) is None, "kept to channels, so shared for the hub only"
     assert "belongs to one channel" in (shareable_agent(policy, home) or "")
     assert "limited to certain roles" in (shareable_agent(policy, roled) or "")
+
+
+@pytest.mark.parametrize(
+    ("spaces", "audience", "minutes", "unread"),
+    [
+        ("on", "space", 0, False),
+        ("on", "space", 4, True),  # the stored facts are past their freshness
+        ("on", "everyone", 4, False),  # nothing here is a Space's, so nothing is missing
+        ("off", "space", 4, False),  # nobody is in a Space, and that will not pass
+    ],
+)
+async def test_a_reach_says_when_the_persons_spaces_cannot_be_read_for_now(
+    committing_sessionmaker: Sessions, workspace: Workspace, spaces: str, audience: str,
+    minutes: int, unread: bool,
+) -> None:  # fmt: skip
+    w, s = workspace, committing_sessionmaker
+    await _spaces(s, w, on=spaces == "on")
+    await w.share(s, audience, space="south" if audience == "space" else None)
+
+    found = await reached(s, w.member, now=NOW + timedelta(minutes=minutes))
+    assert found.spaces_unread is unread, "the same whether or not the Space is theirs"

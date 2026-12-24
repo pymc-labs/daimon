@@ -24,6 +24,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.review import INSTRUCTIONS
@@ -47,6 +48,7 @@ from daimon.testing.factories import (
     make_tenant,
     mark_principal_foreign,
 )
+from daimon.testing.shared_connections import share_with_an_unread_space
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -718,3 +720,24 @@ async def test_the_overview_shows_every_skill_also_where_the_tools_cannot_be_lis
 
     assert "Skills: plan (How to plan), review (How to review)" in overview, overview
     assert "Docs did not answer. Try again in a moment." in overview, "and why no tools show"
+
+
+async def test_a_connection_is_not_called_missing_while_the_persons_spaces_cannot_be_read(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    ana, ben = await _workspace(sessionmaker, "Acme", members=2)
+    async with sessionmaker.begin() as session:
+        await make_platform_principal(
+            session, platform="discord", external_id="720000000000000001",
+            tenant=await get_tenant(session, ben.tenant_id),
+            account=await get_account(session, ben.account_id),
+        )  # fmt: skip
+    hub.people["ben"] = [ben]
+    await share_with_an_unread_space(sessionmaker, await _connect(sessionmaker, ana))
+
+    async with hub.serving():
+        listed, _ = await hub.call("ben", "what_can_i_use")
+        used, failed = await hub.call("ben", "use_tool", {"connection": "docs", "tool": "search"})
+
+    assert SPACES_UNREAD in listed and listed.endswith(HUB_NOTE), listed
+    assert failed and SPACES_UNREAD in used, used

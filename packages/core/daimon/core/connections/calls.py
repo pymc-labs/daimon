@@ -29,8 +29,14 @@ import httpx
 import structlog
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import review, sign_in, standing
-from daimon.core.connections.access import Sessions, reachable
-from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
+from daimon.core.connections.access import Sessions, reachable, reached
+from daimon.core.connections.agent_use import (
+    PRIVATE_ONLY,
+    SPACES_UNREAD,
+    AgentTurn,
+    AgentUse,
+    agent_use,
+)
 from daimon.core.connections.decide import (
     Reason,
     Rule,
@@ -197,6 +203,9 @@ def not_here(
         case "in_chat":
             return ONLY_IN_CHAT
         case "no":
+            private = _IN_PRIVATE.get(where)
+            if private is not None and fit(identity, conn, tool, private) == "runs":
+                return PRIVATE_ONLY
             return NOT_IN_THIS_PLACE.format(name=conn.name)
 
 
@@ -217,6 +226,8 @@ ASK_ME: Final = (
 )
 SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
 
+#: The private chat of the same agent.
+_IN_PRIVATE: Final[Mapping[CallWhere, CallWhere]] = {"room": "private", "hosted_room": "hosted"}
 NOT_IN_THIS_PLACE: Final = "This tool of {name} does not work here. Ask an admin where it does."
 ONLY_IN_CHAT: Final = "Nothing changed. This change can only be made in a Daimon chat."
 PREPARE_FIRST: Final = (
@@ -556,8 +567,11 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     is, in the same words for one that is hidden here and one that does not exist."""
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     if isinstance(caller, Person):
-        reaches = await reachable(sessions, caller, now=now)
-        return next((r for r in reaches if r.connection.key == key), None)
+        have = await reached(sessions, caller, now=now)
+        mine = next((r for r in have.reaches if r.connection.key == key), None)
+        if mine is None and have.spaces_unread:
+            raise _Stop("not_shared", SPACES_UNREAD)
+        return mine
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
     found = use.find(key) if isinstance(use, AgentUse) else use
     if isinstance(found, Reach):

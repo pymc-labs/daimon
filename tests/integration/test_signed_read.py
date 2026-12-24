@@ -32,7 +32,14 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import declared, review, standing
-from daimon.core.connections.agent_use import ASK_FIRST, IN_A_RUN, TRY_AGAIN, UNKNOWN, YOUR_OWN
+from daimon.core.connections.agent_use import (
+    ASK_FIRST,
+    IN_A_RUN,
+    PRIVATE_ONLY,
+    TRY_AGAIN,
+    UNKNOWN,
+    YOUR_OWN,
+)
 from daimon.core.connections.calls import NOT_IN_THIS_PLACE
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
@@ -43,7 +50,7 @@ from daimon.core.direct_messages import (
     start_cold_dm,
     start_dm,
 )
-from daimon.core.door_approval import REFUSE_ROOM_MENTION
+from daimon.core.door_approval import REFUSE_ROOM_MENTION, REFUSE_SETUP_THREAD
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_execution import LEASE_MARGIN, ExecutionRefused, identify_private_read
 from daimon.core.door_registration import eligible_door_registrations
@@ -786,6 +793,7 @@ class World:
             public_thread=True,
             platform_message_id=message_id,
             direct_mention_user_id=ASKER,
+            is_setup=admission.config.thread_binding_kind == "setup",
             **mention,
         ):
             return await run_prepared_turn(
@@ -894,7 +902,7 @@ async def test_setup_room_cannot_read_company_data(world):
     prepared = await world.bind(admission)
     assert not prepared.snapshot.declared_receivers
     assert not is_direct_mention_admission(prepared.admission, thread_id=THREAD)
-    await world.ask(prepared, refused=REFUSE_ROOM_MENTION)
+    await world.ask(prepared, refused=REFUSE_SETUP_THREAD)
 
 
 @pytest.mark.parametrize("in_flight", [False, True], ids=["idle", "active"])
@@ -1030,7 +1038,7 @@ async def test_a_mention_opens_a_session_that_can_read(world):
         assert "Tools: read (reads)" in listed and "google_mail_draft" not in listed
         answer = await world.through_connection("use_tool", "google_mail_draft", {})
         assert answer["isError"] is True
-        assert answer["content"][0]["text"] == NOT_IN_THIS_PLACE.format(name="tools")
+        assert answer["content"][0]["text"] == PRIVATE_ONLY
 
     with capture_logs() as logs:
         await world.ask(prepared, during=look_and_draft)
@@ -2038,7 +2046,6 @@ async def test_a_private_chat_lists_and_reads_in_each_message(world, sourced):
     assert read_document(_audience(world, "read")) == document
 
 
-@pytest.mark.xfail(strict=True, reason="its credential does not say that it is a private chat")
 async def test_a_private_session_from_before_the_connection_reads_in_the_same_chat(world):
     chats = await _private_chats(world, connect=False)
     chat = await chats.open()
@@ -2054,7 +2061,6 @@ async def test_a_private_session_from_before_the_connection_reads_in_the_same_ch
     assert second.ma_session_id == old.ma_session_id and len(world.creates) == 1
 
 
-@pytest.mark.xfail(strict=True, reason="its credential does not say that it is a room")
 async def test_a_room_session_from_before_the_connection_may_ask_for_a_change(world):
     """`door_issue.session_write_execution` offers no card to a credential with no place."""
     await world.start(management=True)

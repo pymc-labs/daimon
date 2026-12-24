@@ -17,8 +17,14 @@ from datetime import datetime
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review
-from daimon.core.connections.access import agent_share_refusal, list_shares, reachable, spaces_of
-from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, pick
+from daimon.core.connections.access import (
+    agent_share_refusal,
+    list_shares,
+    reachable,
+    reached,
+    spaces_of,
+)
+from daimon.core.connections.agent_use import PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.declared import within
 from daimon.core.connections.model import (
@@ -157,7 +163,18 @@ async def named(
     room a hidden one gets the same answer as one that does not exist. A card and the call it
     approves both find it here."""
     entries = await listing(sessions, actor, now=now, only=only)
-    return pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
+    found = pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
+    if found == Refused(UNKNOWN):
+        return Refused(await unread_note(sessions, actor, now=now) or UNKNOWN)
+    return found
+
+
+async def unread_note(sessions: Sessions, actor: Actor, *, now: datetime) -> str | None:
+    """What to say where `listing` may lack connections because the reader's Spaces can't be
+    read for now. An admin's list lacks none."""
+    if actor.admin or not (await reached(sessions, actor.person, now=now)).spaces_unread:
+        return None
+    return SPACES_UNREAD
 
 
 def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:

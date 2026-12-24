@@ -37,7 +37,8 @@ from daimon.adapters.mcp.hub.identity import (
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.connections.access import reachable
+from daimon.core.connections.access import reached
+from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Offered, Person
 from daimon.core.features.snapshot import FeaturePlace, feature_in
@@ -154,6 +155,10 @@ class ConnectionsHub:
 
     async def connections(self, identity: HubIdentity) -> list[Connection]:
         """Every connection the person reaches, in every workspace with the feature on."""
+        return (await self._reached(identity))[0]
+
+    async def _reached(self, identity: HubIdentity) -> tuple[list[Connection], bool]:
+        """`connections`, and whether some may be missing for now (`Reached.spaces_unread`)."""
         tenants = await self._on(identity)
         now = self._deps.upstream.clock()
         people = [
@@ -166,24 +171,28 @@ class ConnectionsHub:
             )
             for t in tenants
         ]
-        reaches = await asyncio.gather(
-            *(reachable(self._deps.upstream.sessions, p, now=now) for p in people)
+        groups = await asyncio.gather(
+            *(reached(self._deps.upstream.sessions, p, now=now) for p in people)
         )
         found = [
             (tenant, person, reach)
-            for tenant, person, group in zip(tenants, people, reaches, strict=True)
-            for reach in group
+            for tenant, person, group in zip(tenants, people, groups, strict=True)
+            for reach in group.reaches
         ]
         handles = _handles([(tenant, reach.connection) for tenant, _, reach in found])
-        return [
+        mine = [
             Connection(self._deps, person, reach, handle, tenant.workspace_name)
             for (tenant, person, reach), handle in zip(found, handles, strict=True)
         ]
+        return mine, any(group.spaces_unread for group in groups)
 
     async def look(self, ctx: Context) -> Found:
         """Who is asking, for the shared tools."""
         identity = await _hub_auth(ctx)
-        return Found(await self.connections(identity), notes=(HUB_NOTE,))
+        mine, unread = await self._reached(identity)
+        if unread:
+            return Found(mine, missing=SPACES_UNREAD, notes=(SPACES_UNREAD, HUB_NOTE))
+        return Found(mine, notes=(HUB_NOTE,))
 
     # --- each connection's own tools ----------------------------------------------
 

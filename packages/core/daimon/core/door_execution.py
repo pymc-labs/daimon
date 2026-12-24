@@ -21,6 +21,7 @@ import structlog
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller_proof import REFUSE_UNVERIFIED_PRIVATE_CHAT
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
+from daimon.core.door_approval import REFUSE_SETUP_THREAD
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     DoorAuthority,
@@ -439,6 +440,11 @@ async def _hosted_origin(session: AsyncSession, credential: HostedCredential) ->
     return origin
 
 
+def _no_mention(origin: TurnOriginRow) -> str | None:
+    """What a thread that sets up an agent hears, where a mention never counts."""
+    return REFUSE_SETUP_THREAD if origin.is_setup else None
+
+
 def _hosted_invocation(origin: TurnOriginRow) -> None:
     private = origin.thread_id.startswith("dm:")
     if origin.lease_holder is not None and origin.lease_fence is None:
@@ -482,7 +488,7 @@ async def _check_hosted_stamp(
             session, origin_id=origin.id, grant=credential.grant, lease=lease
         )
         if stamp is None or stamp.author_id != credential.asker_user_id:
-            raise ExecutionRefused("invocation")
+            raise ExecutionRefused("invocation", _no_mention(origin))
 
 
 async def lock_hosted_read(
@@ -602,7 +608,7 @@ async def _compare_execution(
         )
         private = thread_id.startswith("dm:")
         if not message_id or (origin.direct_mention_message_id is None and not private):
-            raise ExecutionRefused("invocation")
+            raise ExecutionRefused("invocation", _no_mention(origin))
         if private and (
             origin.direct_mention_message_id is not None
             or not origin.own_dm_reach
@@ -622,7 +628,7 @@ async def _compare_execution(
             raise ExecutionRefused("invalid")
         holder, fence = origin.lease_holder, origin.lease_fence
         if holder is None and fence is None:
-            raise ExecutionRefused("invocation")
+            raise ExecutionRefused("invocation", _no_mention(origin))
         if holder is None or not holder.strip() or fence is None or fence <= 0:
             raise ExecutionRefused("invalid")
         if pin is not None and (holder, fence) != (pin.holder, pin.fence):

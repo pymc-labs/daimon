@@ -30,6 +30,7 @@ from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import calls, standing
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
+    SPACES_UNREAD,
     AgentUse,
     agent_use,
     for_yes,
@@ -138,7 +139,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         # Before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.closed else NONE,
         lacking=[_Lacked(deps, caller, reach) for reach in use.lacking],
-        notes=() if use.closed is None else (use.closed,),
+        notes=tuple(filter(None, (use.closed, SPACES_UNREAD if use.spaces_unread else None))),
     )
 
 

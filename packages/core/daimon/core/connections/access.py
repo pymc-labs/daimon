@@ -4,7 +4,8 @@ A person reaches a connection they added, and one an approved share names them f
 here, that person, or a Space they belong to. "Everyone here" is the team (`on_the_team`), so
 a guest reaches what is shared with them by name and nothing more. A paused connection stays
 in reach, so the person is told it is paused: the gate (`decide`) refuses its every use.
-Where Spaces cannot say who belongs (off, or a read failed) a Space share reaches no one.
+Where Spaces cannot say who belongs (off, or a read failed) a Space share reaches no one;
+`reached` says when that may pass, so no answer calls a connection missing that is only unread.
 
 Who has a connection kept to its Spaces is written in the access policy, not in a share: the
 Spaces whose entry lists its server (`list_shares`, `set_space_entry`).
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
 
@@ -25,8 +27,8 @@ from daimon.core.call_place import of_personal
 from daimon.core.channel_audience import person_standing
 from daimon.core.connections.model import Person, Reach
 from daimon.core.permissions import agent_permissions
-from daimon.core.place_decision import Operation, Placed, decide_operation
-from daimon.core.spaces import WORKSPACE, SpaceSpec
+from daimon.core.place_decision import Operation, Placed, Unreadable, decide_operation
+from daimon.core.spaces import STALE, WORKSPACE, SpaceSpec
 from daimon.core.spaces import spaces_of as policy_spaces
 from daimon.core.stores import agent_owners, web_people, workspace_members
 from daimon.core.stores import connections as store
@@ -51,14 +53,18 @@ Sessions = async_sessionmaker[AsyncSession]
 _MEMBERSHIP: Final = Operation(agent="", server="connections", server_url="", listing=True)
 
 
-async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozenset[uuid.UUID]:
-    """The Spaces the person belongs to. `Placed.spaces` names those whose member role they
-    hold (the workspace's own where it names no Space), read in the person's own place.
-    Off, Unplaced and Unreadable are no Space at all."""
+async def _spaces_now(
+    sessions: Sessions, person: Person, now: datetime
+) -> frozenset[uuid.UUID] | None:
+    """`spaces_of`; None where nobody can say for now, as while the stored facts are renewed."""
     decision = await decide_operation(
         sessions, of_personal(person.tenant_id, person=person.account_id), _MEMBERSHIP,
         clock=lambda: now,
     )  # fmt: skip
+    if isinstance(decision, Unreadable) or (
+        isinstance(decision, Placed) and decision.reason == STALE
+    ):
+        return None
     if not isinstance(decision, Placed) or decision.classification != "private":
         return frozenset()
     names = {space.name for space in decision.spaces}
@@ -68,6 +74,13 @@ async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozen
     if WORKSPACE in names and ids.workspace is not None:
         found.add(ids.workspace)
     return frozenset(found)
+
+
+async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozenset[uuid.UUID]:
+    """The Spaces the person belongs to. `Placed.spaces` names those whose member role they
+    hold (the workspace's own where it names no Space), read in the person's own place.
+    Off, Unplaced and Unreadable are no Space at all."""
+    return await _spaces_now(sessions, person, now) or frozenset()
 
 
 async def on_the_team(sessions: Sessions, person: Person) -> bool:
@@ -121,24 +134,25 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
 
 async def _reaching(
     sessions: Sessions, person: Person, approved: Sequence[ShareRow], now: datetime
-) -> list[ShareRow]:
-    """Which of the approved shares name the person. Spaces and the team are asked only when a
-    share needs them."""
+) -> tuple[list[ShareRow], bool]:
+    """Which of the approved shares name the person, and whether their Spaces could not be read.
+    Spaces and the team are asked only when a share needs them."""
     spaces = (
-        await spaces_of(sessions, person, now)
+        await _spaces_now(sessions, person, now)
         if any(share.audience == "space" for share in approved)
         else frozenset[uuid.UUID]()
     )
     team = any(share.audience == "everyone" for share in approved) and await on_the_team(
         sessions, person
     )
-    return [
+    named = [
         share
         for share in approved
         if (share.audience == "everyone" and team)
         or (share.audience == "person" and share.person_id == person.account_id)
-        or (share.audience == "space" and share.space_id in spaces)
+        or (share.audience == "space" and share.space_id in (spaces or ()))
     ]
+    return named, spaces is None
 
 
 def _named_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
@@ -239,15 +253,29 @@ async def set_space_entry(
     return _entry_share(conn, space_id), had and not listed
 
 
+@dataclass(frozen=True, slots=True)
+class Reached:
+    """What a person reaches. `spaces_unread`: something here is shared with a Space, and nobody
+    can say for now which Spaces the person belongs to. It says nothing of what they would have."""
+
+    reaches: tuple[Reach, ...]
+    spaces_unread: bool
+
+
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
     """Every connection of the person's workspace they reach, by key. The adder reaches
     theirs as the tester until a share is approved. A paused one is among them: `decide`
     refuses it, and `review` offers none of its tools or skills."""
+    return (await reached(sessions, person, now=now)).reaches
+
+
+async def reached(sessions: Sessions, person: Person, *, now: datetime) -> Reached:
+    """`reachable`, for whoever answers a person about what is not in it."""
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
         shares = await list_shares(session, tenant_id=person.tenant_id)
     approved = [s for s in shares if s.state == "approved" and s.connection_id is not None]
-    reaching = await _reaching(sessions, person, approved, now)
+    reaching, unread = await _reaching(sessions, person, approved, now)
     shared = {s.connection_id for s in approved}
     found = (
         Reach(
@@ -258,7 +286,8 @@ async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tup
         for conn in connections
         if not conn.withdrawn
     )
-    return tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
+    mine = tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
+    return Reached(mine, unread)
 
 
 async def agents_shared(
@@ -268,9 +297,8 @@ async def agents_shared(
     async with sessions() as session:
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
     approved = [s for s in shares if s.state == "approved" and s.agent_id is not None]
-    return frozenset(
-        s.agent_id for s in await _reaching(sessions, person, approved, now) if s.agent_id
-    )
+    reaching, _ = await _reaching(sessions, person, approved, now)
+    return frozenset(s.agent_id for s in reaching if s.agent_id)
 
 
 #: Chat apps whose people have no way to sign in to Daimon from a coding tool.
@@ -303,11 +331,13 @@ def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -
 
 __all__ = [
     "NO_CODING_TOOL_SIGN_IN",
+    "Reached",
     "agent_share_refusal",
     "agents_shared",
     "list_shares",
     "on_the_team",
     "reachable",
+    "reached",
     "set_space_entry",
     "shareable_agent",
     "spaces_of",

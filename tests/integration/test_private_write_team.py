@@ -6,8 +6,7 @@ import json
 from functools import partial
 
 import pytest
-from daimon.core.connections.agent_use import UNKNOWN
-from daimon.core.connections.calls import NOT_IN_THIS_PLACE
+from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN
 from daimon.core.door_approval import WRITE_CHECK_FIRST
 from daimon.core.door_teams import TEAM_LEFT
 from daimon.core.turn.approvals import not_approved_message
@@ -300,5 +299,5 @@ async def test_a_room_is_never_offered_the_question(world):
 
     await world.ask(prepared, during=work)
     asked, listed = answers
-    assert asked["content"][0]["text"] == NOT_IN_THIS_PLACE.format(name="tools")
+    assert asked["content"][0]["text"] == PRIVATE_ONLY
     assert "read" in listed and TEAMS not in listed

@@ -233,7 +233,7 @@ async def test_nothing_that_cannot_be_read_gets_a_card(
 ) -> None:
     """The card's facts come from the database, so a failed read means no card."""
     await asking.allow()
-    monkeypatch.setattr(agent_use, "reachable", AsyncMock(side_effect=RuntimeError("down")))
+    monkeypatch.setattr(agent_use, "reached", AsyncMock(side_effect=RuntimeError("down")))
     for call in (_call(FIRST), _change()):
         assert await _card(asking, call) == Refused(agent_use.UNCHECKED), call.tool_name
 
