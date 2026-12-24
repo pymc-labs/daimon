@@ -213,7 +213,11 @@ Who may use the connection follows from who could ask the agent on that day:
 | Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
 | Nobody can tell, as where a list of people cannot be read to its end | Nobody until an admin picks |
 
-Admins get one message that lists what went where, and a card for each connection where they pick. On Teams Daimon sends neither yet: admins decide in the web app, under Connections.
+Admins get one message that lists what went where, and a card for each connection where they pick. On Teams Daimon sends neither yet.
+
+<!-- knowledge: web -->
+In the web app, admins also decide on the Connections tab.
+<!-- /knowledge -->
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins. Routines, watches and workflows need no new yes, nor does an agent in the channels it is kept to. Elsewhere it may ask a person once in each conversation.
 
