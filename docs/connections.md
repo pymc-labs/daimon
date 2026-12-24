@@ -26,7 +26,7 @@ Daimon asks the server how people sign in, then posts one card. The card shows t
 
 If the server needs a key or a sign-in, the form or the link follows the press. The same press lets the agent use the connection in that conversation until tomorrow, and the agent goes on with the work by itself. Where people from outside read, there is no card: the agent says to ask it in a private chat.
 
-A server the person can already use needs no card. If someone already added the address, Daimon tells those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it.
+A server they can already use needs no card. If someone already added the address, Daimon tells those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it.
 
 A coding tool adds a connection for the person alone, without a card.
 
