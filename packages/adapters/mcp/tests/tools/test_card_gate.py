@@ -41,7 +41,6 @@ _TOOLS = {
     "remove_connection",
     "share_connection",
     "review_connection",
-    "give_connection_to_agent",
     "decide_connection_request",
     "share_agent",
 }

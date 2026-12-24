@@ -1,7 +1,7 @@
 {
   "description": [
     "Show one connection: its settings, tools, skills and knowledge, and, to whoever",
-    "manages it, who it is shared with and which agents hold it."
+    "manages it, who it is shared with."
   ],
   "parameters": {
     "additionalProperties": false,

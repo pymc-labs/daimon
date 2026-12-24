@@ -45,15 +45,16 @@ from daimon.adapters.mcp.watch_polling import (
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.authz import Subject
 from daimon.core.caller import AuthenticatedSource, Refused, Verified, WatchPoll, verify
 from daimon.core.config import SignedIdentityServer
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RELAY_CLAIM, IdentityClaims, IdentitySigner, parse_relay_claim
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_session
-from daimon.core.stores import watches
+from daimon.core.stores import agent_tool_rules, watches
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
-from daimon.core.stores.connections import ungive_agent
+from daimon.core.stores.connections import drop_share, list_shares
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.task_continuations import get_continuation
@@ -1212,13 +1213,13 @@ async def test_checking_an_edit_through_the_relay_only_lists_tools(bridge, monke
 async def through_a_connection(
     fx: SimpleNamespace, credential: str, monkeypatch: pytest.MonkeyPatch
 ) -> SharedConnection:
-    """The same server given to the agent as a connection, and gone from its definition."""
+    """The same server as a connection its owner has, and gone from the agent's definition."""
     listed = [*NATIVE, entry("fixture_counter_read", credential=credential)]
     monkeypatch.setenv("DAIMON_WATCHES__POLLABLE_TOOLS", json.dumps(listed))
     fx.agent.return_value = agent_with()
     held = await share_connection(
         fx.runtime.session_factory, make_settings(), tenant_id=fx.native.tenant_id,
-        agent_id=fx.native.agent_id, server=FakeServer([tool("fixture_counter_read", reads=True)]),
+        server=FakeServer([tool("fixture_counter_read", reads=True)]),
         name="fixture-bridge", url=BRIDGE,
     )  # fmt: skip
     held.server.answer = json.dumps({"markers": ["one"]})
@@ -1226,7 +1227,7 @@ async def through_a_connection(
     return held
 
 
-async def test_a_watch_reads_through_a_given_connection_as_the_agent(bridge, monkeypatch):
+async def test_a_watch_reads_through_a_connection_its_owner_reaches(bridge, monkeypatch):
     held = await through_a_connection(bridge, "agent", monkeypatch)
     created = await create(bridge)
     watch = await get(bridge, created.watch_id)
@@ -1242,7 +1243,7 @@ async def test_a_watch_reads_through_a_given_connection_as_the_agent(bridge, mon
     assert await held.records() == [("fixture-bridge/fixture_counter_read", "ran")] * 2
 
 
-async def test_a_watch_with_its_owners_key_keeps_it_on_a_given_connection(bridge, monkeypatch):
+async def test_a_watch_with_its_owners_key_keeps_it_on_a_connection(bridge, monkeypatch):
     held = await through_a_connection(bridge, "owner", monkeypatch)
     # The owner's key opens the real fixture server, which `bridge` answers at this address.
     async with bridge.runtime.session_factory.begin() as db:
@@ -1286,14 +1287,32 @@ async def test_a_watch_waits_while_its_connection_refuses_and_then_goes_on(
         await create(bridge)
 
 
-async def test_a_watch_ends_when_its_connection_is_taken_from_the_agent(bridge, monkeypatch):
+async def test_a_watch_ends_when_its_owner_no_longer_has_the_connection(bridge, monkeypatch):
     held = await through_a_connection(bridge, "agent", monkeypatch)
     created = await create(bridge)
     watch = await get(bridge, created.watch_id)
     async with bridge.runtime.session_factory.begin() as db:
-        await ungive_agent(
-            db, tenant_id=held.conn.tenant_id, connection_id=held.conn.id,
-            agent_id=bridge.native.agent_id,
+        (share,) = await list_shares(db, tenant_id=held.conn.tenant_id)
+        await drop_share(db, tenant_id=held.conn.tenant_id, share_id=share.id)
+
+    assert not await run_poll(bridge.runtime, watch.id, await lease(bridge.runtime, watch))
+
+    row = await get(bridge, watch.id)
+    assert row.status == "paused" and held.server.calls == [], row
+
+
+async def test_an_agent_s_rule_stops_a_watch_on_a_connection_with_the_switches_off(
+    bridge, monkeypatch
+):
+    held = await through_a_connection(bridge, "agent", monkeypatch)
+    created = await create(bridge)
+    watch = await get(bridge, created.watch_id)
+    assert not bridge.runtime.settings.tool_safety.agent_rules, "the switch is off"
+    async with bridge.runtime.session_factory.begin() as db:
+        await agent_tool_rules.set_rule(
+            db, tenant_id=held.conn.tenant_id, agent_id=bridge.native.agent_id, agent_name="helper",
+            tool_key="fixture-bridge/*", server_url=BRIDGE, rule="deny", set_by="admin",
+            actor=Subject(is_admin=True),
         )  # fmt: skip
 
     assert not await run_poll(bridge.runtime, watch.id, await lease(bridge.runtime, watch))

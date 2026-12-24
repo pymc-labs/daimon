@@ -82,8 +82,6 @@ class Scene:
             origin_context_id=None if origin is None else str(origin.id),
             url=url,
             name=None,
-            agent=None,
-            expected_ma_agent_id=None,
             requested_work=WORK,
         )
 

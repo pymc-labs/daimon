@@ -8,14 +8,16 @@ from typing import Any
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.stores.accounts import get_account
 from daimon.core.workflows.agent_step import LISTED_ONLY
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.workflows import make_world
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import Server
-from .agent_turns import AGENT, agent_turns
+from .agent_turns import agent_turns
 from .test_connection_use import Scene
 
 TOOLS = [tool("search", reads=True, q="string"), tool("post", reads=False, text="string")]
@@ -33,10 +35,15 @@ async def _step(
     world = await make_world(db_session, {"a": node}, "a", tenant=turns.tenant)
     await world.grant_all()
     held = await share_connection(
-        world.sm, world.settings, tenant_id=world.tenant_id, agent_id=AGENT,
+        world.sm, world.settings, tenant_id=world.tenant_id,
         server=FakeServer(TOOLS),
     )  # fmt: skip
     turns.runtime = replace(turns.runtime, settings=world.settings, connections=held.deps)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="owner", tenant=turns.tenant,
+        account=await get_account(db_session, world.owner),
+    )  # fmt: skip
+    await db_session.commit()
     run = await world.run()
     claimed = await world.claim(run.id, "a")
     assert claimed.step.lane is not None, "a running step has a lane"

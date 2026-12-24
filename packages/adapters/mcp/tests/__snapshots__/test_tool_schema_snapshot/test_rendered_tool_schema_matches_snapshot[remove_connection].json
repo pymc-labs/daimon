@@ -1,7 +1,7 @@
 {
   "description": [
-    "Remove a connection: it is taken from its agents and people's sign-ins to it are",
-    "deleted. The person confirms on a card."
+    "Remove a connection for everyone, with people's sign-ins to it. The person",
+    "confirms on a card."
   ],
   "parameters": {
     "additionalProperties": false,

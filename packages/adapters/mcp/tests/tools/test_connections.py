@@ -20,7 +20,6 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_MANAGED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
@@ -162,63 +161,6 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert (seen.server, seen.address) == ("docs.example.com", None)
     managed = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
     assert managed.address == "https://docs.example.com/mcp"
-
-
-async def test_who_may_not_change_an_agent_asks_an_admin_to_give_and_takes_nothing(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    handle = await _added_by(scene, scene.member)
-    agent = ma_agent(
-        id="agent_01Helper",
-        name="helper",
-        tenant_id=scene.tenant_id,
-        metadata={MA_METADATA_KEY_ACCOUNT: str(scene.admin.account_id)},
-    )
-
-    async def named(*_args: object, **_kwargs: object) -> object:
-        return agent
-
-    monkeypatch.setattr(tool, "_agent", named)
-    asked = await tool.give_connection_to_agent_impl(
-        scene.runtime, scene.member, connection=handle, agent="helper"
-    )
-    assert asked.startswith("Waiting for an admin.")
-    async with scene.runtime.session_factory() as session:
-        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
-        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert held == [], "asking gives nothing"
-
-    async with scene.runtime.session_factory.begin() as session:
-        await store.give_agent(
-            session, tenant_id=scene.tenant_id, connection_id=conn.id, agent_id=agent.id,
-            name="docs", given_by=None,
-        )  # fmt: skip
-    with pytest.raises(ToolError, match="platform admin or this agent's owner"):
-        await tool.take_connection_from_agent_impl(
-            scene.runtime, scene.member, connection=handle, agent="helper"
-        )
-    async with scene.runtime.session_factory() as session:
-        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert [row.agent_id for row in held] == [agent.id], "a refused take changes nothing"
-
-
-async def test_only_an_admin_gives_the_built_in_agent_a_connection(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    handle = await _added_by(scene, scene.member)
-    agent = ma_agent(
-        id="agent_01BuiltIn", name="daimon", tenant_id=scene.tenant_id,
-        metadata={MA_METADATA_KEY_MANAGED: "true"},
-    )  # fmt: skip
-    monkeypatch.setattr(tool, "_agent", AsyncMock(return_value=agent))
-    sent: dict[str, Any] = {"connection": handle, "agent": "daimon"}
-    asked = await tool.give_connection_to_agent_impl(scene.runtime, scene.member, **sent)
-    assert asked.startswith("Waiting for an admin.")
-    given = await tool.give_connection_to_agent_impl(scene.runtime, scene.admin, **sent)
-    assert "Waiting" not in given
-    with pytest.raises(ToolError):
-        await tool.take_connection_from_agent_impl(scene.runtime, scene.member, **sent)
-    await tool.take_connection_from_agent_impl(scene.runtime, scene.admin, **sent)
 
 
 async def test_a_review_is_refused_for_a_skill_changed_after_its_card(

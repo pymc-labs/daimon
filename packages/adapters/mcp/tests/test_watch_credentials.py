@@ -319,7 +319,7 @@ async def test_the_form_is_posted_only_for_a_server_listed_with_owner_keys(
     assert posted.await_count == 1
 
 
-async def test_a_connection_given_to_the_agent_is_found_by_its_name(owner_server, monkeypatch):
+async def test_a_connection_its_owner_reaches_is_found_by_its_name(owner_server, monkeypatch):
     fx = owner_server
     posted = AsyncMock(return_value="sentinel")
     monkeypatch.setattr("daimon.adapters.mcp.tools.credential_requests._mint_and_post", posted)
@@ -328,12 +328,12 @@ async def test_a_connection_given_to_the_agent_is_found_by_its_name(owner_server
             db, tenant_id=fx.native.tenant_id, key="tracker", name="Tracker", url=BRIDGE,
             sign_in="none", signed_server=None, added_by=None,
         )  # fmt: skip
-        await connections.give_agent(
-            db, tenant_id=fx.native.tenant_id, connection_id=made.id, agent_id="agent-bound",
-            name="gifted", given_by=None,
+        await connections.add_share(
+            db, tenant_id=made.tenant_id, connection_id=made.id, audience="everyone",
+            state="approved", requested_by=fx.native.owner_account_id,
         )  # fmt: skip
     await _request_watch_credential_impl(
-        fx.runtime, fx.auth, server="gifted", origin_context_id=fx.origin
+        fx.runtime, fx.auth, server="tracker", origin_context_id=fx.origin
     )
     assert posted.await_args.kwargs["mcp_server_url"] == BRIDGE
 

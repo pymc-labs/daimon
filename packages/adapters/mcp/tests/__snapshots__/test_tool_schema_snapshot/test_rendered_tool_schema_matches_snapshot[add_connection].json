@@ -1,41 +1,17 @@
 {
   "description": [
-    "Connect an MCP server and give it to you, such as \"connect Linear and file this bug\".",
+    "Connect an MCP server for the person who asks, such as \"connect Linear and file this",
+    "bug\". It is theirs alone until they share it, and you use it for them.",
     "Daimon asks the server which sign-in it wants, so never ask the person: call this at",
     "once with the address. In chat it posts one card that only the asker can press. There",
     "they press once, and enter a key or sign in where the server wants it, never in chat.",
-    "Where they may not decide it, an admin is asked. Pass what they want done as",
+    "Pass what they want done as",
     "requested_work: you go on with it by yourself afterwards. Where a chat shows no card,",
-    "you get a link for the person. From a coding tool it adds the server for the person's",
-    "own use."
+    "you get a link for the person."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
-      "agent": {
-        "anyOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "description": "Another agent to connect it to. Omit it for yourself."
-      },
-      "expected_ma_agent_id": {
-        "anyOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "default": null,
-        "description": "The agent's id from list_agents, so a namesake is never changed."
-      },
       "name": {
         "anyOf": [
           {
