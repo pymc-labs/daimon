@@ -395,6 +395,8 @@ async def authorize_source(
         scope=resource_scope(tenant_id=str(watch.tenant_id)),
         records=runtime.session_factory,
     )
+    if agent.archived_at is not None:
+        raise PollAccessRevoked("Agent archived")
     ref = build_agent_ref(agent.name, agent.metadata)
     auth = AuthIdentity(
         account_id=watch.owner_account_id,

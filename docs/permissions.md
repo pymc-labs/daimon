@@ -211,16 +211,16 @@ Open **Details → Use from your coding tools** to connect Claude Code or anothe
 coding tool to one agent. Server admins can create keys for any agent (90 days).
 Owners can create keys for their agents (30 days). Teams requires an admin.
 
-A key grants only agent-chat tools with its creator's member permissions.
-Their account pays for turns and sets the spending cap.
+A key grants agent-chat tools with its creator's member permissions.
+Their account pays for turns and sets the cap.
 
 MCP checks admin or owner status on every request. Demotion or removal stops
 the key on the next request. Leaving the server alone doesn't revoke access.
 An admin must remove ownership. Running sessions keep their one-hour credential.
-These controls revoke keys when archiving agents.
 
-**Details → Coding keys** lists live keys. Owners can view and revoke their own.
-Admins can manage all of them. Copy the token at creation. It's shown once.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own;
+admins can manage all. Copy each token when shown; it appears once.
+Archiving an agent or its channel copy revokes its keys.
 
 After a [workspace move](operations.md#move-to-another-anthropic-workspace),
 MCP uses `workspace_move_map` to recognize keys issued before the agent was

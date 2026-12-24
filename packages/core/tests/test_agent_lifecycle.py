@@ -317,6 +317,17 @@ async def test_archive_drops_rows_keyed_by_its_id(
             purpose="coding",
         )
         keys[name] = token_jti(token)
+    keys["running"] = uuid.uuid4()
+    await create_mcp_token_row(
+        db_session,
+        jti=keys["running"],
+        account_id=account.id,
+        tenant_id=tenant.id,
+        agent_id=str(agent_uuid),
+        label=None,
+        created_at=datetime.now(UTC),
+        purpose="internal",
+    )
     db_session.add(
         ThreadModelConsent(
             tenant_id=tenant.id,
@@ -338,8 +349,10 @@ async def test_archive_drops_rows_keyed_by_its_id(
         left = await s.scalar(select(func.count()).select_from(ThreadModelConsent))
         assert left == 0
         doomed = await get_mcp_token(s, jti=keys["doomed"])
+        running = await get_mcp_token(s, jti=keys["running"])
         other = await get_mcp_token(s, jti=keys["other"])
         assert doomed is not None and doomed.revoked_at is not None
+        assert running is not None and running.revoked_at is not None
         assert other is not None and other.revoked_at is None, "another agent's key stays"
 
 

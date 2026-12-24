@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from anthropic import InternalServerError
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy, load_read_policy
@@ -220,7 +222,6 @@ async def test_an_own_agent_that_cant_be_found_reads_and_lists_nothing(
             message_id="1700000000001",
             read_policy=gone,
         )
-    rules_only = TenantAccessPolicy(agent_rules={"local": AgentRule(runs_in=(ROOM,))})
     async with committing_sessionmaker.begin() as session:
         await set_access_policy(session, tenant_id=world.tenant_id, policy=rules_only)
     gone_with_rules_only = await load_read_policy(runtime, key, origin_context_id=None)
@@ -231,6 +232,30 @@ async def test_an_own_agent_that_cant_be_found_reads_and_lists_nothing(
         runtime, world.auth(executing="agent_shared"), origin_context_id=None
     )
     assert shared.allows(OTHER), "an agent that is found still reads open channels"
+
+
+async def test_an_agent_lookup_outage_is_not_treated_as_a_missing_agent(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, runtime, _ = await _world(committing_sessionmaker)
+    key = world.auth(executing="agent_local")
+    assert (await load_read_policy(runtime, key, origin_context_id=None)).agent.resolved
+    serve = make_fake_ma_handler(world.state)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents/agent_local":
+            return httpx.Response(
+                500, json={"error": {"message": "unavailable", "type": "api_error"}}
+            )
+        return serve(request)
+
+    with pytest.raises(InternalServerError) as failed:
+        await load_read_policy(
+            replace(runtime, client=build_fake_anthropic(unavailable)),
+            key,
+            origin_context_id=None,
+        )
+    assert failed.value.status_code == 500
 
 
 async def test_a_teams_channel_kept_to_its_own_agents_is_read_only_by_them(

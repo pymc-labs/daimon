@@ -112,7 +112,9 @@ def test_an_own_agent_never_posts_or_messages_outside() -> None:
     assert reason(Action.DIRECT_MESSAGE, None) == "own_agents_only"
 
 
-@pytest.mark.parametrize("action", [Action.READ_CHANNEL, Action.READ_SESSION])
+@pytest.mark.parametrize(
+    "action", [Action.READ_CHANNEL, Action.READ_SESSION, Action.CONTINUE_SESSION]
+)
 def test_an_agent_that_cant_be_found_reads_nothing_while_a_rule_judges_agents(
     action: Action,
 ) -> None:

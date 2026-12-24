@@ -10,8 +10,8 @@ import discord
 import pytest
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.watches import manage_watch_impl, rotate_watch_impl
+from daimon.adapters.mcp.watch_polling import authorize_source, run_poll
 from daimon.adapters.mcp.watch_polling import poll_read_place as real_poll_read_place
-from daimon.adapters.mcp.watch_polling import run_poll
 from daimon.core.authz import Place
 from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -588,6 +588,23 @@ async def test_current_agent_policy_denial_prevents_source_read(runtime_watch, r
     with patch("daimon.adapters.mcp.watch_polling._read_thread_impl", AsyncMock()) as source:
         assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
         source.assert_not_called()
+
+
+async def test_archived_agent_pauses_watch_before_source_read(runtime_watch):
+    runtime, watch, _ = runtime_watch
+    from daimon.adapters.mcp import watch_polling
+
+    current = watch_polling.retrieve_agent.return_value
+    watch_polling.retrieve_agent.return_value = current.model_copy(
+        update={"archived_at": datetime.now(UTC)}
+    )
+    with pytest.raises(watch_polling.PollAccessRevoked, match="Agent archived"):
+        await authorize_source(runtime, watch)
+    with patch("daimon.adapters.mcp.watch_polling._read_thread_impl", AsyncMock()) as source:
+        assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
+        source.assert_not_called()
+    async with runtime.session_factory() as db:
+        assert (await watches.get_watch(db, watch.id)).status == "paused"
 
 
 @pytest.mark.parametrize("history_allowed", [True, False])
