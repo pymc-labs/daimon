@@ -27,7 +27,7 @@ from typing import Final, Literal
 
 import httpx
 import structlog
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import review, sign_in, standing
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
@@ -181,15 +181,23 @@ def _check_place(deps: CallDeps, caller: Caller, conn: ConnectionRow, tool: Offe
     """End a call of a tool that does not work where it is called."""
     if tool is None:
         return
-    match fit(deps.upstream.identity, conn, tool.name, _where(caller)):
+    if (text := not_here(deps.upstream.identity, conn, tool.name, _where(caller))) is not None:
+        raise _Stop("not_here", text)
+
+
+def not_here(
+    identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: CallWhere
+) -> str | None:
+    """Why this tool of the connection does not work where it is used, None where it does."""
+    match fit(identity, conn, tool, where):
         case "runs":
-            return
+            return None
         case "prepared":
-            raise _Stop("not_here", PREPARE_FIRST)
+            return PREPARE_FIRST
         case "in_chat":
-            raise _Stop("not_here", ONLY_IN_CHAT)
+            return ONLY_IN_CHAT
         case "no":
-            raise _Stop("not_here", NOT_IN_THIS_PLACE.format(name=conn.name))
+            return NOT_IN_THIS_PLACE.format(name=conn.name)
 
 
 def _access(caller: Caller) -> Person | None:

@@ -30,7 +30,7 @@ from daimon.core.connections.agent_use import (
     pick,
     turn_on_record,
 )
-from daimon.core.connections.calls import Verdict
+from daimon.core.connections.calls import Verdict, not_here
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.declared import own_card_server
 from daimon.core.connections.here import readers
@@ -247,6 +247,8 @@ async def connection_card(
     if len(tool) > _TOOL_WIDTH or len(sent) > CHANGE_VALUES_LIMIT:
         return Refused(TOO_LONG)
     conn = found.connection
+    if (text := not_here(settings.mcp_identity, conn, tool, turn.where)) is not None:
+        return Refused(text)
     if (own := _own_card(settings, conn, tool, call)) is not None:
         return own
     verb = tool.replace("_", " ")

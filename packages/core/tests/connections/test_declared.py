@@ -7,7 +7,7 @@ import ast
 import asyncio
 import dataclasses
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -18,6 +18,9 @@ from daimon.core.authz import Subject
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import declared, requests
 from daimon.core.connections.access import list_shares, reachable
+from daimon.core.connections.agent_safety import connection_card
+from daimon.core.connections.agent_use import AgentTurn
+from daimon.core.connections.calls import not_here
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Actor, Deps, Done, Person, Reach, Refused
 from daimon.core.connections.review import tool_notes, tool_standing
@@ -34,15 +37,22 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
 )
 from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.tool_safety import ToolCall
+from daimon.core.turn.approvals import OwnCard
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.shared_helpers import settings as make_settings
 from pydantic import JsonValue
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..stores.test_discord_raw_facts import FACTS
+from ..test_door_selection import REVISE
 from .conftest import World
 from .support import NOW
+from .test_agent_use import DM, ROOM
 
 Sessions = async_sessionmaker[AsyncSession]
 HERE, ELSEWHERE = "discord:g-here", "discord:g-elsewhere"
@@ -260,6 +270,58 @@ async def test_its_tools_wait_for_an_admin_and_one_that_asks_a_person_stays_so(
         rows = await store.list_tools(session, **ids)
     levels = {t.name: t.level for t in declared.within(place.deps.identity, conn, rows)}
     assert levels == {"summary": None, "book": "ask"}, "a level from before the setting is capped"
+
+
+@pytest.mark.parametrize(
+    ("agent", "room", "where", "text"),
+    [
+        ("agent_01Helper", False, "private", None),
+        ("agent_01Helper", True, "room", None),
+        ("dm_agent_helper", False, "hosted", "does not work here"),
+        ("dm_agent_helper", True, "hosted_room", "does not work here"),
+    ],
+)
+async def test_a_change_that_cannot_run_here_is_refused_and_not_asked(
+    place: Place, agent: str, room: bool, where: str, text: str | None
+) -> None:
+    """The server's own card is shown by a Claude agent's turn, and no other agent changes its
+    data. Reads work for both."""
+    conn = await _shared_with_north(place)
+    ids = {"tenant_id": place.tenant_id}
+    revise = {"summary": "read", "revise": "write"}
+    ledger = LEDGER | {
+        "door": {"tools": [[*t] for t in revise.items()], "cards": {"revise": REVISE}}
+    }
+    settings = make_settings().model_copy(update={"mcp_identity": _settings(ledger)})
+    at = replace(ROOM if room else DM, **ids, person=place.member.account_id)
+    turn = AgentTurn(at, agent, place.member, conversation="t", asked=True, own=True)
+    assert turn.where == where
+    assert not_here(settings.mcp_identity, conn, "summary", turn.where) is None
+    refused = not_here(settings.mcp_identity, conn, "revise", turn.where)
+    assert (refused is None) if text is None else (refused and text in refused)
+    if room:
+        return  # whether the Space's rooms open it is `test_one_gate`'s
+
+    async with place.deps.sessions.begin() as session:
+        for key, target in (
+            ("connections", FeatureTarget("workspace")),
+            ("agent_connections", FeatureTarget("agent", agent_id=agent)),
+        ):
+            await set_feature_value(
+                session, **ids, key=key, value="on", set_by=None, target=target, surface="cli"
+            )
+    call = ToolCall(
+        tool_use_id="t1", server_name="daimon-mcp", tool_name="make_change",
+        input={"connection": "ledger", "tool": "revise", "arguments": {"title": "Plan"}},
+    )  # fmt: skip
+    card = await connection_card(
+        place.deps.sessions, settings, turn, "Helper", call, client=None, admin=False
+    )
+    if text is None:
+        assert isinstance(card, OwnCard), card
+        assert (card.call.server_name, card.call.tool_name) == ("ledger", "revise")
+    else:
+        assert isinstance(card, Refused) and text in card.text, card
 
 
 class _FirstFails(async_sessionmaker[AsyncSession]):

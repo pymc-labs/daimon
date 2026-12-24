@@ -195,7 +195,7 @@ class AgentTurn:
             case "turn", "dm" if place.attended:
                 return "hosted" if hosted else "private"
             case "turn", "channel" if place.attended:
-                return "room"
+                return "hosted_room" if hosted else "room"
             case _:
                 return "nowhere"
 

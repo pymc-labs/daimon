@@ -63,9 +63,10 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
 
-CallWhere = Literal["private", "hosted", "room", "run", "app", "own_app", "nowhere"]
-"""Where a connection is used: a private chat (`hosted`: with an agent another provider runs), a
-room, a routine's run, a conversation with an agent asked from an app, or a person's own app."""
+CallWhere = Literal["private", "hosted", "room", "hosted_room", "run", "app", "own_app", "nowhere"]
+"""Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
+another provider runs, which changes nothing there), a routine's run, a conversation with an
+agent asked from an app, or a person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
 `in_chat`: a change that is made only in a chat, never from an app."""
@@ -173,7 +174,8 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
         # A room's draft would be read by everyone there.
         return "runs" if shown and (private or tool != PRIVATE_DRAFT) else "no"
     private = where in ("private", "hosted") or (app and not personal_google(door, tool))
-    return "runs" if _read_shown(door, tool, private=private, hosted=where == "hosted") else "no"
+    hosted = where in ("hosted", "hosted_room")
+    return "runs" if _read_shown(door, tool, private=private, hosted=hosted) else "no"
 
 
 def has_own_card(door: DoorSettings, tool: str) -> bool:
