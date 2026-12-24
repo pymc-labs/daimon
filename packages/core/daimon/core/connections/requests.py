@@ -304,7 +304,7 @@ async def _has_approved_share(session: AsyncSession, conn: ConnectionRow) -> boo
 
 
 async def _audience_problem(
-    deps: Deps,
+    session: AsyncSession,
     tenant_id: uuid.UUID,
     audience: Audience,
     person_id: uuid.UUID | None,
@@ -316,18 +316,17 @@ async def _audience_problem(
         space_id is not None
     ):
         return problem
-    async with deps.sessions() as session:
-        if person_id is not None:
-            account = await get_account(session, person_id)
-            if account is None or account.tenant_id != tenant_id:
-                return problem
-        if space_id is not None:
-            tenant = await get_tenant(session, tenant_id)
-            if tenant is None or tenant.platform not in SPACE_MEMBERS:
-                return NO_SPACE_MEMBERS
-            named = (await space_ids(session, tenant_id=tenant_id)).named
-            if space_id not in named.values():
-                return problem
+    if person_id is not None:
+        account = await get_account(session, person_id)
+        if account is None or account.tenant_id != tenant_id:
+            return problem
+    if space_id is not None:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None or tenant.platform not in SPACE_MEMBERS:
+            return NO_SPACE_MEMBERS
+        named = (await space_ids(session, tenant_id=tenant_id)).named
+        if space_id not in named.values():
+            return problem
     return None
 
 
@@ -368,74 +367,95 @@ async def share(
     at once; while no tool of the connection was reviewed, it also approves the waiting tools
     (a read with full access, a change that asks first), says which, and sets `skills`. From
     anyone else it opens a request, which names those tools then."""
-    problem = await _audience_problem(deps, actor.person.tenant_id, audience, person_id, space_id)
+    async with deps.sessions.begin() as session:
+        return await share_in(
+            session,
+            actor,
+            connection_id,
+            audience=audience,
+            person_id=person_id,
+            space_id=space_id,
+            skills=skills,
+            now=deps.clock(),
+        )
+
+
+async def share_in(
+    session: AsyncSession,
+    actor: Actor,
+    connection_id: uuid.UUID,
+    *,
+    audience: Audience,
+    person_id: uuid.UUID | None = None,
+    space_id: uuid.UUID | None = None,
+    skills: SkillsMode | None = None,
+    named: Collection[str] | None = None,
+    now: datetime,
+) -> Outcome:
+    """`share` in the caller's transaction. An admin who saw a list of the waiting tools
+    approves only the wordings on it, `named` by digest."""
+    problem = await _audience_problem(
+        session, actor.person.tenant_id, audience, person_id, space_id
+    )
     if problem is not None:
         return Refused(problem)
     if skills is not None and not actor.admin:
         return Refused(ADMIN_ONLY)
-    now, me = deps.clock(), actor.person.account_id
-    async with deps.sessions.begin() as session:
-        conn = await _connection(session, actor, connection_id)
-        if conn is None:
-            return Refused(GONE)
-        if not manages(actor, conn):
-            return Refused(NOT_YOURS)
-        if audience == "person" and person_id == conn.added_by:
-            return Refused(f"The person who added {conn.name} already reaches it.")
-        first = not conn.reviewed
-        row = await store.add_share(
+    me = actor.person.account_id
+    conn = await _connection(session, actor, connection_id)
+    if conn is None:
+        return Refused(GONE)
+    if not manages(actor, conn):
+        return Refused(NOT_YOURS)
+    if audience == "person" and person_id == conn.added_by:
+        return Refused(f"The person who added {conn.name} already reaches it.")
+    first = not conn.reviewed
+    row = await store.add_share(
+        session,
+        tenant_id=conn.tenant_id,
+        connection_id=conn.id,
+        audience=audience,
+        person_id=person_id,
+        space_id=space_id,
+        state="approved" if actor.admin else "pending",
+        requested_by=me,
+        decided_by=me if actor.admin else None,
+        now=now,
+    )
+    if not actor.admin:
+        if row.state == "approved":
+            return Done("Already shared.", share=row)
+        payload: dict[str, Any] = (
+            {"tools": _by_digest(await waiting_tools(session, conn))} if first else {}
+        )
+        return await _ask(
+            session,
+            actor,
+            connection_id=conn.id,
+            share_id=row.id,
+            payload=payload,
+        )
+    if row.state == "pending":
+        row = (
+            await store.approve_share(
+                session, tenant_id=conn.tenant_id, share_id=row.id, by=me, now=now
+            )
+            or row
+        )
+        await queue.approve_open(
             session,
             tenant_id=conn.tenant_id,
+            kind="share",
             connection_id=conn.id,
-            audience=audience,
-            person_id=person_id,
-            space_id=space_id,
-            state="approved" if actor.admin else "pending",
-            requested_by=me,
-            decided_by=me if actor.admin else None,
+            share_id=row.id,
+            by=me,
             now=now,
         )
-        if not actor.admin:
-            if row.state == "approved":
-                return Done("Already shared.", share=row)
-            payload: dict[str, Any] = (
-                {"tools": _by_digest(await waiting_tools(session, conn))} if first else {}
-            )
-            return await _ask(
-                session,
-                actor,
-                connection_id=conn.id,
-                share_id=row.id,
-                payload=payload,
-            )
-        if row.state == "pending":
-            row = (
-                await store.approve_share(
-                    session, tenant_id=conn.tenant_id, share_id=row.id, by=me, now=now
-                )
-                or row
-            )
-            await queue.approve_open(
-                session,
-                tenant_id=conn.tenant_id,
-                kind="share",
-                connection_id=conn.id,
-                share_id=row.id,
-                by=me,
-                now=now,
-            )
-        approved = (
-            await _first_share_effects(
-                session,
-                conn,
-                named=None,
-                skills=skills,
-                by=me,
-                now=now,
-            )
-            if first
-            else []
-        )
+    approved = (
+        await _first_share_effects(session, conn, named=named, skills=skills, by=me, now=now)
+        if first
+        else []
+    )
     lines = inbox.tool_lines(inbox.TOOLS_IT_APPROVES, approved)
     return Done(" ".join(["Shared.", *(f"{line}." for line in lines)]), share=row)
 
@@ -666,7 +686,10 @@ async def share_agent(
 ) -> Outcome:
     """Share a Daimon agent so a person can use it from their coding tool: at once for an
     admin, as a request for anyone else. The caller has checked the actor may edit the agent."""
-    problem = await _audience_problem(deps, actor.person.tenant_id, audience, person_id, space_id)
+    async with deps.sessions() as session:
+        problem = await _audience_problem(
+            session, actor.person.tenant_id, audience, person_id, space_id
+        )
     if problem is not None:
         return Refused(problem)
     if (refusal := await _agent_refusal(deps, actor.person.tenant_id, agent)) is not None:

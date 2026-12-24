@@ -68,7 +68,8 @@ GATES = frozenset({"decide_call", "decide_read"})
 
 
 def _product_files() -> list[Path]:
-    return [path for path in PACKAGES.glob("**/daimon/**/*.py") if "tests" not in path.parts]
+    aside = {"tests", "testing"}
+    return [p for p in PACKAGES.glob("**/daimon/**/*.py") if not aside & set(p.parts)]
 
 
 def _names(tree: ast.AST) -> set[str]:
@@ -244,7 +245,7 @@ async def test_every_use_of_a_tool_goes_by_its_level(committing_sessionmaker: Se
 # ---- The two tables, against every caller -------------------------------------------------------
 
 Where = Literal["private", "space", "open", "outsiders", "unreadable"]
-Yes = Literal["none", "day", "one", "channel"]
+Yes = Literal["none", "one", "channel"]
 Changers = Literal["admins", "a member who reaches it", "a member who does not"]
 HAS: dict[str, tuple[str, bool, bool]] = {
     # The connection: who has it, whether it is shared at all, whether it uses an own account.
@@ -318,7 +319,7 @@ class World:
             await connection_consents.end_for_agent(s, agent_id=AGENT, **ids)
             key = turn.channel if yes == "channel" else turn.consent
             if yes != "none" and key is not None:
-                for each in [None] if yes == "day" else self.ids.values():
+                for each in self.ids.values():
                     await connection_consents.allow(s, replace(key, connection_id=each))
             for each in self.ids.values():
                 await store.set_outside(s, connection_id=each, outside=switch, **ids)
@@ -412,7 +413,7 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
     """What people and agents may rely on: whose it is against who reads, and when it asks."""
     world = await _world(committing_sessionmaker, where)
     orders: tuple[Changers, ...] = ("admins", "a member who does not", "a member who reaches it")
-    for changers, yes, switch in product(orders, ("none", "day", "one", "channel"), (False, True)):
+    for changers, yes, switch in product(orders, ("none", "one", "channel"), (False, True)):
         await world.set(where, yes, switch, changers)
         use = await agent_use(
             world.sessions, make_settings(), world.turn(where), now=datetime.now(UTC)

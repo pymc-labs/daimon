@@ -24,6 +24,7 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     agent_owners,
     connection_consents,
+    connections,
     ops_events,
     routines,
     thread_sessions,
@@ -155,10 +156,14 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
 ) -> None:
     tenant = await make_tenant(db_session)
     person = await make_account(db_session, tenant=tenant)
+    docs = await connections.create_connection(
+        db_session, tenant_id=tenant.id, key="docs", name="Docs",
+        url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
+    )  # fmt: skip
     for agent_id in ("agent_old", "agent_other"):
         await connection_consents.allow(
             db_session,
-            ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine"),
+            ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine", docs.id),
         )
     await db_session.commit()
 

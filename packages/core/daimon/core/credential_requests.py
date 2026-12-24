@@ -48,7 +48,10 @@ CUSTOM_ID_PREFIX: Final[str] = "ztc:"
 # comfortably under Discord's 100-character custom_id cap.
 TOKEN_BYTES: Final[int] = 16
 
-CUSTOM_ID_TEMPLATE: Final[str] = r"ztc:(?P<token>[A-Za-z0-9_-]{16,64})"
+#: A connection's card asks a choice, which its buttons name after the token.
+CUSTOM_ID_TEMPLATE: Final[str] = (
+    r"ztc:(?P<token>[A-Za-z0-9_-]{16,64})(?::(?P<choice>everyone|me|cancel))?"
+)
 CUSTOM_ID_PATTERN: Final[re.Pattern[str]] = re.compile(CUSTOM_ID_TEMPLATE)
 
 CredentialRequestKind = Literal[
@@ -163,9 +166,20 @@ def mint_request_token() -> str:
     return secrets.token_urlsafe(TOKEN_BYTES)
 
 
-def build_custom_id(token: str) -> str:
-    """Return the wire `custom_id` for a minted token."""
-    return f"{CUSTOM_ID_PREFIX}{token}"
+def build_custom_id(token: str, choice: str | None = None) -> str:
+    """Return the wire `custom_id` for a minted token, and the choice its button is."""
+    return f"{CUSTOM_ID_PREFIX}{build_button_value(token, choice)}"
+
+
+def build_button_value(token: str, choice: str | None) -> str:
+    """`build_custom_id` without its prefix, for a chat app that routes a button by another id."""
+    return f"{token}:{choice}" if choice else token
+
+
+def read_button_value(value: str) -> tuple[str, str | None]:
+    """The token, and the choice, that `build_custom_id` wrote, with or without its prefix."""
+    token, _, choice = value.removeprefix(CUSTOM_ID_PREFIX).partition(":")
+    return token, choice or None
 
 
 def build_button_label(

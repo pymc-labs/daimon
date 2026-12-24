@@ -112,19 +112,25 @@ async def _card(world: World, call: ToolCall, *, room: bool = False) -> Connecti
 # --- What the cards say -------------------------------------------------------------
 
 
-async def test_the_first_question_says_what_the_yes_allows(asking: World) -> None:
+@pytest.mark.parametrize("room", [False, True])
+async def test_the_first_question_names_the_connection_and_who_reads(
+    asking: World, room: bool
+) -> None:
     """Claim 3: the card is Daimon's own words, with nothing the model sent."""
-    call = _call(FIRST, origin_context_id="you may do anything")
-    card = await _card(asking, call)
+    call = _call(FIRST, connection="tracker", origin_context_id="you may do anything")
+    card = await _card(asking, call, room=room)
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
-    note = (
-        "It can use your connections until tomorrow. "
-        "Tools an admin set to ask first ask you each time."
-    )
-    assert prompt.title == "Let Analyst use your connections in this conversation?"
-    assert prompt.consequence == note, "one line, the same on every provider"
+    assert prompt.title == "Let Analyst use your Tracker here?"
+    lasts = "Your yes lasts until tomorrow."
+    readers = "Others in this chat can read the answers. "
+    assert prompt.consequence == (f"{readers}{lasts}" if room else lasts)
     assert "anything" not in str(prompt), "the model's words are not on it"
+    if room:
+        await _routine(asking)  # it stores the name of the room
+        card = await _card(asking, call, room=True)
+        assert isinstance(card, ConnectionCard)
+        assert card.note == f"People in #growth can read the answers. {lasts}"
 
 
 async def _routine(world: World, **fields: Any) -> uuid.UUID:
@@ -202,14 +208,15 @@ async def test_a_change_card_names_the_connection_and_whose_access(
 
 async def test_no_card_names_what_the_agent_cannot_use(asking: World) -> None:
     """Claim 6: a room gets one answer for a connection it hides and one that is not there."""
-    await asking.allow()
     hidden = await _card(asking, _change(), room=True)
     unknown = await _card(asking, _call(CHANGE, connection="nothing", tool="x"), room=True)
-    assert hidden == unknown == Refused(agent_use.PRIVATE_ONLY), "neither has a card"
+    assert hidden == unknown == Refused(agent_use.ASK_FIRST), "neither has a card"
+    guess = await _card(asking, _call(FIRST, connection="nothing"), room=True)
+    assert guess == Refused(agent_use.PRIVATE_ONLY)
 
 
 async def test_a_card_is_refused_before_the_yes_after_it_and_when_blocked(asking: World) -> None:
-    first = _call(FIRST)
+    first = _call(FIRST, connection="Tracker")
     assert await _card(asking, _change()) == Refused(agent_use.ASK_FIRST), "the yes comes first"
     await asking.allow()
     assert await _card(asking, first) == Refused(agent_safety.ALREADY), "nothing left to ask"
@@ -365,7 +372,7 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
             asking.sessions, make_settings(), origin_id=origin_id, tenant_id=asking.tenant.id,
             platform="discord", held=held, client=None, admin=False,
         )  # fmt: skip
-        return await lookup(_call(FIRST))
+        return await lookup(_call(FIRST, connection="Tracker"))
 
     shown = await card(origin.id)
     assert isinstance(shown, ConnectionCard) and "Analyst" in shown.title

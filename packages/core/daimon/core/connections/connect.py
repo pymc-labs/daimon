@@ -2,9 +2,10 @@
 the card says, and every rule of its press.
 
 `propose` runs in the tool call: it contacts the server and works out the card. `press` runs
-when its person answers, in whichever adapter drew it, and says what to do next (`Step`). A
-press does what the card showed, no more: the connection is theirs alone, and all it writes is
-one transaction. A sign-in in the browser ends the same way in `signed_in`.
+when its person answers, in whichever adapter drew it, and says what to do next (`Step`). The
+first press answers everything: who the connection is for, and that the agent may use it in this
+conversation. It does what the card showed, no more, and all it writes is one transaction. A key
+or a sign-in in the browser follows the press, and ends the same way (`signed_in`).
 
 An adapter draws the card (`posted_controls.card_for_request`), and on a press opens the key
 form where `wants_key`, else answers the chat app first and then calls `press`. It never decides
@@ -14,16 +15,24 @@ anything.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 import httpx
 import structlog
 from daimon.core.connections import calls, keys, look, requests, review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.connect_card import CONNECT_KINDS, Shown, plain, shown_of
+from daimon.core.connections.connect_card import (
+    CONNECT_KINDS,
+    Choice,
+    Shown,
+    actions,
+    plain,
+    shown_of,
+)
+from daimon.core.connections.here import Here
 from daimon.core.connections.model import (
     GONE,
     Actor,
@@ -62,11 +71,13 @@ log = structlog.get_logger(__name__)
 
 ELSEWHERE: Final = "This server is already added to Daimon. Ask an admin to share it with you."
 HAVE_IT: Final = (
-    "They have this server already. Call what_can_i_use, or use_my_connections to ask them first."
+    "They have this server already. If what_can_i_use does not list it, call use_my_connections "
+    "with its address."
 )
 _NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
+_NAMES: Final = 12
 _SETTLED: Final[dict[str | None, CardState]] = {
     None: "received",
     "applied": "applied",
@@ -135,11 +146,10 @@ async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[bool, Connecti
 
 
 async def propose(
-    deps: CallDeps, actor: Actor, *, url: str, name: str | None, conversation: str | None
+    deps: CallDeps, actor: Actor, *, url: str, name: str | None, here: Here
 ) -> Proposed | Refused:
-    """The card that connects the server at `url` for the asker alone. `conversation` is the
-    private chat they are in, None in a room. The server is contacted once every rule that
-    needs no answer from it has passed."""
+    """The card that connects the server at `url`, for the asker, where they ask (`here`). The
+    server is contacted once every rule that needs no answer from it has passed."""
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
@@ -149,7 +159,7 @@ async def propose(
         if needs is None:
             return Refused(HAVE_IT)
         if needs == "sign_in":
-            return await sign_in_card(deps, actor, conn, conversation=conversation)
+            return await sign_in_card(deps, actor, conn, here=here)
         return key_card(conn) if managed else Refused(_NO_KEY)
     if added:
         return Refused(ELSEWHERE)
@@ -160,6 +170,9 @@ async def propose(
         return Refused(missing)
     if found.sign_in == "person" and deps.app_root_url is None:
         return Refused(calls.SIGN_IN_NOT_SET_UP)
+    # An admin's share approves tools, so their card says which where the server lists them.
+    seen = actor.admin and found.sign_in == "none"
+    notes = review.tool_notes(found.listed) if seen else []
     return Proposed(
         wanted,
         url,
@@ -168,9 +181,34 @@ async def propose(
             sign_in=found.sign_in,
             address=url,
             needs={"key": "key", "person": "sign_in"}.get(found.sign_in),  # pyright: ignore[reportArgumentType]
-            conversation=conversation,
+            conversation=here.conversation,
+            readers=here.readers,
+            space_id=None if here.space is None else here.space[0],
+            space="" if here.space is None else here.space[1],
+            admin=actor.admin,
+            approves=_approved((note.name, note.kind == "read") for note in notes),
+            named=tuple(note.digest for note in notes) if seen else None,
         ),
     )
+
+
+def _approved(tools: Iterable[tuple[str, bool]]) -> tuple[str, ...]:
+    """What an admin's share approves, by each tool's name and whether it gets full access."""
+    full: list[str] = []
+    ask: list[str] = []
+    for name, reads in tools:
+        (full if reads else ask).append(name)
+    levels = (("with full access", full), ("that ask first", ask))
+    return tuple(
+        f"Sharing it approves tools {how}: {_some(these)}" for how, these in levels if these
+    )
+
+
+def _some(names: Sequence[str]) -> str:
+    """The names a card has room for, and how many more there are."""
+    shown = ", ".join(plain(name) for name in names[:_NAMES])
+    more = len(names) - _NAMES
+    return f"{shown} and {more} more" if more > 0 else shown
 
 
 async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None) -> Outcome:
@@ -203,7 +241,7 @@ def key_card(conn: ConnectionRow) -> Proposed:
 
 
 async def sign_in_card(
-    deps: CallDeps, actor: Actor, conn: ConnectionRow, *, conversation: str | None
+    deps: CallDeps, actor: Actor, conn: ConnectionRow, *, here: Here
 ) -> Proposed | Refused:
     """The card for a person's own account on a connection that is there."""
     if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
@@ -214,7 +252,8 @@ async def sign_in_card(
         sign_in=conn.sign_in,
         address=shown_host(conn),
         needs="sign_in",
-        conversation=conversation,
+        conversation=here.conversation,
+        readers=here.readers,
     )
     return Proposed(conn.name, conn.url, conn.id, shown, "connection_sign_in")
 
@@ -239,18 +278,18 @@ async def opened(
         state = "expired" if row.expires_at <= deps.upstream.clock() else "requested"
     else:
         state = _SETTLED.get(row.outcome, "refused")
-    declined = "sign_in_declined" if row.outcome == "declined" else None
-    return row, card_for_request(row, state=state, refusal=declined)
+    return row, card_for_request(row, state=state)
 
 
 # The press
 
 
-def wants_key(row: CredentialRequestRow) -> bool:
-    """Whether a press on this card opens the key form. Pure, so an adapter can open it in the
+def wants_key(row: CredentialRequestRow, choice: str | None) -> bool:
+    """Whether a press on this button opens the key form. Pure, so an adapter can open it in the
     moment it has."""
     shown = shown_of(row)
-    return row.kind == "connect" and shown is not None and shown.needs == "key"
+    asks = row.kind == "connect" and shown is not None and shown.needs == "key"
+    return asks and choice != "cancel"
 
 
 async def press(
@@ -258,11 +297,12 @@ async def press(
     actor: Actor,
     token: str,
     *,
+    choice: str | None = None,
     key: str | None = None,
 ) -> Step:
     """Answer one press on a connection's card, as `actor` (who pressed, their admin standing
-    read now). `key` is what they typed into the form. It may contact the server, so the
-    adapter answers the chat app first."""
+    read now). `choice` is the button's, and `key` what they typed into the form that followed
+    it. It may contact the server, so the adapter answers the chat app first."""
     now = deps.upstream.clock()
     async with deps.upstream.sessions() as session:
         row = await forms.peek_credential_request(session, token=token)
@@ -274,14 +314,20 @@ async def press(
         return Step("refused", ALREADY_USED_MESSAGE)
     if row.expires_at <= now:
         return Step("refused", _expired(row))
-    if wants_key(row) and key is None:
+    offered = [action.choice for action in actions(row.kind, shown_of(row))]
+    if choice not in offered:
+        return Step("refused", NO_LONGER_VALID_MESSAGE)
+    if choice == "cancel":
+        return Step("done", row=await _end(deps, row, "declined"), state="refused")
+    if wants_key(row, choice) and key is None:
         return Step("form")
     try:
-        return await _answer(deps, actor, row, key=key)
+        return await _answer(deps, actor, row, choice=cast(Choice | None, choice), key=key)
     except _Stop as stop:
         if not stop.settle:
             return Step("refused", stop.text)
-        return await _end(deps, row, stop.text)
+        ended = await _end(deps, row, "policy_refused")
+        return Step("refused", stop.text, row=ended, state="refused")
 
 
 def _expired(row: CredentialRequestRow) -> str:
@@ -293,21 +339,27 @@ def _expired(row: CredentialRequestRow) -> str:
     )
 
 
-async def _end(deps: CallDeps, row: CredentialRequestRow, text: str) -> Step:
+async def _end(
+    deps: CallDeps, row: CredentialRequestRow, outcome: Literal["declined", "policy_refused"]
+) -> CredentialRequestRow:
     """Nothing was done and the card is over. Nothing goes on: the person asks again."""
     async with deps.upstream.sessions.begin() as session:
         await forms.consume_credential_request(session, token=row.token, now=deps.upstream.clock())
-        await forms.set_credential_request_outcome(
-            session, token=row.token, outcome="policy_refused"
-        )
-    return Step("refused", text, row=row, state="refused")
+        await forms.set_credential_request_outcome(session, token=row.token, outcome=outcome)
+    return row.model_copy(update={"outcome": outcome})
 
 
 async def _answer(
-    deps: CallDeps, actor: Actor, row: CredentialRequestRow, *, key: str | None
+    deps: CallDeps,
+    actor: Actor,
+    row: CredentialRequestRow,
+    *,
+    choice: Choice | None,
+    key: str | None,
 ) -> Step:
     shown = shown_of(row)
     assert shown is not None, "a connection's card is posted with what it shows"
+    shown = shown.model_copy(update={"choice": choice, "admin": actor.admin})
     person, now = actor.person, deps.upstream.clock()
     conn = await _still(deps, actor, row, shown)
     if (missing := keys_missing(deps.upstream.fernet, shown.sign_in)) is not None:
@@ -430,6 +482,8 @@ async def _finish(
 ) -> CredentialRequestRow:
     """All that follows once the server lets the person in, in the caller's transaction."""
     await review.note_listing(session, conn, listed)
+    if shown.choice == "everyone":
+        shown = await _share(session, deps, person, shown, conn)
     row = await forms.record_press(
         session,
         token=row.token,
@@ -452,6 +506,30 @@ async def _finish(
         )
     await requests.go_on(session, row, deps.upstream.clock())
     return row
+
+
+async def _share(
+    session: AsyncSession, deps: CallDeps, person: Person, shown: Shown, conn: ConnectionRow
+) -> Shown:
+    """Share the new connection as the press said, and what the card says of it then. An admin's
+    share stands at once and approves the tools the card named, or all of them where the server
+    lists none before a key or a sign-in: the card names them then. A Space that is gone leaves
+    the connection theirs alone."""
+    waiting = await requests.waiting_tools(session, conn)
+    shared = await requests.share_in(
+        session,
+        Actor(person, shown.admin),
+        conn.id,
+        audience="space" if shown.space_id else "everyone",
+        space_id=shown.space_id,
+        named=shown.named,
+        now=deps.upstream.clock(),
+    )
+    if isinstance(shared, Refused):
+        return shown.model_copy(update={"choice": "me"})
+    approved = [t for t in waiting if shown.named is None or t.digest in shown.named]
+    lines = _approved([(tool.name, tool.level == "full") for tool in approved])
+    return shown.model_copy(update={"approves": lines if shown.admin else ()})
 
 
 # After the browser

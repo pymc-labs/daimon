@@ -204,11 +204,9 @@ class Scene:
     async def change(self, **kwargs: Any) -> str:
         return await self.call("make_change", CHANGE, **kwargs)
 
-    async def allow(
-        self, conversation: str = DM, platform: str = "discord", *, only: uuid.UUID | None = None
-    ) -> None:
-        """Ana's yes, as a press on the first question keeps it, or for the one connection
-        `only`."""
+    async def allow(self, conversation: str = DM, platform: str = "discord") -> None:
+        """Ana's yes for Tracker, as a press on the first question keeps it."""
+        tracker = (await self.connection()).id
         async with self.sessions.begin() as session:
             await connection_consents.allow(
                 session,
@@ -218,7 +216,7 @@ class Scene:
                     AGENT,
                     platform,
                     conversation,
-                    connection_id=only,
+                    connection_id=tracker,
                 ),  # fmt: skip
             )
 
@@ -438,7 +436,7 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
 ) -> None:
     """Claims 3 and 4: the press is what lets each of them through, on any provider."""
     origin = await scene.turns.turn()
-    first = {"origin_context_id": str(origin.id)}
+    first = {"origin_context_id": str(origin.id), "connection": "Tracker"}
     await _session(scene, provider)
     shown = await _approved(scene, provider, "use_my_connections", first)
     assert "- Tracker (tracker)" in shown, f"after the yes it lists what she has: {shown}"
@@ -508,7 +506,7 @@ async def test_a_call_that_did_not_pause_for_a_person_is_refused(
     """Claims 3 and 4: no model can skip the card, whatever its provider let through. OpenAI
     and Gemini have no case here: their every call becomes a card (the next test)."""
     origin = await scene.turns.turn()
-    first = {"origin_context_id": str(origin.id)}
+    first = {"origin_context_id": str(origin.id), "connection": "Tracker"}
     arguments = CHANGE if name == "make_change" else first
     identity, harness = scene.identity(), None
     if how == "claude_not_held":
@@ -568,7 +566,9 @@ async def test_neither_runs_through_the_proxy(scene: Scene, provider: Provider, 
     assert scene.posted == [] and scene.server.called == [], "no card and no call"
 
 
-@pytest.mark.parametrize("sent", [{}, {"origin_context_id": None}])
+@pytest.mark.parametrize(
+    "sent", [{"connection": "Tracker"}, {"connection": "Tracker", "origin_context_id": None}]
+)
 async def test_a_first_question_without_its_id_never_gives_a_yes(
     scene: Scene, sent: dict[str, Any]
 ) -> None:
@@ -589,14 +589,12 @@ async def test_a_first_question_without_its_id_never_gives_a_yes(
 async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
     await scene.turns.turn()
     hosted = scene.identity("hosted")
-    await scene.call("use_my_connections", {"origin_context_id": "x"}, identity=hosted)
-    first = cast(Any, scene.posted[0])
-    assert first.headline == "Let Analyst use your connections in this conversation?"
-    note = (
-        "It can use your connections until tomorrow. "
-        "Tools an admin set to ask first ask you each time."
+    await scene.call(
+        "use_my_connections", {"origin_context_id": "x", "connection": "Tracker"}, identity=hosted
     )
-    assert first.facts[0] == note, "the same words on every provider"
+    first = cast(Any, scene.posted[0])
+    assert first.headline == "Let Analyst use your Tracker here?"
+    assert first.facts[0] == "Your yes lasts until tomorrow.", "the same words on every provider"
     await scene.allow()
     await scene.change(identity=hosted)
     change = cast(Any, scene.posted[1])
@@ -769,7 +767,8 @@ async def test_a_hosted_agent_needs_approvals_turned_on(scene: Scene) -> None:
     scene.configure(_settings(host_call_gate="off"))
     await scene.turns.turn()
     await scene.allow()
-    for name, sent in (("use_my_connections", {"origin_context_id": "x"}), ("make_change", CHANGE)):
+    first = {"origin_context_id": "x", "connection": "Tracker"}
+    for name, sent in (("use_my_connections", first), ("make_change", CHANGE)):
         with pytest.raises(ToolError, match=APPROVALS_OFF_TEXT):
             await scene.call(name, sent, identity=scene.identity("hosted"))
     assert scene.posted == [] and scene.server.called == []
@@ -782,8 +781,11 @@ async def test_a_hosted_card_is_refused_where_the_call_could_not_run(scene: Scen
     with pytest.raises(ToolError, match=rule.ASK_FIRST):
         await scene.change(identity=hosted)
     await scene.allow()
-    with pytest.raises(ToolError, match=rule.UNKNOWN):
+    with pytest.raises(ToolError, match=rule.ASK_FIRST):
         await scene.call("make_change", CHANGE | {"connection": "nothing"}, identity=hosted)
+    ask = {"origin_context_id": "x", "connection": "nothing"}
+    with pytest.raises(ToolError, match=rule.UNKNOWN):
+        await scene.call("use_my_connections", ask, identity=hosted)
     await scene.turns.feature("agent_connections", "off")
     with pytest.raises(ToolError, match=rule.OFF):
         await scene.change(identity=hosted)
@@ -828,7 +830,7 @@ async def test_what_changed_between_the_card_and_the_run_stops_it(
     with pytest.raises(ToolError) as refused:
         await _approved(scene, provider, "make_change", CHANGE, gone)
     words = {
-        "access": rule.UNKNOWN, "setting": rule.OFF, "yes": rule.ASK_FIRST, "verdict": "A rule stops this tool here.",
+        "access": rule.ASK_FIRST, "setting": rule.OFF, "yes": rule.ASK_FIRST, "verdict": "A rule stops this tool here.",
         "turn": rule.TRY_AGAIN, "room": rule.ASK_FIRST,
     }  # fmt: skip
     assert words[lost] in str(refused.value), f"{lost}: {refused.value}"
@@ -866,6 +868,7 @@ async def test_a_press_is_for_the_connection_the_card_named(
                 session, **ids, key="tracker", name="Tracker", sign_in="none",
                 url="https://tracker.example.com/other", signed_server=None, added_by=old.added_by,
             )  # fmt: skip
+        await scene.allow()  # so the card's age alone decides
         await asyncio.sleep(0.05)
 
     await again()
@@ -891,11 +894,11 @@ async def test_a_web_chat_asks_and_runs_on_the_press(
     monkeypatch.setattr("daimon.core.stores.web_notices.send_web_notice", notified)
     place: dict[str, Any] = {
         "platform": "web", "parent_channel_id": "web", "thread_id": "web:1",
-        "platform_channel_id": None, "platform_message_id": None,
+        "platform_channel_id": None,
     }  # fmt: skip
     origin = await scene.turns.turn(**place)
     for name, sent in (("use_my_connections", {}), ("make_change", CHANGE)):
-        sent = sent or {"origin_context_id": str(origin.id)}
+        sent = sent or {"origin_context_id": str(origin.id), "connection": "Tracker"}
         asked = await scene.call(name, sent, identity=scene.identity("hosted"))
         assert asked == host_calls.waiting_text("the person who asked"), f"{name} waits: {asked}"
         assert "\\" not in shown[-1].title + shown[-1].details[0], "its words show as they are"
@@ -921,7 +924,7 @@ async def test_a_yes_is_for_one_person_one_agent_and_one_conversation(scene: Sce
     """Claims 1, 3 and 9: Ana's yes is not Ben's, and counts in this thread alone. In a session
     people share it does not count at all: there runs what everyone has, for whoever asks."""
     await scene.share(scene.turns.ben)
-    await scene.allow("T1", only=(await scene.connection()).id)
+    await scene.allow("T1")
 
     async def runs(asker: AccountRow, *, shared: bool = False, **where: Any) -> str:
         origin = await scene.turns.turn(asker, dm=False, **where)
@@ -1021,11 +1024,14 @@ async def test_a_page_s_question_is_not_the_viewer_asking(scene: Scene) -> None:
     assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN
 
 
-async def test_a_handed_over_task_asks_first_though_the_agent_is_on(scene: Scene) -> None:
-    """Claim 9: the turn acts for Ana on another agent's words, so On waits for her yes."""
+async def test_a_handed_over_task_never_asks_though_the_agent_is_on(scene: Scene) -> None:
+    """Claim 9: the turn acts for Ana on another agent's words, so On does not count, and it
+    cannot ask her: only her own turn can."""
     await scene.turns.feature("agent_connections", "on")
-    await scene.turns.turn(platform_message_id=None)
-    assert await _refusal(scene, "use_tool", READ) == rule.ASK_FIRST
+    origin = await scene.turns.turn(platform_message_id=None)
+    ask = {"origin_context_id": str(origin.id), "connection": "Tracker"}
+    for name, sent in (("use_tool", READ), ("use_my_connections", ask)):
+        assert await _refusal(scene, name, sent) == rule.YOUR_OWN
     await scene.allow()
     assert await scene.call("use_tool", READ) == "ran list_issues", "a yes she gave counts"
 
@@ -1055,7 +1061,7 @@ async def test_the_turn_after_her_press_is_as_much_hers_as_the_one_that_asked(
     if own:
         assert await scene.call("use_tool", READ) == "ran list_issues"
     else:
-        assert await _refusal(scene, "use_tool", READ) == rule.ASK_FIRST
+        assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN
 
 
 async def test_a_list_ends_with_the_company_data_the_session_already_has(
@@ -1078,16 +1084,18 @@ async def test_a_list_ends_with_the_company_data_the_session_already_has(
 
 async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) -> None:
     """Claim 6: listing, searching, running and changing all read as if it were not there."""
-    await scene.turns.turn(dm=False)
-    await scene.allow("T1")
+    origin = await scene.turns.turn(dm=False)
     for name, sent in (("what_can_i_use", {}), ("find_tools", {"query": "issue"})):
         shown = await scene.call(name, sent)
         assert "racker" not in shown and "issue" not in shown.lower(), f"{name} names it: {shown}"
     for connection in ("Tracker", "nothing"):
-        with pytest.raises(ToolError, match=rule.PRIVATE_ONLY):
-            await scene.call("use_tool", READ | {"connection": connection})
-        with pytest.raises(ToolError, match=rule.PRIVATE_ONLY):
-            await scene.call("make_change", CHANGE | {"connection": connection})
+        assert (
+            await _refusal(scene, "use_tool", READ | {"connection": connection}) == rule.ASK_FIRST
+        )
+        change = CHANGE | {"connection": connection}
+        assert await _refusal(scene, "make_change", change) == rule.ASK_FIRST
+    ask = {"origin_context_id": str(origin.id), "connection": "nothing"}
+    assert await _refusal(scene, "use_my_connections", ask) == rule.PRIVATE_ONLY
 
 
 async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scene: Scene) -> None:
@@ -1159,7 +1167,7 @@ async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(
         "make_change": CHANGE,
         "read_skill": {"connection": "Tracker", "skill": "s"},
         "read_knowledge": {"connection": "Tracker", "uri": "docs://x"},
-        "use_my_connections": {"origin_context_id": str(origin.id)},
+        "use_my_connections": {"origin_context_id": str(origin.id), "connection": "Tracker"},
     }
     for name, sent in calls.items():
         with pytest.raises(ToolError, match=rule.OFF):
@@ -1167,17 +1175,22 @@ async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(
     assert scene.server.called == ["list_issues"], "nothing after"
 
 
-async def test_an_isolated_agent_uses_what_needs_no_question(scene: Scene) -> None:
-    """It has no tool to ask with, so it is never told to ask: what is shared works, and the
-    asker's own connections wait for a yes it cannot get. Any other agent is told to ask."""
-    await scene.turns.turn()
-    boxed = scene.identity(isolated=True)
-    assert connection_use.CANNOT_ASK in await scene.call("what_can_i_use", identity=boxed)
-    assert rule.ASK_FIRST in await scene.call("what_can_i_use")
-    with pytest.raises(ToolError, match=connection_use.CANNOT_ASK):
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_an_isolated_agent_asks_as_any_other_does(scene: Scene, provider: Provider) -> None:
+    """The same words, the same card and the same proof of the press: its word alone is no yes."""
+    origin = await scene.turns.turn()
+    boxed = scene.identity(provider, isolated=True)
+    asks = {"origin_context_id": str(origin.id), "connection": "Tracker"}
+    assert rule.ASK_FIRST in await scene.call("what_can_i_use", identity=boxed)
+    with pytest.raises(ToolError, match=rule.ASK_FIRST):
         await scene.call("use_tool", READ, identity=boxed)
-    assert scene.server.called == []
-    await scene.allow()
+    if provider != "hosted":  # there an unpressed call posts the card itself
+        with pytest.raises(ToolError):
+            await scene.call("use_my_connections", asks, identity=boxed)
+    assert scene.server.called == [], "no card was pressed"
+    await _session(scene, provider)
+    done = await _approved(scene, provider, "use_my_connections", asks, isolated=True)
+    assert "- Tracker (tracker)" in done
     assert await scene.call("use_tool", READ, identity=boxed) == "ran list_issues"
 
 
@@ -1260,6 +1273,7 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
         ("Run a tool that reads with use_tool, and any other with make_change.",
          "Run a tool with use_tool, and one that says ask first with make_change."),
         ("This changes something. Call", "This asks the person first. Call"),
+        (rule.UNKNOWN, rule.ASK_FIRST),
         # Only a coding tool has nothing but this note to make it ask.
         ("Ask the user before using this. It may change things outside this app. ", ""),
     )  # fmt: skip
@@ -1281,6 +1295,9 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
             there = there.removeprefix("Acme\n").removesuffix(HUB_NOTE)
             for app, agent in words:
                 there = there.replace(app, agent)
+            if name in ("what_can_i_use", "find_tools"):
+                assert here.endswith(rule.ASK_FIRST), "only an agent has to ask for the rest"
+                here = here.removesuffix(rule.ASK_FIRST)
             assert _lines(here) == _lines(there), f"{name} {sent}"
 
 
@@ -1296,8 +1313,6 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
         return str(refused.value)
 
     origin = await scene.turns.turn(dm=False)
-    assert await sign_in("Tracker") == await sign_in("nothing") == rule.ASK_FIRST
-    await scene.allow("T1")
     assert await sign_in("Tracker") == await sign_in("nothing") == rule.PRIVATE_ONLY
     await _ended(scene, origin)
     origin = await scene.turns.turn(scene.turns.ben)

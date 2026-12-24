@@ -36,6 +36,7 @@ from daimon.core.config import (
 from daimon.core.connections import connect
 from daimon.core.connections import sign_in as connection_sign_in
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.here import Here
 from daimon.core.connections.model import Actor, Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -953,7 +954,7 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
     )  # fmt: skip
     asker = Actor(Person(tenant.id, account.id, "discord", "requester-1", "g-1"), admin=True)
     agent = await anthropic.beta.agents.retrieve("ag_oauth")
-    card = await connect.propose(deps, asker, url=_MCP_URL, name=None, conversation="dm:1")
+    card = await connect.propose(deps, asker, url=_MCP_URL, name=None, here=Here("dm:1"))
     assert isinstance(card, connect.Proposed), card
     async with db_session_factory.begin() as session:
         row = await requests_store.create_credential_request(
@@ -966,7 +967,7 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
             expires_at=_NOW + timedelta(minutes=30), idempotency_key=uuid.uuid4(),
             target_ma_agent_id=agent.id, target_name="daimon", requested_work="file this bug",
         )  # fmt: skip
-    pressed = await connect.press(deps, asker, row.token)
+    pressed = await connect.press(deps, asker, row.token, choice="me")
     assert pressed.kind == "link" and pressed.link is not None
     state = parse_qs(urlparse(pressed.link).query)["state"][0]
     app = _app(db_session_factory, anthropic=anthropic, transport=_notion([]), connections=deps)

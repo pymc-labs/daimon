@@ -29,9 +29,10 @@ from daimon.adapters.mcp.tools.credential_requests import (
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.connections import calls, connect, keys
-from daimon.core.connections.agent_use import YOUR_OWN, agent_use, pick
+from daimon.core.connections.agent_use import PRIVATE_ONLY, YOUR_OWN, agent_use, named_for_yes
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
+from daimon.core.connections.here import Here, here
 from daimon.core.connections.model import Done, Refused
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
 from daimon.core.ma_identity import derive_agent_uuid
@@ -71,9 +72,12 @@ async def _own_turn(
     return origin
 
 
-def _private_chat(asking: Asking) -> str | None:
-    """The conversation the card's press is also a yes for: only one the person reads alone."""
-    return None if asking.turn.place.hide_personal else asking.turn.conversation or None
+async def _here(deps: CallDeps, asking: Asking) -> Here:
+    """Where the card goes, before any server is asked."""
+    found = await here(deps.upstream.sessions, asking.turn, now=deps.upstream.clock())
+    if isinstance(found, Refused):
+        raise ToolError(found.text)
+    return found
 
 
 async def _responder(
@@ -149,9 +153,7 @@ async def add_connection_impl(
         text = f"{text} Its handle is {outcome.connection.key}."
         return f"{text} {_KEY_NEXT}" if outcome.connection.sign_in == "key" else text
     origin = await _own_turn(runtime, auth, origin_context_id)
-    card = await connect.propose(
-        deps, actor, url=url, name=name, conversation=_private_chat(asking)
-    )
+    card = await connect.propose(deps, actor, url=url, name=name, here=await _here(deps, asking))
     if isinstance(card, Refused):
         raise ToolError(card.text)
     return await _post(
@@ -190,14 +192,21 @@ async def set_connection_key_impl(
 
 
 async def _in_use(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | Refused:
-    """The connection the agent may use, and so name, where it is asked."""
+    """The connection the person may sign in to where they ask: the card is also their yes, so
+    it need not be one the agent may use yet."""
     use = await agent_use(
         deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
     )
     if isinstance(use, Refused):
         return use
-    reach = pick(use.usable, name, missing=use.missing)
-    return reach if isinstance(reach, Refused) else reach.connection
+    reach = named_for_yes(use, name)
+    if isinstance(reach, Refused):
+        return reach
+    hidden = use.room.kind != "private" and reach not in use.usable
+    if hidden and reach.connection.sign_in != "person":
+        # No card follows, so its answer must not tell the room that they have it.
+        return Refused(PRIVATE_ONLY)
+    return reach.connection
 
 
 async def sign_in_to_connection_impl(
@@ -223,8 +232,8 @@ async def sign_in_to_connection_impl(
             if gone
             else f"You were not signed in to {conn.name}."
         )
-    private = None if asking is None else _private_chat(asking)
-    card = await connect.sign_in_card(deps, actor, conn, conversation=private)
+    where = Here() if asking is None else await _here(deps, asking)
+    card = await connect.sign_in_card(deps, actor, conn, here=where)
     if isinstance(card, Refused):
         raise ToolError(card.text)
     origin = await _own_turn(runtime, auth, origin_context_id)
@@ -251,13 +260,12 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         requested_work: RequestedWork = None,
     ) -> str:
         """Connect an MCP server for the person who asks, such as "connect Linear and file this
-        bug". It is theirs alone until they share it, and you use it for them.
-        Daimon asks the server which sign-in it wants, so never ask the person: call this at
-        once with the address. In chat it posts one card that only the asker can press. There
-        they press once, and enter a key or sign in where the server wants it, never in chat.
-        Pass what they want done as
-        requested_work: you go on with it by yourself afterwards. Where a chat shows no card,
-        you get a link for the person."""
+        bug". Daimon asks the server which sign-in it wants, so never ask the person: call this
+        at once with the address. In chat it posts one card that only the asker can press. There
+        they choose who it is for, which also lets you use it here, and enter a key or sign in
+        where the server wants it, never in chat. Pass what they want done as requested_work: you
+        go on with it by yourself afterwards. Where a chat shows no card, you get a link for the
+        person."""
         return await add_connection_impl(
             runtime,
             await _auth(ctx),

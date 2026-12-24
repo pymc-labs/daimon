@@ -48,6 +48,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 __all__ = [
     "ALREADY_USED_MESSAGE",
+    "CHOICE_FOOTER_TEMPLATE",
     "CardButton",
     "CardKind",
     "CardState",
@@ -111,6 +112,8 @@ RefusalReason = Literal[
     "token_rejected",
     #: The person cancelled at the OAuth provider; nothing was connected.
     "sign_in_declined",
+    #: The person pressed Cancel on the card that connects a server.
+    "connect_cancelled",
     #: A connection's key or sign-in was refused when the form came back; the reason is
     #: told to the person who pressed, never put on the card.
     "connection_refused",
@@ -119,6 +122,8 @@ RefusalReason = Literal[
 #: `requested` footer, with the two placeholders each renderer fills from
 #: `requester_platform_user_id` and `expires_at_unix`.
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
+#: The footer of a card that asks which way to connect a server.
+CHOICE_FOOTER_TEMPLATE: Final[str] = "Only {requester} can answer this. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
 ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
 #: The longest text a card's `box` takes.
@@ -435,6 +440,11 @@ def _refusal_content(
             f"Sign-in was cancelled. Ask {responder_name} to connect {target} again "
             "whenever you want to.",
         )
+    if refusal == "connect_cancelled":
+        return (
+            f"🛡️ {target} is not connected.",
+            f"Ask {responder_name} to connect it whenever you want to.",
+        )
     if refusal == "connection_refused":
         return (
             f"🛡️ Nothing was changed for {target}.",
@@ -516,11 +526,11 @@ def build_posted_card(
 
     if state in ("requested", "received"):
         if of_connection:
-            headline, facts, label = connect_card.requested(
+            headline, facts, actions = connect_card.requested(
                 kind, shown, name=target, agent=agent_name
             )
         else:
-            label = _BUTTON_LABEL[kind]
+            actions = (connect_card.CardAction(_BUTTON_LABEL[kind]),)
             headline, facts = _requested_content(
                 kind,
                 agent_name=agent_name,
@@ -540,14 +550,21 @@ def build_posted_card(
             )
         if expires_at.tzinfo is None:
             raise ValueError("expires_at must be timezone-aware")
-        button = CardButton(label=label, style="primary", custom_id=build_custom_id(token))
+        buttons = tuple(
+            CardButton(
+                label=action.label,
+                style="secondary" if at else "primary",
+                custom_id=build_custom_id(token, action.choice),
+            )
+            for at, action in enumerate(actions)
+        )
         return PostedCard(
             kind=kind,
             state=state,
             headline=f"⚠️ {retry_reason.splitlines()[0]}" if retry_reason else headline,
             facts=(*retry_reason.splitlines()[1:], *facts) if retry_reason else facts,
-            buttons=(button,),
-            footer=FOOTER_TEMPLATE,
+            buttons=buttons,
+            footer=CHOICE_FOOTER_TEMPLATE if len(buttons) > 1 else FOOTER_TEMPLATE,
             requester_platform_user_id=requester_platform_user_id,
             expires_at_unix=int(expires_at.timestamp()),
         )
@@ -603,8 +620,11 @@ def card_for_request(
     """The card for one request row in `state`, rebuilt from the row alone.
 
     Edits run in another process long after the post, so the durable row is
-    the only input. The repo kinds pack the branch into `target`.
+    the only input. The repo kinds pack the branch into `target`. A connection's row says
+    itself whether its person cancelled: before the server was saved, or at its own sign-in.
     """
+    if row.kind in connect_card.CONNECT_KINDS and state == "refused" and row.outcome == "declined":
+        refusal = "connect_cancelled" if row.connection_id is None else "sign_in_declined"
     repo = branch = None
     if row.kind in ("repo", "skill_repo"):
         repo_url, branch, _path = split_skill_repo_target(row.target)

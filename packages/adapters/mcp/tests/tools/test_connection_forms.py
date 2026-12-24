@@ -166,9 +166,9 @@ async def test_connecting_a_server_posts_one_card_with_the_work_that_waits(scene
     said = await scene.add(origin)
     [row] = await scene.requests()
     [post] = scene.posts
-    assert URL in repr([getattr(i, "content", "") for i in walk(post)] + [post]), (
-        "the address is in view"
-    )
+    assert URL.removeprefix("https://") in repr(
+        [getattr(i, "content", "") for i in walk(post)] + [post]
+    ), "the address is in view"
     assert (row.kind, row.mcp_server_url, row.requested_work) == ("connect", URL, WORK)
     assert row.own_turn and row.posted_message_id == "9001" and row.connection_id is None
     assert row.target_ma_agent_id == AGENT and await scene.connections() == [], (
