@@ -289,16 +289,17 @@ one of three ways, each bound to exactly this call by `op` (section 5):
 
 - `card_write`: the caller was authorized for exactly this write, `id` naming the approval. From
   a `live` caller: the person pressed a card Daimon showed. From a `personal` caller: the
-  person's signed-in app sent back exactly this change. Daimon did not see a person approve it,
+  person's signed-in app sent exactly this change. Daimon did not see a person approve it,
   and `attended` is false. A server refuses these unless it lists the tool in `personal_writes`.
   Personal keys and sign-ins are one caller here, so a server can't tell them apart: Daimon signs
-  a `personal` write only where the person's app confirmed that change or allowed that file.
+  a `personal` write only where the person's signed-in app sent that exact change, or allowed
+  that file. Whether the app asked the person is not known.
 - `file_grant`: the person let Daimon edit one file, `file`, until `until`, at most 1,800 seconds
   ahead. `id` names that permission and comes with every edit under it. Never treat it as used up.
   No person read these exact arguments. Only a `live` or `personal` caller in the person's own
   `private` place carries one.
 - `gate_off`: Daimon let it run without asking anyone, and `by` says why: the operator's bypass
-  (`operator`), a saved allow (`rule`) or the administrators' approvals switch (`admin`) for a
+  (`operator`), a saved allow or full access an administrator gave the tool (`rule`), or the administrators' approvals switch (`admin`) for a
   `live` caller, or a routine's automatic approval (`routine`) for an `unattended` one.
   A saved allow includes Daimon's own built-in allow for `google_mail_draft` in the asker's
   private chat: the result is an unsent draft in the asker's own mailbox, and sending it is

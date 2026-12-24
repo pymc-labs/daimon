@@ -51,7 +51,9 @@ Daimon shows a connection's full address only to the person who added it and to 
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere, and it makes no changes there yet.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere. No agent gets the server's tools as its own: it uses the connection.
+
+A change to company data shows the server's own card, where every value is read, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` asks at any level. Routines, and rooms a guest reads, change nothing. A coding tool sends the change in one call, so keep its own question on. The operator can keep a tool to Daimon chats.
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 
@@ -153,8 +155,6 @@ Whatever this setting says, a tool set to Ask first shows a card before each use
 
 In a room, it lists and names only what works there.
 
-Company data an operator set up for the agent is also in its conversation as tools of their own.
-
 An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
 ## Share an agent
@@ -173,7 +173,7 @@ claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
 In the web app, **Use from a coding tool** on the Connections tab shows the address and the Claude Code command to copy.
 <!-- /knowledge -->
 
-The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. With a Discord sign-in it reads company data too. To change it, [ask an agent](plugin.md) from the coding tool.
+The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. With a Discord sign-in it reads company data too, and [changes it](plugin.md#confirm-changes-and-edit-google-files).
 
 `find_tools` searches their tools. `use_tool` runs a tool that only reads. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat.
 
