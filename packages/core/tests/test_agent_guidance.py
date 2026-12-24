@@ -580,7 +580,7 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
         surface="chat",
     )
     deps = agent_editing.AgentEditDeps(
-        door_names=frozenset(), client=MagicMock(), session_factory=MagicMock(), public_url=None
+        settings=None, client=MagicMock(), session_factory=MagicMock(), public_url=None
     )
     await agent_editing.write_agent_patch(
         deps,

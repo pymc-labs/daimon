@@ -89,7 +89,9 @@ async def test_update_agent_tool_and_service_make_the_same_ma_write(
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     model = ALLOWED_MODEL_IDS[0]
     tools: list[Any] = [{"type": "mcp_toolset", "mcp_server_name": "docs"}]
-    servers: list[Any] = [{"name": "docs", "type": "url", "url": "https://docs.example.com/mcp"}]
+    servers: list[Any] = [
+        {"name": "docs", "type": "url", "url": "https://api.githubcopilot.com/mcp"}
+    ]
 
     via_tool: list[dict[str, Any]] = []
     auth = auth_identity(account_id, tenant_id)
@@ -107,7 +109,7 @@ async def test_update_agent_tool_and_service_make_the_same_ma_write(
 
     via_service: list[dict[str, Any]] = []
     deps = AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=_recording_client(tenant_id, via_service),
         session_factory=db_session_factory,
         public_url=None,
@@ -146,7 +148,7 @@ async def test_set_builtin_tool_and_service_make_the_same_ma_write(
 
     via_service: list[dict[str, Any]] = []
     deps = AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=_recording_client(tenant_id, via_service),
         session_factory=db_session_factory,
         public_url=None,

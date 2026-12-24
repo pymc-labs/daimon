@@ -8,7 +8,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from daimon.adapters.teams.provisioning import provision_configured_tenant
-from daimon.core.config import McpIdentitySettings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
@@ -16,6 +15,7 @@ from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant_liveness, set_provision_status
+from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -54,7 +54,7 @@ async def _provision(
             public_url=None,
             entra_tenant_id=ENTRA_TENANT_ID,
             signup_credit=Decimal("0"),
-            identity=McpIdentitySettings(),
+            settings=make_settings(),
             admin_ids=admins,
         )
     return await get_tenant_liveness(db_factory, TENANT)

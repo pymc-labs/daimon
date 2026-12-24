@@ -456,7 +456,7 @@ async def test_repository_authority_after_a_web_turn(
                 client=upstream,
                 session_factory=factory,
                 public_url=None,
-                door_names=(),
+                settings=None,
                 denied_tools=(),
                 resolver_cache=new_resolver_cache(),
             )

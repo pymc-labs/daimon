@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import structlog
+from daimon.core.config import Settings
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ISOLATED,
@@ -26,6 +27,7 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
     tenant_scoped_display_title,
 )
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_upload
 from daimon.core.skills.latest_versions import LATEST_VERSIONS
@@ -401,7 +403,7 @@ class NeutralResourceHost:
         new_name: str,
         *,
         recheck: AgentGate,
-        public_url: str | None,
+        settings: Settings | None,
         extra_metadata: Mapping[str, str] | None = None,
         on_provider_create: Callable[[Agent], None] | None = None,
     ) -> HostAgentCopy:
@@ -506,9 +508,12 @@ class NeutralResourceHost:
             raise CatalogConflict("source changed before native copy creation")
         original = source.agent.spec
         servers = tuple(
-            server for server in original.mcp_servers or () if server.credential_ref is None
+            server
+            for server in original.mcp_servers or ()
+            if server.credential_ref is None and definition_may_hold(server.url, settings)
         )
-        if public_url is not None:
+        if settings is not None and settings.mcp.public_url is not None:
+            public_url = str(settings.mcp.public_url)
             servers = tuple(server for server in servers if server.name != "daimon-mcp") + (
                 MCPConnection(name="daimon-mcp", url=public_url),
             )

@@ -15,17 +15,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from daimon.core.config import Settings
 from daimon.core.connections import moved, review
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.people import person_of
-from daimon.core.mcp_identity import relay_url
-from daimon.core.mcp_server_url import (
-    GITHUB_COPILOT_MCP_URL,
-    github_router_url,
-    is_session_mcp_url,
-    same_ascii_mcp_url,
-)
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
@@ -56,28 +48,6 @@ class AgentServer:
 
     def name_for(self, agent_id: str) -> str:
         return self.called.get(agent_id, self.name)
-
-
-def definition_may_hold(url: str, settings: Settings) -> bool:
-    """Whether an agent's definition may hold a server at `url`: Daimon's own, GitHub's, or one
-    the operator declared and made no connection, at Daimon's relay address. Any other is added
-    as a connection."""
-    if same_ascii_mcp_url(url, GITHUB_COPILOT_MCP_URL):
-        return True
-    if settings.mcp.public_url is None:
-        return False
-    public_url = str(settings.mcp.public_url)
-    identity = settings.mcp_identity
-    operators = (
-        server.name
-        for server in (*identity.ordinary_servers, *identity.doors)
-        if not server.connection
-    )
-    built_in = (public_url, github_router_url(public_url))
-    return is_session_mcp_url(url, public_url) or any(
-        same_ascii_mcp_url(url, held)
-        for held in (*built_in, *(relay_url(public_url, name) for name in operators))
-    )
 
 
 def definition_servers(agent: BetaManagedAgentsAgent) -> list[AgentServer]:
@@ -174,7 +144,6 @@ async def server_url(
 
 __all__ = [
     "AgentServer",
-    "definition_may_hold",
     "definition_servers",
     "reached_by",
     "server_url",

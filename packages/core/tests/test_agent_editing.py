@@ -40,6 +40,7 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import door_settings
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -181,7 +182,7 @@ async def test_failed_creation_discards_the_provider_record(
                     spec=spec,
                     account_id=actor.account_id,
                     public_url=None,
-                    door_names=frozenset(),
+                    settings=None,
                     creator_account_id=actor.account_id,
                     taken_message="taken",
                 )
@@ -446,7 +447,7 @@ async def _actor(session: AsyncSession, *, admin: bool = False, owner: bool = Fa
 
 def _deps(router: MARouter, factory: async_sessionmaker[AsyncSession]) -> AgentEditDeps:
     return AgentEditDeps(
-        door_names=frozenset(),
+        settings=None,
         client=build_fake_anthropic(router.dispatch),
         session_factory=factory,
         public_url=None,
@@ -823,7 +824,7 @@ async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_
             False,
         ),
         ([("orchard-ledger", "https://old.example/mcp")], [], False),
-        ([], [("other", "https://orchard.example/mcp")], False),
+        ([], [("other", "https://api.githubcopilot.com/mcp")], False),
     ],
 )
 async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
@@ -839,7 +840,7 @@ async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
     after_servers = [{"type": "url", "name": name, "url": url} for name, url in after]
     deps = dataclasses.replace(
         _deps(_router(actor.tenant_id, updates, servers=before_servers), db_session_factory),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
     patch = AgentPatch(mcp_servers=after_servers, merge="replace")  # pyright: ignore[reportArgumentType]
     if refused:
@@ -897,7 +898,7 @@ async def test_conflict_retry_rechecks_a_reserved_pair_against_the_fresh_agent(
     deps = dataclasses.replace(
         _deps(router, db_session_factory),
         client=build_no_retry_anthropic(router.dispatch),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
     with pytest.raises(AgentEditError, match="This connection isn’t ready yet"):
         await agent_editing.update_agent(
@@ -940,7 +941,7 @@ async def test_creation_refuses_a_reserved_connection_before_provider_write(
     )
     deps = dataclasses.replace(
         _deps(router, db_session_factory),
-        door_names=frozenset({"orchard-ledger"}),
+        settings=door_settings("orchard-ledger"),
     )
     spec = AgentSpec(
         name="helper",

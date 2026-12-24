@@ -20,7 +20,7 @@ from pathlib import Path
 import anthropic as _anthropic
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.config import McpIdentitySettings
+from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.defaults.report import compose_failure_reason
@@ -63,7 +63,7 @@ async def provision_configured_tenant(
     public_url: str | None,
     entra_tenant_id: str,
     signup_credit: Decimal,
-    identity: McpIdentitySettings,
+    settings: Settings,
     admin_ids: Collection[str] | None,
 ) -> uuid.UUID | None:
     """Provision and reconcile the configured tenant. Returns its id unless archived.
@@ -83,7 +83,7 @@ async def provision_configured_tenant(
         platform="teams",
         workspace_id=entra_tenant_id,
         signup_credit=signup_credit,
-        identity=identity,
+        identity=settings.mcp_identity,
     )
     # A new row defaults to ready; it is not until the reconcile below passes.
     was_ready = existing is not None and existing.provision_status == "ready"
@@ -97,7 +97,7 @@ async def provision_configured_tenant(
             defaults_root,
             tenant_id=tenant_id,
             public_url=public_url,
-            door_names=identity.door_names,
+            settings=settings,
         )
         if report.is_failure():
             reason = compose_failure_reason(report)

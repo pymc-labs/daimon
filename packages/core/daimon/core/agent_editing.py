@@ -38,6 +38,7 @@ from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Action, AgentReach, Subject, Surface, authorize, build_agent_ref
 from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule
+from daimon.core.config import Settings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
@@ -53,7 +54,7 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
-from daimon.core.errors import AgentNameReserved, DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError, SpecError
 from daimon.core.features.model_input import (
     TOOLSET_TYPE,
     agent_builtins,
@@ -66,7 +67,7 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_attach import replaced_server_url
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -142,7 +143,7 @@ class AgentEditDeps:
     session_factory: async_sessionmaker[AsyncSession]
     # The deployment's own MCP URL: the reserved server must keep pointing at it.
     public_url: str | None
-    door_names: frozenset[str]
+    settings: Settings | None
     # `tool_safety.denied`: `builtin/<name>` entries forbid a built-in on every agent.
     denied_tools: Collection[str] = ()
     # This process's resolver cache. Other processes see an edit when their
@@ -524,12 +525,13 @@ async def write_agent_patch(
                 if replace
                 else merge_mcp_servers_with_ma(patch.mcp_servers, fresh)
             )
-            if adds_or_repoints_door(
+            refusal = definition_refusal(
                 ((server.name, server.url) for server in fresh.mcp_servers or []),
-                ((str(server["name"]), str(server["url"])) for server in body["mcp_servers"] or ()),
-                deps.door_names,
-            ):
-                raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
+                server_pairs(patch.mcp_servers),
+                deps.settings,
+            )
+            if refusal is not None:
+                raise AgentEditError(refusal, kind="invalid")
             merged_mcp_count = len(body["mcp_servers"] or [])
             check_connection_limit(merged_mcp_count, label)
         if patch.tools is not None:
@@ -973,12 +975,6 @@ async def create_agent(
             )
         except AgentNameReserved as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc
-        if adds_or_repoints_door(
-            (),
-            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-            deps.door_names,
-        ):
-            raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
         try:
             outcome = await reconcile_agent(
                 deps.client,
@@ -991,13 +987,15 @@ async def create_agent(
                 # it is not in the seeded spec list.
                 managed=False,
                 sessions=records,
-                door_names=deps.door_names,
+                settings=deps.settings,
                 # Never update an agent that took the name since the check above.
                 create_only=True,
                 on_provider_create=creation.remember,
             )
         except AgentNameTaken as exc:
             raise AgentNameTakenError(spec.name) from exc
+        except SpecError as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
         if outcome.anthropic_id is None:
             raise AgentEditError(
                 "create_agent: reconcile returned no agent id — report this as a bug",

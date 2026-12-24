@@ -49,6 +49,7 @@ from pathlib import Path
 
 from anthropic import AsyncAnthropic
 from daimon.core.agent_record_ports import claude_cannot_run
+from daimon.core.config import Settings
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.headless_runner import run_turn
@@ -108,7 +109,7 @@ async def run_smoke_check(
     topup_key: str,
     markup: Decimal,
     tool_safety: ToolSafetyPolicy,
-    door_names: frozenset[str],
+    settings: Settings | None,
     timeout_s: float = SMOKE_TIMEOUT_S,
     on_stage: Callable[[str], None],
 ) -> SmokeResult:
@@ -150,7 +151,7 @@ async def run_smoke_check(
             session_factory,
             defaults_root,
             tenant_id=tenant_id,
-            door_names=door_names,
+            settings=settings,
             public_url=None,
         )
 

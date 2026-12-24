@@ -79,7 +79,7 @@ def settings_actor(auth: AuthIdentity, runtime: McpRuntime, key: str) -> Feature
                 runtime.client,
                 runtime.session_factory,
                 None,
-                runtime.settings.mcp_identity.door_names,
+                runtime.settings,
             ),
             AgentActor(auth.tenant_id, auth.account_id, subject, Surface.AGENT_CHAT),
         ),

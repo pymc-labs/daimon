@@ -835,7 +835,7 @@ def create_mcp_app(
                     if effective_settings.mcp.public_url is not None
                     else None
                 ),
-                door_names=effective_settings.mcp_identity.door_names,
+                settings=effective_settings,
                 denied_tools=effective_settings.tool_safety.denied,
                 resolver_cache=runtime.resolver_cache,
                 deployment_default=deployment_default,

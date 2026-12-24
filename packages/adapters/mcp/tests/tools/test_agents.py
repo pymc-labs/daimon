@@ -645,8 +645,10 @@ async def test_create_agent_impl_adds_base_toolset_when_caller_passes_only_mcp_t
         {
             "name": "demo",
             "model": "claude-opus-4-5",
-            "tools": [{"type": "mcp_toolset", "mcp_server_name": "docs"}],
-            "mcp_servers": [{"type": "url", "name": "docs", "url": "https://docs.example/mcp"}],
+            "tools": [{"type": "mcp_toolset", "mcp_server_name": "github"}],
+            "mcp_servers": [
+                {"type": "url", "name": "github", "url": "https://api.githubcopilot.com/mcp"}
+            ],
         }
     )
     auth = auth_identity(account_id, tenant_id)
@@ -1385,7 +1387,7 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
         tenant_id=tenant_id,
         source_name="mycopy",
         new_name="mycopy-channel",
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True, platform_user_id="admin-1"),
         default_agent_name=None,
         owner="source",
@@ -3586,7 +3588,7 @@ async def test_update_agent_impl_unions_mcp_servers_with_existing_ma_servers(
         description=None,
         system=None,
         tools=None,
-        mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"}],
+        mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://api.githubcopilot.com/mcp"}],
         skills=None,
     )
     sent_names = [s["name"] for s in captured.get("mcp_servers", [])]
@@ -5626,8 +5628,11 @@ def _anthropic_skill(skill_id: str) -> dict[str, Any]:
     return {"type": "anthropic", "skill_id": skill_id, "version": "1"}
 
 
-def _url_mcp_server(name: str) -> dict[str, Any]:
-    return {"name": name, "type": "url", "url": f"https://{name}.example.com/mcp"}
+_GITHUB = "https://api.githubcopilot.com/mcp"
+
+
+def _url_mcp_server(name: str, url: str | None = None) -> dict[str, Any]:
+    return {"name": name, "type": "url", "url": url or f"https://{name}.example.com/mcp"}
 
 
 def _cap_router(
@@ -5776,7 +5781,7 @@ async def test_update_agent_refuses_when_merged_mcp_servers_exceed_the_product_c
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
     existing_mcp_servers = [_url_mcp_server(f"existing-{i}") for i in range(AGENT_MCP_CAP - 1)]
-    new_mcp_servers = [_url_mcp_server("new-a"), _url_mcp_server("new-b")]
+    new_mcp_servers = [_url_mcp_server("new-a", _GITHUB), _url_mcp_server("new-b", _GITHUB)]
     update_calls: list[dict[str, Any]] = []
     router = _cap_router(
         tenant_id=tenant_id,
@@ -5812,7 +5817,7 @@ async def test_update_agent_allows_an_mcp_merge_exactly_at_the_cap(
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
     existing_mcp_servers = [_url_mcp_server(f"existing-{i}") for i in range(AGENT_MCP_CAP - 1)]
-    new_mcp_servers = [_url_mcp_server("new-a")]
+    new_mcp_servers = [_url_mcp_server("new-a", _GITHUB)]
     update_calls: list[dict[str, Any]] = []
     router = _cap_router(
         tenant_id=tenant_id,
@@ -6954,7 +6959,7 @@ async def test_a_connection_edit_with_a_provider_move_moves_the_named_agent(
         description=None,
         system=None,
         tools=None,
-        mcp_servers=[{"name": "crm", "type": "url", "url": "https://crm.example/mcp"}],  # type: ignore[list-item]
+        mcp_servers=[{"name": "crm", "type": "url", "url": "https://api.githubcopilot.com/mcp"}],  # type: ignore[list-item]
         skills=None,
     )
     assert moved == ["a"], moved

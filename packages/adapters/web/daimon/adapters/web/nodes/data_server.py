@@ -374,7 +374,7 @@ class DataServerNode:
         deps, actor = change_deps(runtime, caller), actor_of(caller)
         agent = await self._editable(runtime, caller, agent_id)
         await self._attached(runtime, caller, agent_id)
-        reserved = deps.edit.door_names
+        reserved = runtime.settings.mcp_identity.door_names
         key = None
         if reserved:
             taken = {s.name for s in agent.mcp_servers}

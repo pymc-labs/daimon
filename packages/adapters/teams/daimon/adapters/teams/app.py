@@ -924,7 +924,7 @@ class TeamsApp:
             public_url=public_url,
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
-            identity=settings.mcp_identity,
+            settings=settings,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
         )
 

@@ -85,7 +85,6 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SETUP_HIDDEN,
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles, resolve_skill_names
-from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features import model_input
 from daimon.core.ma_identity import derive_agent_uuid
@@ -95,7 +94,12 @@ from daimon.core.mcp_attach import (
     decide_mcp_replacement,
     replaced_server_url,
 )
-from daimon.core.mcp_connection_names import DoorConnectionRefused, adds_or_repoints_door
+from daimon.core.mcp_connection_names import (
+    DOOR_CONNECTION_REFUSAL,
+    DoorConnectionRefused,
+    definition_refusal,
+    server_pairs,
+)
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model
 from daimon.core.mux_backend import resource_scope
@@ -406,7 +410,7 @@ def _edit_deps(runtime: McpRuntime) -> agent_editing.AgentEditDeps:
         client=runtime.client,
         session_factory=runtime.session_factory,
         public_url=public_url,
-        door_names=runtime.settings.mcp_identity.door_names,
+        settings=runtime.settings,
         denied_tools=runtime.settings.tool_safety.denied,
     )
 
@@ -1149,15 +1153,13 @@ async def _update_agent_impl(
         except DefaultsError as exc:
             raise ToolError(str(exc)) from exc
 
-    if mcp_servers is not None and (door_names := runtime.settings.mcp_identity.door_names):
+    if mcp_servers is not None:
+        # Before the model moves: the write checks the fresh agent again.
+        door_names = runtime.settings.mcp_identity.door_names
         existing_pairs = {(server.name, server.url) for server in agent.mcp_servers or []}
-        proposed = merge_mcp_servers_with_ma(mcp_servers, agent)
-        if adds_or_repoints_door(
-            existing_pairs,
-            ((str(server["name"]), str(server["url"])) for server in proposed or ()),
-            door_names,
-        ):
-            raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
+        refusal = definition_refusal(existing_pairs, server_pairs(mcp_servers), runtime.settings)
+        if refusal is not None:
+            raise ToolError(refusal)
         mcp_servers = [
             server
             for server in mcp_servers
@@ -1340,7 +1342,7 @@ async def _attach_mcp_server_impl(
                 runtime, auth, agent, [(server_name, url)]
             )
             if server_name in runtime.settings.mcp_identity.door_names:
-                raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
+                raise ToolError(DOOR_CONNECTION_REFUSAL)
             updated = await attach_mcp_server_to_agent(
                 runtime.client,
                 agent.id,
@@ -1448,7 +1450,6 @@ async def _fork_agent_impl(
     ):
         _require_admin(auth, action=DelegatedAction.AGENT_LIFECYCLE)
     origin = await get_chat_origin(runtime, auth, origin_context_id)
-    public_url = runtime.settings.mcp.public_url
     carry: tuple[Provider, str] | None = None
     started: str | None = None
 
@@ -1512,7 +1513,7 @@ async def _fork_agent_impl(
                     tenant_id=auth.tenant_id,
                     source=source,
                     new_name=new_name,
-                    public_url=str(public_url) if public_url is not None else None,
+                    settings=runtime.settings,
                     subject=mcp_subject(
                         auth, is_admin=auth.admin_for(DelegatedAction.AGENT_LIFECYCLE)
                     ),

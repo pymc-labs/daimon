@@ -18,7 +18,7 @@ from pathlib import Path
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.core._models import TENANT_ID_PREFIX_INDEX, Account, Tenant
-from daimon.core.config import McpIdentitySettings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults._reconcile import _reconcile_core  # pyright: ignore[reportPrivateUsage]
 from daimon.core.defaults.report import ApplyReport
 from daimon.core.errors import StoreError
@@ -191,7 +191,7 @@ async def reconcile_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
-    door_names: frozenset[str],
+    settings: Settings | None,
     public_url: str | None = None,
 ) -> ApplyReport:
     """Tenant-scoped MA reconcile orchestrator.
@@ -213,7 +213,7 @@ async def reconcile_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=False,
         run_preflight=True,
-        door_names=door_names,
+        settings=settings,
         public_url=public_url,
     )
 
@@ -224,7 +224,7 @@ async def verify_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
-    door_names: frozenset[str],
+    settings: Settings | None,
     public_url: str | None = None,
 ) -> ApplyReport:
     """Read-only check: does this tenant's live MA state already match the shipped spec?
@@ -256,7 +256,7 @@ async def verify_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=True,
         run_preflight=False,
-        door_names=door_names,
+        settings=settings,
         public_url=public_url,
     )
 

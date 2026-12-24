@@ -10,16 +10,13 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
-from cryptography.fernet import Fernet
 from daimon.core import agent_editing, agent_lifecycle, agent_ownership
 from daimon.core._models import ThreadModelConsent
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import (
     archive_agent_and_cleanup,
     archive_memory_store_best_effort,
-    strip_credentialed_mcp_servers,
 )
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject, Surface
@@ -32,7 +29,6 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
-from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
@@ -63,61 +59,6 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
-
-
-async def test_fork_drops_every_server_backed_by_a_stored_token(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    """A fork must never become a second holder of the source's connector tokens;
-    the servers those tokens unlock are left off rather than mounted broken."""
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    source = uuid.uuid4()
-    await save_agent_mcp_credential(
-        sessionmaker=db_session_factory,
-        fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        tenant_id=tenant.id,
-        agent_id=source,
-        mcp_server_url="https://crm.example.com/mcp",
-        plaintext_token="tok_client_a",
-    )
-    servers: list[dict[str, object]] = [
-        {"type": "url", "name": "crm", "url": "https://crm.example.com/mcp/"},
-        {"type": "url", "name": "docs", "url": "https://docs.example.com/mcp"},
-    ]
-    tools: list[dict[str, object]] = [
-        {"type": "agent_toolset_20260401"},
-        {"type": "mcp_toolset", "mcp_server_name": "crm"},
-        {"type": "mcp_toolset", "mcp_server_name": "docs"},
-    ]
-
-    kept_servers, kept_tools = await strip_credentialed_mcp_servers(
-        sessionmaker=db_session_factory,
-        tenant_id=tenant.id,
-        source_agent_uuid=source,
-        mcp_servers=servers,
-        tools=tools,
-    )
-
-    assert kept_servers == [servers[1]], "the token-backed server must not reach the fork"
-    assert kept_tools == [tools[0], tools[2]], "its toolset goes with it"
-
-
-async def test_fork_keeps_everything_when_the_source_holds_no_tokens(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    servers: list[dict[str, object]] = [{"type": "url", "name": "docs", "url": "https://d/mcp"}]
-    tools: list[dict[str, object]] = [{"type": "mcp_toolset", "mcp_server_name": "docs"}]
-
-    assert await strip_credentialed_mcp_servers(
-        sessionmaker=db_session_factory,
-        tenant_id=tenant.id,
-        source_agent_uuid=uuid.uuid4(),
-        mcp_servers=servers,
-        tools=tools,
-    ) == (servers, tools)
 
 
 async def test_archive_best_effort_happy_path(
@@ -696,7 +637,7 @@ async def test_two_creators_can_share_a_two_connection_pool(
                     spec=AgentSpec(name="first", model="gpt-6-astra"),
                     account_id=account.id,
                     public_url=None,
-                    door_names=frozenset(),
+                    settings=None,
                     creator_account_id=account.id,
                     taken_message="taken",
                 )

@@ -53,12 +53,12 @@ from daimon.core.errors import SpecError
 from daimon.core.features.model_input import guidance_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
-from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_avatars import normalize_agent_name
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 
 _log = structlog.get_logger(__name__)
 
@@ -69,7 +69,6 @@ async def reconcile_agent(
     *,
     tenant_id: uuid.UUID,
     dry_run: bool,
-    door_names: frozenset[str],
     account_id: uuid.UUID | None = None,
     public_url: str | None = None,
     managed: bool = True,
@@ -77,7 +76,7 @@ async def reconcile_agent(
     references: object = None,
     create_only: bool = False,
     sessions: Sessions | None = None,
-    settings: Settings | None = None,
+    settings: Settings | None,
     agents: list[BetaManagedAgentsAgent] | None = None,
     on_provider_create: Callable[[str], None] | None = None,
 ) -> ResourceOutcome:
@@ -116,6 +115,8 @@ async def reconcile_agent(
     the model at — attaching them would describe machinery the session does
     not have.
     """
+    if managed:
+        spec = _without_refused(spec, settings)
     # Gate both merges on `spec.isolated` by passing None instead of
     # public_url — reuses the existing `public_url is None` early return
     # already built into both mcp_merge functions rather than adding a new
@@ -129,6 +130,8 @@ async def reconcile_agent(
         update["tools"] = merged_tools
     if update:
         spec = spec.model_copy(update=update)
+    own = (DAIMON_SERVER_NAME, public_url)
+    asked = [pair for pair in server_pairs(spec.mcp_servers) if pair != own]
     if not anthropic_configured(client):
         return await _reconcile_owned(
             spec,
@@ -139,7 +142,6 @@ async def reconcile_agent(
             create_only=create_only,
             sessions=sessions,
             settings=settings,
-            door_names=door_names,
         )
 
     # A seeded agent's platform-limited skill stays off it: admission adds it
@@ -199,18 +201,9 @@ async def reconcile_agent(
         if len(seeded) < len(matches):
             _log.warning("reconcile.unmanaged_builtin_skipped", tenant_id=str(tenant_id))
         matches, ma_match = seeded, seeded[0]
-    if door_names:
-        proposed_servers = (
-            merge_mcp_servers_with_ma(spec.mcp_servers, ma_match)
-            if ma_match is not None
-            else spec.mcp_servers or []
-        )
-        if adds_or_repoints_door(
-            ((server.name, server.url) for server in ma_match.mcp_servers) if ma_match else (),
-            ((str(server["name"]), str(server["url"])) for server in proposed_servers or ()),
-            door_names,
-        ):
-            raise SpecError(DOOR_CONNECTION_REFUSAL)
+    held = [(server.name, server.url) for server in ma_match.mcp_servers] if ma_match else []
+    if (refusal := definition_refusal(held, asked, settings)) is not None:
+        raise SpecError(refusal)
     # Dedup: when MA holds multiple agents with the same daimon_name (the
     # multi_match condition), keep the canonical one (max
     # created_at, returned first by find_agents_by_daimon_tag) and archive
@@ -246,10 +239,8 @@ async def reconcile_agent(
     # isolated (no vault, no mounted env: the guidance would be wrong). Applied before
     # the hash, so a changed `guidance` updates the agent once, then stabilises.
     spec = await _with_guidance(
-        spec, sessions, settings, tenant_id=tenant_id, agent_id=ma_match.id if ma_match else None
+        spec, sessions, tenant_id=tenant_id, agent_id=ma_match.id if ma_match else None
     )
-    if sessions is not None and ma_match is not None:
-        spec = await _without_moved(spec, sessions, tenant_id=tenant_id, agent_id=ma_match.id)
     outcome = await _write_agent(
         client,
         spec,
@@ -260,7 +251,8 @@ async def reconcile_agent(
         public_url=public_url,
         managed=managed,
         resolved_skills=resolved_skills,
-        door_names=door_names,
+        asked=asked,
+        settings=settings,
     )
     if (
         on_provider_create is not None
@@ -282,12 +274,11 @@ async def _reconcile_owned(
     create_only: bool,
     sessions: Sessions | None,
     settings: Settings | None,
-    door_names: frozenset[str],
 ) -> ResourceOutcome:
     """No Anthropic key: the agent is a Daimon record on the keyed provider."""
     if sessions is None:
         raise AnthropicUnconfigured("No Anthropic key is configured on this Daimon install.")
-    spec = await _with_guidance(spec, sessions, settings, tenant_id=tenant_id, agent_id=None)
+    spec = await _with_guidance(spec, sessions, tenant_id=tenant_id, agent_id=None)
     outcome = await reconcile_owned_agent(
         sessions,
         spec,
@@ -296,33 +287,26 @@ async def _reconcile_owned(
         account_id=account_id,
         managed=managed,
         create_only=create_only,
-        door_names=door_names,
+        settings=settings,
     )
     await _sync_features(sessions, spec, tenant_id=tenant_id, dry_run=dry_run, outcome=outcome)
     return outcome
 
 
-async def _without_moved(
-    spec: AgentSpec, sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str
-) -> AgentSpec:
-    """The spec without the servers the agent has as connections now, or every start would put
-    them back into its definition."""
-    if not spec.mcp_servers:
-        return spec
-    async with sessions() as session:
-        rows = await connection_moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
-    moved = {(row.name, row.url) for row in rows if row.undone_at is None}
+def _without_refused(spec: AgentSpec, settings: Settings | None) -> AgentSpec:
+    """The seeded spec without the servers an agent's definition may not hold: a start never fails
+    on one, and one that is a connection now does not come back into the definition."""
     gone = {
-        str(server["name"])
-        for server in spec.mcp_servers
-        if (str(server["name"]), str(server["url"])) in moved
+        name
+        for name, url in server_pairs(spec.mcp_servers)
+        if definition_refusal((), [(name, url)], settings) is not None
     }
     if not gone:
         return spec
-    _log.warning("reconcile.moved_servers_skipped", name=spec.name, servers=sorted(gone))
+    _log.warning("reconcile.servers_skipped_add_as_connections", name=spec.name, servers=[*gone])
     return spec.model_copy(
         update={
-            "mcp_servers": [s for s in spec.mcp_servers if s["name"] not in gone],
+            "mcp_servers": [s for s in spec.mcp_servers or () if s["name"] not in gone],
             "tools": [t for t in spec.tools or () if t.get("mcp_server_name") not in gone],
         }
     )
@@ -331,7 +315,6 @@ async def _without_moved(
 async def _with_guidance(
     spec: AgentSpec,
     sessions: Sessions | None,
-    settings: Settings | None,
     *,
     tenant_id: uuid.UUID,
     agent_id: str | None,
@@ -339,7 +322,7 @@ async def _with_guidance(
     """Spec with the safety preamble and, unless Off or isolated, the credential guidance."""
     features = await resolve_agent_features(
         sessions,
-        settings,
+        None,
         tenant_id=tenant_id,
         agent_id=agent_id,
         keys=("guidance",),
@@ -383,7 +366,8 @@ async def _write_agent(
     public_url: str | None,
     managed: bool,
     resolved_skills: list[BetaManagedAgentsSkillParams],
-    door_names: frozenset[str],
+    asked: list[tuple[str, str]],
+    settings: Settings | None,
 ) -> ResourceOutcome:
     spec_dump = dump_agent_spec(spec, mode="json")
     spec_hash = compute_spec_fingerprint(
@@ -435,12 +419,9 @@ async def _write_agent(
         async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
             local_spec = spec
             merged_servers = merge_mcp_servers_with_ma(local_spec.mcp_servers, fresh)
-            if door_names and adds_or_repoints_door(
-                ((server.name, server.url) for server in fresh.mcp_servers),
-                ((str(server["name"]), str(server["url"])) for server in merged_servers or ()),
-                door_names,
-            ):
-                raise SpecError(DOOR_CONNECTION_REFUSAL)
+            held = [(server.name, server.url) for server in fresh.mcp_servers]
+            if (refusal := definition_refusal(held, asked, settings)) is not None:
+                raise SpecError(refusal)
             spec_mcp_names = {s.get("name") for s in (local_spec.mcp_servers or [])}
             preserved_mcp_names = {
                 entry.name for entry in fresh.mcp_servers if entry.name not in spec_mcp_names

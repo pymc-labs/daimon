@@ -5,12 +5,13 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.agent_servers import AgentServer, definition_may_hold, reached_by, usable_by
+from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.channel_settings import ChannelChangeRefused, tool_server_url
 from daimon.core.config import SignedIdentityServer
 from daimon.core.connections import review
 from daimon.core.connections.model import Reach
 from daimon.core.evals.agents import server_lookup
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.stores import connections as store
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent

@@ -17,6 +17,7 @@ import structlog
 from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
 from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait, allow_provider_transaction_idle
 from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
 from daimon.core.defaults.loader import (
@@ -257,7 +258,7 @@ async def _reconcile_core(
     dry_run: bool,
     run_preflight: bool,
     public_url: str | None,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> ApplyReport:
     """Shared reconcile spine: load-tree → validate-refs → preflight → passes → sweep.
 
@@ -313,7 +314,7 @@ async def _reconcile_core(
             account_id=account_id,
             dry_run=dry_run,
             public_url=public_url,
-            door_names=door_names,
+            settings=settings,
         )
 
     # Pre-flight: verify MA accepts every unique agent model before any writes.
@@ -420,7 +421,7 @@ async def _reconcile_core(
                     dry_run=dry_run,
                     account_id=account_id,
                     public_url=public_url,
-                    door_names=door_names,
+                    settings=settings,
                     skills_view=skills_view if dry_run else None,
                     sessions=session_factory,
                     agents=agents,
@@ -561,7 +562,7 @@ async def _reconcile_owned(
     account_id: uuid.UUID | None,
     dry_run: bool,
     public_url: str | None,
-    door_names: frozenset[str],
+    settings: Settings | None,
 ) -> ApplyReport:
     """No Anthropic key: seed the environments and agents as Daimon records.
 
@@ -587,7 +588,7 @@ async def _reconcile_owned(
                 dry_run=dry_run,
                 account_id=account_id,
                 public_url=public_url,
-                door_names=door_names,
+                settings=settings,
                 sessions=session_factory,
             ),
             kind="agent",

@@ -65,10 +65,8 @@ from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -729,13 +727,6 @@ async def agents_create(
         public_url = (
             str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
         )
-        door_names = rt.settings.mcp_identity.door_names
-        if adds_or_repoints_door(
-            (),
-            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-            door_names,
-        ):
-            raise SpecError(DOOR_CONNECTION_REFUSAL)
         # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
         # merged into the payload, credential guidance is applied, and spec_hash is
         # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
@@ -748,7 +739,7 @@ async def agents_create(
                 dry_run=False,
                 account_id=account_id,
                 public_url=public_url,
-                door_names=door_names,
+                settings=rt.settings,
                 managed=False,
                 sessions=records,
                 create_only=True,
@@ -854,15 +845,6 @@ async def agents_update(
         # reconciling under the old name would create a second agent beside it.
         raise StoreError(f"agent {name!r} is now named {found_name!r}; update it under that name.")
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    door_names = rt.settings.mcp_identity.door_names
-    if door_names:
-        merged_servers = merge_mcp_servers_with_ma(spec.mcp_servers, agent)
-        if adds_or_repoints_door(
-            ((server.name, server.url) for server in agent.mcp_servers),
-            ((str(server["name"]), str(server["url"])) for server in merged_servers or ()),
-            door_names,
-        ):
-            raise SpecError(DOOR_CONNECTION_REFUSAL)
     # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
     # re-merged into the payload. MA's update is a per-field partial merge: a raw
     # `tools` array would drop the inherited mcp_toolset while preserving the
@@ -878,7 +860,7 @@ async def agents_update(
         dry_run=False,
         account_id=derive_guild_account_uuid(tenant_id),
         public_url=public_url,
-        door_names=door_names,
+        settings=rt.settings,
         managed=False,
         references=rt.sessionmaker,
         sessions=rt.sessionmaker,
@@ -1563,16 +1545,13 @@ async def agents_fork(
         )
         if source is None:
             raise StoreError(f"no agent named {src!r} in your account or system defaults.")
-        public_url = (
-            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-        )
         copy = await copy_agent(
             rt.anthropic,
             records,
             tenant_id=tenant_id,
             source=source,
             new_name=dst,
-            public_url=public_url,
+            settings=rt.settings,
             # The CLI is the deployment operator.
             subject=Subject(is_admin=True, operator=True),
             default_agent_name=rt.deployment_default.agent_name,

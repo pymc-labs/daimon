@@ -1755,7 +1755,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
             try:
                 agent, environment = await resolve()
@@ -1788,7 +1788,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
-                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
+                settings=deps.settings,
             )
 
         # A Managed Agents agent lives on Anthropic: its record is read there even when

@@ -604,7 +604,7 @@ async def test_a_start_puts_no_moved_server_back(install: Install) -> None:
         spec,
         tenant_id=install.tenant_id,
         dry_run=False,
-        door_names=frozenset(),
+        settings=None,
         sessions=install.sessions,
     )
     await start()

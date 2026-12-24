@@ -55,7 +55,7 @@ async def _reconcile(
         dry_run=False,
         run_preflight=False,
         public_url=None,
-        door_names=frozenset(),
+        settings=None,
     )
 
 

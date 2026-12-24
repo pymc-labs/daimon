@@ -3,7 +3,8 @@
 The copy takes the source's prompt, model, tools, MCP definitions and skills
 from its live MA state, with the default daimon MCP server and base toolset
 guaranteed and the credential guidance applied. It starts with no credentials
-(`agent_lifecycle.strip_credentialed_mcp_servers`). Skills scoped to the
+and with only the servers a definition may hold (`definition_may_hold`): the
+people who ask the copy reach their own connections. Skills scoped to the
 source are uploaded again under the copy's own name, so the two never share a
 skill id; skills scoped to another agent, and any copy that fails, are left
 off and named. Its face starts rendering as soon as it exists, so its first
@@ -23,10 +24,6 @@ from typing import Literal, cast
 import structlog
 from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from anthropic.types.beta.agent_create_params import Tool
-from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
-    BetaManagedAgentsURLMCPServerParams,
-)
 from daimon.core import agent_lifecycle
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
@@ -34,6 +31,7 @@ from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.authz import Action, Subject, authorize, build_agent_ref
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import (
     download_skill_version,
     find_agent_by_daimon_tag,
@@ -58,6 +56,7 @@ from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.features.model_input import guidance_applies
 from daimon.core.features.snapshot import resolve_agent_features
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_agent, retrieve_agent
 from daimon.core.neutral_resources import HostAgentCopy, NeutralResourceHost
@@ -266,7 +265,7 @@ async def copy_agent(
     tenant_id: uuid.UUID,
     source: BetaManagedAgentsAgent | str,
     new_name: str,
-    public_url: str | None,
+    settings: Settings | None,
     subject: Subject,
     default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None = None,
@@ -351,6 +350,7 @@ async def copy_agent(
         if source.id.startswith(DAIMON_ID_PREFIXES):
             made = await _copy_owned_agent(
                 records,
+                settings=settings,
                 tenant_id=tenant_id,
                 source=source,
                 new_name=new_name,
@@ -367,7 +367,7 @@ async def copy_agent(
                 source=source,
                 source_name=source_name,
                 new_name=new_name,
-                public_url=public_url,
+                settings=settings,
                 extra_metadata=extra_metadata,
                 owner=owner,
                 hide_setup=hide_setup,
@@ -392,7 +392,7 @@ async def _copy_managed_agent(
     source: BetaManagedAgentsAgent,
     source_name: str,
     new_name: str,
-    public_url: str | None,
+    settings: Settings | None,
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
@@ -411,12 +411,14 @@ async def _copy_managed_agent(
     # member's private copy is still the member's).
     if hide_setup or source_ma.metadata.get(MA_METADATA_KEY_SETUP_HIDDEN) == "true":
         fork_params["metadata"][MA_METADATA_KEY_SETUP_HIDDEN] = "true"
-    fork_params["mcp_servers"] = merge_default_mcp_server(
-        cast("list[BetaManagedAgentsURLMCPServerParams] | None", fork_params.get("mcp_servers")),
-        public_url,
-    )
+    public = settings.mcp.public_url if settings is not None else None
+    public_url = str(public) if public is not None else None
+    servers = [s for s in params["mcp_servers"] if definition_may_hold(str(s["url"]), settings)]
+    kept = {str(server["name"]) for server in servers}
+    fork_params["mcp_servers"] = merge_default_mcp_server(servers, public_url)
     toolset = merge_default_mcp_toolset(
-        cast("list[Tool] | None", fork_params.get("tools")), public_url
+        [t for t in params["tools"] if t["type"] != "mcp_toolset" or t["mcp_server_name"] in kept],
+        public_url,
     )
     # A fork copies raw MA state past `dump_agent_spec`, so the base toolset is guaranteed here.
     fork_params["tools"] = merge_default_agent_toolset(toolset)
@@ -432,14 +434,6 @@ async def _copy_managed_agent(
         isolated=isolated,
         new_tools=has_new_own_tools_in(fork_params["tools"]),
     )
-    servers, tools = await agent_lifecycle.strip_credentialed_mcp_servers(
-        sessionmaker=sessionmaker,
-        tenant_id=tenant_id,
-        source_agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(source.id)),
-        mcp_servers=cast("list[dict[str, object]] | None", fork_params.get("mcp_servers")),
-        tools=cast("list[dict[str, object]] | None", fork_params.get("tools")),
-    )
-    fork_params["mcp_servers"], fork_params["tools"] = servers, tools
     split = await _split_scoped_skills(
         anthropic,
         sessionmaker,
@@ -526,6 +520,7 @@ async def _copy_rules(
 async def _copy_owned_agent(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
+    settings: Settings | None,
     tenant_id: uuid.UUID,
     source: BetaManagedAgentsAgent,
     new_name: str,
@@ -546,17 +541,8 @@ async def _copy_owned_agent(
     ) | dict(extra_metadata or {})
     if hide_setup or (spec.metadata or {}).get(MA_METADATA_KEY_SETUP_HIDDEN) == "true":
         metadata[MA_METADATA_KEY_SETUP_HIDDEN] = "true"
-    servers, _ = await agent_lifecycle.strip_credentialed_mcp_servers(
-        sessionmaker=sessionmaker,
-        tenant_id=tenant_id,
-        source_agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id),
-        mcp_servers=[
-            {"type": "url", "name": server.name, "url": server.url}
-            for server in spec.mcp_servers or ()
-        ],
-        tools=None,
-    )
-    kept = {str(server["name"]) for server in servers or ()}
+    servers = tuple(s for s in spec.mcp_servers or () if definition_may_hold(s.url, settings))
+    kept = {server.name for server in servers}
     features = await resolve_agent_features(
         sessionmaker, None, tenant_id=tenant_id, agent_id=source.id, keys=("guidance",)
     )
@@ -573,7 +559,7 @@ async def _copy_owned_agent(
                     [tool.model_dump(mode="json") for tool in spec.tools or ()]
                 ),
             ),
-            "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
+            "mcp_servers": servers or None,
             "tools": tuple(
                 tool for tool in spec.tools or () if tool.kind != "mcp_toolset" or tool.name in kept
             )
@@ -663,7 +649,7 @@ async def fork_agent(
     tenant_id: uuid.UUID,
     source_name: str,
     new_name: str,
-    public_url: str | None,
+    settings: Settings | None,
     subject: Subject,
     default_agent_name: str | None,
     extra_metadata: Mapping[str, str] | None = None,
@@ -677,7 +663,7 @@ async def fork_agent(
         tenant_id=tenant_id,
         source=source_name,
         new_name=new_name,
-        public_url=public_url,
+        settings=settings,
         subject=subject,
         default_agent_name=default_agent_name,
         extra_metadata=extra_metadata,
@@ -695,7 +681,7 @@ async def fork_host_agent(
     new_name: str,
     subject: Subject,
     default_agent_name: str | None,
-    public_url: str | None = None,
+    settings: Settings | None = None,
     extra_metadata: Mapping[str, str] | None = None,
     on_provider_create: Callable[[Agent], None] | None = None,
 ) -> HostAgentCopy:
@@ -739,7 +725,7 @@ async def fork_host_agent(
         source.revision.catalog_id,
         new_name,
         recheck=recheck,
-        public_url=public_url,
+        settings=settings,
         extra_metadata=extra_metadata,
         on_provider_create=on_provider_create,
     )

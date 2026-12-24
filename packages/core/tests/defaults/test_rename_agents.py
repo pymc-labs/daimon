@@ -139,7 +139,7 @@ async def _apply(
 
     client = build_fake_anthropic(handler)
     return await apply_defaults(
-        factory, client, root, dry_run=dry_run, run_preflight=False, door_names=frozenset()
+        factory, client, root, dry_run=dry_run, run_preflight=False, settings=None
     )
 
 

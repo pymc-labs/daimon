@@ -35,19 +35,18 @@ from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_environments import sealed_pick_refusal
+from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
 from daimon.core.stores import (
     connection_consents,
     connector_tokens,
@@ -238,7 +237,7 @@ async def create_user_agent(
     spec: AgentSpec,
     account_id: uuid.UUID,
     public_url: str | None,
-    door_names: frozenset[str],
+    settings: Settings | None,
     creator_account_id: uuid.UUID | None,
     taken_message: str,
 ) -> ResourceOutcome:
@@ -277,7 +276,7 @@ async def create_user_agent(
                 dry_run=False,
                 account_id=account_id,
                 public_url=public_url,
-                door_names=door_names,
+                settings=settings,
                 managed=False,
                 create_only=True,
                 sessions=records,
@@ -326,66 +325,10 @@ async def create_blank_agent(
         spec=spec,
         account_id=account_id,
         public_url=public_url,
-        door_names=frozenset(),
+        settings=None,
         creator_account_id=creator_account_id,
         taken_message=f"There is already an agent named {name} here. Pick a different name.",
     )
-
-
-async def strip_credentialed_mcp_servers(
-    *,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    tenant_id: uuid.UUID,
-    source_agent_uuid: uuid.UUID,
-    mcp_servers: list[dict[str, object]] | None,
-    tools: list[dict[str, object]] | None,
-) -> tuple[list[dict[str, object]] | None, list[dict[str, object]] | None]:
-    """The source's MCP servers and tools minus every server backed by a stored token.
-
-    A fork starts with no credentials: no GitHub credential, no repo binding
-    or recorded proof of repo access, and no agent-wide MCP token. Copying
-    them made every fork an independent holder of the source's access, with
-    no pin and no routing of its own, so one fork was enough to take another
-    project's repo and connectors out of the channels they serve, and to keep
-    them after the source was revoked. Whoever needs the copy to reach a repo
-    or a connector attaches its own credential.
-
-    A server whose token lives in ``agent_mcp_credentials`` would fail every
-    turn's MCP init on a fork without that token, so it is dropped together
-    with its ``mcp_toolset`` entries. Servers with no stored token (anonymous
-    ones, and sign-in servers whose grants live in per-person vaults keyed by
-    the source agent) carry no secret and are kept.
-    """
-    async with sessionmaker() as session:
-        credentials = await mcp_credentials_store.list_credentials(
-            session, tenant_id=tenant_id, agent_id=source_agent_uuid
-        )
-    credentialed_urls = {canonical_mcp_url(row.mcp_server_url) for row in credentials}
-    if not credentialed_urls or mcp_servers is None:
-        return mcp_servers, tools
-    dropped = {
-        str(server.get("name"))
-        for server in mcp_servers
-        if canonical_mcp_url(str(server.get("url") or "")) in credentialed_urls
-    }
-    if not dropped:
-        return mcp_servers, tools
-    _log.info(
-        "agent_lifecycle.fork_dropped_credentialed_mcp_servers",
-        source_agent_id=str(source_agent_uuid),
-        count=len(dropped),
-    )
-    kept_servers = [server for server in mcp_servers if server.get("name") not in dropped]
-    kept_tools = (
-        None
-        if tools is None
-        else [
-            tool
-            for tool in tools
-            if not (tool.get("type") == "mcp_toolset" and tool.get("mcp_server_name") in dropped)
-        ]
-    )
-    return kept_servers, kept_tools
 
 
 async def archive_memory_store_best_effort(

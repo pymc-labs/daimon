@@ -13,7 +13,6 @@ import anthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_editing import ma_tool_to_param
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.agent_servers import definition_may_hold
 from daimon.core.config import Settings
 from daimon.core.connections import declared
 from daimon.core.connections.calls import CallDeps
@@ -25,6 +24,7 @@ from daimon.core.defaults.rename_agents import agent_scope
 from daimon.core.features.model_input import is_isolated
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED
+from daimon.core.mcp_connection_names import definition_may_hold
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.mux_compat import retrieve_agent, update_agent

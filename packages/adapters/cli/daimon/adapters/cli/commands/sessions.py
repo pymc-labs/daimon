@@ -123,7 +123,7 @@ async def sessions_create(
         defaults_root=rt.settings.defaults_root,
         default=rt.deployment_default,
         cache=rt.resolver_cache,
-        door_names=rt.settings.mcp_identity.door_names,
+        settings=rt.settings,
     )
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent_row.id))
     keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
