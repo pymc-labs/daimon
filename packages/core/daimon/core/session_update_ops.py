@@ -29,7 +29,6 @@ import datetime as dt
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import partial
 from typing import TypedDict, cast
 
 import structlog
@@ -53,7 +52,7 @@ from daimon.core.agent_mcp_credentials import (
     sync_agent_mcp_credentials,
 )
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import GithubAppSettings, McpSettings, Settings
+from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.credential_env import assemble_env_bytes, upload_env_file
 from daimon.core.errors import DaimonError
@@ -67,7 +66,6 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_restricted_receiver_credentials,
 )
-from daimon.core.receiver_offer_history import record_receiver_offers
 from daimon.core.session_compat import (
     ChangeReason,
     RemirrorVaultCredentials,
@@ -301,8 +299,6 @@ async def apply_update_ops(
     legacy_memory_servers: tuple[str, ...] = (),
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
-    settings: Settings | None = None,
-    attached: bool = True,
 ) -> AppliedOps | SessionBusy:
     """Run `ops` against the live session and return what it runs afterwards.
 
@@ -310,8 +306,8 @@ async def apply_update_ops(
     and each one folds its result into the snapshot, so a `SessionBusy` return
     still reports everything that landed before MA refused. `applied` is
     coarse — the axes an op touches, not the exact fields that differed; the
-    caller intersects it with its own decision's reasons. Without `attached`, a data server
-    the session still has goes with its next change of servers.
+    caller intersects it with its own decision's reasons. A company server an earlier version
+    attached goes with the session's next change of servers.
     """
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="session_update_ops:apply_update_ops"
@@ -322,7 +318,6 @@ async def apply_update_ops(
     chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
     scoped_vault: str | None = None
-    prune_receiver_offers = partial(record_receiver_offers, agent=agent)
 
     if recorded.github_transport == "router":
         # A refresh point for the router record, like the vault refresh below.
@@ -465,25 +460,6 @@ async def apply_update_ops(
                 )
                 if promotes_receiver and not has_daimon_toolset(servers, tools):
                     raise ValueError("the session credential requires Daimon's toolset")
-                # The update replaces both arrays, so an installed receiver is sent again.
-                # The hashes below stay those of the ordinary arrays.
-                pairs = ()
-                trimmed: set[str] = set()
-                if attached and recorded.receiver_bindings and isinstance(settings, Settings):
-                    from daimon.core.door_comparison import installed_door_pairs
-                    from daimon.core.door_selection import report_receiver_name_conflict
-
-                    pairs, trimmed = installed_door_pairs(
-                        settings,
-                        recorded,
-                        agent,
-                        await retrieve_session_record(anthropic, session_id, scope=scope),
-                        servers=servers,
-                        tools=tools,
-                        on_name_conflict=partial(
-                            report_receiver_name_conflict, sessionmaker, tenant_id, agent.id
-                        ),
-                    )
                 try:
                     await update_session_record(
                         anthropic,
@@ -493,10 +469,7 @@ async def apply_update_ops(
                         revision=Revision(
                             local=snapshot.agent_version, native=str(snapshot.agent_version)
                         ),
-                        agent=_agent_update(
-                            (*tools, *(toolset for _, toolset in pairs)),
-                            (*servers, *(server for server, _ in pairs)),
-                        ),
+                        agent=_agent_update(tools, servers),
                     )
                 except APIStatusError as error:
                     if not _is_session_running(error):
@@ -513,19 +486,6 @@ async def apply_update_ops(
                         "mcp_servers_sha256": hash_mcp_servers(servers),
                     }
                 )
-                kept = {
-                    server.name: {config.name for config in toolset.configs}
-                    for server, toolset in pairs
-                }
-                declared = tuple(
-                    item.model_copy(
-                        update={
-                            "writes": tuple(name for name in item.writes if name in kept[item.name])
-                        }
-                    )
-                    for item in recorded.declared_receivers
-                    if item.name in kept
-                )
                 if scoped_vault is not None and promotes_receiver:
                     assert mcp.public_url is not None and mcp.jwt_secret is not None
                     assert chat_session_id is not None
@@ -537,7 +497,7 @@ async def apply_update_ops(
                         jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
                         public_url=str(mcp.public_url),
                         grant=chat_session_id,
-                        receivers={item.name: item.local_url for item in declared},
+                        receivers={},
                         now=now,
                         session_factory=sessionmaker,
                         scope=scope,
@@ -547,24 +507,12 @@ async def apply_update_ops(
                 if recorded.declared_receivers or receiver_only:
                     snapshot = snapshot.model_copy(
                         update={
-                            "declared_receivers": declared,
-                            "receiver_tools_after_refresh": {
-                                name: tuple(sorted(tool_names)) for name, tool_names in kept.items()
-                            },
+                            "declared_receivers": (),
                             "receiver_vault_id": (
-                                recorded.receiver_vault_id
-                                if declared or snapshot.receiver_only
-                                else None
+                                recorded.receiver_vault_id if snapshot.receiver_only else None
                             ),
                         }
                     )
-                invalidated_offers = {
-                    (slot.name, slot.digest)
-                    for slot in recorded.receiver_bindings
-                    if slot.name in trimmed or slot.name not in kept
-                }
-                # A rollback can offer removed tools again.
-                snapshot = prune_receiver_offers(snapshot, invalidated=invalidated_offers)
                 applied.extend(("tools", "mcp_servers"))
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):

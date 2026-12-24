@@ -674,13 +674,6 @@ class Admission:
         )
         return limit_ceiling_s(turn_limit_minutes(self.features, unattended=unattended))
 
-    @property
-    def uses_connections(self) -> bool:
-        """Whether connections are on here: a data server is then one of them, and no session
-        gets the server attached, not even of an agent that is blocked from connections."""
-        found = self.resolved("connections")
-        return found is not None and found.on
-
     def feature_on(self, key: str) -> bool:
         """`key` at this place; a hand-built admission, or a key not resolved, keeps it on."""
         found = self.features.features.get(key) if self.features is not None else None

@@ -1,4 +1,24 @@
-"""Registration identity and exact receiver addresses."""
+"""Registration identity and exact receiver addresses.
+
+**Goes with the next release.** Until connections, a session had a data server attached at
+`for_session`'s address. None gets one now, and one from before drops it at its next update. Until
+then these answer it, and nothing else needs them:
+
+- the address: `connector_relay`'s route for a data server and `verify_receiver_token`
+  (`ConnectorRelay.answer` stays, a call by connection goes through it), and in `door_relay`
+  `at_its_level`, `list_for_session` and every branch for a credential without `connection`, with
+  `door_selection.listed_session_tools`, `door_hosted.listed_hosted_reads` and
+  `connections.calls.refusal(attached=)`;
+- its cards: `slot` of `turn.run.decide_generated`, and `attached_pause` and `door_posture` of
+  `turn.approvals`;
+- its checks: `door_comparison.installed_door_registration`, `door_selection.door_pair` and what
+  asks them when a call did not come by connection (`door_decision`, `door_routine`, `door_issue`,
+  `door_hosted`);
+- its record and credential: the `declared_receivers`, `receiver_vault_id`, `receiver_only` and
+  `door_mount` of a `SessionSnapshot`, and the receiver slots of `mcp_vault`. First make a session
+  that still records `declared_receivers` update, or its next turn calls an address that is gone;
+- the setting `agents` of a data server, in `registration_digest` too.
+"""
 
 from __future__ import annotations
 
@@ -58,7 +78,8 @@ class DoorRegistration:
 
 
 def registration_digest(door: DoorServer) -> str:
-    """Bind read authority while preserving the original default registration."""
+    """Bind read authority while preserving the original default registration. `agents` decides
+    nothing now, and stays in these bytes so an update closes no approval in flight."""
     fields = door.model_dump(mode="json")
     for key in ("agents", "workspaces"):
         fields[key] = sorted(fields[key])

@@ -348,10 +348,9 @@ async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | No
 
 
 async def _dm_routine_relay(
-    deps: FireDeps, subject: Subject, owner: str, *, connects: bool
+    deps: FireDeps, subject: Subject, owner: str
 ) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
-    """Bind the owner and execution when this fire can use a signed server: one declared for
-    its agent, or any one where it `connects` (`routine_connects`)."""
+    """Bind the owner and execution when this fire can use a signed server."""
     from daimon.core.db_transient import is_database_io_failure
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import routine_read_receivers
@@ -364,11 +363,7 @@ async def _dm_routine_relay(
         return None, None
     settings = deps.settings
     if not settings.mcp_identity.needs_signing_key:
-        candidates = routine_read_receivers(
-            settings,
-            eligible_door_registrations(settings),
-            None if connects else subject.agent_name,
-        )
+        candidates = routine_read_receivers(settings, eligible_door_registrations(settings))
         if not candidates:
             return None, None
         try:
@@ -493,7 +488,7 @@ async def _fire_dm(
                 is_dm=True,
                 resolver=turn_deps.membership_resolver,
             )
-        relay, open_dm = await _dm_routine_relay(deps, subject, owner_user_id, connects=connects)
+        relay, open_dm = await _dm_routine_relay(deps, subject, owner_user_id)
         reply = await deps.run_dm_routine(
             turn_deps,
             requester_org=standing,

@@ -42,7 +42,6 @@ from daimon.core import spaces
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
-from daimon.core.session_exit import on_engine
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -373,7 +372,8 @@ def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmak
     bind = sessions.kw.get("bind")
     if not isinstance(bind, AsyncConnection):
         return sessions
-    return on_engine(sessions, bind.engine)
+    options: dict[str, Any] = {**sessions.kw, "bind": bind.engine}
+    return async_sessionmaker(class_=sessions.class_, **options)
 
 
 async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> bool:
