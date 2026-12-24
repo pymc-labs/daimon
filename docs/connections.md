@@ -1,20 +1,20 @@
 # Connections
 
-A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, which reaches what the person it works for reaches.
+A connection is an outside server that people in a workspace reach through Daimon, with tools, skills and knowledge. People use it from their coding tool or through an agent in chat, which reaches what the person it works for reaches.
 
 ## Turn Connections off
 
-Connections is on by default, on Discord, Slack and Teams. A workspace admin turns it off for the workspace, or an operator for the whole deployment:
+Connections is on by default on Discord, Slack and Teams. An admin turns it off for the workspace, or an operator for the deployment:
 
 ```bash
 daimon features set connections off --tier workspace
 ```
 
-While it is off, nobody is offered a connection, and agents lose the servers that [became connections](self-hosting.md#move-agents-servers-to-connections).
+While it is off, nobody is offered a connection, and agents lose the servers that [became connections](self-hosting.md#move-agents-servers-to-connections). Company data closes too, and an agent asked for it says so.
 
 ## Add a connection
 
-Anyone in the workspace can add a connection. Give an agent in chat the server's address and what you want done.
+Anyone in the workspace can add a connection. Give an agent in chat its address and what you want.
 
 Daimon asks the server how people sign in, then posts one card with the server's name and address, and in a channel who can read the answers. Only the person who asked can press it:
 
@@ -24,7 +24,7 @@ Daimon asks the server how people sign in, then posts one card with the server's
 | **Only for me** | It is connected for that person, and nobody else is asked. |
 | **Cancel** | Nothing is connected. |
 
-If the server needs a key or a sign-in, the form or the link follows. The same press lets the agent use the connection in that conversation until tomorrow, and the agent goes on by itself. Where people from outside read there is no card: ask in a private chat.
+If the server needs a key or a sign-in, the form or the link follows. The same press lets the agent use the connection in that conversation until tomorrow, and it goes on by itself. Where people from outside read there is no card: ask in a private chat.
 
 A server they can already use needs no card. If someone else added the address, those who have the connection are asked only for a missing sign-in or key. Everyone else learns only that an admin can share it.
 
@@ -45,7 +45,7 @@ People sign in to a server in one of these ways:
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
 | Signed by Daimon | Daimon signs each call with the person who makes it. | An operator |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and shows the saved key to nobody. Keys and sign-ins need the operator's [encryption keys](configuration.md#daimon_crypto__keys).
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and shows it to nobody. Keys and sign-ins need the operator's [encryption keys](configuration.md#daimon_crypto__keys).
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
@@ -61,7 +61,7 @@ Until a connection is shared, only the person who added it can use it.
 
 ## Share a connection
 
-The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, use the person's full name or work email. An admin approves each share, and an admin's own share applies at once.
+The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, use the person's full name or work email. An admin approves each share, and their own applies at once.
 
 Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
 
@@ -199,4 +199,4 @@ Daimon deletes these records after
 
 ## When a person leaves
 
-Daimon deletes the shares made to them and their open requests, as it does when they erase their data. The connections they added stay with the workspace. When an agent's owner erases their data, an agent set to On goes back to Ask first.
+Daimon deletes the shares made to them and their open requests, as when they erase their data. The connections they added stay with the workspace. When an agent's owner erases their data, an agent set to On goes back to Ask first.

@@ -65,8 +65,8 @@ to an older release, run `clear` with `--all` in place of the channel id.
 
 ## Data servers in rooms
 
-With Spaces On, a staff member of the one fitting Space can call its attached data server
-with a typed mention in a public thread. A room routine can read on behalf of its owner,
+With Spaces On, a staff member of the one fitting Space can use its data server, a
+[connection](connections.md), with a typed mention in a public thread. A room routine can read on behalf of its owner,
 who must also be a staff member of that Space and able to view the room.
 
 If a Space lists rooms, it fits only those rooms and every viewer must hold a member

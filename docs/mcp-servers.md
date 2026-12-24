@@ -91,6 +91,11 @@ See [Data servers in rooms](outside-people.md#data-servers-in-rooms).
 A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
 default to `false`. Enabling `erasure` records applicable deletion requests.
 Neither `personal_claims` nor `private_answers` alone authorizes a read.
+
+People reach the server as a [connection](connections.md), never through an agent's own servers.
+The Spaces of the person who asks, the agent's own setting and the room decide who
+uses it. Its entry's `agents` list does not count.
+
 An agent can use a data server alongside its other signed servers when each
 has a registered entry with `channel_scoped: false`. Remove a signed server's
 address from agents before deleting its entry.
@@ -104,17 +109,18 @@ address from agents before deleting its entry.
 Account deletion saves opted-in requests in its own transaction. The scheduler
 authorizes delivery separately.
 
-Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
-a registered agent and a tool declared as `read`. List one workspace as
+Personal reads require `door.personal_claims: true`, `channel_scoped: false`
+and a tool declared as `read`. List one workspace as
 `discord:<workspace_id>`. Use its external Discord ID in decimal digits without
 a leading zero and the receiver's exact name for `server`.
 
 In a coding tool, the agent reads as the requester. They must be signed in to the hub, belong
-to the workspace and belong to a Space that attaches the receiver.
+to the workspace and belong to a Space that lists the receiver.
 
 Doors are hidden from listings and the public settings dump. Keep the original
 configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always
-returns an empty 503. Sessions reach the door on `<root>/mcp/connectors/<name>`.
+returns an empty 503. `<root>/mcp/connectors/<name>` answers only conversations that
+had the server before it was a connection, until their next update.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
@@ -186,7 +192,7 @@ Only agents on Anthropic Managed Agents can use the relay.
 | Step | What to provide or expect |
 | --- | --- |
 | Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. Add `titles` to name a tool on the progress card. |
-| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
+| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer and one workspace on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
 | Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
 | Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
 | Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
@@ -265,8 +271,7 @@ Without this read, approval works as usual.
   "name": "records",
   "url": "https://records.example/mcp",
   "issuer": "example-issuer",
-  "workspaces": ["discord:19"],
-  "agents": ["<approved name>"]
+  "workspaces": ["discord:19"]
 }
 ```
 
