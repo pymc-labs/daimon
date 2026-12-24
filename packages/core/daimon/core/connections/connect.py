@@ -9,7 +9,8 @@ or a sign-in in the browser follows the press, and ends the same way (`signed_in
 
 An adapter draws the card (`posted_controls.card_for_request`), and on a press opens the key
 form where `wants_key`, else answers the chat app first and then calls `press`. It never decides
-anything.
+anything. Where the chat app is answered before the press is acted on, `hold` keeps the press
+first and `held` finds one whose process died.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Final, Literal, cast
 
 import httpx
@@ -78,6 +80,8 @@ _NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an 
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
 _NAMES: Final = 12
+#: How long a held press may take before it counts as lost. More than a press ever takes.
+_HELD_FOR: Final = timedelta(minutes=1)
 _SETTLED: Final[dict[str | None, CardState]] = {
     None: "received",
     "applied": "applied",
@@ -114,6 +118,9 @@ class Step:
     link: str | None = None
     row: CredentialRequestRow | None = None
     state: CardState = "applied"
+
+
+_SECOND: Final = Step("refused", ALREADY_USED_MESSAGE)
 
 
 class _Stop(Exception):
@@ -318,7 +325,8 @@ async def press(
     if choice not in offered:
         return Step("refused", NO_LONGER_VALID_MESSAGE)
     if choice == "cancel":
-        return Step("done", row=await _end(deps, row, "declined"), state="refused")
+        ended = await _end(deps, row, "declined")
+        return Step("done", row=ended, state="refused") if ended else _SECOND
     if wants_key(row, choice) and key is None:
         return Step("form")
     try:
@@ -327,7 +335,35 @@ async def press(
         if not stop.settle:
             return Step("refused", stop.text)
         ended = await _end(deps, row, "policy_refused")
-        return Step("refused", stop.text, row=ended, state="refused")
+        return Step("refused", stop.text, row=ended, state="refused") if ended else _SECOND
+
+
+async def hold(deps: CallDeps, row: CredentialRequestRow, choice: Choice) -> bool:
+    """Keep a press before the chat app is answered and `press` runs, so it outlives the process.
+    False where the card is over or a press on it is being answered."""
+    now = deps.upstream.clock()
+    async with deps.upstream.sessions.begin() as session:
+        return await forms.hold_press(
+            session, token=row.token, choice=choice, now=now, stale=now - _HELD_FOR
+        )
+
+
+async def let_go(deps: CallDeps, row: CredentialRequestRow) -> None:
+    """The held press failed and saved nothing: its person presses again."""
+    async with deps.upstream.sessions.begin() as session:
+        await forms.drop_press(session, token=row.token)
+
+
+async def held(deps: CallDeps, platform: str) -> list[tuple[CredentialRequestRow, Choice]]:
+    """The presses on `platform` that were kept and never answered, for the caller to `press`
+    now. A press that is still running loses nothing: a card is spent once."""
+    now = deps.upstream.clock()
+    async with deps.upstream.sessions.begin() as session:
+        rows = await forms.claim_held_presses(
+            session, platform=platform, now=now, stale=now - _HELD_FOR
+        )
+    found = [(row, shown_of(row)) for row in rows]
+    return [(row, shown.pressed) for row, shown in found if shown and shown.pressed]
 
 
 def _expired(row: CredentialRequestRow) -> str:
@@ -341,10 +377,15 @@ def _expired(row: CredentialRequestRow) -> str:
 
 async def _end(
     deps: CallDeps, row: CredentialRequestRow, outcome: Literal["declined", "policy_refused"]
-) -> CredentialRequestRow:
-    """Nothing was done and the card is over. Nothing goes on: the person asks again."""
+) -> CredentialRequestRow | None:
+    """Nothing was done and the card is over. Nothing goes on: the person asks again. None, with
+    nothing changed, where another press answered the open card meanwhile."""
     async with deps.upstream.sessions.begin() as session:
-        await forms.consume_credential_request(session, token=row.token, now=deps.upstream.clock())
+        spent = await forms.consume_credential_request(
+            session, token=row.token, now=deps.upstream.clock()
+        )
+        if spent is None and row.used_at is None:
+            return None
         await forms.set_credential_request_outcome(session, token=row.token, outcome=outcome)
     return row.model_copy(update={"outcome": outcome})
 
@@ -359,7 +400,9 @@ async def _answer(
 ) -> Step:
     shown = shown_of(row)
     assert shown is not None, "a connection's card is posted with what it shows"
-    shown = shown.model_copy(update={"choice": choice, "admin": actor.admin})
+    shown = shown.model_copy(
+        update={"choice": choice, "admin": actor.admin, "pressed": None, "pressed_at": None}
+    )
     person, now = actor.person, deps.upstream.clock()
     conn = await _still(deps, actor, row, shown)
     if (missing := keys_missing(deps.upstream.fernet, shown.sign_in)) is not None:
@@ -585,7 +628,10 @@ __all__ = [
     "Proposed",
     "Step",
     "add_alone",
+    "held",
+    "hold",
     "key_card",
+    "let_go",
     "opened",
     "press",
     "propose",

@@ -21,7 +21,8 @@ from daimon.core.credential_requests import (
     CredentialRequestOutcome,
 )
 from daimon.core.stores.domain import CredentialRequestRow
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, DateTime, delete, func, select, update
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -267,6 +268,66 @@ async def set_credential_request_outcome(
     await session.execute(
         update(CredentialRequest).where(CredentialRequest.token == token).values(outcome=outcome)
     )
+
+
+def _pressed_at() -> ColumnElement[datetime]:
+    return sql_cast(CredentialRequest.shown["pressed_at"].astext, DateTime(timezone=True))
+
+
+async def hold_press(
+    session: AsyncSession, *, token: str, choice: str, now: datetime, stale: datetime
+) -> bool:
+    """Save on an open card what was pressed and when, before it is acted on. False where a
+    press since `stale` is still being answered, or the card is over."""
+    held = await session.scalar(
+        update(CredentialRequest)
+        .where(
+            CredentialRequest.token == token,
+            CredentialRequest.used_at.is_(None),
+            CredentialRequest.expires_at > now,
+            _pressed_at().is_(None) | (_pressed_at() <= stale),
+        )
+        .values(
+            shown=CredentialRequest.shown.concat({"pressed": choice, "pressed_at": now.isoformat()})
+        )
+        .returning(CredentialRequest.token)
+    )
+    return held is not None
+
+
+async def drop_press(session: AsyncSession, *, token: str) -> None:
+    """The held press failed and changed nothing: the card can be pressed again."""
+    await session.execute(
+        update(CredentialRequest)
+        .where(CredentialRequest.token == token)
+        .values(shown=CredentialRequest.shown.concat({"pressed": None, "pressed_at": None}))
+    )
+
+
+async def claim_held_presses(
+    session: AsyncSession, *, platform: str, now: datetime, stale: datetime, limit: int = 20
+) -> list[CredentialRequestRow]:
+    """The open cards whose press was held at `stale` or before and never answered, each given to
+    one caller, who holds it anew."""
+    due = (
+        select(CredentialRequest.token)
+        .where(
+            CredentialRequest.platform == platform,
+            CredentialRequest.used_at.is_(None),
+            CredentialRequest.expires_at > now,
+            _pressed_at() <= stale,
+        )
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    rows = await session.scalars(
+        update(CredentialRequest)
+        .where(CredentialRequest.token.in_(due.scalar_subquery()))
+        .values(shown=CredentialRequest.shown.concat({"pressed_at": now.isoformat()}))
+        .returning(CredentialRequest)
+        .execution_options(populate_existing=True)
+    )
+    return [CredentialRequestRow.model_validate(orm) for orm in rows]
 
 
 async def record_press(
