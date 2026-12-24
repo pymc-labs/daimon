@@ -136,7 +136,7 @@ async def stop(
     """The person takes the yes back. They are not asked again by a run; they can allow it
     again from the agent."""
     await connection_consents.end_for_task_connection(
-        session, kind=kind, place_id=place_id, connection_id=connection_id
+        session, account_id=account_id, kind=kind, place_id=place_id, connection_id=connection_id
     )
     await connection_run_asks.settle(
         session,

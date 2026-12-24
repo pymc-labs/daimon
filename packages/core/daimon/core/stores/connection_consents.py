@@ -148,12 +148,17 @@ async def move_task_agent(
 
 
 async def end_for_task_connection(
-    session: AsyncSession, *, kind: PlaceKind, place_id: str, connection_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    kind: PlaceKind,
+    place_id: str,
+    connection_id: uuid.UUID,
 ) -> None:
-    """The person took back a task's yes for one connection."""
+    """The person took back their own yes of a task for one connection, and no one else's."""
     await session.execute(
         delete(ConnectionConsent).filter_by(
-            kind=kind, place_id=place_id, connection_id=connection_id
+            account_id=account_id, kind=kind, place_id=place_id, connection_id=connection_id
         )
     )
 
