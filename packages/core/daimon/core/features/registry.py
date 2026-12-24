@@ -745,7 +745,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _shown(
         "tool_server_names",
         "Tool server names",
-        "Tool lines on the working card name the connected server each tool belongs to.",
+        "Tool lines on the working card include the connected server name for untitled tools.",
         tiers=("workspace", "agent"),
         default="on",
         page="features.md#tool-server-names",
