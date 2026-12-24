@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Final, Literal, Protocol
 
 import structlog
-from daimon.core.call_place import CallPlace
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
@@ -45,6 +45,7 @@ from daimon.core.stores.feature_values import clear_feature_value, list_agent_ro
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -271,6 +272,34 @@ async def turn_of(
         own=own and person is not None,
         signer=None if shared else member if own else owner,
     )
+
+
+async def turn_on_record(
+    session: AsyncSession,
+    *,
+    origin_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    platform: str,
+    held: str | None,
+    now: datetime,
+    shared: bool = False,
+    starts: tuple[bool, bool] | None = None,
+) -> tuple[TurnOriginRow, AgentTurn] | None:
+    """The live turn recorded as `origin_id`, for the host that runs it; None once it is over.
+    Before its message is sent the record does not say yet whether a person's message began it
+    and whether somebody is there: the host says so in `starts`, as the send will record it."""
+    origin = await get_live_origin(
+        session, origin_id=origin_id, tenant_id=tenant_id, platform=platform, now=now
+    )
+    if origin is None:
+        return None
+    if starts is not None:
+        human, attended = starts
+        origin = origin.model_copy(
+            update={"human_invocation": human, "attended": origin.attended and attended}
+        )
+    place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
+    return origin, await turn_of(session, origin, place, now=now, shared=shared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -594,4 +623,5 @@ __all__ = [
     "routine_turn",
     "shown_in",
     "turn_of",
+    "turn_on_record",
 ]

@@ -18,7 +18,6 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.call_place import of_turn
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions
@@ -29,14 +28,13 @@ from daimon.core.connections.agent_use import (
     AgentTurn,
     agent_use,
     pick,
-    turn_of,
+    turn_on_record,
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.words import USES
-from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
     ToolAnnotations,
@@ -179,13 +177,17 @@ def connection_card_lookup(
             return UNCHECKED
         now = datetime.now(UTC)
         async with sessions() as session:
-            origin = await get_live_origin(
-                session, origin_id=origin_id, tenant_id=tenant_id, platform=platform, now=now
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=held,
+                now=now,
             )
-            if origin is None:
-                return UNCHECKED
-            place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
-            turn = await turn_of(session, origin, place, now=now)
+        if found is None:
+            return UNCHECKED
+        origin, turn = found
         card = await connection_card(
             sessions, settings, turn, origin.responder_name, call, client=client, admin=admin
         )

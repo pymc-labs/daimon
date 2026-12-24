@@ -15,7 +15,7 @@ from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows import engine, runs, service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.action_step import ActionStepExecutor, send_approved
-from daimon.core.workflows.agent_step import LISTED_ONLY, proposer, work_decider
+from daimon.core.workflows.agent_step import LISTED_ONLY, AgentStepExecutor, proposer, work_decider
 from daimon.core.workflows.polls import PollFailed
 from daimon.core.workflows.tool_client import McpPollClient, McpToolClient
 from daimon.testing.given_connections import (
@@ -28,6 +28,8 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, make_world
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from .test_agent_step import Lane, completes
 
 AGENT = "agent_01Helper"
 TOOLS = [tool("search", reads=True, q="string"), tool("post", reads=False, text="string")]
@@ -243,6 +245,27 @@ async def test_a_steps_tool_list_is_checked_on_the_tool_behind_use_tool(
 
     assert [result.allow for result in said] == [True, False, False, False, True], said
     assert all(LISTED_ONLY in str(result.deny_message) for result in said[1:4]), said
+
+
+@pytest.mark.parametrize(
+    ("listed", "told"), [("inherit", True), (["docs/search"], True), (["other/search"], False)]
+)
+async def test_a_step_is_told_of_the_connections_its_tools_reach(
+    db_session: AsyncSession, listed: Any, told: bool
+) -> None:
+    nodes = {"a": {"kind": "agent", "agent": "helper", "instructions": "Go", "tools": listed}}
+    world, _, tools = await _scene(db_session, nodes)
+    lane = Lane(world, [completes(None)])
+    claimed = await world.claim((await world.run()).id, "a")
+    agent = AgentStepExecutor(
+        world.sm, world.settings, lane, targets=tools.targets, clock=lambda: NOW
+    )
+    executors: dict[str, runs.StepExecutor] = {"agent": agent}
+
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+
+    [message] = lane.messages
+    assert message.startswith("<connections>\nYou have docs: use_tool to read.") is told, message
 
 
 async def test_a_listed_tool_of_a_paused_connection_is_refused(db_session: AsyncSession) -> None:

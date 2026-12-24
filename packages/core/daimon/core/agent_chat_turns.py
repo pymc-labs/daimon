@@ -54,6 +54,7 @@ from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.notices import (
     RefusalNouns,
@@ -273,6 +274,32 @@ class DriveRequest:
 type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
 
 
+async def _connections(deps: TurnDeps, request: DriveRequest) -> str:
+    """The line naming the connections the agent was given; none in a conversation started
+    with a bundle or held for people from outside."""
+    from daimon.core.connections.turn_line import agent_chat_line  # imports this module
+
+    admission, caller = request.admission, request.caller
+    if (
+        deps.settings is None
+        or admission.hold is not None
+        or not admission.toolset.daimon_tools
+        or isolated_chat(admission)
+    ):
+        return ""
+    channel, asked = caller.channel_id, admission.request
+    return await agent_chat_line(
+        deps.sessionmaker,
+        deps.settings,
+        tenant_id=caller.tenant_id,
+        person=admission.account_id,
+        agent_id=admission.agent.id,
+        platform=caller.platform,
+        room=None if channel is None or channel.startswith(CHANNEL_SCOPE_PREFIX) else channel,
+        by_key=asked is None or not asked.signed_in_person,
+    )
+
+
 async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
     """Bind the conversation's session and run the turn on it, unattended and steerable."""
     admission, caller = request.admission, request.caller
@@ -288,11 +315,12 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         reuse_existing=request.reuse_existing,
         deadline=deadline,
     )
+    message = await _connections(deps, request) + request.message
     ref = prepared.session_ref
     await request.on_session(ref.id if ref is not None else prepared.ma_session_id)
 
     async def reseed() -> str:
-        return request.message
+        return message
 
     outcome = await run_prepared_turn(
         deps,
@@ -301,7 +329,7 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         platform=caller.platform,
         thread_id=request.scope,
         external_user_id=caller.external_user_id,
-        user_message=request.message,
+        user_message=message,
         lifecycle=request.lifecycle,
         cancel=request.cancel,
         reseed_user_message=reseed,

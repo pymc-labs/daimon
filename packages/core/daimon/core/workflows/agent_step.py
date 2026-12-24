@@ -30,6 +30,7 @@ from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
+from daimon.core.connections.turn_line import connections_line
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
@@ -108,6 +109,7 @@ from daimon.core.workflows.connected import (
     BehindOf,
     behind_of,
     given_address,
+    turn_of_run,
 )
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_nodes, lane_skills
@@ -894,6 +896,17 @@ class AgentStepExecutor:
     targets: Targets | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
+    async def _connected(self, work: StepWork, node: AgentNode) -> str:
+        """The line naming the connections given to the step's agent that its tools reach."""
+        if self.targets is None:
+            return ""
+        agent_id = (await self.targets(work))[0]
+        async with self.sm() as s:
+            turn = await turn_of_run(s, work, agent_id)
+        listed = tools_of(node).tool_allowlist
+        only = None if listed is None else {tool.server for tool in listed}
+        return await connections_line(self.sm, self.settings, turn, only=only)
+
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
         node = work.node
         assert isinstance(node, AgentNode), "the agent executor runs agent nodes"
@@ -937,6 +950,7 @@ class AgentStepExecutor:
             place=place,
             skills=skills,
         )
+        brief = await self._connected(work, node) + brief
         resume = attempt.session_id is not None
         asked = await self._asked(work, attempt.id) if resume else None
         if asked is not None and asked.status == "waiting":

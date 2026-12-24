@@ -24,6 +24,7 @@ from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
 from daimon.core.call_place import of_routine
 from daimon.core.channel_audience import requester_standing
 from daimon.core.config import Settings, get_repo_memory_settings
+from daimon.core.connections.turn_line import routine_line
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import ApplyReport
@@ -725,7 +726,20 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
 
     # A routine with a destination opens with host-supplied
     # controls naming it; one without sends its trigger message as before.
+    daimon_tools = await _has_daimon_tools(deps, subject, resolved_agent_id)
     trigger_message = subject.trigger_message
+    if daimon_tools:
+        trigger_message = (
+            await routine_line(
+                sm,
+                settings,
+                subject,
+                platform=platform,
+                agent_id=resolved_agent_id,
+                held=fire_hold and fire_hold.channel_id,
+            )
+            + trigger_message
+        )
     if subject.destination_kind is not None:
         trigger_message = (
             render_routine_controls(
@@ -736,10 +750,10 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
                 knows=await routine_knows(sm, settings, subject, platform),
                 connects=await routine_connects(sm, settings, subject, platform),
                 held=fire_hold is not None,
-                daimon_tools=await _has_daimon_tools(deps, subject, resolved_agent_id),
+                daimon_tools=daimon_tools,
             )
             + "\n"
-            + subject.trigger_message
+            + trigger_message
         )
     final_state: list[TurnState] = []
     output_sessions: list[str] = []
@@ -949,6 +963,18 @@ async def _fire_native(
     if healed is None:
         return
     subject = healed
+    daimon_tools = await _has_daimon_tools(deps, subject, ran.id)
+    message = subject.trigger_message
+    if daimon_tools:
+        given = await routine_line(
+            sm,
+            settings,
+            subject,
+            platform=platform,
+            agent_id=ran.id,
+            held=hold and hold.channel_id,
+        )
+        message = given + message
     prompt = (
         render_routine_controls(
             subject,
@@ -958,12 +984,12 @@ async def _fire_native(
             knows=await routine_knows(sm, settings, subject, platform),
             connects=await routine_connects(sm, settings, subject, platform),
             held=hold is not None,
-            daimon_tools=await _has_daimon_tools(deps, subject, ran.id),
+            daimon_tools=daimon_tools,
         )
         + "\n"
-        + subject.trigger_message
+        + message
         if subject.destination_kind is not None
-        else subject.trigger_message
+        else message
     )
     try:
         run = await deps.run_provider_routine(
