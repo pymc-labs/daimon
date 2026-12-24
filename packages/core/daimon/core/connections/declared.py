@@ -20,6 +20,7 @@ from typing import Final
 import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key
+from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.errors import StoreError
@@ -181,7 +182,7 @@ async def _put(
             (c for c in rows if c.key == server.name and c.signed_server != server.name), None
         )
         if holder is not None:
-            taken = {c.key for c in rows}
+            taken = await taken_keys(session, tenant_id)
             taken |= await agent_tool_rules.rule_servers(session, tenant_id=tenant_id)
             key = free_key(holder.key, taken)
             await store.rename_key(session, tenant_id=tenant_id, connection_id=holder.id, key=key)

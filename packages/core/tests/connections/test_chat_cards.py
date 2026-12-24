@@ -11,11 +11,13 @@ from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
+from daimon.core.stores import connection_moves
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_links import TenantLinks
+from daimon.testing.shared_connections import moved_row
 from daimon.testing.workflows import make_settings
 from sqlalchemy import update
 
@@ -117,6 +119,30 @@ async def test_a_new_request_sends_each_admin_one_card_and_is_not_sent_again(wor
 
     assert await chat.round() == 0
     assert len(chat.sent) == 2
+
+
+async def test_a_server_nobody_can_decide_about_asks_who_may_use_it(world: World) -> None:
+    """The move opened the request, so the card names the agents and one press shares it."""
+    chat = await _chat(world)
+    request_id = await _share_request(world)
+    async with world.deps.sessions.begin() as session:
+        request = await session.get_one(ConnectionRequest, request_id)
+        request.payload, request.requested_by = {"moved": True}, None
+        for agent in ("helper", "reader"):
+            row = moved_row(
+                tenant_id=world.tenant_id,
+                agent_id=f"agent_{agent}",
+                agent_name=agent,
+                name="docs",
+                connection_id=request.connection_id,
+            )
+            await connection_moves.save(session, row)
+
+    assert await chat.round() == 4, "each admin, the question and the list of what moved"
+    asked = "helper and reader used Docs. Who may use it?"
+    [card, _] = [card for _, card in chat.sent if card.headline == asked]
+    assert card.buttons[-1].label == "Everyone here"
+    assert chat_cards.parse_custom_id(card.buttons[-1].custom_id or "") == (request_id, "approve")
 
 
 async def test_a_failed_round_is_tried_again(world: World) -> None:

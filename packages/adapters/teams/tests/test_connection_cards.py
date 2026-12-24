@@ -127,7 +127,7 @@ class Scene:
         user = ADMIN if who == "admin" else MEMBER
         return Person(TENANT, self.accounts[user], "teams", user, ENTRA_TENANT_ID)
 
-    def places(self) -> Places:
+    def places(self, who: Who = "member") -> Places:
         return {
             "channel_id": THREAD_ID, "parent_channel_id": CHANNEL_ID,
             "origin_thread_id": THREAD_ID, "posted_message_id": _CARD_ID,

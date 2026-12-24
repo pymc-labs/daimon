@@ -39,6 +39,7 @@ import secrets
 from typing import Final, Literal
 
 from daimon.core.continuity.messages import ChangeAvailability
+from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
 
 CUSTOM_ID_PREFIX: Final[str] = "ztc:"
@@ -212,3 +213,10 @@ def availability_for_request(row: CredentialRequestRow) -> ChangeAvailability:
 def mcp_permission_message(agent_name: str) -> str:
     """Shared permission wording for a refused MCP mint or new connection."""
     return f"Only an admin can add or change connections on '{agent_name}'."
+
+
+def discord_card_channel(row: CredentialRequestRow) -> str | None:
+    """The Discord channel a request's card is in: its thread, or the chat itself where that
+    thread names a private conversation, which is no channel."""
+    thread = row.origin_thread_id
+    return row.channel_id if thread and is_dm_thread("discord", thread) else thread

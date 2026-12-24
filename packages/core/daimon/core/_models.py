@@ -131,6 +131,9 @@ class Tenant(Base):
     archived_at: Mapped[datetime | None]
     # Data deleted, accounting kept (`stores.tenant_retirement`).
     retired_at: Mapped[datetime | None]
+    # Until then a server found in an agent's definition becomes a connection with its tools
+    # approved as they are; NULL or past, they wait for an admin (`connections.move`).
+    servers_open_until: Mapped[datetime | None]
     registered_at: Mapped[TsNow]
     created_at: Mapped[TsNow]
 
@@ -8882,8 +8885,9 @@ class Connection(Base):
     are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
     more, so nobody reaches it). `reviewed` is set once an admin decided a tool of
     it or it was first shared: a later share approves no tool. `outside` lets it be used where
-    people from outside read: only while everyone here has it. Erasure only clears who added
-    it."""
+    people from outside read. `approve_until` is set on one made from a server agents already had,
+    until its first good listing: its tools are approved as they are up to that time and wait for
+    an admin after it. Erasure only clears who added it."""
 
     __tablename__ = "connections"
     __table_args__ = (
@@ -8913,6 +8917,7 @@ class Connection(Base):
     answers_per_person: Mapped[FalseFlag]
     kept_to_spaces: Mapped[FalseFlag]
     withdrawn: Mapped[FalseFlag]
+    approve_until: Mapped[datetime | None]
     added_by: Mapped[AccountSetNull]
     created_at: Mapped[TsNow]
 
@@ -9122,6 +9127,42 @@ class ConnectionConsent(Base):
     platform: Mapped[str] = mapped_column(server_default="")
     place_id: Mapped[str]
     allowed_at: Mapped[TsNow]
+
+
+class ConnectionMove(Base):
+    """A server an agent had that became a connection. `agent_id` is the Managed Agents id, `name`
+    and `url` what the agent had. `entry` is the server and its tool settings as its definition
+    held them, to put back; empty for an operator's server that was never in it. `safety` is what
+    the agent's tool rules and the operator's tool safety said of it. `connection_id` holds its
+    key, or people's sign-ins where it had no key; `own_connection_id` the sign-ins beside a key.
+    `needs` is what an admin has to do: the server has no `https` address, or its key has to be
+    entered again. `stopped` names the routines, watches and workflows that used it for someone
+    who may not use the connection."""
+
+    __tablename__ = "connection_moves"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "agent_id", "name", name="pk_connection_moves"),
+        _one_of("needs", ("https", "key"), "connection_moves", nullable=True),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[str]
+    name: Mapped[str]
+    agent_name: Mapped[str]
+    url: Mapped[str]
+    entry: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    safety: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="SET NULL")
+    )
+    own_connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="SET NULL")
+    )
+    stopped: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    needs: Mapped[str | None]
+    told_at: Mapped[datetime | None]
+    undone_at: Mapped[datetime | None]
+    moved_at: Mapped[TsNow]
 
 
 RUN_ASK_KINDS: Final = ("routine", "watch", "workflow")

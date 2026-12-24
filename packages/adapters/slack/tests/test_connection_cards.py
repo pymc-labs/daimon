@@ -3,10 +3,11 @@ pressed, and what comes back is drawn. A key or a sign-in link reaches nobody el
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +16,7 @@ import pytest
 import structlog
 from aioresponses.core import CallbackResult
 from cryptography.fernet import Fernet
+from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.connection_cards import (
     follower,
     press_connection_card,
@@ -23,9 +25,10 @@ from daimon.adapters.slack.connection_cards import (
 )
 from daimon.adapters.slack.credential_forms import build_credential_modal
 from daimon.adapters.slack.credential_requests import handle_credential_request_click
+from daimon.adapters.slack.direct_messages import handle_direct_message
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.workflow_cards import card_sender
-from daimon.core.config import CryptoSettings, McpIdentitySettings
+from daimon.core.config import CryptoSettings, McpIdentitySettings, SlackSettings
 from daimon.core.connections import connect, requests
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
@@ -33,11 +36,13 @@ from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.credential_requests import (
     CredentialRequestKind,
     build_button_value,
     mint_request_token,
 )
+from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.github_credentials import build_multifernet, decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -58,7 +63,17 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.workspace_members import upsert_member
-from daimon.testing.connect_contract import CONTRACT, Card, Places, Told, Who
+from daimon.core.tool_safety import ToolCall
+from daimon.testing.connect_contract import (
+    CONTRACT,
+    PRIVATE_CONTRACT,
+    Card,
+    Places,
+    PrivateRooms,
+    Told,
+    Who,
+    private_rooms,
+)
 from daimon.testing.connection_server import (
     KEY,
     URL,
@@ -87,6 +102,10 @@ _TEAM, _CHANNEL, _CARD_TS, _THREAD = "T_CONN", "C_CONN", "1700000002.000200", "1
 _AGENT = "agent_01Helper"
 _ROOT = "https://daimon.example.com"
 _WORK = "file this bug"
+_SLACK = SlackSettings(
+    signing_secret=SecretStr("s"), app_token=SecretStr("xapp"), client_id="c",
+    client_secret=SecretStr("s"),
+)  # fmt: skip
 ADMIN, OWNER, MEMBER = "U_ADMIN", "U_OWNER", "U_MEMBER"
 _POST_URL = _EPHEMERAL_URL.with_path("/api/chat.postMessage")
 _USERS_INFO = re.compile(r"https://slack\.com/api/users\.info.*")
@@ -118,12 +137,14 @@ class Scene:
     tenant_id: uuid.UUID
     accounts: dict[str, uuid.UUID]
 
-    def click(self, user: str, action: dict[str, Any], *, ts: str = _CARD_TS) -> dict[str, Any]:
+    def click(
+        self, user: str, action: dict[str, Any], *, ts: str = _CARD_TS, channel: str = _CHANNEL
+    ) -> dict[str, Any]:
         return {
             "type": "block_actions",
             "team": {"id": _TEAM},
             "user": {"id": user},
-            "channel": {"id": _CHANNEL},
+            "channel": {"id": channel},
             "container": {"message_ts": ts},
             "message": {"ts": ts},
             "trigger_id": "TRIGGER_TEST",
@@ -192,6 +213,11 @@ class Scene:
         posts = self.slack.mock.requests.get(("POST", _EPHEMERAL_URL), [])
         return "\n".join(shown_text(p.kwargs.get("json") or {}) for p in posts)
 
+    def posted(self) -> list[dict[str, Any]]:
+        """Every message posted where the chat reads it."""
+        posts = self.slack.mock.requests.get(("POST", _POST_URL), [])
+        return [post.kwargs["json"] for post in posts]
+
     def forms(self) -> list[Any]:
         return self.slack.mock.requests.get(("POST", _VIEWS_OPEN_URL), [])
 
@@ -218,7 +244,7 @@ class Scene:
 
     async def admin_cards(self) -> list[dict[str, Any]]:
         """One round of the cards to admins: each message the round posted."""
-        before = len(self.slack.mock.requests.get(("POST", _POST_URL), []))
+        before = len(self.posted())
 
         async def no_round() -> int:
             return 0
@@ -229,8 +255,7 @@ class Scene:
         await follower(
             self.runtime, send=card_sender(self.runtime), links=nowhere, workflow_round=no_round
         )()
-        posts = self.slack.mock.requests.get(("POST", _POST_URL), [])
-        return [post.kwargs["json"] for post in posts[before:]]
+        return self.posted()[before:]
 
     async def decide(self, user: str, request_id: uuid.UUID, action: str = "approve") -> None:
         """A press on the card about a request."""
@@ -259,7 +284,8 @@ async def scene(
     sessions, server, state = committing_sessionmaker, ConnectionServer(), FakeMAState()
     key = Fernet.generate_key().decode()
     fernet = build_multifernet((key,))
-    settings = make_settings().model_copy(update={"crypto": CryptoSettings(keys=(SecretStr(key),))})
+    crypto = CryptoSettings(keys=(SecretStr(key),))
+    settings = make_settings().model_copy(update={"crypto": crypto, "slack": _SLACK})
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         accounts = {
@@ -351,7 +377,7 @@ class _Chat:
         user = ADMIN if who == "admin" else MEMBER
         return Person(self.scene.tenant_id, self.scene.accounts[user], "slack", user, _TEAM)
 
-    def places(self) -> Places:
+    def places(self, who: Who) -> Places:
         return {
             "channel_id": _CHANNEL, "parent_channel_id": _CHANNEL, "origin_thread_id": _THREAD,
             "posted_message_id": _CARD_TS,
@@ -382,7 +408,9 @@ class _Chat:
         links = set(self_links(scene))
         # The card as posted: an old copy of it on somebody's screen may be pressed too.
         [action] = [b for b in _buttons(self._posted(row)) if b["text"]["text"] == label]
-        await handle_credential_request_click(scene.runtime, scene.click(user, action))
+        await handle_credential_request_click(
+            scene.runtime, scene.click(user, action, channel=row.channel_id)
+        )
         if key is not None and len(scene.forms()) > asked:
             form = scene.forms()[-1].kwargs["json"]["view"]
             await run_connect_submission(
@@ -401,6 +429,101 @@ def _buttons(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 @pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
 async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
     await rule(_Chat(scene))
+
+
+@dataclass
+class _Private(_Chat):
+    """A private chat of each person with the agent, and the app that goes on there."""
+
+    rooms: PrivateRooms = field(kw_only=True)
+    app: SlackApp = field(kw_only=True)
+
+    @classmethod
+    async def of(cls, scene: Scene) -> _Private:
+        chat, whos = _Chat(scene), ("admin", "member")
+        channels: dict[Who, str] = {"admin": "D_ADMIN", "member": "D_MEMBER"}
+        rooms = await private_rooms(
+            scene.runtime.sessionmaker, {who: chat.person(who) for who in whos},
+            workspace_id=_TEAM, channels=channels,
+            routes={who: f"{_TEAM}:{channel}" for who, channel in channels.items()},
+        )  # fmt: skip
+        turns = replace(
+            rooms.turns, fernet=scene.deps.upstream.fernet, settings=scene.runtime.settings,
+            public_url=f"{_ROOT}/mcp",
+        )  # fmt: skip
+        scene.runtime = replace(scene.runtime, anthropic=turns.anthropic, turn_deps=turns)
+        return cls(scene, rooms=rooms, app=SlackApp(runtime=scene.runtime))
+
+    def places(self, who: Who) -> Places:
+        return self.rooms.places(who, _CARD_TS)
+
+    async def poll(self) -> list[str]:
+        before = len(self.scene.posted())
+        await poll_wakes_once(
+            self.scene.runtime.sessionmaker, platform="slack",
+            open_thread=self.app._open_wake_thread, now=datetime.now(UTC),  # pyright: ignore[reportPrivateUsage]
+        )  # fmt: skip
+        while tasks := list(self.app._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await asyncio.gather(*tasks)
+        posts = self.scene.posted()[before:]
+        assert all(p["channel"] == "D_MEMBER" and not p.get("thread_ts") for p in posts), posts
+        return [shown_text(post) for post in posts]
+
+
+@pytest.mark.parametrize("rule", (*CONTRACT, *PRIVATE_CONTRACT), ids=lambda rule: rule.__name__)
+async def test_a_private_chat_does_what_a_channel_does_and_goes_on(scene: Scene, rule: Any) -> None:
+    await rule(await _Private.of(scene))
+
+
+_YES = ToolCall(
+    tool_use_id="tu_1", server_name=DAIMON_MCP_SERVER_NAME, tool_name="use_my_connections",
+    input={"connection": "Example", "origin_context_id": str(uuid.uuid4())},
+)  # fmt: skip
+_WRITE = ToolCall(
+    tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "A bug"}
+)
+
+
+@pytest.mark.parametrize(
+    ("call", "title"),
+    [(_YES, "Let test-agent use your Example here?"), (_WRITE, "issues")],
+    ids=["the first yes", "a tool that asks first"],
+)
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
+    scene: Scene, call: ToolCall, title: str, answer: int, result: str
+) -> None:
+    await scene.press(MEMBER, await scene.card(MEMBER))
+    chat = await _Private.of(scene)
+    chat.rooms.calls.append(call)
+    asking = asyncio.create_task(
+        handle_direct_message(
+            scene.runtime,
+            {
+                "type": "message",
+                "channel_type": "im",
+                "channel": "D_MEMBER",
+                "user": MEMBER,
+                "ts": "1700000005.000500",
+                "text": "file it",
+            },
+            team_id=_TEAM,
+        )  # fmt: skip
+    )
+    while not (cards := [p for p in scene.posted() if "Approve" in repr(p)]):
+        assert not asking.done(), f"the card came before the answer: {scene.posted()}"
+        await asyncio.sleep(0.01)
+    [card] = cards
+    assert card["channel"] == "D_MEMBER" and not card.get("thread_ts"), "in the private chat"
+    assert title in shown_text(card), shown_text(card)
+    [buttons] = [b for a in card["attachments"] for b in a["blocks"] if b["type"] == "actions"]
+    press = {"action_id": buttons["elements"][answer]["action_id"]}
+    click = scene.click(ADMIN, press, channel="D_MEMBER")
+    await scene.runtime.confirmations.handle_click(click)
+    assert chat.rooms.answers() == [], "nobody else answers, an admin neither"
+    await scene.runtime.confirmations.handle_click(scene.click(MEMBER, press, channel="D_MEMBER"))
+    await asking
+    assert chat.rooms.answers() == [result], "the person's press is the answer"
 
 
 async def test_the_buttons_of_a_card_route_to_one_handler_by_ids_of_their_own(

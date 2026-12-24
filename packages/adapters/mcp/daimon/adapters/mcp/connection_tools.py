@@ -141,8 +141,12 @@ class Connection:
         listed = await calls.list_tools(self.deps, self.caller, self.reach)
         if not isinstance(listed, list):
             return listed
-        mine = (t for t in listed if self.only is None or t.name in self.only)
+        mine = (self._shown(t) for t in listed if self.only is None or t.name in self.only)
         return sorted(mine, key=lambda t: t.name)
+
+    def _shown(self, tool: Offered) -> Offered:
+        """The tool as its caller runs it."""
+        return tool
 
     def _require(self, tool: str | None) -> None:
         if self.only is not None and tool not in self.only:

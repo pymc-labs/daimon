@@ -44,7 +44,7 @@ from daimon.core.continuity.wakes import (
     start_wake,
 )
 from daimon.core.errors import DaimonError, WatchFeatureUnreadable
-from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
+from daimon.core.stores.domain import ChatPlatform, ContinuationReason, TaskContinuationRow
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.errors import (
     AdmissionDenied,
@@ -124,6 +124,7 @@ async def dispatch_pending_continuations(
     settle_before_notice: bool = True,
     run_decision: RunDecision | None = None,
     notify_missing_seed: bool = True,
+    only: ContinuationReason | None = None,
 ) -> None:
     """Claim and settle every continuation or due wake this thread may run now, oldest first.
 
@@ -142,6 +143,7 @@ async def dispatch_pending_continuations(
     checks. Discord runs the full decision; Slack and Teams run its seed.
     Teams settles before notices; Discord and Slack settle after them.
     The clock is read afresh at each queue transition.
+    With `only`, the thread's other rows are left as they are.
     Worker completion uses the injected host decision, never the legacy agent
     lookup or human-message supersession rule. An absent/unready decision defers
     the existing row; it cannot authorize a turn by falling back to that lookup.
@@ -196,6 +198,8 @@ async def dispatch_pending_continuations(
         now=now(),
     )
     for row in rows:
+        if only is not None and row.reason != only:
+            continue
         async with (
             independent_wake_provider_context(),
             guard_selfhosted_channel(

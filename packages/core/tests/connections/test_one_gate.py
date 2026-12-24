@@ -64,6 +64,8 @@ from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD, VR
 Sessions = async_sessionmaker[AsyncSession]
 PACKAGES = Path(__file__).resolve().parents[3]
 CALLS = Path(calls_module.__file__)
+#: Lists a moved server's tools for the review, for nobody.
+SWEEP = CALLS.with_name("move_sweep.py")
 #: What opens a session to an outside server for a person.
 DIALS = frozenset({"open_upstream", "open_channel"})
 #: What decides whether a person may use a connection, a tool, a skill or knowledge.
@@ -88,9 +90,13 @@ def test_only_the_calls_module_dials_a_connection_for_a_person() -> None:
         if DIALS & _names(ast.parse(path.read_text(encoding="utf-8")))
     }
 
-    assert dialling == {CALLS}, (
+    assert dialling == {CALLS, SWEEP}, (
         "a connection is dialled for a person only through connections/calls.py, which decides "
-        f"first; also found in {sorted(str(p.relative_to(PACKAGES)) for p in dialling - {CALLS})}"
+        f"first; also found in {sorted(str(p.relative_to(PACKAGES)) for p in dialling - {CALLS, SWEEP})}"
+    )
+    sweep = _names(ast.parse(SWEEP.read_text(encoding="utf-8")))
+    assert "list_tools" in sweep and not sweep & {"call_tool", "read_resource"}, (
+        "the sweep lists tools and calls none"
     )
 
 
@@ -150,16 +156,19 @@ CALLERS = {
 def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() -> None:
     """Claims 1 and 4: a caller cannot make up for whom a turn runs or where, and only the
     press on a card, `use_my_connections` and `standing` write a yes. `standing` writes one
-    for a routine, watch or workflow, from the person's own act or press."""
+    for a routine, watch or workflow, from the person's own act or press. The move alone
+    writes yeses for others, once."""
     assert _calling("agent_use") == CALLERS
     assert _calling("AgentTurn") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.held") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.allow") == {
         "core/connections/connect.py",
+        "core/connections/move.py",
         "core/connections/standing.py",
         "adapters/mcp/tools/connection_use.py",
     }
     assert _calling("standing.allow") == {
+        "core/connections/move_runs.py",
         "core/connections/run_cards.py",
         "core/workflows/connection_yes.py",
         "adapters/mcp/tools/connection_use.py",

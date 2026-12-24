@@ -42,6 +42,7 @@ from daimon.core.connections.model import (
     manages,
     may_resume,
 )
+from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.connections.review import INSTRUCTIONS, waiting
 from daimon.core.continuity.continuation import record_input_continuation
@@ -155,8 +156,7 @@ async def create(
     sign_in: SignIn,
 ) -> ConnectionRow | Refused:
     """Save a new connection as `person`'s, at an address already checked."""
-    taken = {c.key for c in await store.list_connections(session, tenant_id=person.tenant_id)}
-    key = free_key(name, taken)
+    key = free_key(name, await taken_keys(session, person.tenant_id))
     if (refusal := _address_refusal(deps, name, key, url)) is not None:
         return refusal
     try:

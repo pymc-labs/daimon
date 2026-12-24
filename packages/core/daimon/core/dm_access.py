@@ -42,11 +42,14 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
 from daimon.core.permissions import dm_source_limited
 from daimon.core.stores import dm_access as store
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import (
+    DM_SCOPE_PREFIX,
     DirectMessageRow,
     dm_enabled,
     dm_turned_off,
     get_conversation,
+    get_conversation_by_scope,
     get_dm_agent_name,
 )
 from daimon.core.stores.domain import TenantRow
@@ -58,6 +61,13 @@ from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
+
+DMS_OFF = "Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable."
+SEALED_SINCE_MESSAGE = (
+    "This DM was closed because its channel no longer lets its conversation move to a DM."
+    "\n\nKeep working in that channel."
+)
+_CHAT_OVER = "This private conversation is over, so nothing was done.\n\nAsk Daimon again."
 
 
 @dataclass(frozen=True)
@@ -369,6 +379,25 @@ def source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow)
         source_thread_id=conversation.source_thread_id,
         source_thread_keys=tuple(conversation.source_thread_keys or ()),
     )
+
+
+async def private_chat_over(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, scope_id: str
+) -> str | None:
+    """Why nothing may happen any more in the private conversation `scope_id` of this person, as
+    they read it: it was deleted or replaced, DMs are off, or its source is sealed. None while
+    it is open, and for a thread that is no private conversation."""
+    if not scope_id.startswith(DM_SCOPE_PREFIX):
+        return None
+    if not await dm_enabled(session, tenant_id=tenant_id):
+        return DMS_OFF
+    conversation = await get_conversation_by_scope(
+        session, tenant_id=tenant_id, account_id=account_id, scope_id=scope_id
+    )
+    if conversation is None:
+        return _CHAT_OVER
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    return SEALED_SINCE_MESSAGE if source_is_sealed(policy, conversation) else None
 
 
 def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:

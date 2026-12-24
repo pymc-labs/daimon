@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Final
 from urllib.parse import urlparse, urlsplit
 
+import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -109,6 +110,12 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
+
+#: Platforms whose private chat shows a connection's card and goes on once it is answered
+#: (`continuity.private_chats`). Anywhere else the person gets a link and writes again.
+PRIVATE_CHAT_CARDS: Final = frozenset({"discord", "slack"})
 
 # Mirrors packages/adapters/discord/daimon/adapters/discord/agent_setup/credentials.py's
 # _POSIX_KEY_RE. Duplicated rather than imported: the Discord adapter and the
@@ -478,8 +485,11 @@ async def _mint_and_post(
         # credential row must never come of one.
         raise ToolError("This isn't available in an eval.")
     on_web = origin.platform == "web"
+    private = kind in CONNECT_KINDS and not on_web and origin_place(origin) == "dm"
     # No card fits here: the person opens the request in the web app.
-    by_link = kind in CONNECT_KINDS and (on_web or origin_place(origin) == "dm")
+    by_link = (on_web and kind in CONNECT_KINDS) or (
+        private and origin.platform not in PRIVATE_CHAT_CARDS
+    )
     if on_web and kind != "env" and not by_link:
         # The web chat's card holds one named key; files need a chat app.
         raise ToolError(
@@ -506,8 +516,11 @@ async def _mint_and_post(
     if name is not None and name in runtime.settings.mcp_identity.door_names:
         raise ToolError(DOOR_CONNECTION_REFUSAL)
     # A tool-supplied channel cannot redirect a private-input request.
+    # A private conversation's thread is its scope ("dm:<uuid>"): its chat is the parent.
     channel_id = (
-        origin.parent_channel_id if auth.platform == "slack" and not on_web else origin.thread_id
+        origin.parent_channel_id
+        if (auth.platform == "slack" and not on_web) or origin.thread_id.startswith(DM_SCOPE_PREFIX)
+        else origin.thread_id
     )
     if auth.platform == "teams" and runtime.teams_client is None:
         raise ToolError("Teams tools are not configured on this server")
@@ -567,10 +580,11 @@ async def _mint_and_post(
             shown=None if shown is None else shown.model_dump(mode="json"),
             own_turn=own_turn,
         )
+    link = RequestCredentialResult(
+        kind=kind, target=target, message_id=str(row.idempotency_key), instruction=""
+    )
     if by_link:
-        return RequestCredentialResult(
-            kind=kind, target=target, message_id=str(row.idempotency_key), instruction=""
-        )
+        return link
     try:
         if on_web:
             # The web process raises the card when the notice below arrives.
@@ -619,6 +633,9 @@ async def _mint_and_post(
                 origin=card_place,
             )
     except ToolError as exc:
+        if private:
+            log.warning("credential_request.private_card_failed", error=str(exc))
+            return link
         # The row already exists (single-use + TTL bound it regardless), but
         # with no live button it is silently unusable — say so rather than
         # letting the caller believe the request succeeded.

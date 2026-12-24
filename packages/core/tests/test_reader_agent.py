@@ -801,6 +801,7 @@ _UNCHECKED: dict[str, str] = {
     "daimon.core.defaults.preflight.check_model_accepted": (
         "A probe agent with a random name, archived at once."
     ),
+    "daimon.core.connections.definitions.change": _SAME_NAME,
     "daimon.core.neutral_resources._NeutralSkillAddHost.attach": _SAME_NAME,
     "daimon.core.turn.runtime_manifest.materialize_root_counterpart": _SAME_NAME,
     "daimon.core.turn.gemini_prepare._prepare_gemini_turn": _SAME_NAME,

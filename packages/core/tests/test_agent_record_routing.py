@@ -15,6 +15,8 @@ from uuid import uuid4
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import mux_compat
+from daimon.core.agent_record_facts import TOOLSET_NAMES
 from daimon.core.agent_record_ports import (
     RecordRoutedManagedAgents,
     RoutedAgents,
@@ -27,7 +29,10 @@ from daimon.core.anthropic_guard import (
     AnthropicUnconfigured,
     without_anthropic,
 )
+from daimon.core.connector_relay import Connector, connectors_of, harness_connectors
+from daimon.core.mcp_attach import build_attached_spec
 from daimon.core.mux_backend import managed_agents, resource_ref
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import ModelRef, PageRequest, Revision, Scope, SkillRef
@@ -498,3 +503,79 @@ def test_a_self_hosted_operation_opens_every_record_port_and_no_session_port(key
                     walk.skill_pages(scope, limit=1)
             else:
                 assert walk.skill_pages(scope, limit=1) is not None
+
+
+DOCS = "https://docs.example.com/mcp"
+WIKI = MCPConnection(
+    name="wiki",
+    url="https://wiki.example.com/mcp",
+    credential_ref="HARNESS_MCP_CRED_WIKI",
+    tool_policy={"*": "ask", "wipe": "deny"},
+)
+
+
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
+async def test_a_server_joins_an_agent_daimon_keeps_itself(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], provider: str
+) -> None:
+    """The agent keeps the tools its host supplies and the other server its key and rules; what
+    some tools of the new one may do is kept through a later edit, and no key follows a server
+    to another address."""
+    scope = await _tenant_scope(db_session)
+    creator = managed_agents(None, scope=scope, records=db_session_factory)
+    made = await creator.agents.create_owned(
+        scope,
+        AgentSpec(
+            name="researcher",
+            model=ModelRef(provider=provider, id="m-1"),  # type: ignore[arg-type]
+            mcp_servers=(MCPConnection(name=DAIMON_SERVER_NAME, url=DOCS), WIKI),
+        ),
+        key="agent",
+    )
+
+    async def write(**payload: Any) -> None:
+        nonlocal shown
+        shown = await mux_compat.update_agent(
+            None, shown.id, version=shown.version, payload=payload, scope=scope,
+            records=db_session_factory,
+        )  # fmt: skip
+
+    async def spec() -> AgentSpec:
+        backend = managed_agents(
+            None, scope=scope, records=db_session_factory,
+            resources=frozenset({("agent", shown.id)}),
+        )  # fmt: skip
+        ref = resource_ref(backend, "agent", shown.id, scope=scope)
+        return (await backend.agents.retrieve(scope, ref)).spec
+
+    def allowed(held: AgentSpec) -> Connector:
+        read = harness_connectors if provider == "selfhosted" else connectors_of
+        return read(held)["docs"]
+
+    shown = BetaManagedAgentsAgent.model_validate(made.native)
+    servers, tools = build_attached_spec(shown, server_name="docs", url=DOCS)
+    await write(mcp_servers=servers, tools=tools)
+    held = await spec()
+    assert (held.mcp_servers or ())[1] == WIKI, "its key and its rules stay"
+    assert allowed(held) == Connector("docs", DOCS, "auto")
+    if provider == "selfhosted":
+        assert held.tools is None, "its host still supplies the rest"
+    else:
+        own = {tool.name for tool in held.tools or ()}
+        assert own == {*TOOLSET_NAMES, DAIMON_SERVER_NAME, "docs"}
+
+    config = {"name": "wipe", "enabled": False}
+    docs = {"type": "mcp_toolset", "mcp_server_name": "docs", "configs": [config],
+            "default_config": {"permission_policy": {"type": "always_ask"}}}  # fmt: skip
+    others = [
+        tool.model_dump(mode="json")
+        for tool in shown.tools
+        if tool.type != "mcp_toolset" or tool.mcp_server_name != "docs"
+    ]
+    await write(tools=[*others, docs])
+    servers, tools = build_attached_spec(shown, server_name="news", url="https://news.example.com")
+    await write(mcp_servers=servers, tools=tools)
+    assert allowed(await spec()) == Connector("docs", DOCS, "ask", {"wipe": "disabled"})
+
+    await write(mcp_servers=[{"name": "wiki", "type": "url", "url": "https://new.example.com"}])
+    assert [server.credential_ref for server in (await spec()).mcp_servers or ()] == [None]

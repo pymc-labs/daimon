@@ -1,36 +1,81 @@
 """What the one card that connects a server does, the same in every chat: from the card to the
-work that goes on. Each adapter's tests run `CONTRACT` through its own drawing and presses."""
+work that goes on. Each adapter's tests run `CONTRACT` through its own drawing and presses, in a
+channel and in a private chat, and `PRIVATE_CONTRACT` where a private chat goes on by itself."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Final, Literal, NotRequired, Protocol, TypedDict
+from decimal import Decimal
+from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict
 
+import httpx
+from anthropic.types.beta.sessions import (
+    BetaManagedAgentsAgentMCPToolUseEvent,
+    BetaManagedAgentsSessionRequiresAction,
+    BetaManagedAgentsSessionStatusIdleEvent,
+)
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import Actor, Person
 from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
+from daimon.core.direct_messages import start_dm
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.direct_messages import (
+    DirectMessageRow,
+    delete_conversations_for_account,
+    set_dm_enabled,
+)
+from daimon.core.stores.domain import CredentialRequestRow, Role
+from daimon.core.stores.retention import delete_credential_requests, delete_task_continuations
+from daimon.core.stores.task_continuations import list_pending_continuations
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.turn.admission import admit
+from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.connection_server import (
     KEY,
     URL,
     ConnectionServer,
+    Wants,
     finish_sign_in,
     ready_turns,
 )
+from daimon.testing.factories import make_ledger_entry
+from daimon.testing.turn_fakes import deps_for
+from daimon.testing.turn_router import ENV_ID, build_turn_router, turn_events
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    NotHandled,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_memory_store_handler,
+    sse_response,
+)
+from mux.testing.drivers.anthropic.ma_models import (
+    DEFAULT_AGENT_NAME,
+    DEFAULT_ENV_NAME,
+    ma_session,
+)
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Who = Literal["admin", "member"]
 AGENT: Final = "agent_01Helper"
@@ -38,6 +83,8 @@ WORK: Final = "file this bug"
 EVERYONE: Final = "For everyone here"
 ME: Final = "Only for me"
 CANCEL: Final = "Cancel"
+SOURCE: Final = "chan-source"
+ANSWER: Final = "The bug is filed."
 READERS: Final = "People in #growth can read the answers."
 
 
@@ -76,7 +123,10 @@ class ConnectChat(Protocol):
     @property
     def server(self) -> ConnectionServer: ...
     def person(self, who: Who) -> Person: ...
-    def places(self) -> Places: ...
+    def places(self, who: Who) -> Places:
+        """Where a card for `who` sits: a private chat is theirs alone."""
+        ...
+
     async def card(self, row: CredentialRequestRow) -> Card: ...
     async def press(
         self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
@@ -110,7 +160,7 @@ async def _post(
             target_ma_agent_id=AGENT,
             target_name="helper",
             requested_work=WORK,
-            **chat.places(),
+            **chat.places(who),
         )
 
 
@@ -118,7 +168,7 @@ async def asked(
     chat: ConnectChat, who: Who, *, space: tuple[uuid.UUID, str] | None = None, room: bool = True
 ) -> CredentialRequestRow:
     """The card a person's agent asks them with."""
-    here = Here(chat.places()["origin_thread_id"], READERS if room else None, space)
+    here = Here(chat.places(who)["origin_thread_id"], READERS if room else None, space)
     actor = Actor(chat.person(who), admin=who == "admin")
     found = await connect.propose(chat.deps, actor, url=URL, name="Tracker", here=here)
     assert isinstance(found, Proposed), found
@@ -138,7 +188,7 @@ class _Left:
 
 async def _left(chat: ConnectChat, who: Who, *, later: timedelta = timedelta()) -> _Left:
     person, now = chat.person(who), datetime.now(UTC) + later
-    thread = chat.places()["origin_thread_id"]
+    thread = chat.places(who)["origin_thread_id"]
     key = ConsentKey(person.tenant_id, person.account_id, AGENT, chat.platform, thread)
     async with chat.deps.upstream.sessions() as session:
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
@@ -153,7 +203,7 @@ async def _left(chat: ConnectChat, who: Who, *, later: timedelta = timedelta()) 
 
 def _done(chat: ConnectChat, who: Who, *shares: tuple[str, str], requests: int = 0) -> _Left:
     """One connection, one yes for it here, and the waiting work going on once, as the asker."""
-    work = (chat.person(who).account_id, chat.places()["origin_thread_id"], WORK)
+    work = (chat.person(who).account_id, chat.places(who)["origin_thread_id"], WORK)
     return _Left(["Tracker"], list(shares), requests, 1, [work])
 
 
@@ -199,7 +249,7 @@ async def cancelled(chat: ConnectChat) -> None:
     assert (await chat.card(row)).buttons == ()
 
 
-async def in_a_private_chat(chat: ConnectChat) -> None:
+async def with_no_readers_to_name(chat: ConnectChat) -> None:
     row = await asked(chat, "member", room=False)
     card = await chat.card(row)
     assert "can read" not in card.words and card.buttons == (EVERYONE, ME, CANCEL)
@@ -271,7 +321,7 @@ async def removed_before_the_press(chat: ConnectChat) -> None:
             session, tenant_id=person.tenant_id, key="tracker", name="Tracker", url=URL,
             sign_in="person", signed_server=None, added_by=person.account_id,
         )  # fmt: skip
-    here = Here(chat.places()["origin_thread_id"], READERS)
+    here = Here(chat.places("member")["origin_thread_id"], READERS)
     card = await connect.sign_in_card(chat.deps, Actor(person, admin=False), conn, here=here)
     assert isinstance(card, Proposed), card
     row = await _post(chat, "member", card, card.kind)
@@ -289,7 +339,7 @@ CONTRACT: Final[tuple[Callable[[ConnectChat], Awaitable[None]], ...]] = (
     for_everyone_by_a_member,
     only_for_me,
     cancelled,
-    in_a_private_chat,
+    with_no_readers_to_name,
     with_a_key,
     with_a_sign_in,
     pressed_twice,
@@ -298,4 +348,257 @@ CONTRACT: Final[tuple[Callable[[ConnectChat], Awaitable[None]], ...]] = (
     removed_before_the_press,
 )
 
-__all__ = ["AGENT", "CONTRACT", "WORK", "Card", "ConnectChat", "Told", "Who", "asked"]
+
+# A private chat
+
+
+class PrivateChat(ConnectChat, Protocol):
+    """A private chat of each person with the agent."""
+
+    @property
+    def rooms(self) -> PrivateRooms: ...
+    async def poll(self) -> list[str]:
+        """One round of the wake poller, to the end: what the agent said in the private chat."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateRooms:
+    """The private conversation of each person, and the turns the agent runs there."""
+
+    turns: TurnDeps
+    sent: list[dict[str, Any]]
+    chats: dict[Who, DirectMessageRow]
+    calls: list[ToolCall]
+    """The tools the agent asks to use, one in each turn that runs from now on."""
+
+    def places(self, who: Who, message: str) -> Places:
+        chat = self.chats[who]
+        return {
+            "channel_id": chat.channel_id, "parent_channel_id": chat.channel_id,
+            "origin_thread_id": chat.scope_id, "posted_message_id": message,
+        }  # fmt: skip
+
+    def asked(self) -> list[str]:
+        """What the agent was asked to do, a line for each turn that ran."""
+        events = [event for body in self.sent for event in body["events"]]
+        blocks = [e["content"] for e in events if e["type"] == "user.message"]
+        return ["\n".join(b["text"] for b in found if b["type"] == "text") for found in blocks]
+
+    def answers(self) -> list[str]:
+        """What each tool that asked first got back: `allow` or `deny`."""
+        events = [event for body in self.sent for event in body["events"]]
+        return [e["result"] for e in events if e["type"] == "user.tool_confirmation"]
+
+
+class _AsksFirst(httpx.AsyncByteStream):
+    """A turn whose one tool waits for a yes or a no, then ends."""
+
+    def __init__(self, call: ToolCall, rooms: PrivateRooms) -> None:
+        self._call, self._rooms = call, rooms
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        call, now, before = self._call, datetime.now(UTC), len(self._rooms.answers())
+        use = call.tool_use_id
+        asks = BetaManagedAgentsSessionRequiresAction(type="requires_action", event_ids=[use])
+        pause = [
+            BetaManagedAgentsAgentMCPToolUseEvent(
+                id=use, type="agent.mcp_tool_use", name=call.tool_name, input=dict(call.input),
+                mcp_server_name=call.server_name or "", processed_at=now,
+            ),
+            BetaManagedAgentsSessionStatusIdleEvent(
+                id="evt_ask", type="session.status_idle", stop_reason=asks, processed_at=now
+            ),
+        ]  # fmt: skip
+        yield sse_response([event.model_dump(mode="json") for event in pause]).content
+        while len(self._rooms.answers()) == before:
+            await asyncio.sleep(0.01)
+        yield sse_response(turn_events(agent_text=ANSWER)).content
+
+
+async def private_rooms(
+    sessions: async_sessionmaker[AsyncSession],
+    people: dict[Who, Person],
+    *,
+    workspace_id: str,
+    channels: dict[Who, str],
+    routes: dict[Who, str],
+) -> PrivateRooms:
+    """Each person's private conversation with `AGENT`, moved from the channel `SOURCE`."""
+    tenant_id = people["member"].tenant_id
+    async with sessions.begin() as session:
+        tenant = await get_tenant(session, tenant_id)
+        assert tenant is not None, "the scene made the workspace"
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("100"))
+    sent: list[dict[str, Any]] = []
+    calls: list[ToolCall] = []
+    turns = MARouter()
+
+    def asks_first(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        if not calls:
+            raise NotHandled
+        headers = {"content-type": "text/event-stream"}
+        return httpx.Response(200, headers=headers, stream=_AsksFirst(calls.pop(0), rooms))
+
+    turns.add("GET", r"/v1/sessions/[^/]+/events/stream", asks_first)
+    build_turn_router(
+        str(tenant_id), agent_id=AGENT, agent_text=ANSWER, fresh_event_ids=True,
+        sent_event_bodies=sent, router=turns,
+    )  # fmt: skip
+
+    def create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        body = json.loads(request.content)
+        made = ma_session(
+            id=f"sess_{uuid.uuid4().hex}", agent_id=AGENT, environment_id=ENV_ID,
+            resources=body["resources"], metadata=body.get("metadata", {}),
+        )  # fmt: skip
+        turns.add_session(made, with_archive=True)
+        return httpx.Response(200, json=made.model_dump(mode="json"))
+
+    turns.add("POST", r"/v1/sessions", create)
+    stores = make_fake_memory_store_handler()
+
+    async def member(_tenant: uuid.UUID, _workspace: str, user: str) -> Membership:
+        return Membership(is_member=True, is_admin=user == people["admin"].platform_user_id)
+
+    deps = replace(
+        deps_for(build_fake_anthropic(combine_handlers(stores, turns.dispatch)), sessions),
+        membership_resolver=CachedMembershipResolver(member),
+        tool_safety=ToolSafetyPolicy(enabled=True),
+        deployment_default=DeploymentDefault(
+            agent_name=DEFAULT_AGENT_NAME, environment_name=DEFAULT_ENV_NAME
+        ),
+    )
+    rooms = PrivateRooms(deps, sent, {}, calls)
+    for who, person in people.items():
+        user = person.platform_user_id
+        admission = await admit(
+            deps, origin="chat", requester_org=RequesterOrg.HOST, tenant_id=tenant_id,
+            platform=person.platform, external_user_id=user, channel_id=SOURCE, is_dm=True,
+            role=Role.ADMIN if who == "admin" else Role.USER, now=datetime.now(UTC),
+        )  # fmt: skip
+        rooms.chats[who] = await start_dm(
+            deps, admission, tenant_id=tenant_id, platform=person.platform,
+            workspace_id=workspace_id, route_key=routes[who], channel_id=channels[who],
+            external_user_id=user, source_url="https://chat.example.com/source",
+            source_channel_id=SOURCE, source_thread_id=None, context=[],
+        )  # fmt: skip
+    return rooms
+
+
+_PrivateRule = Callable[[PrivateChat], Awaitable[None]]
+
+
+async def _asked_and_pressed(chat: PrivateChat, wants: Wants) -> str | None:
+    """A member connects the server for themselves; the link they sign in with, if any."""
+    chat.server.wants = wants
+    row = await asked(chat, "member", room=False)
+    told = await chat.press("member", row, ME, KEY if wants == "key" else None)
+    assert told.link or not told.words, f"nothing went wrong: {told.words}"
+    return told.link
+
+
+def _goes_on(wants: Wants) -> _PrivateRule:
+    async def rule(chat: PrivateChat) -> None:
+        """The agent goes on once, for the same person, in the same private chat."""
+        link = await _asked_and_pressed(chat, wants)
+        if link is not None:
+            assert await chat.poll() == [], "nothing goes on before they signed in"
+            assert (await finish_sign_in(chat.deps, link)).kind == "done", "they are back"
+        assert await chat.poll() == [ANSWER], "the answer is in the private chat"
+        [asked] = chat.rooms.asked()
+        assert WORK in asked, f"the agent goes on with the work that waited: {asked}"
+        assert await chat.poll() == [] and len(chat.rooms.asked()) == 1, "and only once"
+
+    rule.__name__ = f"goes_on_with_{wants}"
+    return rule
+
+
+async def pressed_twice_goes_on_once(chat: PrivateChat) -> None:
+    row = await asked(chat, "member", room=False)
+    await asyncio.gather(*(chat.press("member", row, ME) for _ in range(2)))
+    await asyncio.gather(chat.poll(), chat.poll())
+    assert len(chat.rooms.asked()) == 1, "two presses and two polls are one turn"
+    async with chat.deps.upstream.sessions.begin() as session:
+        for sweep in (delete_credential_requests, delete_task_continuations):
+            gone = await sweep(session, before=datetime.now(UTC), limit=10)
+            assert gone == 1, "the regular clean-up removes the card and its work"
+
+
+async def _switched_off(chat: PrivateChat) -> None:
+    async with chat.deps.upstream.sessions.begin() as session:
+        await set_dm_enabled(session, tenant_id=chat.person("member").tenant_id, enabled=False)
+
+
+async def _deleted(chat: PrivateChat) -> None:
+    async with chat.deps.upstream.sessions.begin() as session:
+        await delete_conversations_for_account(session, account_id=chat.person("member").account_id)
+
+
+async def _sealed(chat: PrivateChat) -> None:
+    async with chat.deps.upstream.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=chat.person("member").tenant_id,
+            policy=TenantAccessPolicy.model_validate({"sealed_channel_ids": [SOURCE]}),
+        )
+
+
+def _over(end: _PrivateRule) -> _PrivateRule:
+    async def rule(chat: PrivateChat) -> None:
+        """What was asked in a private chat ends with it, whatever the person had done by then."""
+        waiting = await asked(chat, "member", room=False)
+        link = await _asked_and_pressed(chat, "person")
+        assert link is not None, "they are asked to sign in"
+        await end(chat)
+        told = await chat.press("member", waiting, ME)
+        assert told.words and told.link is None, "the press is answered, and gives no link"
+        card = await chat.card(waiting)
+        assert "Nothing was changed for Tracker." in card.words and card.buttons == (), card
+        assert (await finish_sign_in(chat.deps, link)).kind == "refused", "the page says so too"
+        left = await _left(chat, "member")
+        assert (left.yeses, left.goes_on) == (0, []), "no yes and no work is left"
+        assert await chat.poll() == [] and chat.rooms.asked() == [], "and nothing ran"
+
+    rule.__name__ = f"over_when{end.__name__}"
+    return rule
+
+
+def _over_after_the_press(end: _PrivateRule) -> _PrivateRule:
+    async def rule(chat: PrivateChat) -> None:
+        """The work of a private chat that ended before its turn began never runs."""
+        await _asked_and_pressed(chat, "none")
+        await end(chat)
+        assert await chat.poll() == [] and chat.rooms.asked() == [], "nothing ran, nothing is said"
+        person, scope = chat.person("member"), chat.places("member")["origin_thread_id"]
+        async with chat.deps.upstream.sessions() as session:
+            waits = await list_pending_continuations(
+                session, tenant_id=person.tenant_id, platform=chat.platform, thread_id=scope
+            )
+        assert waits == [], "and nothing waits for the chat to come back"
+
+    rule.__name__ = f"over_after_the_press_when{end.__name__}"
+    return rule
+
+
+_ENDS: Final = (_switched_off, _deleted, _sealed)
+PRIVATE_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
+    *(_goes_on(wants) for wants in ("none", "key", "person")),
+    pressed_twice_goes_on_once,
+    *(_over(end) for end in _ENDS),
+    *(_over_after_the_press(end) for end in _ENDS),
+)
+
+__all__ = [
+    "AGENT",
+    "CONTRACT",
+    "PRIVATE_CONTRACT",
+    "WORK",
+    "Card",
+    "ConnectChat",
+    "PrivateRooms",
+    "Told",
+    "Who",
+    "asked",
+    "private_rooms",
+]

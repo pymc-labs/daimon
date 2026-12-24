@@ -44,6 +44,10 @@ Teams opens no 1:1 chat across organisations: people from another one are
 answered as members in channels and group chats, but a 1:1 chat naming their
 tenant is refused, and a command answered in the 1:1 chat tells them so.
 
+Teams sends admins no private message about connections yet: a request, the question who may
+use a server that agents had, and the list of what moved. The requests and the connections are
+in the web app under Connections, where an admin decides.
+
 No platform parametrization, no database -- this is a scope check.
 """
 
@@ -457,3 +461,11 @@ async def test_a_teams_group_chat_refuses_tidying() -> None:
             cast(Any, auth),
             "19:g@thread.v2",
         )
+
+
+def test_teams_sends_admins_no_card_about_connections() -> None:
+    package = Path(inspect.getfile(TeamsApp)).parent
+    sending = [
+        f.name for f in package.rglob("*.py") if "follow_connection_requests" in f.read_text()
+    ]
+    assert sending == [], "delete this and its paragraph above once Teams sends them"

@@ -760,7 +760,7 @@ async def running_step_decider(
     async def url_of(call: ToolCall) -> str | None:
         if url is not None or agent_id is None:
             return url
-        return await connection_address(sm, work.run, call.server_name or "")
+        return await connection_address(sm, work.run, await agent_id(), call.server_name or "")
 
     propose = proposer(sm, work, url_of)
     return await work_decider(sm, settings, work, attempt_id, propose, agent_id)

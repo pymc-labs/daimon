@@ -57,6 +57,7 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_re
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
+from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_avatars import normalize_agent_name
 
 _log = structlog.get_logger(__name__)
@@ -247,6 +248,8 @@ async def reconcile_agent(
     spec = await _with_guidance(
         spec, sessions, settings, tenant_id=tenant_id, agent_id=ma_match.id if ma_match else None
     )
+    if sessions is not None and ma_match is not None:
+        spec = await _without_moved(spec, sessions, tenant_id=tenant_id, agent_id=ma_match.id)
     outcome = await _write_agent(
         client,
         spec,
@@ -297,6 +300,32 @@ async def _reconcile_owned(
     )
     await _sync_features(sessions, spec, tenant_id=tenant_id, dry_run=dry_run, outcome=outcome)
     return outcome
+
+
+async def _without_moved(
+    spec: AgentSpec, sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str
+) -> AgentSpec:
+    """The spec without the servers the agent has as connections now, or every start would put
+    them back into its definition."""
+    if not spec.mcp_servers:
+        return spec
+    async with sessions() as session:
+        rows = await connection_moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
+    moved = {(row.name, row.url) for row in rows if row.undone_at is None}
+    gone = {
+        str(server["name"])
+        for server in spec.mcp_servers
+        if (str(server["name"]), str(server["url"])) in moved
+    }
+    if not gone:
+        return spec
+    _log.warning("reconcile.moved_servers_skipped", name=spec.name, servers=sorted(gone))
+    return spec.model_copy(
+        update={
+            "mcp_servers": [s for s in spec.mcp_servers if s["name"] not in gone],
+            "tools": [t for t in spec.tools or () if t.get("mcp_server_name") not in gone],
+        }
+    )
 
 
 async def _with_guidance(

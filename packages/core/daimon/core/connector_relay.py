@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
 
+from daimon.core.agent_record_facts import server_rules
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from pydantic import JsonValue
 
@@ -51,6 +52,7 @@ CACHE_MAX_ENTRIES: Final = 512
 
 Permission = Literal["auto", "ask", "disabled"]
 Verdict = Literal["run", "ask", "refuse"]
+_RULES: Final[Mapping[str, Permission]] = {"auto": "auto", "ask": "ask", "deny": "disabled"}
 
 
 def relay_url(public_url: str, key: str) -> str:
@@ -85,6 +87,8 @@ class Connector:
     url: str
     default: Permission
     tools: Mapping[str, Permission] = field(default_factory=dict[str, Permission])
+    moved_to: tuple[uuid.UUID, ...] = ()
+    """The connections it became (`connections.moved`): people's sign-ins are kept there."""
 
     def permission(self, tool: str) -> Permission:
         return self.tools.get(tool, self.default)
@@ -107,11 +111,18 @@ def connectors_of(spec: AgentSpec) -> dict[str, Connector]:
     """
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, MCPToolset, agent_tools
 
-    servers = {s.name: s.url for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME}
+    listed = {s.name: s for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME}
+    servers = {name: server.url for name, server in listed.items()}
     found: dict[str, Connector] = {}
     for tool in spec.tools or ():
         if tool.kind == "mcp_toolset" and tool.name in servers:
-            found[tool.name] = Connector(tool.name, servers[tool.name], tool.permission)
+            default, rules = server_rules(listed[tool.name], tool.permission)
+            found[tool.name] = Connector(
+                tool.name,
+                servers[tool.name],
+                _RULES[default],
+                {name: _RULES[rule] for name, rule in rules.items()},
+            )
     for extension in spec.extensions or ():
         if extension.namespace != AGENT_TOOLS_NAMESPACE:
             continue
@@ -153,18 +164,17 @@ def harness_connectors(spec: AgentSpec) -> dict[str, Connector]:
         policy = agent_tool_policy(spec)
     except UnsupportedCapability:
         return {}
-    own: dict[str, Permission] = {"auto": "auto", "ask": "ask", "deny": "disabled"}
     found: dict[str, Connector] = {}
     for server in spec.mcp_servers or ():
         if server.name == DAIMON_SERVER_NAME or server.credential_ref is not None:
             continue
         prefix = server.name + "/"
         tools: dict[str, Permission] = {
-            name.removeprefix(prefix): own[permission]
+            name.removeprefix(prefix): _RULES[permission]
             for name, permission in policy.items()
             if name.startswith(prefix) and name != prefix + "*"
         }
-        default = own[policy.get(prefix + "*", "auto")]
+        default = _RULES[policy.get(prefix + "*", "auto")]
         found[server.name] = Connector(server.name, server.url, default, tools)
     return found
 

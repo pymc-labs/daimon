@@ -22,7 +22,6 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_attachments, notice_fields
-from daimon.adapters.slack.external_access import host_only_notice
 from daimon.adapters.slack.gating import is_external_interactive
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.authz import Subject, origin_ids
@@ -140,7 +139,7 @@ class SlackConfirmationCards:
         client: AsyncWebClient,
         *,
         channel: str,
-        thread_ts: str,
+        thread_ts: str | None,
         team_id: str | None = None,
         identity: AgentIdentity | None = None,
         record_post: Callable[[str], Awaitable[None]] | None = None,
@@ -151,7 +150,8 @@ class SlackConfirmationCards:
         prepare_admin: Callable[[ConfirmationPrompt], Awaitable[ConfirmationPrompt]] | None = None,
         check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None,
     ) -> ConfirmationHook:
-        """A hook that posts each prompt's card into `channel`/`thread_ts`.
+        """A hook that posts each prompt's card into `channel`/`thread_ts`, or where a private
+        chat has no thread, into the chat itself.
 
         `team_id` is the workspace hosting the app, which an admin re-check requires;
         without it nobody counts as an admin (a card that needs one is never settled).
@@ -376,6 +376,9 @@ class SlackConfirmationCards:
         if is_external_interactive(payload):
             # "Always allow" writes a standing rule: admin only, and a member of
             # another workspace is never one.
+            # external_access imports the runtime, and the runtime holds these cards.
+            from daimon.adapters.slack.external_access import host_only_notice
+
             await _ephemeral(posted, clicker, host_only_notice(None))
             return
         reference = posted.prompt.tool_rule

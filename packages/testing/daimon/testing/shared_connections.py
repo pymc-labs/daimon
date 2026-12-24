@@ -17,6 +17,7 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
+from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -64,6 +65,23 @@ def tool(name: str, *, reads: bool, **properties: str) -> dict[str, Any]:
     schema = {"type": "object", "properties": {k: {"type": v} for k, v in properties.items()}}
     listed = {"name": name, "description": name, "inputSchema": schema}
     return listed | ({"annotations": {"readOnlyHint": True}} if reads else {})
+
+
+def moved_row(**given: Any) -> connection_moves.MoveRow:  # noqa: ANN401 - MoveRow's fields
+    """The note of a server of an agent that became a connection."""
+    fields: dict[str, Any] = {
+        "tenant_id": uuid.UUID(int=1),
+        "agent_id": "agent_1",
+        "name": "docs",
+        "agent_name": "helper",
+        "url": "https://docs.example.com/mcp",
+        "entry": {"toolsets": []},
+        "safety": {},
+        "connection_id": None,
+        "own_connection_id": None,
+        "moved_at": datetime(2030, 1, 1, tzinfo=UTC),
+    }
+    return connection_moves.MoveRow.model_validate(fields | given)
 
 
 @dataclass
