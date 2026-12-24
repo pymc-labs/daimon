@@ -346,9 +346,11 @@ async def test_the_person_s_app_gets_what_waits_with_the_answer(on: Setup) -> No
     assert newest["change"] == share.change and newest["request"] == share.code
     assert newest["details"] == share.details
     assert edit.change in result["content"][-1]["text"]
+    assert first["tool"] == "confirm_change" and first["tool"] in prepared
+    assert newest["tool"] == "confirm_sensitive_change"
     assert all(
-        tool not in json.dumps(result) and tool not in prepared
-        for tool in ("confirm_change", "confirm_sensitive_change", "check_change")
+        value["tool"] in text["text"]
+        for value, text in zip((newest, first), result["content"][-2:], strict=True)
     )
     await switch(on, enabled=False)
     assert (
@@ -360,7 +362,7 @@ async def test_the_person_s_app_gets_what_waits_with_the_answer(on: Setup) -> No
 
 
 async def test_hub_instructions_describe_only_registered_tools(on: Setup) -> None:
-    assert "The tools for a change" not in on.hub.instructions
+    assert "The tools for a change" in on.hub.instructions
 
 
 async def test_a_waiting_change_is_absent_from_later_answers(on: Setup) -> None:

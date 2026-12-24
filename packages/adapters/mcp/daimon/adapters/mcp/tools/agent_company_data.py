@@ -16,7 +16,6 @@ import anthropic
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.company_data_changes import (
-    ASK_IN_CHAT,
     BAD_TEAM,
     CONFIRM_TOOLS,
     NOTHING,
@@ -41,7 +40,6 @@ from daimon.core.door_registration import PersonalRegistration, personal_registr
 from daimon.core.door_selection import door_declaration
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
-from daimon.core.stores.company_data_changes import APP_CONFIRMATION_TOOLS_REGISTERED
 from daimon.core.stores.session_settle_state import (
     find_agent_chat_session,
     mark_company_data_read,
@@ -336,8 +334,6 @@ def register_agent_company_data_tools(
             return f"Request {change.code}. {outcome(change)}"
         minutes = max(1, int((change.expires_at - datetime.now(UTC)).total_seconds() // 60))
         summary = f"Nothing has changed yet. Request {change.code} waits {minutes} minutes: "
-        if not APP_CONFIRMATION_TOOLS_REGISTERED:
-            return f"{summary}{change.change}\n{ASK_IN_CHAT}"
         return (
             f"{summary}{change.change}\nThe person's app gets this from Daimon and asks them "
             f"through {CONFIRM_TOOLS[change.kind]}. Say that it waits for their confirmation, "

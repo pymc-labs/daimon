@@ -90,6 +90,18 @@ class AgentChatDriver:
         )
 
 
+@dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
+class HubPerson:
+    """The person signed in to the hub, confirming a change one agent prepared for them."""
+
+    tenant_id: UUID
+    account_id: UUID
+    platform_user_id: str
+    agent_id: UUID
+    expires_at: datetime
+
+
+type Entrance = AgentChatDriver | HubPerson
 type Reason = Literal[
     "invalid",
     "membership",
@@ -119,7 +131,7 @@ class _Binding:
     fingerprint: bytes
     identity: PersonalIdentity
     target: PersonalRegistration
-    authority: ReferenceType[AgentChatDriver] = field(compare=False)
+    authority: ReferenceType[Entrance] = field(compare=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -173,11 +185,11 @@ def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
 
 async def _authenticate(
     sessions: Sessions,
-    entrance: AgentChatDriver,
+    entrance: Entrance,
     token: str,
     target: PersonalRegistration,
 ) -> _Binding:
-    if not await entrance.confirm(sessions):
+    if isinstance(entrance, AgentChatDriver) and not await entrance.confirm(sessions):
         raise PersonalRefused("driver")
     if not valid_evidence_timestamp(entrance.expires_at):
         raise PersonalRefused("invalid")
@@ -274,7 +286,7 @@ async def _observe(
     discord: DiscordAdmission,
     client: AsyncAnthropic | None,
     deployment: DeploymentDefault,
-    entrance: AgentChatDriver,
+    entrance: Entrance,
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
@@ -404,7 +416,7 @@ async def decide_personal(
     discord: DiscordAdmission,
     client: AsyncAnthropic | None,
     deployment: DeploymentDefault,
-    entrance: AgentChatDriver,
+    entrance: Entrance,
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,

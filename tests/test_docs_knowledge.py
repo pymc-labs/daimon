@@ -114,6 +114,13 @@ def test_every_feature_names_a_real_page_and_anchor() -> None:
     assert not bad, "\n".join(bad)
 
 
+def test_mcp_catalogue_documents_personal_change_tools() -> None:
+    catalogue = _text("mcp-tools.md")
+    for tool in ("confirm_change", "confirm_sensitive_change", "check_change"):
+        assert f"| `{tool}` |" in catalogue
+    assert "use `request`" in " ".join(catalogue.split())
+
+
 @pytest.mark.parametrize("page", PAGES)
 def test_markers_are_paired_on_their_own_lines(page: str) -> None:
     depth = 0

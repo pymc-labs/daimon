@@ -78,7 +78,7 @@ from daimon.adapters.mcp.tools.agent_chat import (
     still_waiting,
 )
 from daimon.adapters.mcp.tools.artifacts import register_hub_artifact_tools
-from daimon.adapters.mcp.tools.hub_changes import with_waiting_changes
+from daimon.adapters.mcp.tools.hub_changes import register_change_tools, with_waiting_changes
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
@@ -359,6 +359,11 @@ def register_hub_tools(
     billing_config: BillingConfig | None,
     desk: ChangeDesk | None = None,
 ) -> None:
+    if desk is not None:
+        register_change_tools(
+            mcp, desk, wait_left=lambda: request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left()
+        )
+
     async def _with_changes(
         ctx: Context,
         auth: AuthIdentity,

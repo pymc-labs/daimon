@@ -9,17 +9,20 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.personal_decision import PersonalRefused
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import agent_chat, agent_company_data
+from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION, NOT_A_PERSON
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
@@ -31,7 +34,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
-from daimon.core.mcp_identity import generate_signing_key
+from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
@@ -114,9 +117,12 @@ class Setup:
     hub: Any
     team_queries: list[tuple[dict[str, str], Document]]
     hub_events: list[dict[str, Any]]
+    make_hub: Callable[..., Any]
+    make_desk: Callable[..., ChangeDesk]
 
     async def ask_hub(self, name: str, *, bearer: str = "hub", **arguments: object) -> Any:
         app = self.hub.http_app(path="/mcp", stateless_http=True, json_response=True)
+        app.add_middleware(StampArrival)
         return (await _call_tool(app, "/mcp", bearer, name=name, arguments=arguments))["result"]
 
     async def call(self, tool_name: str, bearer: str, **arguments: object) -> tuple[bool, str]:
@@ -238,20 +244,21 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
 
     monkeypatch.setattr("daimon.adapters.mcp.tools.agent_company_data.retrieve_session", retrieve)
     client = build_fake_anthropic(router.dispatch)
-    claims = encode_hub_claims(
-        platform="discord",
-        platform_user_id=ASKER,
-        tenants=[
-            HubTenant(
-                tenant_id=person.tenant_id,
-                account_id=person.account_id,
-                workspace_id=GUILD,
-                workspace_name="Acme",
-            )
-        ],
+    tenant = HubTenant(
+        tenant_id=person.tenant_id,
+        account_id=person.account_id,
+        workspace_id=GUILD,
+        workspace_name="Acme",
     )
-
-    tokens = {"hub": {"sub": ASKER, "client_id": "c", "upstream_claims": claims}}
+    claims = encode_hub_claims(platform="discord", platform_user_id=ASKER, tenants=[tenant])
+    other = encode_hub_claims(platform="discord", platform_user_id="999", tenants=[tenant])
+    signed_in = {"sub": ASKER, "client_id": "c", "upstream_claims": claims}
+    later = int(datetime.now(UTC).timestamp()) + 3600
+    tokens = {
+        "hub": signed_in,
+        "fresh": {**signed_in, "expires_at": later},
+        "other": {**signed_in, "upstream_claims": other, "expires_at": later},
+    }
     members = FixtureMembershipResolver(ASKER) if variation == "hub-replies" else None
     if members is not None:
         async with room.sessions.begin() as db:
@@ -345,6 +352,15 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
             )
         return minted[0]
 
+    signer = identity_signer(settings.mcp_identity)
+    assert signer is not None
+    make_desk = partial(
+        ChangeDesk,
+        sessions=room.sessions,
+        settings=settings,
+        signer=signer,
+        decide=app.state.decide_personal,
+    )
     hub = make_hub(desk=app.state.change_desk)
     return Setup(
         room,
@@ -360,6 +376,8 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         hub,
         team_queries,
         hub_events,
+        make_hub,
+        make_desk,
     )
 
 
