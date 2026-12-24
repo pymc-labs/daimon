@@ -32,7 +32,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
-from daimon.core.after_company_data import after_company_data_refusal
+from daimon.core.after_company_data import after_company_data_refusal, connection_used
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.door_registration import personal_registrations
@@ -344,7 +344,12 @@ async def _after_company_data(
         return None
     async with runtime.session_factory() as db:
         read = await has_read_company_data(db, managed_session_id=found[0].managed_session_id)
-    return refusal if read else None
+    if not read:
+        return None
+    from daimon.adapters.mcp.tools.connection_use import kept_to_spaces  # it imports this module
+
+    used = connection_used(call)
+    return None if used is not None and await kept_to_spaces(runtime, auth, used) else refusal
 
 
 _NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."

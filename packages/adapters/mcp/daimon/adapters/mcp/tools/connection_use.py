@@ -30,7 +30,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import calls, standing
 from daimon.core.connections.agent_safety import inner_verdict
-from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
+from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use, pick
 from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
 from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Reach, Refused
@@ -135,6 +135,17 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         lacking=[_Lacked(deps, caller, reach) for reach in use.lacking],
         notes=tuple(filter(None, [use.note, await agent_note(runtime, auth)])),
     )
+
+
+async def kept_to_spaces(runtime: McpRuntime, auth: AuthIdentity, wanted: str) -> bool:
+    """Whether the connection `wanted` names for the calling agent keeps what it says to its
+    Spaces; False for a name it cannot use here."""
+    try:
+        found = await look(runtime, auth)
+    except ToolError:
+        return False
+    picked = pick(found.sources, wanted, missing=found.missing)
+    return not isinstance(picked, Refused) and picked.reach.connection.kept_to_spaces
 
 
 async def copy_connection_skill(

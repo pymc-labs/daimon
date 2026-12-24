@@ -2460,7 +2460,7 @@ async def test_after_a_company_data_read_the_listed_reads_still_run(
 ) -> None:
     await _read_company_data(factory)
     names = sorted(AFTER_COMPANY_DATA_ALLOWLIST)
-    proxied: Call = ("daimon-mcp", "call_tool", {"name": "read_company_data", "arguments": {}})
+    proxied: Call = ("daimon-mcp", "call_tool", {"name": "find_tools", "arguments": {}})
     fake = FakeSession(script=[[*(_sink(name) for name in names), proxied]]).with_daimon()
     runtime = _runtime(fake, factory, _WRITES_ALLOWED, public_url=_PUBLIC)
     await _continue_turn_impl(runtime, _auth(), _SESSION, "hi")
