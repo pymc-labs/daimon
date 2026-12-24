@@ -36,11 +36,14 @@ _run_one_tick = partial(
 def db_session_factory(
     db_engine: AsyncEngine,
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> async_sessionmaker[AsyncSession]:
     """Concurrent fire finalizers need independent connections, as in production.
 
     db_session triggers schema cleanup; these tests commit setup before dispatch.
     """
+    # Dispatch timeouts still use the values each test passes to run_one_tick.
+    monkeypatch.setattr("daimon.core.fire.failure.FIRE_ERROR_WRITE_TIMEOUT_S", 3.0)
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
 
 

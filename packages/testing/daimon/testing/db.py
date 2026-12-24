@@ -66,10 +66,11 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -922,6 +923,38 @@ def _forget_touched_connections(pool: Pool) -> None:
         touched.clear()
 
 
+# What a connection says when a cancelled query broke it, as opposed to a test's own mistake.
+_BROKEN_CONNECTION = (
+    asyncpg.InternalClientError,
+    asyncpg.InterfaceError,
+    asyncpg.PostgresConnectionError,
+)
+
+
+async def _session_state_leaks(raw: Any, pool: Pool) -> list[str]:  # noqa: ANN401
+    """What ``raw`` keeps from a test, one phrase each."""
+    row = await raw.fetchrow(_SESSION_STATE_SQL)
+    found: list[str] = []
+    baseline = _POOL_BASELINES.get(pool, {})
+    for name in _WATCHED_GUCS:
+        if name in baseline and row[name] != baseline[name]:
+            found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
+    if row["temp_objects"]:
+        found.append(f"{row['temp_objects']} temp object(s)")
+    if row["channels"]:
+        found.append("LISTEN channel(s)")
+    if row["advisory_locks"]:
+        found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
+    return found
+
+
+async def _reset_session_state(raw: Any) -> None:  # noqa: ANN401
+    await raw.execute("RESET ALL")
+    await raw.execute("DISCARD TEMP")
+    await raw.execute("UNLISTEN *")
+    await raw.execute("SELECT pg_advisory_unlock_all()")
+
+
 async def _repair_touched_connections(pool: Pool) -> list[str]:
     """Check every connection the test touched against a fresh session; reset the ones that differ.
 
@@ -938,24 +971,18 @@ async def _repair_touched_connections(pool: Pool) -> list[str]:
         raw = record.driver_connection  # pyright: ignore[reportUnknownMemberType]
         if record.in_use or raw is None or raw.is_closed():  # pyright: ignore[reportUnknownMemberType]
             continue
-        row = await raw.fetchrow(_SESSION_STATE_SQL)  # pyright: ignore[reportUnknownMemberType]
-        found: list[str] = []
-        baseline = _POOL_BASELINES.get(pool, {})
-        for name in _WATCHED_GUCS:
-            if name in baseline and row[name] != baseline[name]:
-                found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
-        if row["temp_objects"]:
-            found.append(f"{row['temp_objects']} temp object(s)")
-        if row["channels"]:
-            found.append("LISTEN channel(s)")
-        if row["advisory_locks"]:
-            found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
-        if found:
-            leaks.append(", ".join(found))
-            await raw.execute("RESET ALL")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("DISCARD TEMP")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("UNLISTEN *")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("SELECT pg_advisory_unlock_all()")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            found = await _session_state_leaks(raw, pool)
+            if found:
+                leaks.append(", ".join(found))
+                await _reset_session_state(raw)
+        except _BROKEN_CONNECTION as error:
+            if isinstance(error, asyncpg.InterfaceError) and not raw.is_closed():
+                raise  # Another query still runs on it: the test left a task behind.
+            # A query the test cancelled can leave the driver mid-protocol, or the server
+            # closing the session. That connection is no evidence of a leak, but it must
+            # not serve the next test: drop it from the pool.
+            record.invalidate()
     return leaks
 
 

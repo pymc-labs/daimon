@@ -111,6 +111,13 @@ def _restore_structlog_config() -> Iterator[None]:  # pyright: ignore[reportUnus
         yield
 
 
+@pytest.fixture
+def room_admission_db_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the per-query budget out of tests of the relay and routine paths."""
+    monkeypatch.setattr("daimon.core.stores.discord_admission_kv._DB_STEP_S", 3.0)
+    monkeypatch.setattr("daimon.core.discord_admission._SEND_MARGIN_S", 3.0)
+
+
 @pytest.fixture(autouse=True)
 def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
     """Card edits and agent face renders finish in the background; one test's stalled

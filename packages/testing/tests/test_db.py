@@ -10,7 +10,9 @@ import asyncio
 import os
 import re
 import uuid
+from typing import Any
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from daimon.core import agent_identity
 from daimon.core._models import Base
@@ -143,6 +145,54 @@ async def test_committing_pool_guard_rejects_session_state_left_on_a_pooled_conn
     # The guard repaired the connection, so the next test starts clean.
     async with db_committing_pool.connect() as conn:
         await conn.execute(text("SELECT 1"))
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_committing_pool_guard_drops_a_connection_a_cancelled_query_broke(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver left mid-protocol by a cancelled query is no leak, and no later test may get it."""
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    fetchrow = asyncpg.Connection.fetchrow
+
+    async def broken(connection: asyncpg.Connection, *args: Any, **kwargs: Any) -> Any:
+        if connection is raw:
+            raise asyncpg.InternalClientError("got result for unknown protocol state 3")
+        return await fetchrow(connection, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", broken)
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert raw.is_closed()
+    async with db_committing_pool.connect() as conn:
+        assert (await conn.get_raw_connection()).driver_connection is not raw
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_committing_pool_guard_reports_a_query_still_running_on_a_pooled_connection(
+    db_committing_pool: AsyncEngine, db_schema: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    left_behind = asyncio.create_task(raw.fetchval("SELECT 1 FROM pg_sleep(0.3)"))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncpg.InterfaceError, match="another operation is in progress"):
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert await left_behind == 1
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
 
 

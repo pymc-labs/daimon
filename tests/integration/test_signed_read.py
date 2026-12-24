@@ -683,7 +683,7 @@ class World:
 
 
 @pytest.fixture
-async def world(db_clean, db_committing_engine, monkeypatch, wire):
+async def world(db_clean, db_committing_engine, monkeypatch, wire, room_admission_db_budget):
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     built = World(sessions, monkeypatch, wire)
     try:
