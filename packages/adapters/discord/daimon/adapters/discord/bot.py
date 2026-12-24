@@ -6836,12 +6836,31 @@ class DaimonBot(commands.Bot):
         hosted_receiver_backend = (
             revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
         )
-        opening_receiver_candidate = (
+        opening_receiver_channel_mention = (
             not is_thread_mention
-            and live_typed_mention
             and content_override is None
             and has_explicit_mention(request.text, self.user.id)
         )
+        opening_receiver_candidate = opening_receiver_channel_mention and live_typed_mention
+        if (
+            opening_receiver_channel_mention
+            and not live_typed_mention
+            and not request.edited
+            and message.edited_at is None
+            and not is_eval_tenant(tenant_id)
+            and receiver_settings is not None
+            and (
+                eligible_agent_doors(
+                    receiver_settings,
+                    agent,
+                    workspace=f"discord:{guild_id}",
+                    provider=revision.backend,
+                )
+                if hosted_receiver_backend and revision is not None
+                else eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+            )
+        ):
+            log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason="not_live")
         if (
             not hosted_receiver_backend
             and opening_receiver_candidate

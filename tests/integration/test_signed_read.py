@@ -1770,7 +1770,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
         await drain_outcomes()
         await bot.close()
 
-    if case == "refresh-omits":
+    if case in {"refresh-omits", "queued", "replay"}:
         unbound = [
             json.loads(line)
             for line in capsys.readouterr().out.splitlines()
@@ -1778,7 +1778,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
         ]
         assert len(unbound) == 1
         assert unbound[0]["thread_id"] == int(MESSAGE)
-        assert unbound[0]["reason"] == "facts"
+        assert unbound[0]["reason"] == ("facts" if case == "refresh-omits" else "not_live")
 
     if case == "webhook":
         assert not http.creations and not http.posts and not world.creates and not observed
@@ -1821,16 +1821,15 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
     if case not in successful | {"edit-after", "wrong-parent", "external"}:
         assert not snapshot.has_declared_receiver
         assert world.shared_auth is None and not world.wire.posts
-        if case != "missing":
-            assert origin.direct_mention_message_id is None
+        assert origin.direct_mention_message_id is None
         if case in refused:
             ((status, content),) = world.reads
             assert status == 200 and json.loads(content)["result"]["isError"]
         else:
             assert not world.reads
-        if case == "refresh-omits":
+        if case in {"refresh-omits", "missing"}:
             assert reads_before_session == [1], "refresh read the thread list before session create"
-        elif case not in refused | {"missing", "edit-during"}:
+        elif case not in refused | {"edit-during"}:
             assert reads_before_session == [0]
         assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["daimon-mcp"]
         return
