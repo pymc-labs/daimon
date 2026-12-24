@@ -339,7 +339,7 @@ async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | No
         return False
     try:
         agent = await deps.retrieve_agent_cached(
-            deps.client, deps.resolver_cache, subject.tenant_id, agent_id
+            deps.client, deps.resolver_cache, subject.tenant_id, agent_id, records=deps.sm
         )
     except Exception:
         log.warning("routine.agent_unreadable", routine_id=str(subject.id), exc_info=True)
@@ -963,7 +963,7 @@ async def _fire_native(
     if healed is None:
         return
     subject = healed
-    daimon_tools = await _has_daimon_tools(deps, subject, ran.id)
+    daimon_tools = not is_isolated(ran)
     message = subject.trigger_message
     if daimon_tools:
         given = await routine_line(
