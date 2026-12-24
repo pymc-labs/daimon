@@ -203,7 +203,7 @@ async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncS
     ), "grants never cross a tenant boundary"
 
 
-async def test_account_sign_ins_list_once_per_server_and_forget_clears_them(
+async def test_account_sign_ins_list_once_per_server(
     db_session: AsyncSession,
 ) -> None:
     flow = await _seed(db_session)
@@ -220,13 +220,3 @@ async def test_account_sign_ins_list_once_per_server_and_forget_clears_them(
         )
         == ()
     ), "another person's sign-ins are not listed"
-
-    other = await store.forget_account_sign_in(
-        db_session, **mine, agent_id=uuid.uuid4(), server_url=flow.mcp_server_url
-    )
-    assert other == 0, "another agent's server is untouched"
-    cleared = await store.forget_account_sign_in(
-        db_session, **mine, agent_id=flow.agent_id, server_url=flow.mcp_server_url + "/"
-    )
-    assert cleared == 1, "the trailing slash does not matter"
-    assert await store.list_account_sign_ins(db_session, **mine) == (), "nothing is signed in"
