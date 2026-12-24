@@ -65,6 +65,9 @@ def test_identity_source_inventory() -> None:
             ("build_door_handler.handle_door_request", "buffer_door_reply"): 1,
             ("build_door_handler.list_for_session", "buffer_door_reply"): 1,
         },
+        "adapters/mcp/daimon/adapters/mcp/door_sender.py": {
+            ("_Session.list_tools", "buffer_door_reply"): 1
+        },
         "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
             ("buffer_door_reply", "door_token"): 1
         },
