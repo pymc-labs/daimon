@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+import daimon.adapters.mcp.tools.workflows as _workflows
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.connections import chat_cards, standing
@@ -179,3 +180,34 @@ async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s
         )  # fmt: skip
     await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [("search", {"q": "x"})], "with it the step reads"
+
+
+async def test_a_person_takes_back_their_own_yes_of_a_workflow_in_chat(
+    db_session: AsyncSession,
+) -> None:
+    scene, held, step = await _step(db_session, None)
+    async with scene.sessions.begin() as session:
+        workflow, owner = await _run_of(session)
+        await standing.allow(
+            session, tenant_id=held.conn.tenant_id, account_id=owner, agent_id=AGENT,
+            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
+        )  # fmt: skip
+
+    async def uses() -> list[str]:
+        async with scene.sessions() as session:
+            found = await standing.uses(
+                session,
+                tenant_id=held.conn.tenant_id,
+                kind="workflow",
+                place_id=str(workflow),
+                account_id=owner,
+            )
+        return [f"{u.name}: {u.state}" for u in found]
+
+    stop = _workflows._stop_connection_impl  # pyright: ignore[reportPrivateUsage]
+    runtime = scene.turns.runtime
+    assert await uses() == ["Docs: allowed"]
+    await stop(runtime, step, workflow, " docs ")
+    assert await uses() == ["Docs: declined"]
+    with pytest.raises(ToolError, match="does not use a connection called Notes"):
+        await stop(runtime, step, workflow, "Notes")

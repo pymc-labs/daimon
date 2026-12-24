@@ -55,6 +55,12 @@ NOT_YOUR_OWN: Final = (
     "Ask for it yourself in this chat."
 )
 
+NOT_YOUR_YES: Final = (
+    "Only the person a task runs for can take back its yes. Ask them, or an admin to stop the task."
+)
+
+NO_SUCH_USE: Final = "{task} does not use a connection called {name} with your yes."
+
 NO_ROUTINE: Final = "You have no routine of that name with this agent. Check your routines."
 
 UseState = Literal["allowed", "waiting", "declined", "lost"]
@@ -147,6 +153,35 @@ async def stop(
         place_id=place_id,
         connection_id=connection_id,
         state="declined",
+    )
+
+
+async def stop_named(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    kind: TaskKind,
+    place_id: str,
+    name: str,
+) -> bool:
+    """The person takes back their own yes for the connection of the task that has this name.
+    False when they have none by it."""
+    wanted = name.strip().casefold()
+    found = [
+        use
+        for use in await uses(
+            session, tenant_id=tenant_id, kind=kind, place_id=place_id, account_id=account_id
+        )
+        if use.name.casefold() == wanted
+    ]
+    return len(found) == 1 and await stop_own(
+        session,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        kind=kind,
+        place_id=place_id,
+        connection_id=found[0].connection_id,
     )
 
 
@@ -342,7 +377,9 @@ async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str
 __all__ = [
     "LOST",
     "NOT_YOUR_OWN",
+    "NOT_YOUR_YES",
     "NO_ROUTINE",
+    "NO_SUCH_USE",
     "RoutineYes",
     "Use",
     "UseState",
@@ -355,5 +392,7 @@ __all__ = [
     "routine_yes",
     "where_of",
     "stop",
+    "stop_named",
+    "stop_own",
     "uses",
 ]
