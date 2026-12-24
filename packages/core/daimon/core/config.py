@@ -35,6 +35,7 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_d
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_titles import TITLE_MAX_CHARS
 from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
@@ -2737,6 +2738,10 @@ class DoorSettings(BaseModel):
     from_apps: dict[str, AppUse] = Field(
         default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
     )
+    titles: dict[str, str] = Field(
+        default_factory=dict[str, str], exclude_if=lambda titles: not titles
+    )
+    """What a person reads for a tool while it runs; one left out is named from its code."""
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2803,6 +2808,19 @@ class DoorSettings(BaseModel):
         ):
             raise ValueError("invalid door from_apps")
         return self
+
+    @field_validator("titles")
+    @classmethod
+    def _titles_for_tools(cls, titles: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name, title in titles.items():
+            if (
+                name not in declared
+                or len(title) > TITLE_MAX_CHARS
+                or not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in title))
+            ):
+                raise ValueError("invalid door titles")
+        return titles
 
     def public_card(self, tool: str) -> DoorCard | None:
         """The words for a card that anyone in the thread may read."""
@@ -2895,6 +2913,8 @@ def _identity_server_item(raw: object) -> object:
             category = "private_answers"
         elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
             category = "from_apps"
+        elif location[:2] == ("door", "titles"):
+            category = "titles"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
@@ -3012,6 +3032,11 @@ class McpIdentitySettings(BaseModel):
     @property
     def doors(self) -> tuple[DoorServer, ...]:
         return tuple(server for _, server in self._door_entries)
+
+    @property
+    def tool_titles(self) -> dict[str, dict[str, str]]:
+        """Each attached server's reviewed tool titles, by server name."""
+        return {server.name: server.door.titles for server in self.doors if server.door.titles}
 
     @property
     def door_names(self) -> frozenset[str]:

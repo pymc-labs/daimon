@@ -43,6 +43,7 @@ from daimon.core.config import (
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.mcp_identity import generate_signing_key
 from daimon.core.scope import DeploymentDefault
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -189,6 +190,24 @@ async def test_rendered_tool_schema_matches_snapshot(
         "in _WEB_WORDS with a reason"
     )
     _assert_each_matches_snapshot(rendered, snapshot)
+
+
+async def test_every_daimon_tool_has_one_title(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A tool without a title would show its code name on people's cards.
+
+    Add it to `DAIMON_TOOL_TITLES` with the tool; drop it there when the tool goes.
+    """
+    mcp = create_mcp_app(
+        settings=_fully_configured_settings(),
+        sessionmaker=schema_sessionmaker,
+        auth=StaticTokenVerifier(tokens={}),
+        anthropic=build_stub_anthropic(),
+    ).state.mcp
+    registered = {tool.name for tool in await mcp.local_provider.list_tools()}
+    synthetic = {"search_tools", "call_tool"}  # added by the search transform, not registered
+    assert registered | synthetic == DAIMON_TOOL_TITLES.keys(), "one title per tool, none stale"
 
 
 async def test_rendered_hub_tool_schema_matches_snapshot(
