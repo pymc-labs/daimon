@@ -58,7 +58,7 @@ from daimon.core.credential_env import assemble_env_bytes, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
-from daimon.core.mcp_identity import identity_relay_urls, relay_base
+from daimon.core.mcp_identity import SessionKind, identity_relay_urls, relay_base
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_vault import (
     GITHUB_ROUTER_SESSION_TTL,
@@ -297,6 +297,7 @@ async def apply_update_ops(
     mcp_vault_ids: McpVaultIds | None = None,
     shared_owner: uuid.UUID | None = None,
     legacy_memory_servers: tuple[str, ...] = (),
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
 ) -> AppliedOps | SessionBusy:
@@ -393,6 +394,7 @@ async def apply_update_ops(
             session_factory=sessionmaker,
             scope=scope,
             relay_urls=relay_urls,
+            session_kind=session_kind,
             hold=hold,
             **receiver,
         )

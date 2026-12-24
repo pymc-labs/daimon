@@ -407,7 +407,10 @@ async def _refresh_chat_credential_locked(
             raise ValueError("receiver credential slot is owned by another grant")
         if preserve_context:
             chat_session_id = metadata.get("daimon_chat_session")
-            session_kind = parse_session_kind(metadata.get("daimon_session_kind"))
+            # A session from before its place was signed learns it from the turn that keeps it.
+            session_kind = parse_session_kind(metadata.get("daimon_session_kind")) or (
+                session_kind if chat_session_id else None
+            )
         if chat_session_id and (saved_execution := execution_from_metadata(metadata)):
             if execution is not None and (
                 execution != saved_execution
@@ -597,6 +600,7 @@ async def refresh_agent_mcp_vault(
     now: dt.datetime,
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     receiver_session_urls: Sequence[str] = (),
@@ -614,6 +618,7 @@ async def refresh_agent_mcp_vault(
             public_url=public_url,
             now=now,
             scope=scope,
+            session_kind=session_kind,
             hold=hold,
             seal_ids=seal_ids,
             preserve_context=True,
@@ -718,6 +723,7 @@ async def refresh_mounted_mcp_vaults(
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
     relay_urls: Sequence[str] = (),
+    session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     agent_chat: str | None = None,
     receiver_vault_id: str | None = None,
@@ -746,6 +752,7 @@ async def refresh_mounted_mcp_vaults(
             now=now,
             session_factory=session_factory,
             scope=scope,
+            session_kind=session_kind,
             hold=hold,
             receiver_session_urls=(
                 receiver_session_urls if vault_id == receiver_session_vault_id else ()

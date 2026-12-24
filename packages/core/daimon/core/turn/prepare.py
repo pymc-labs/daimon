@@ -501,7 +501,7 @@ def private_receiver_listing(
     )
 
 
-def _session_kind(
+def session_kind(
     deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str
 ) -> SessionKind | None:
     """Where one person's own Discord turn asks, signed into its session's credential.
@@ -657,7 +657,7 @@ async def create_ma_session(
         admission = await reauthorize(deps, admission)
         seal |= admission.origin_seal_ids
     admission = await restrict_inherited_memory(deps, admission, frozenset(seal))
-    kind = _session_kind(deps, admission, tenant_id=tenant_id, platform=platform)
+    kind = session_kind(deps, admission, tenant_id=tenant_id, platform=platform)
     built = admission
 
     async def fence() -> None:

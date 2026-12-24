@@ -150,6 +150,7 @@ from daimon.core.turn.prepare import (
     ContinuityOutcome,
     FreshSession,
     PreparedTurn,
+    session_kind,
 )
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
@@ -1371,6 +1372,7 @@ async def _prepare_session_for_turn_locked(
                 legacy_memory_servers=admission.toolset.legacy_memory_servers(
                     get_repo_memory_settings(deps).legacy_servers
                 ),
+                session_kind=session_kind(deps, admission, tenant_id=tenant_id, platform=platform),
                 hold=admission.hold if admission.shared_owner is None else None,
                 slack_turn_context_id=admission.slack_turn_context_id,
             )
