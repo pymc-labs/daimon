@@ -53,7 +53,7 @@ Until a connection is shared, only the person who added it can use it. That is h
 
 The person who added a connection, or an admin, shares it with named people, a Space or everyone. Spaces exist where the chat app has them, as in Discord. An admin approves each share, and an admin's own share applies at once.
 
-Everyone means the team: not a person from another organisation, a web guest, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
+Everyone means the team: not a person from another organisation, a web guest, a guest of your Slack workspace, or where admins name team roles in Discord, a member without one. A Slack member Daimon has not yet seen in your workspace's member list is left out until it has. A share to a named person still reaches them.
 
 A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message. A person a share names gets a private message that says where to use it.
 
