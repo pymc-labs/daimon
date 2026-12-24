@@ -626,9 +626,13 @@ def _operation(
 
 
 def _tool_name(parsed: object) -> str | None:
-    """The tool a parsed `tools/call` names, clipped; never its arguments."""
+    """The tool a parsed `tools/call` names, clipped and safe for a log line."""
     name = called_tool(parsed)
-    return name[:64] if name is not None else None
+    return (
+        "".join(char if char.isprintable() else "?" for char in name[:64])
+        if name is not None
+        else None
+    )
 
 
 def _relay_reads(
@@ -964,14 +968,25 @@ def build_identity_relay_route(
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
             return Response(status_code=502)
         # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
-        # The tool name is read for failure lines only, never on the success path.
+        # The parsed body, credential and binding already in hand supply these log fields.
         held_ms = round(held * 1000)
+        tool = _tool_name(parsed)
+        run_ids = {
+            **({"routine_id": str(binding.routine_id)} if binding.routine_id is not None else {}),
+            **(
+                {"workflow_run_id": str(binding.workflow_run_id)}
+                if binding.workflow_run_id is not None
+                else {}
+            ),
+        }
         if response.status_code >= 500:
             log.warning(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(parsed),
+                tool=tool,
+                agent_id=str(agent_id),
+                **run_ids,
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
@@ -987,6 +1002,9 @@ def build_identity_relay_route(
                 "mcp_identity.request_relayed",
                 server=server.name,
                 tenant_id=str(tenant_id),
+                tool=tool,
+                agent_id=str(agent_id),
+                **run_ids,
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,

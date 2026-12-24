@@ -1,0 +1,1 @@
+- **Relayed calls name their tool and agent in the log.** Each successful call and upstream server error records the called tool and agent id. Routine calls include the routine id, and workflow steps include the workflow run id. Listings record no tool name.
