@@ -777,6 +777,7 @@ async def call(
                     stack=stack,
                     turn=_turn(caller),
                     limits=limits,
+                    by_rule=via == "use_tool" and not standing.reads,
                 )
                 if isinstance(opened, NeedsSignIn | Refused):
                     raise _unreached(opened)

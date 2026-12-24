@@ -533,13 +533,14 @@ async def signed_write_evidence_in(
     agent_name: str,
     policy: ToolSafetyPolicy,
     live: LiveGuild,
+    connection: bool = False,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate the evidence for asking a person about a write. It never permits the write."""
     refused = EvidenceRefused("policy_denied")
     declaration = door_declaration(settings, registration)
     if (
         declaration is None
-        or agent_name not in declaration.agents
+        or not (connection or agent_name in declaration.agents)
         or operation.server != registration.name
         or operation.server_url != registration.local_url
         or operation.tool is None

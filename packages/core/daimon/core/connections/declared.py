@@ -23,7 +23,7 @@ from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.door_selection import CallWhere, ToolFit, tool_fit
+from daimon.core.door_selection import CallWhere, ToolFit, has_own_card, tool_fit
 from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
@@ -111,6 +111,13 @@ def fit(identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: Ca
     describes the server's tools. Listing and calling both ask this."""
     server = server_of(identity, conn) if conn.signed_server is not None else None
     return tool_fit(server.door, tool, where) if isinstance(server, DoorServer) else "runs"
+
+
+def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: str) -> str | None:
+    """The name of the connection's server when it declares a card of its own for this tool."""
+    server = server_of(identity, conn) if conn.signed_server is not None else None
+    own = isinstance(server, DoorServer) and has_own_card(server.door, tool)
+    return server.name if server is not None and own else None
 
 
 def _plain(name: str) -> str:
@@ -220,6 +227,7 @@ __all__ = [
     "fit",
     "limits",
     "looks_declared",
+    "own_card_server",
     "refresh",
     "server_of",
     "servers",

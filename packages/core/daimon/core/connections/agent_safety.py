@@ -32,12 +32,14 @@ from daimon.core.connections.agent_use import (
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
+from daimon.core.connections.declared import own_card_server
 from daimon.core.connections.here import readers
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.standing import routine_yes
 from daimon.core.connections.words import USES
 from daimon.core.stores import connection_moves
+from daimon.core.stores.connections import ConnectionRow
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
     WILDCARD_TOOL,
@@ -52,6 +54,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
+    OwnCard,
     RuleLookup,
     agent_rule_lookup,
     channel_for_tool_rules,
@@ -219,11 +222,11 @@ async def connection_card(
     *,
     client: AsyncAnthropic | None,
     admin: bool,
-) -> ConnectionCard | Refused:
+) -> ConnectionCard | OwnCard | Refused:
     """What the card for one of `CONNECTION_CARD_TOOLS` says in this turn, or why no card may
     be shown. `agent` is the agent's name as Daimon recorded it, `admin` the asker's standing
     now. A connection that cannot be used here is refused in the words its name alone gets, so
-    no card names it."""
+    no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
             return Refused(YOUR_OWN)
@@ -244,6 +247,8 @@ async def connection_card(
     if len(tool) > _TOOL_WIDTH or len(sent) > CHANGE_VALUES_LIMIT:
         return Refused(TOO_LONG)
     conn = found.connection
+    if (own := _own_card(settings, conn, tool, call)) is not None:
+        return own
     verb = tool.replace("_", " ")
     words = card_words(verb[:1].upper() + verb[1:], limit=_TOOL_WIDTH)
     action = f"{words} on {card_words(conn.name, limit=_NAME_WIDTH)}"
@@ -252,6 +257,23 @@ async def connection_card(
         note=USES[conn.sign_in],
         denied=f"{action} not completed",
         values=True,
+    )
+
+
+def _own_card(settings: Settings, conn: ConnectionRow, tool: str, call: ToolCall) -> OwnCard | None:
+    """The call behind `make_change` when the connection's server describes the tool as one that
+    asks in its own words: exactly that tool and those values are what the person allows."""
+    server = own_card_server(settings.mcp_identity, conn, tool)
+    if server is None:
+        return None
+    return OwnCard(
+        call.model_copy(
+            update={
+                "server_name": server,
+                "tool_name": tool,
+                "input": call.input.get("arguments") or {},
+            }
+        )
     )
 
 
@@ -310,7 +332,7 @@ def connection_card_lookup(
 ) -> ConnectionCardFor:
     """`connection_card` for the turn a decider serves, from the turn's own record."""
 
-    async def lookup(call: ToolCall) -> ConnectionCard | str:
+    async def lookup(call: ToolCall) -> ConnectionCard | OwnCard | str:
         if settings is None or origin_id is None:
             return UNCHECKED
         now = datetime.now(UTC)

@@ -124,6 +124,7 @@ from daimon.core.turn.agent_notices import (
 from daimon.core.turn.approvals import (
     DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
+    OwnCardFor,
     RoomWriteHost,
     agent_rule_lookup,
     channel_for_tool_rules,
@@ -2104,6 +2105,13 @@ async def run_prepared_turn_impl(
     # The mux persistence of the attempt now running; while it waits for a
     # thread lease held by another turn, this turn runs nothing on its mapping.
     active_persistence_cell: list[TurnPersistence | None] = [None]
+    # The running attempt's own-card decider: each attempt makes one for its session.
+    own_card_cell: list[OwnCardFor | None] = [None]
+    has_doors = deps.settings is not None and bool(deps.settings.mcp_identity.doors)
+
+    async def own_card(call: ToolCall) -> ToolConfirmationResult:
+        decide = own_card_cell[0]
+        return DOOR_WRITE_DENIED if decide is None else await decide(call)
 
     # A replacement session's first user message opens with daimon's framing
     # for the work it inherited (`daimon.core.handoff_context`). Empty for
@@ -2384,11 +2392,16 @@ async def run_prepared_turn_impl(
             )
 
         async def decide_generated(
-            call: ToolCall, slot: DeclaredReceiver
+            call: ToolCall, slot: DeclaredReceiver | None = None
         ) -> ToolConfirmationResult:
-            from daimon.core.door_selection import PRIVATE_DRAFT
+            """Decide a declared server's own tool. `slot` is the server attached to this
+            session; without one the change came through the server's connection, and its call
+            says which server. Both show the same cards."""
+            from daimon.core.door_selection import PRIVATE_DRAFT, private_write_permitted
 
-            assert snapshot is not None
+            server = call.server_name
+            if snapshot is None or server is None or (slot is not None and slot.name != server):
+                return DOOR_WRITE_DENIED
             denied = ToolConfirmationResult(
                 allow=False, deny_message="You can't use this tool here."
             )
@@ -2399,7 +2412,7 @@ async def run_prepared_turn_impl(
             if (
                 settings is not None
                 and (call.tool_name != PRIVATE_DRAFT or not private)
-                and (declared := declared_write(settings, slot.name, call.tool_name)) is not None
+                and (declared := declared_write(settings, server, call.tool_name)) is not None
             ):
                 if (
                     room_write is None
@@ -2430,6 +2443,7 @@ async def run_prepared_turn_impl(
                     stopped=write_stopped,
                     turn_ends_at=turn_ends_at,
                     clock=now,
+                    connection=effective_session if slot is None else None,
                 )
                 if result.retire_unsent is not None:
                     pending_writes[call.tool_use_id] = result.retire_unsent
@@ -2450,7 +2464,7 @@ async def run_prepared_turn_impl(
                     attempt_cancel.is_set()
                     or cancel.is_set()
                     or not private_receiver_listing(admission, thread_id)
-                    or slot not in snapshot.receiver_bindings
+                    or not (slot is None or slot in snapshot.receiver_bindings)
                     or settings is None
                 ):
                     return denied
@@ -2458,7 +2472,7 @@ async def run_prepared_turn_impl(
                     (
                         entry
                         for entry in eligible_door_registrations(settings)
-                        if entry.name == slot.name
+                        if entry.name == server
                     ),
                     None,
                 )
@@ -2469,6 +2483,8 @@ async def run_prepared_turn_impl(
                 asks_first = declaration is not None and may_run_under_sitting(
                     dict(declaration.door.tools).get(call.tool_name)
                 )
+                if slot is None and not asks_first:
+                    return denied
                 cards = room_write.file_edits if room_write is not None else None
                 if asks_first and (
                     cards is None
@@ -2520,23 +2536,29 @@ async def run_prepared_turn_impl(
                     return DOOR_CHECK_UNAVAILABLE
                 if attempt_cancel.is_set() or cancel.is_set() or live.id != session_id:
                     return denied
-                if snapshot.declared_receivers and settings.mcp.public_url is not None:
-                    registration = registration.for_session(str(settings.mcp.public_url))
-                result = installed_read_pause(
-                    call,
-                    slot,
-                    registration,
-                    declaration,
-                    agent_name=snapshot.agent_name,
-                    servers=live.agent.mcp_servers,
-                    tools=live.agent.tools,
-                    policy=deps.tool_safety,
-                    private_draft=permitted and not asks_first,
-                    private=not unattended,
-                    file_edit=permitted and asks_first,
-                )
-                if not asks_first or not result.allow:
-                    return result
+                if slot is None:
+                    if not permitted or not private_write_permitted(
+                        deps.tool_safety, server=server, tool=call.tool_name
+                    ):
+                        return denied
+                else:
+                    if snapshot.declared_receivers and settings.mcp.public_url is not None:
+                        registration = registration.for_session(str(settings.mcp.public_url))
+                    result = installed_read_pause(
+                        call,
+                        slot,
+                        registration,
+                        declaration,
+                        agent_name=snapshot.agent_name,
+                        servers=live.agent.mcp_servers,
+                        tools=live.agent.tools,
+                        policy=deps.tool_safety,
+                        private_draft=permitted and not asks_first,
+                        private=not unattended,
+                        file_edit=permitted and asks_first,
+                    )
+                    if not asks_first or not result.allow:
+                        return result
                 if cards is None or pause_pin is None or declaration is None:
                     return denied
                 pin, stamp = pause_pin
@@ -2551,7 +2573,7 @@ async def run_prepared_turn_impl(
                         stamp.author_id,
                         pin.thread_id,
                         pin.agent_id,
-                        slot.name,
+                        server,
                         "chat",
                     ),
                     workspace_id=workspace.partition(":")[2],
@@ -2560,6 +2582,8 @@ async def run_prepared_turn_impl(
                     stopped=write_stopped,
                     wait_s=min(deps.tool_safety.confirmation_timeout_s, turn_ends_at - loop_time),
                 )
+            if slot is None:
+                return DOOR_WRITE_DENIED
             owner = READ_BINDING_OWNER.get()
             active = (
                 pause_pin
@@ -2826,7 +2850,7 @@ async def run_prepared_turn_impl(
                             and lease is not None
                             and mapping_id is not None
                             and snapshot is not None
-                            and snapshot.receiver_bindings
+                            and (snapshot.receiver_bindings or has_doors)
                             and snapshot.chat_session_id == stamped_binding[0]
                             and admission.grant is not None
                             and admission.hold is None
@@ -3131,10 +3155,11 @@ async def run_prepared_turn_impl(
                         posture = door_posture(
                             posture, receivers=receivers, decide=decide_generated
                         )
-                        if room_write is not None:
-                            posture = replace(posture, on_render=finish_writes)
+                    if room_write is not None and (receivers or has_doors):
+                        posture = replace(posture, on_render=finish_writes)
                     if unattended_file_edits:
                         posture = refuse_routine_file_edits(posture, unattended_file_edits)
+                own_card_cell[0] = decide_generated
                 with persistence.activate():
                     yield posture
 
@@ -3284,6 +3309,7 @@ async def run_prepared_turn_impl(
                     client=deps.anthropic,
                     admin=prepared.admission.is_admin,
                 ),
+                own_card_for=own_card,
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),
                 rules_for=(
@@ -3520,6 +3546,7 @@ async def run_prepared_turn_impl(
             active_session_id_cell[0] = new_session_id
             active_mapping_id_cell[0] = new_mapping_id
             active_persistence_cell[0] = None
+            own_card_cell[0] = None
             recovered_cell[0] = True
 
             # The session this turn was bound to is gone, so whatever the bind

@@ -51,7 +51,7 @@ from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
-from daimon_door import ToolKind, may_run_under_sitting
+from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
 from mux.contracts.ids import Scope
 from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
 from pydantic import BaseModel, TypeAdapter
@@ -158,10 +158,22 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
             return "runs"
         # Without a card there is nothing for the person to confirm.
         return "prepared" if use == "file" or tool in door.cards else "no"
-    if kind != "read" or (app and use is not None):
+    if app and use is not None:
         return "no"
+    if kind != "read":
+        private = where == "private"
+        shown = where in ("room", "private") and _write_shown(door, tool, kind, private=private)
+        # A room's draft would be read by everyone there.
+        return "runs" if shown and (private or tool != PRIVATE_DRAFT) else "no"
     private = where in ("private", "hosted") or (app and not personal_google(door, tool))
     return "runs" if _read_shown(door, tool, private=private, hosted=where == "hosted") else "no"
+
+
+def has_own_card(door: DoorSettings, tool: str) -> bool:
+    """Whether a person allows this tool on a card of the server's own: each change with its
+    exact values, or edits to one file. A Gmail draft has none."""
+    kind = dict(door.tools).get(tool)
+    return tool != PRIVATE_DRAFT and (needs_exact_card(kind) or may_run_under_sitting(kind))
 
 
 def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | None:

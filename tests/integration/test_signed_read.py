@@ -1934,7 +1934,7 @@ async def _assert_approval_token(world, prepared):
     (slot,) = snapshot.declared_receivers
     mounted = await mounted_room_credential(
         world.deps.anthropic,
-        vault_id=snapshot.receiver_vault_id,
+        vault_ids=[snapshot.receiver_vault_id],
         tenant_id=world.room.tenant_id,
         account_id=admission.account_id,
         agent_id=derive_agent_uuid(tenant_id=world.room.tenant_id, ma_agent_id=admission.agent.id),

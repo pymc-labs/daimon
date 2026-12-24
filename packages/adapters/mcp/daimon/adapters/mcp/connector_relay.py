@@ -503,13 +503,15 @@ class ConnectorRelay:
         raw_body: bytes,
         *,
         connection: bool = False,
+        by_rule: bool = False,
     ) -> Response:
         """Answer one message of a verified turn. `connection` is a call through the declared
-        server's connection, whose own gate has let it through."""
+        server's connection, whose own gate has let it through; `by_rule` a change that gate
+        lets run without a card."""
         method = str(message["method"])
         turn, credential = relay_turn(claims), session_credential(claims)
         if connection and credential is not None:
-            credential = replace(credential, connection=True)
+            credential = replace(credential, connection=True, by_rule=by_rule)
         declared = any(door.name == key for door in self._settings.mcp_identity.doors)
         hosted_request = claims.get("no_confirmation_surface") is True and "id" in message
         # Unsupported probes are protocol answers and need no discovery or alert.

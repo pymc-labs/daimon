@@ -2531,3 +2531,5 @@ class WriteProofRow(_ProofValue):
     finished_at: datetime | None
     unconfirmed_at: datetime | None
     receipt: ProofReceipt | None
+    allowed_by: Literal["rule"] | None = None
+    """What allowed the write when no person pressed a card: "rule", an admin's full access."""

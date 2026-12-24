@@ -89,8 +89,10 @@ class DoorSender:
         self.transport = transport
         self.routes: Routes | None = None
 
-    def open(self, server: DoorServer, caller: Person | AgentTurn, limits: Limits) -> _Session:
-        return _Session(self, server, caller, limits)
+    def open(
+        self, server: DoorServer, caller: Person | AgentTurn, limits: Limits, *, by_rule: bool
+    ) -> _Session:
+        return _Session(self, server, caller, limits, by_rule)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,7 @@ class _Session:
     server: DoorServer
     caller: Person | AgentTurn
     limits: Limits
+    by_rule: bool
 
     @property
     def instructions(self) -> str | None:
@@ -165,7 +168,7 @@ class _Session:
         }
         raw = json.dumps(message).encode()
         response = await routes.relay.answer(
-            self.server.name, claims, message, raw, connection=True
+            self.server.name, claims, message, raw, connection=True, by_rule=self.by_rule
         )
         return _result(bytes(response.body))
 

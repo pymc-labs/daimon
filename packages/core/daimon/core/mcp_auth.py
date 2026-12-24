@@ -444,6 +444,8 @@ class SessionCredential:
     """The call came through the server's connection. The person's reach, the agent's setting and
     the room have let it through, so neither the declaration's agents nor what was attached to
     the session when it was made counts."""
+    by_rule: bool = False
+    """An admin gave the tool full access, so the change needs no press on a card."""
 
 
 class _InvalidDoorCredential(ValueError):
