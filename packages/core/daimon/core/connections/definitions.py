@@ -161,7 +161,7 @@ def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
         )
         or any(
             path == urlsplit(relay_url(public_url, server.name)).path
-            for server in (*settings.mcp_identity.doors, *settings.mcp_identity.ordinary_servers)
+            for server in declared.every(settings.mcp_identity)
         )
     )
 

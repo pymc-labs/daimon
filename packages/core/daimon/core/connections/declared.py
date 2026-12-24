@@ -41,6 +41,11 @@ _NEEDS_A_YES: Final = frozenset({"needs_a_person", "file_edit"})
 """The kinds of tool that never run without a person's yes, whatever level an admin gives."""
 
 
+def every(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
+    """Every server the operator declared, a connection or not."""
+    return [*identity.doors, *identity.ordinary_servers]
+
+
 def _signed(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
     return [*identity.doors, *(s for s in identity.ordinary_servers if s.auth == "signed")]
 
@@ -57,6 +62,14 @@ def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdent
 
 def _kept_to_spaces(server: SignedIdentityServer) -> bool:
     return isinstance(server, DoorServer)
+
+
+def reads_of(identity: McpIdentitySettings) -> list[tuple[SignedIdentityServer, frozenset[str]]]:
+    """The servers kept to Spaces, each with the tools its declaration says only read."""
+    return [
+        (server, frozenset(name for name, kind in server.door.tools if kind == "read"))
+        for server in identity.doors
+    ]
 
 
 def agrees(server: SignedIdentityServer, conn: ConnectionRow) -> bool:
@@ -224,10 +237,12 @@ __all__ = [
     "Limit",
     "add_new",
     "agrees",
+    "every",
     "fit",
     "limits",
     "looks_declared",
     "own_card_server",
+    "reads_of",
     "refresh",
     "server_of",
     "servers",
