@@ -96,11 +96,29 @@ class GivenConnection:
         async with self.sessions.begin() as session:
             await review.note_listing(session, self.conn, self.server.tools)
 
+    async def approve(self) -> None:
+        """An admin approves the tools as the server lists them now."""
+        async with self.sessions.begin() as session:
+            await _approve(session, self.conn, self.server, self.admin)
+
     async def records(self) -> list[tuple[str, str]]:
         """Each recorded use: `connection/tool` and how it ended."""
         async with self.sessions() as session:
             events = await list_events(session, tenant_id=self.conn.tenant_id)
         return [(e.tool_name, e.reason) for e in events if e.operation == "connection_call"]
+
+
+async def _approve(
+    session: AsyncSession, conn: store.ConnectionRow, server: FakeServer, admin: uuid.UUID
+) -> None:
+    await review.note_listing(session, conn, server.tools)
+    for listed in server.tools:
+        reads = listed.get("annotations", {}).get("readOnlyHint")
+        kind: store.ToolKind = "read" if reads else "change"
+        await store.set_tool(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, name=str(listed["name"]),
+            state="approved", kind=kind, by=admin, now=datetime.now(UTC), digest=None,
+        )  # fmt: skip
 
 
 async def give_connection(
@@ -116,7 +134,7 @@ async def give_connection(
     key: str | None = "shared-key",
 ) -> GivenConnection:
     """A connection on `server`, with connections on, given to the agent as `name`."""
-    fernet, now = make_fernet(), datetime.now(UTC)
+    fernet = make_fernet()
     client = build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
     wire = httpx.MockTransport(server)
@@ -138,20 +156,7 @@ async def give_connection(
             await store.set_key(session, **ids, ciphertext=encrypt_token(fernet, key))
         await store.set_changes(session, **ids, changes=changes)
         await store.give_agent(session, **ids, agent_id=agent_id, name=name, given_by=None)
-        await review.note_listing(session, conn, server.tools)
-        for listed in server.tools:
-            kind: store.ToolKind = "read" if "annotations" in listed else "change"
-            named = str(listed["name"])
-            await store.set_tool(
-                session,
-                **ids,
-                name=named,
-                state="approved",
-                kind=kind,
-                by=admin,
-                now=now,
-                digest=None,
-            )
+        await _approve(session, conn, server, admin)
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
     return GivenConnection(sessions, deps, found, server, admin)

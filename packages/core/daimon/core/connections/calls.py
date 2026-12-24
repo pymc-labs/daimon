@@ -676,16 +676,23 @@ async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | No
 
 
 async def readable(
-    deps: CallDeps, caller: ByAgent, connection_key: str, tool: str
+    deps: CallDeps,
+    caller: ByAgent,
+    connection_key: str,
+    tool: str,
+    *,
+    listed: Sequence[review.Listed] | None = None,
 ) -> review.Listed | Refused:
     """The tool as its server lists it now, where the agent may call it and it only reads: for
-    a use that checks its arguments or wording first. Nothing is recorded."""
+    a use that checks its arguments or wording first. `listed` is what the server lists for a
+    watch that reads with its owner's own key. Nothing is recorded."""
     try:
         reach = await _reach(deps, caller, connection_key[:_KEY_LIMIT])
         if (gate := decide_read(reach)).verdict == "refuse":
             raise _Stop(gate.code, gate.text)
         assert reach is not None, "a missing reach was refused above"
-        listed = await _listed(deps, caller, reach, patient=True)
+        if listed is None:
+            listed = await _listed(deps, caller, reach, patient=True)
         rows = await _tool_rows(deps, reach.connection)
         standing = review.tool_standing(reach, listed, rows, tool)
         if (decision := decide_call(reach, standing)).verdict == "refuse":
