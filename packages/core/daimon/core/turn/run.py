@@ -2679,7 +2679,7 @@ async def run_prepared_turn_impl(
                         revision = admission.backend_revision
                         hosted_stamp = (
                             grant is None
-                            and prepared.hosted_receiver_mounted
+                            and prepared.hosted_reads_company_data
                             and mapping_id is None
                             and session_id == prepared.ma_session_id
                             and not unattended

@@ -259,7 +259,7 @@ class PreparedTurn:
     _builtins_withheld: bool = field(default=False, kw_only=True, compare=False, repr=False)
 
     @property
-    def hosted_receiver_mounted(self) -> bool:
+    def hosted_reads_company_data(self) -> bool:
         return bool(self.hosted_receiver_names)
 
 

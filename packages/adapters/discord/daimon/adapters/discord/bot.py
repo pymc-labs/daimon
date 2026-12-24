@@ -7260,12 +7260,12 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
-        if prepared.hosted_receiver_mounted:
+        if prepared.hosted_reads_company_data:
             prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
 
         direct_mention_message_id = (
             str(request.message_id)
-            if (not hosted_receiver_backend or prepared.hosted_receiver_mounted)
+            if (not hosted_receiver_backend or prepared.hosted_reads_company_data)
             and typed_mention(self.user)
             and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
             else None
