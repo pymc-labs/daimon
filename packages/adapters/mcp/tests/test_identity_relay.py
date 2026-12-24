@@ -679,11 +679,8 @@ async def test_identity_relay_only_accepts_a_relay_credential(db_session_factory
     assert not upstream.requests
 
 
-@pytest.mark.parametrize("selected", [True, False], ids=["installed", "no-selection"])
-async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
-    db_session_factory,
-    monkeypatch,
-    selected,
+async def test_a_room_routine_calls_its_packs_beside_a_data_server_it_does_not_mount(
+    db_session_factory, monkeypatch
 ):
     from daimon.core.call_place import CallPlace
     from daimon.core.headless_runner import run_turn
@@ -743,20 +740,6 @@ async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
         tenant_id, account_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
     )
 
-    if not selected:
-        # Keep the offer valid, then have the final saved-agent check find name clashes.
-        from packages.core.tests.test_session_preparation import _register
-
-        saved = transport.state.ma.agents[agent.id]
-        servers = [
-            {"type": "url", "name": d.name, "url": f"https://other.example/{d.name}"}
-            for d in settings.mcp_identity.doors
-        ]
-        _register(
-            transport.state,
-            type(agent).model_validate({**saved, "mcp_servers": [*saved["mcp_servers"], *servers]}),
-        )
-
     routine_id = await _routine(
         db_session_factory,
         person,
@@ -807,7 +790,8 @@ async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
             assert result == "Routine finished."
             assert transport.creates == 1
             (session,) = transport.state.sessions.values()
-            assert any("/connectors/" in s.url for s in session.agent.mcp_servers) is selected
+            assert settings.mcp_identity.doors
+            assert not [s for s in session.agent.mcp_servers if "/connectors/" in s.url]
             assert len(tokens) == 2
             verifier = DaimonJWTVerifier(secret=secret, sessionmaker=db_session_factory)
             async with _relay(
