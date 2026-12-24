@@ -73,7 +73,9 @@ async def set_agent_rule(
             url = (
                 existing.server_url
                 if existing is not None and rule is None
-                else tool_server_url(target.agent, tool)
+                else await tool_server_url(
+                    session, tenant_id=actor.tenant_id, agent=target.agent, tool_key=tool
+                )
             )
         except ChannelChangeRefused as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc

@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, Final, Literal, cast
@@ -71,6 +71,12 @@ from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import (
     lock_agent_names,
     lock_member_copies,
+)
+from daimon.core.agent_servers import (
+    AgentServer,
+    definition_servers,
+    given_by_agent,
+    given_servers,
 )
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
@@ -191,16 +197,18 @@ class AgentInfo(BaseModel):
         *,
         sync_warnings: list[SyncRepoFailure] | None = None,
         skill_titles: Mapping[str, str] | None = None,
+        given: Sequence[AgentServer] = (),
     ) -> AgentInfo:
         titles = skill_titles or {}
+        servers = (*definition_servers(agent), *given)
         return cls(
             name=agent.name,
             id=agent.id,
             description=agent.description,
             model=model_choice_id(agent.model),
             created_at=agent.created_at,
-            mcp_servers=[AgentMcpServerInfo(name=s.name, url=s.url) for s in agent.mcp_servers],
-            mcp_server_names=[s.name for s in agent.mcp_servers],
+            mcp_servers=[AgentMcpServerInfo(name=s.name, url=s.address) for s in servers],
+            mcp_server_names=[s.name for s in servers],
             skills=[
                 AgentSkillInfo(
                     type=sk.type,
@@ -273,7 +281,11 @@ async def _build_agent_info(
     skill_titles, _truncated = await resolve_custom_skill_titles(
         runtime.client, agents=[agent], tenant_id=tenant_id, sessions=runtime.session_factory
     )
-    return AgentInfo.from_ma(agent, sync_warnings=sync_warnings, skill_titles=skill_titles)
+    async with runtime.session_factory() as session:
+        given = await given_servers(session, tenant_id=tenant_id, agent_id=agent.id)
+    return AgentInfo.from_ma(
+        agent, sync_warnings=sync_warnings, skill_titles=skill_titles, given=given
+    )
 
 
 async def _with_web_url(
@@ -461,8 +473,10 @@ async def _list_agents_impl(
         runtime.client, agents=rows, tenant_id=auth.tenant_id, sessions=runtime.session_factory
     )
     owners = await owner_labels(runtime, auth, [a.id for a in rows])
+    async with runtime.session_factory() as session:
+        given = await given_by_agent(session, tenant_id=auth.tenant_id)
     infos = [
-        AgentInfo.from_ma(a, skill_titles=skill_titles).model_copy(
+        AgentInfo.from_ma(a, skill_titles=skill_titles, given=given.get(a.id, ())).model_copy(
             update={"owned_by_you": owned_in(owned, auth, a.id), "owner": owners.get(a.id)}
         )
         for a in rows

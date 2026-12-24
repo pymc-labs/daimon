@@ -64,6 +64,7 @@ from daimon.core.connections.upstream import (
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
+from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.mcp_skills.manifest import (
     SkillEntry,
     SkillRejected,
@@ -858,46 +859,70 @@ async def list_skills(
     return await _shown(reach, work)
 
 
+async def _skill_of(deps: CallDeps, channel: Channel, reach: Reach, skill: str) -> SkillEntry:
+    """The one approved skill `skill` names, by its name or address."""
+    conn = reach.connection
+    entries = _entries(await _skills_raw(channel, conn))
+    found = [e for e in entries if skill in (e.uri, e.name)]
+    if len(found) != 1:
+        raise _Stop(
+            "no_such_tool",
+            f"{conn.name} has no skill by that name."
+            if not found
+            else f"{conn.name} has more than one skill by that name. Use its address.",
+        )
+    visible = await _visible(deps, reach, entries)
+    if (gate := decide_read(reach, skill_approved=found[0] in visible)).verdict == "refuse":
+        raise _Stop(gate.code, gate.text)
+    return found[0]
+
+
+async def _skill_file(channel: Channel, conn: ConnectionRow, entry: SkillEntry, path: str) -> bytes:
+    file = next((f for f in entry.files if f.path == path), None)
+    if file is None:
+        files = ", ".join(f.path for f in entry.files)
+        raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
+    content = await _reading(
+        conn, fetch_resource(channel.http, channel.endpoint, file.uri, size=file.size)
+    )
+    try:
+        verify_file(file, content)
+        if path == "SKILL.md":
+            await asyncio.to_thread(verify_frontmatter, entry, content)
+    except SkillRejected as err:
+        # The skill changed between the listing and the read: it waits for review again.
+        raise _Stop("skill_waiting", f"This skill on {conn.name} just changed. Try again.") from err
+    return content
+
+
 async def read_skill(
     deps: CallDeps, caller: Caller, connection_key: str, skill: str, path: str | None = None
 ) -> str | Refused:
     """One file of a skill (`SKILL.md` unless `path`), by the skill's name or address."""
 
     async def work(reach: Reach) -> str:
-        conn = reach.connection
         async with AsyncExitStack() as stack:
             channel = await _channel(deps, caller, reach, stack)
-            entries = _entries(await _skills_raw(channel, conn))
-            found = [e for e in entries if skill in (e.uri, e.name)]
-            if len(found) != 1:
-                raise _Stop(
-                    "no_such_tool",
-                    f"{conn.name} has no skill by that name."
-                    if not found
-                    else f"{conn.name} has more than one skill by that name. Use its address.",
-                )
-            entry = found[0]
-            visible = await _visible(deps, reach, entries)
-            if (gate := decide_read(reach, skill_approved=entry in visible)).verdict == "refuse":
-                raise _Stop(gate.code, gate.text)
-            wanted = path or "SKILL.md"
-            file = next((f for f in entry.files if f.path == wanted), None)
-            if file is None:
-                files = ", ".join(f.path for f in entry.files)
-                raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
-            content = await _reading(
-                conn, fetch_resource(channel.http, channel.endpoint, file.uri, size=file.size)
-            )
-        try:
-            verify_file(file, content)
-            if wanted == "SKILL.md":
-                await asyncio.to_thread(verify_frontmatter, entry, content)
-        except SkillRejected as err:
-            # The skill changed between the listing and the read: it waits for review again.
-            raise _Stop(
-                "skill_waiting", f"This skill on {conn.name} just changed. Try again."
-            ) from err
-        return _as_text(content)
+            entry = await _skill_of(deps, channel, reach, skill)
+            return _as_text(await _skill_file(channel, reach.connection, entry, path or "SKILL.md"))
+
+    return await _used(deps, caller, connection_key, READ_SKILL, work)
+
+
+async def copy_skill(
+    deps: CallDeps, caller: Caller, connection_key: str, skill: str
+) -> ServerSkill | Refused:
+    """A whole skill, every file as reviewed, for an agent to keep as its own."""
+
+    async def work(reach: Reach) -> ServerSkill:
+        async with AsyncExitStack() as stack:
+            channel = await _channel(deps, caller, reach, stack)
+            entry = await _skill_of(deps, channel, reach, skill)
+            files = {
+                file.path: await _skill_file(channel, reach.connection, entry, file.path)
+                for file in entry.files
+            }
+        return ServerSkill(entry, files)
 
     return await _used(deps, caller, connection_key, READ_SKILL, work)
 
@@ -947,6 +972,7 @@ async def read_knowledge(
 
 
 __all__ = [
+    "copy_skill",
     "AGENT_LIMITS",
     "KNOWLEDGE_MAX_BYTES",
     "LISTING_LIMITS",

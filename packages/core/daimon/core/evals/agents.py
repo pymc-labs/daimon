@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from itertools import chain
 
 from anthropic import AsyncAnthropic
+from daimon.core.agent_servers import definition_servers, given_by_agent
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.evals.format import JsonObject
 from daimon.core.routine_service import isolation_view_loader
@@ -34,7 +36,7 @@ def agent_lookup(
 
 
 ServerLookup = Callable[[uuid.UUID], Awaitable[list[str]]]
-"""The URLs of the MCP servers a workspace's agents connect."""
+"""The URLs of the servers a workspace's agents reach, by their definition or as given."""
 
 
 def server_lookup(
@@ -42,6 +44,9 @@ def server_lookup(
 ) -> ServerLookup:
     async def lookup(tenant_id: uuid.UUID) -> list[str]:
         agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
-        return [server.url for agent in agents for server in agent.mcp_servers]
+        async with sessions() as session:
+            given = await given_by_agent(session, tenant_id=tenant_id)
+        held = (server for agent in agents for server in definition_servers(agent))
+        return [server.address for server in (*held, *chain.from_iterable(given.values()))]
 
     return lookup

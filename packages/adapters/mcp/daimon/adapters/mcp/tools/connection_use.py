@@ -29,14 +29,22 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
-from daimon.core.connections.calls import ByAgent, CallDeps, Result
+from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
 from daimon.core.connections.decide import Via
+from daimon.core.connections.model import Reach
+from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_consents
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
 
 NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
+ANOTHER_AGENT = (
+    "A skill from a connection is added by the agent that was given it. Ask that agent in chat."
+)
+NOT_GIVEN = (
+    "Only a skill of a connection given to this agent can be added. An admin can give it one."
+)
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
 
 
@@ -104,6 +112,26 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     )
 
 
+async def copy_given_skill(
+    runtime: McpRuntime, auth: AuthIdentity, *, agent_id: str, connection: str, skill: str
+) -> ServerSkill:
+    """A skill of a connection given to the calling agent, for it to keep. Never one of a
+    person's own connection: what an agent keeps, everyone who talks to it reads."""
+    deps, asking = await _asks(runtime, auth)
+    if asking.turn.agent_id != agent_id:
+        raise ToolError(ANOTHER_AGENT)
+    reach = (await _use(deps, asking)).find(connection)
+    if not isinstance(reach, Reach):
+        raise ToolError(reach.text)
+    if not reach.given:
+        raise ToolError(NOT_GIVEN)
+    verdict = inner_verdict(deps.upstream.sessions, runtime.settings.tool_safety, asking.turn)
+    copied = await copy_skill(deps, ByAgent(asking.turn, verdict), connection, skill)
+    if not isinstance(copied, ServerSkill):
+        raise ToolError(copied.text)
+    return copied
+
+
 async def use_my_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> str:
     """Keep the person's yes for this conversation, once their press on the card is proven."""
     deps, asking = await _asks(runtime, auth)
@@ -140,6 +168,7 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 __all__ = [
     "NOT_AN_AGENT",
     "NOT_SET_UP",
+    "copy_given_skill",
     "look",
     "register_connection_use_tools",
     "use_my_connections_impl",

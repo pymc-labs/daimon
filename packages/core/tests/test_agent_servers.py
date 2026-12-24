@@ -6,11 +6,14 @@ import uuid
 
 import pytest
 from daimon.core.agent_servers import definition_may_hold, servers_of
+from daimon.core.channel_settings import ChannelChangeRefused, tool_server_url
 from daimon.core.config import SignedIdentityServer
+from daimon.core.evals.agents import server_lookup
 from daimon.core.stores import connections as store
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -107,3 +110,15 @@ async def test_servers_of_when_an_agent_has_both_kinds_then_lists_both_with_thei
     assert papers.allows("search"), "an approved read"
     assert not papers.allows("save"), "the connection takes reads only"
     assert not papers.allows("old") and not papers.allows("new"), "nothing unreviewed"
+
+    async with committing_sessionmaker() as session:
+        ids = {"tenant_id": tenant.id, "agent": agent}
+        url = await tool_server_url(session, **ids, tool_key="papers/search")
+        assert url == papers.address, "a tool rule may name a given connection's tool"
+        with pytest.raises(ChannelChangeRefused):
+            await tool_server_url(session, **ids, tool_key="unknown/search")
+    client = build_fake_anthropic(
+        make_fake_ma_handler(FakeMAState(agents={AGENT: agent.model_dump(mode="json")}))
+    )
+    reached = await server_lookup(committing_sessionmaker, client)(tenant.id)
+    assert papers.address in reached, "an eval may not use a given connection's live address"
