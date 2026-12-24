@@ -43,7 +43,6 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
-from daimon.core._models import ConnectionConsent
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
@@ -72,7 +71,8 @@ from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.applications import Starlette
 
 from .test_watch_polling import attended_owner, runtime_watch  # noqa: F401
@@ -1277,13 +1277,17 @@ async def test_making_a_watch_on_a_connection_is_its_owner_s_yes_for_that_watch_
     with pytest.raises(ToolError, match="paused"):
         await create(bridge)
     async with bridge.runtime.session_factory() as db:
-        every = await db.scalars(select(ConnectionConsent).filter_by(kind="watch"))
-    assert [c.place_id for c in every] == [str(created.watch_id)], "a watch never made has no yes"
+        assert await watch_yeses(db) == [str(created.watch_id)], "a watch never made has no yes"
+
+
+async def watch_yeses(db: AsyncSession) -> list[str]:
+    found = await db.scalars(text("SELECT place_id FROM connection_consents WHERE kind = 'watch'"))
+    return list(found)
 
 
 async def no_yes_at_all(fx: SimpleNamespace) -> None:
     async with fx.runtime.session_factory() as db:
-        assert not list(await db.scalars(select(ConnectionConsent).filter_by(kind="watch")))
+        assert not await watch_yeses(db)
         assert not await db.scalar(
             text("SELECT count(*) FROM watches WHERE id <> :n"), {"n": fx.native.id}
         ), "no watch"
