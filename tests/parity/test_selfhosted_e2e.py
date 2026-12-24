@@ -590,19 +590,13 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
     assert not await e2e.estimated()
 
 
-@pytest.mark.parametrize("connections", ["off", "on"])
 @pytest.mark.parametrize("bundle", [False, True])
-async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_few_tools(
-    e2e: E2E, bundle: bool, connections: str
+async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_memory(
+    e2e: E2E, bundle: bool
 ) -> None:
     """`daimon sessions create` then `daimon run`, twice, as the CLI drives them: an agent
-    marked isolated has no Daimon tools but its own memory, as Claude mounts its store, and
-    the tools that use connections where they are on; a bundle's conversation has neither."""
-    async with e2e.sessionmaker.begin() as db:
-        await set_feature_value(
-            db, tenant_id=e2e.tenant_id, target=FeatureTarget("workspace"), key="connections",
-            value=connections, set_by=None, surface="cli",
-        )  # fmt: skip
+    marked isolated has no Daimon tools but its own memory, as Claude mounts its store; a
+    bundle's conversation has neither."""
     agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
     agent = await agents.resolve(scope, "e2e")
     marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
@@ -643,11 +637,42 @@ async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_few
     assert len(starts) == 2
     for start in starts:
         tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-        kept = {*HOST_MEMORY_TOOLS} | (CONNECTION_USE_TOOLS if connections == "on" else set())
-        own = {f"daimon-mcp__{name}" for name in kept if not bundle}
+        own = {f"daimon-mcp__{name}" for name in HOST_MEMORY_TOOLS if not bundle}
         assert {name for name in tools if name.startswith("daimon")} == own, tools
     assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"
+
+
+@pytest.mark.parametrize("connections", ["off", "on"])
+async def test_a_persons_chat_with_an_isolated_agent_reaches_connections_where_they_are_on(
+    e2e: E2E, connections: str
+) -> None:
+    agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+    agent = await agents.resolve(scope, "e2e")
+    marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
+    await agents.update(scope, agent.ref, marked, expected=agent.revision, key="isolate")
+    async with e2e.sessionmaker.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=e2e.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value=connections,
+            set_by=None,
+            surface="cli",
+        )
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hi")
+
+    assert reply.outcome.state.error is None
+    [start] = e2e.pi.records("start")
+    tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+    kept = {*HOST_MEMORY_TOOLS} | (CONNECTION_USE_TOOLS if connections == "on" else set())
+    assert {name for name in tools if name.startswith("daimon")} == {
+        f"daimon-mcp__{name}" for name in kept
+    }
 
 
 async def test_the_clis_sessions_create_and_run_reach_a_self_hosted_reply(
