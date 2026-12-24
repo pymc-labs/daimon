@@ -1,6 +1,7 @@
 """What the one card that connects a server does, the same in every chat: from the card to the
 work that goes on. Each adapter's tests run `CONTRACT` through its own drawing and presses, in a
-channel and in a private chat, and `PRIVATE_CONTRACT` where a private chat goes on by itself."""
+channel and in a private chat, and `PERSONAL_CONTRACT` where a private chat goes on by itself.
+`PRIVATE_CONTRACT` adds the rules of a chat Daimon keeps a conversation for (Discord, Slack)."""
 
 from __future__ import annotations
 
@@ -416,15 +417,10 @@ class _AsksFirst(httpx.AsyncByteStream):
         yield sse_response(turn_events(agent_text=ANSWER)).content
 
 
-async def private_rooms(
-    sessions: async_sessionmaker[AsyncSession],
-    people: dict[Who, Person],
-    *,
-    workspace_id: str,
-    channels: dict[Who, str],
-    routes: dict[Who, str],
+async def private_turns(
+    sessions: async_sessionmaker[AsyncSession], people: dict[Who, Person]
 ) -> PrivateRooms:
-    """Each person's private conversation with `AGENT`, moved from the channel `SOURCE`."""
+    """The turns `AGENT` runs for these people, with no conversation yet."""
     tenant_id = people["member"].tenant_id
     async with sessions.begin() as session:
         tenant = await get_tenant(session, tenant_id)
@@ -470,6 +466,20 @@ async def private_rooms(
         ),
     )
     rooms = PrivateRooms(deps, sent, {}, calls)
+    return rooms
+
+
+async def private_rooms(
+    sessions: async_sessionmaker[AsyncSession],
+    people: dict[Who, Person],
+    *,
+    workspace_id: str,
+    channels: dict[Who, str],
+    routes: dict[Who, str],
+) -> PrivateRooms:
+    """Each person's private conversation with `AGENT`, moved from the channel `SOURCE`."""
+    rooms = await private_turns(sessions, people)
+    deps, tenant_id = rooms.turns, people["member"].tenant_id
     for who, person in people.items():
         user = person.platform_user_id
         admission = await admit(
@@ -581,17 +591,22 @@ def _over_after_the_press(end: _PrivateRule) -> _PrivateRule:
     return rule
 
 
-_ENDS: Final = (_switched_off, _deleted, _sealed)
-PRIVATE_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
+PERSONAL_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
     *(_goes_on(wants) for wants in ("none", "key", "person")),
     pressed_twice_goes_on_once,
-    *(_over(end) for end in _ENDS),
-    *(_over_after_the_press(end) for end in _ENDS),
+    _over(_switched_off),
+    _over_after_the_press(_switched_off),
+)
+#: A chat Daimon keeps a conversation for may also be deleted, or its source channel sealed.
+PRIVATE_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
+    *PERSONAL_CONTRACT,
+    *(rule(end) for rule in (_over, _over_after_the_press) for end in (_deleted, _sealed)),
 )
 
 __all__ = [
     "AGENT",
     "CONTRACT",
+    "PERSONAL_CONTRACT",
     "PRIVATE_CONTRACT",
     "WORK",
     "Card",
@@ -601,4 +616,5 @@ __all__ = [
     "Who",
     "asked",
     "private_rooms",
+    "private_turns",
 ]

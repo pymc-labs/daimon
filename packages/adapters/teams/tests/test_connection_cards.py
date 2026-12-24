@@ -8,6 +8,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -24,6 +25,7 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Actor, Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -39,16 +41,20 @@ from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.tool_safety import ToolCall
 from daimon.testing.connect_contract import (
     AGENT,
     CONTRACT,
     EVERYONE,
     ME,
+    PERSONAL_CONTRACT,
     Card,
     Places,
+    PrivateRooms,
     Told,
     Who,
     asked,
+    private_turns,
 )
 from daimon.testing.connection_server import (
     KEY,
@@ -79,6 +85,7 @@ from .conftest import (
     assert_teams_accepts,
     build_teams_runtime,
     make_invoke,
+    make_message_activity,
     post_activity,
     running_service,
     settle,
@@ -124,8 +131,7 @@ class Scene:
         return self.wire.server
 
     def person(self, who: Who) -> Person:
-        user = ADMIN if who == "admin" else MEMBER
-        return Person(TENANT, self.accounts[user], "teams", user, ENTRA_TENANT_ID)
+        return _person(who, self.accounts)
 
     def places(self, who: Who = "member") -> Places:
         return {
@@ -151,40 +157,44 @@ class Scene:
 
     async def send(self, name: str, value: dict[str, object], who: Who, chat: str) -> Any:
         user = ADMIN if who == "admin" else MEMBER
-        invoke = make_invoke(name, value, user=user, chat=chat, kind="channel")
+        kind = "channel" if chat.startswith("19:") else "personal"
+        invoke = make_invoke(name, value, user=user, chat=chat, kind=kind)
         return await answered_in_time(post_activity(self.service, invoke))
 
     async def click(
-        self, who: Who, row: CredentialRequestRow, label: str, *, chat: str = THREAD_ID
+        self, who: Who, row: CredentialRequestRow, label: str, *, chat: str | None = None
     ) -> Any:
         """Teams' answer to a press on the card as posted: an old copy may be pressed too."""
         [action] = [a for a in _actions(self.posted(row)) if a["title"] == label]
+        chat = chat or row.channel_id
         if action["type"] == "Action.Execute":
             value: dict[str, object] = {"action": action, "trigger": "manual"}
             return await self.send("adaptiveCard/action", value, who, chat)
         return await self.send("task/fetch", {"data": action["data"]}, who, chat)
 
-    async def enter(self, who: Who, form: dict[str, Any], key: str) -> Any:
+    async def enter(
+        self, who: Who, form: dict[str, Any], key: str, *, chat: str = THREAD_ID
+    ) -> Any:
         """The key form, sent as Teams sends it: the button's data and the typed field."""
         [save] = _actions(_dialog(form))
-        return await self.send(
-            "task/submit", {"data": save["data"] | {"secret": key}}, who, THREAD_ID
-        )
+        return await self.send("task/submit", {"data": save["data"] | {"secret": key}}, who, chat)
 
     async def press(
         self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
     ) -> Told:
-        before = len(self.teams.private_requests)
+        before = len(self.told_alone())
         answer = await self.click(who, row, label)
         if key is not None and _asks(answer):
-            answer = await self.enter(who, answer, key)
+            answer = await self.enter(who, answer, key, chat=row.channel_id)
         await settle(self.service.turns)
-        told = [_told(answer), *(_link_or_words(_card_of(r.body)) for r in self._private(before))]
+        after = self.told_alone()[before:]
+        told = [_told(answer), *(_link_or_words(_card_of(r.body)) for r in after)]
         link = next((t.link for t in told if t.link), None)
         return Told("" if link else "\n".join(t.words for t in told if t.words), link)
 
-    def _private(self, start: int) -> list[Any]:
-        return self.teams.private_requests[start:]
+    def told_alone(self) -> list[Any]:
+        """Each message only the presser reads."""
+        return self.teams.private_requests
 
     async def used(self, row: CredentialRequestRow) -> bool:
         async with self.deps.upstream.sessions() as session:
@@ -201,6 +211,37 @@ class Scene:
         once = self.service.turns._run_cards  # pyright: ignore[reportPrivateUsage]
         assert once is not None
         await once()
+
+
+@dataclass
+class _Private(Scene):
+    """A 1:1 chat of each person with the agent, and the app that goes on there."""
+
+    rooms: PrivateRooms = field(kw_only=True)
+
+    def places(self, who: Who = "member") -> Places:
+        chat = DIRECT_CHAT_ID if who == "member" else "a:admins-chat"
+        return {
+            "channel_id": chat, "parent_channel_id": chat,
+            "origin_thread_id": chat, "posted_message_id": _CARD_ID,
+        }  # fmt: skip
+
+    def told_alone(self) -> list[Any]:
+        assert not self.teams.private_requests, "a 1:1 chat needs no message for one reader"
+        return [r for r in self.teams.activity_requests if r.method == "POST"]
+
+    async def poll(self) -> list[str]:
+        turns, before = self.service.turns, len(self.teams.activity_requests)
+        await poll_wakes_once(
+            self.deps.upstream.sessions,
+            platform="teams",
+            open_thread=turns._open_wake_thread,
+            now=datetime.now(UTC),  # pyright: ignore[reportPrivateUsage]
+        )
+        await settle(turns)
+        sent = self.teams.activity_requests[before:]
+        assert all(f"/{DIRECT_CHAT_ID}/" in r.url for r in sent), "in the person's own chat"
+        return [str(r.body["text"]) for r in sent if r.body.get("text")]
 
 
 def _card_of(body: dict[str, object]) -> dict[str, Any]:
@@ -258,11 +299,16 @@ def _told(answer: Any) -> Told:
     return _link_or_words(_dialog(answer))
 
 
-@pytest.fixture
-async def scene(
-    service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+def _person(who: Who, accounts: dict[str, uuid.UUID]) -> Person:
+    user = ADMIN if who == "admin" else MEMBER
+    return Person(TENANT, accounts[user], "teams", user, ENTRA_TENANT_ID)
+
+
+@asynccontextmanager
+async def _scene(
+    sessions: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake, *, private: bool
 ) -> AsyncIterator[Scene]:
-    sessions, wire, state = service_session_factory, _Wire(ConnectionServer()), FakeMAState()
+    wire, state = _Wire(ConnectionServer()), FakeMAState()
     key = Fernet.generate_key().decode()
     fernet = build_multifernet((key,))
     teams = teams_settings().model_copy(update={"admin_team_id": ADMIN_TEAM})
@@ -282,14 +328,21 @@ async def scene(
         await set_role(session, accounts[ADMIN], Role.ADMIN)
         await set_dm_enabled(session, tenant_id=TENANT, enabled=True)
         await agent_owners.set_owner(
-            session, tenant_id=TENANT,
+            session,
+            tenant_id=TENANT,
             agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=AGENT),
-            owner_account_id=accounts[MEMBER], source="created",
-        )  # fmt: skip
+            owner_account_id=accounts[MEMBER],
+            source="created",
+        )
         await set_feature_value(
-            session, tenant_id=TENANT, target=FeatureTarget("workspace"), key="connections",
-            value="on", set_by=None, surface="chat",
-        )  # fmt: skip
+            session,
+            tenant_id=TENANT,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
         await record_teams_installation(
             session, tenant_id=TENANT, team_id="19:team@thread.tacv2", group_id="g-1", name="Sim"
         )
@@ -317,15 +370,80 @@ async def scene(
     runtime = replace(
         base, settings=settings, connections=deps, turn_deps=replace(base.turn_deps, fernet=fernet)
     )
+    rooms = None
+    if private:
+        whos: tuple[Who, ...] = ("admin", "member")
+        rooms = await private_turns(sessions, {who: _person(who, accounts) for who in whos})
+        turns = replace(rooms.turns, fernet=fernet, settings=settings, public_url=f"{_ROOT}/mcp")
+        runtime = replace(runtime, anthropic=turns.anthropic, turn_deps=turns)
     async with running_service(runtime, teams_api_fake) as service:
-        yield Scene(service, deps, wire, teams_api_fake, accounts)
+        found = (service, deps, wire, teams_api_fake, accounts)
+        yield Scene(*found) if rooms is None else _Private(*found, rooms=rooms)
         wire.open.set()
         await settle(service.turns)
+
+
+@pytest.fixture
+async def scene(
+    service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+) -> AsyncIterator[Scene]:
+    async with _scene(service_session_factory, teams_api_fake, private=False) as found:
+        yield found
+
+
+@pytest.fixture
+async def private(
+    service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+) -> AsyncIterator[_Private]:
+    async with _scene(service_session_factory, teams_api_fake, private=True) as found:
+        assert isinstance(found, _Private)
+        yield found
 
 
 @pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
 async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
     await rule(scene)
+
+
+@pytest.mark.parametrize("rule", (*CONTRACT, *PERSONAL_CONTRACT), ids=lambda rule: rule.__name__)
+async def test_a_private_chat_does_what_a_channel_does_and_goes_on(
+    private: _Private, rule: Any
+) -> None:
+    await rule(private)
+
+
+@pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])
+async def test_a_private_chat_shows_the_approval_card_to_its_person_alone(
+    private: _Private, answer: int, result: str
+) -> None:
+    title = "A bug"
+    private.rooms.calls.append(
+        ToolCall(
+            tool_use_id="tu_1",
+            server_name="issues",
+            tool_name="create_issue",
+            input={"title": title},
+        )
+    )
+    message = make_message_activity(
+        text="file it", aad_object_id=MEMBER, conversation_id=DIRECT_CHAT_ID
+    )
+    await post_activity(private.service, message)
+    async with asyncio.timeout(10):
+        while not (cards := [r for r in private.told_alone() if "Approve" in repr(r.body)]):
+            await asyncio.sleep(0.01)
+    [card] = cards
+    assert_teams_accepts(card)
+    assert f"/{DIRECT_CHAT_ID}/" in card.url and title in repr(card.body), "in the private chat"
+    press: dict[str, object] = {
+        "action": _actions(_card_of(card.body))[answer],
+        "trigger": "manual",
+    }
+    await private.send("adaptiveCard/action", press, "admin", DIRECT_CHAT_ID)
+    assert private.rooms.answers() == [], "nobody else answers, an admin neither"
+    await private.send("adaptiveCard/action", press, "member", DIRECT_CHAT_ID)
+    await settle(private.service.turns)
+    assert private.rooms.answers() == [result], "the person's press is the answer"
 
 
 async def test_a_slow_server_is_waited_for_after_teams_was_answered(scene: Scene) -> None:

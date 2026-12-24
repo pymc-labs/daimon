@@ -115,6 +115,11 @@ class BotFrameworkAPI(StrictFake):
         return httpx.Response(200, json={})
 
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        roster = self.rosters.get(unquote(match[1]))
+        if roster is not None and match[2] not in {m["aadObjectId"] for m in roster}:
+            # Documented: 404 `MemberNotFoundInConversation`, for somebody not in it:
+            # https://learn.microsoft.com/microsoftteams/platform/bots/how-to/get-teams-context
+            return self.refuse(404, "The member is not in the conversation.")
         member = {"id": "29:member", "aadObjectId": match[2], "tenantId": self.tenant}
         return httpx.Response(200, json=member | {"userRole": "user"})
 

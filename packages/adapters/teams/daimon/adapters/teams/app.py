@@ -128,6 +128,7 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
+from daimon.core.dm_access import private_chat_over
 from daimon.core.dm_debounce import DmBursts, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
@@ -1785,7 +1786,9 @@ class TeamsApp:
         deps, role = self.runtime.turn_deps, await self._role(inbound)
         org, home_id = _requester_org(inbound)
         # Routed by its burst (`_answer_burst`); the pinned agent's grant is rechecked below.
-        personal = inbound.kind == "dm" and continuation is None and not inbound.setup_thread_id
+        # An answered request card goes on as the person's own next message would.
+        own = continuation is None or continuation.reason == "private_input_applied"
+        personal = inbound.kind == "dm" and own and not inbound.setup_thread_id
         try:
             admission = await admit(
                 deps,
@@ -1814,6 +1817,8 @@ class TeamsApp:
                 raise
             return
         if personal and not await self._personal_grant(inbound, tenant_id, admission):
+            if reraise:
+                raise AdmissionDenied(reason="invoker_not_allowed")
             return
         if continuation is not None:
             # A wake runs only as the agent it was queued for: refused before any card.
@@ -2477,6 +2482,18 @@ class TeamsApp:
             # Native current owner membership has no complete proof on this path.
             # Cancel before preparation or output; never redirect to another destination.
             raise AdmissionDenied(reason="invoker_not_allowed")
+
+        if row.reason == "private_input_applied":
+            async with self.runtime.sessionmaker() as session:
+                over = await private_chat_over(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=row.requester_account_id,
+                    platform="teams",
+                    scope_id=row.thread_id,
+                )
+            if over is not None:
+                raise AdmissionDenied(reason="invoker_not_allowed")
 
         handoff: HandoffFactory | None = None
         if row.reason == "task_handoff":

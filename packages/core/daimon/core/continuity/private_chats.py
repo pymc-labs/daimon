@@ -4,7 +4,8 @@ A channel's thread runs what a card lets go on as a turn of that thread. A priva
 thread: its scope (`dm:<uuid>`) names a conversation of one person, so the work goes on as the
 next turn of that conversation (`direct_messages.reply_to_dm_result` with `continues`), which
 admits the person again and runs under their fence. Timers of a private scope keep their own
-path (`scope_timers`).
+path (`scope_timers`). A Teams 1:1 chat is a thread of its own and has no such scope: its work
+goes on as a channel's does.
 """
 
 from __future__ import annotations
@@ -50,7 +51,8 @@ async def dispatch_private_continuations(
     async def still_open(row: TaskContinuationRow) -> DirectMessageRow | None:
         async with sessionmaker() as session:
             place = {"tenant_id": row.tenant_id, "account_id": row.requester_account_id}
-            if await private_chat_over(session, **place, scope_id=scope_id) is not None:
+            over = await private_chat_over(session, **place, platform=platform, scope_id=scope_id)
+            if over is not None:
                 return None
             return await get_conversation_by_scope(session, **place, scope_id=scope_id)
 

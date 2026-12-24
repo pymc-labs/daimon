@@ -466,6 +466,7 @@ async def _chat_over(deps: CallDeps, row: CredentialRequestRow) -> str | None:
             session,
             tenant_id=row.tenant_id,
             account_id=row.account_id,
+            platform=row.platform,
             scope_id=row.origin_thread_id or "",
         )
 

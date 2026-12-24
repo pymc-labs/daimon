@@ -57,12 +57,17 @@ from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.core.teams_threads import conversation_of, is_personal_chat
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
 DMS_OFF = "Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable."
+_TEAMS_CHATS_OFF = (
+    "Private chats with Daimon are off here.\n\n"
+    "Ask an admin to turn on Direct messages in settings."
+)
 SEALED_SINCE_MESSAGE = (
     "This DM was closed because its channel no longer lets its conversation move to a DM."
     "\n\nKeep working in that channel."
@@ -382,11 +387,21 @@ def source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow)
 
 
 async def private_chat_over(
-    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, scope_id: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    platform: str | None,
+    scope_id: str,
 ) -> str | None:
     """Why nothing may happen any more in the private conversation `scope_id` of this person, as
     they read it: it was deleted or replaced, DMs are off, or its source is sealed. None while
-    it is open, and for a thread that is no private conversation."""
+    it is open, and for a thread that is no private conversation. On Teams it is the 1:1 chat
+    itself, which Daimon keeps no conversation for, so only DMs being off ends it, and not a
+    setup conversation in it, which DMs being off leaves open."""
+    personal = platform == "teams" and scope_id != "" and is_personal_chat(scope_id)
+    if personal and conversation_of(scope_id) == scope_id:
+        return None if await dm_enabled(session, tenant_id=tenant_id) else _TEAMS_CHATS_OFF
     if not scope_id.startswith(DM_SCOPE_PREFIX):
         return None
     if not await dm_enabled(session, tenant_id=tenant_id):
