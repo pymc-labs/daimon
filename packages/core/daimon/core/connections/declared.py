@@ -21,6 +21,7 @@ from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentitySe
 from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.stores import agent_tool_rules
@@ -28,6 +29,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
 from daimon.core.stores.tenants import tenant_by_workspace
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -106,17 +108,27 @@ def looks_declared(
 async def refresh(
     sessions: async_sessionmaker[AsyncSession], identity: McpIdentitySettings
 ) -> None:
-    """Make every workspace's signed connections what this process's settings say."""
+    """Make every workspace's signed connections what this process's settings say. One that
+    fails is logged and keeps its rows until the next start, and the others go on: nothing is
+    sent for a row the settings do not agree with."""
     named = {(workspace, s.name) for s in servers(identity) for workspace in s.workspaces or ()}
     for workspace in sorted({workspace for workspace, _ in named}):
         platform, _, external_id = workspace.partition(":")
+        try:
+            async with sessions.begin() as session:
+                tenant = await tenant_by_workspace(
+                    session, platform=platform, external_id=external_id
+                )
+                if tenant is not None:
+                    await _put(session, tenant.id, _named_in(identity, workspace))
+        except (SQLAlchemyError, StoreError, OSError):
+            log.exception("connections.refresh_failed", workspace=workspace)
+    try:
         async with sessions.begin() as session:
-            tenant = await tenant_by_workspace(session, platform=platform, external_id=external_id)
-            if tenant is not None:
-                await _put(session, tenant.id, _named_in(identity, workspace))
-    async with sessions.begin() as session:
-        if withdrawn := await store.withdraw_signed(session, declared=named):
-            log.info("connections.withdrawn", count=withdrawn)
+            if withdrawn := await store.withdraw_signed(session, declared=named):
+                log.info("connections.withdrawn", count=withdrawn)
+    except (SQLAlchemyError, StoreError, OSError):
+        log.exception("connections.withdraw_failed")
 
 
 async def add_new(

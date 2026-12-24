@@ -37,6 +37,7 @@ from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from pydantic import JsonValue
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..stores.test_discord_raw_facts import FACTS
@@ -229,6 +230,27 @@ async def test_its_tools_wait_for_an_admin_and_one_that_asks_a_person_stays_so(
         rows = await store.list_tools(session, **ids)
     levels = {t.name: t.level for t in declared.within(place.deps.identity, conn, rows)}
     assert levels == {"summary": None, "book": "ask"}, "a level from before the setting is capped"
+
+
+class _FirstFails(async_sessionmaker[AsyncSession]):
+    """Sessions of a database that is away for the first transaction."""
+
+    failed = False
+
+    def begin(self):  # type: ignore[no-untyped-def]
+        if not self.failed:
+            self.failed = True
+            raise OperationalError("select", {}, ConnectionError("connection lost"))
+        return super().begin()
+
+
+async def test_a_workspace_that_cannot_be_read_at_the_start_does_not_stop_the_others(
+    place: Place,
+) -> None:
+    both: dict[str, JsonValue] = {**PACK, "workspaces": [ELSEWHERE, HERE]}
+    sessions = _FirstFails(**place.deps.sessions.kw)
+    await declared.refresh(sessions, _settings(both))
+    assert sessions.failed and list(await place.rows()) == ["team-pack"]
 
 
 @pytest.mark.parametrize("settings", [_settings(PACK), _settings()])
