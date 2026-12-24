@@ -1954,6 +1954,7 @@ class DaimonBot(commands.Bot):
                 platform="discord",
                 workspace_id=guild_id,
                 signup_credit=self.runtime.settings.billing.signup_credit,
+                identity=self.runtime.settings.mcp_identity,
             )
             await set_provision_status(
                 self.runtime.sessionmaker,

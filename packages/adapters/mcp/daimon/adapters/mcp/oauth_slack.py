@@ -479,6 +479,7 @@ def build_oauth_slack_routes(
             platform="slack",
             workspace_id=team_id,
             signup_credit=settings.billing.signup_credit,
+            identity=settings.mcp_identity,
         )
 
         expires_at = (

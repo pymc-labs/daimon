@@ -912,9 +912,9 @@ class TeamsApp:
             defaults_root=settings.defaults_root,
             deployment_default=self.runtime.deployment_default,
             public_url=public_url,
-            door_names=settings.mcp_identity.door_names,
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
+            identity=settings.mcp_identity,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
         )
 

@@ -160,6 +160,7 @@ from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.company_data_calls import CallLog
 from daimon.core.config import Settings, load_settings
+from daimon.core.connections import declared
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, build_writer_engine
@@ -525,6 +526,7 @@ def create_mcp_app(
                 if engine is not None
                 else nullcontext()
             ):
+                await declared.refresh(effective_sessionmaker, effective_settings.mcp_identity)
                 yield
         finally:
             mark_shutting_down()
