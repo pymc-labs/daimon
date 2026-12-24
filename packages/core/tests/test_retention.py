@@ -10,6 +10,7 @@ from daimon.core import retention
 from daimon.core._models import (
     AgentChatBundle,
     DirectMessageConversation,
+    DoorOffer,
     ErasureWork,
     RetentionRun,
     SecurityAuditEvent,
@@ -151,6 +152,35 @@ async def test_an_expired_report_bundle_is_deleted_and_a_live_one_kept(
 
     kept = list(await db_session.scalars(select(AgentChatBundle.content)))
     assert kept == [b"\x02"], "only the bundle past its expiry goes"
+
+
+async def test_an_expired_door_offer_is_deleted_and_a_fresh_one_kept(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    account = await make_account(db_session)
+    for subject, minutes_old in (("expired", 31), ("fresh", 29)):
+        seen_at = NOW - timedelta(minutes=minutes_old)
+        db_session.add(
+            DoorOffer(
+                tenant_id=account.tenant_id,
+                account_id=account.id,
+                conversation="dm:900",
+                agent_id=uuid.UUID(int=7),
+                server="records",
+                kind="file",
+                subject=subject,
+                facts={"title": subject},
+                asked_at=seen_at - timedelta(seconds=1),
+                seen_at=seen_at,
+            )
+        )
+    await db_session.flush()
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    assert list(await db_session.scalars(select(DoorOffer.subject))) == ["fresh"]
 
 
 async def test_zero_keeps_records_forever(

@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import discord
 import pytest
@@ -16,21 +16,38 @@ from daimon.adapters.discord.room_write_approval import RoomWriteApprovals, _sto
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.door_approval import run_id
+from daimon.core.door_execution import ExecutionRefused
 from daimon.core.door_issue import IssuedApproval
 from daimon.core.door_registration import registration_digest
-from daimon.core.door_write_face import Facts, Requester, ThreadApproval, render_stored_approval
+from daimon.core.door_write_face import (
+    Facts,
+    Notice,
+    PrivateApproval,
+    Requester,
+    ThreadApproval,
+    render_stored_approval,
+)
+from daimon.core.posted_controls.lifecycle import drain_card_edits, queue_card_edit
+from daimon.core.stores import mux_state, turn_origins
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
-from daimon.core.stores.domain import ProofEvidence
+from daimon.core.stores.domain import ProofEvidence, Role
 from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.mux_state import fixed_clock
-from daimon.testing.factories import make_platform_principal
+from daimon.core.turn.posture import PolicyApproval
+from daimon.testing.factories import bind_origin_to_lease, make_platform_principal
+from daimon.testing.turn_fakes import FakeAnthropic, YieldEvent, run_turn_on_leg
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Lease, Slot
 from sqlalchemy import event as sql_event
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 from packages.core.tests.factories.write_proofs import proof_evidence
-from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only
+from packages.core.tests.turn.conftest import make_end_turn, make_status_idle
+from packages.core.tests.turn.test_driver_policy_approval import _confirmations, _script
+from packages.core.tests.write_proof_support import LIVE, Case, at, compare, only, settlement
 
 
 def _text(view):
@@ -117,8 +134,34 @@ class DiscordTransport:
         )
 
 
+class PrivateTransport(DiscordTransport, discord.DMChannel):
+    """A real DMChannel as the gateway builds it: no server and no known recipient."""
+
+    guild = None
+
+    def __init__(self):
+        super().__init__()
+        self.guild = None
+        self.id = 33
+        self.recipients = []
+
+    def click(self, button, *, user=55, guild=None, channel=33, message=None):
+        return SimpleNamespace(
+            type=discord.InteractionType.component,
+            guild_id=guild,
+            channel_id=channel,
+            message=self.message if message is None else SimpleNamespace(id=message),
+            user=SimpleNamespace(id=user),
+            data={"custom_id": button.custom_id, "component_type": 2},
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        )
+
+
 @pytest.fixture
 async def card_case(db_committing_engine, db_clean, request):
+    mode = getattr(request, "param", None)
+    private = mode == "private"
+    thread = "dm:chat" if private else "22"
     server = DoorServer.model_validate(
         {
             "name": "sample",
@@ -140,7 +183,7 @@ async def card_case(db_committing_engine, db_clean, request):
                             ["person.n", "Number"],
                             ["person.note", "Note"],
                         ],
-                        "private": False,
+                        "private": private,
                     }
                 },
             },
@@ -151,7 +194,7 @@ async def card_case(db_committing_engine, db_clean, request):
         principal = await make_platform_principal(db, platform="discord", external_id="55")
     evidence = proof_evidence(principal.id)
     evidence["source"].update(
-        guild_id="11", parent_channel_id="33", thread_id="22", message_id="66"
+        guild_id="11", parent_channel_id="33", thread_id=thread, message_id="66"
     )
     evidence["attachment"]["registration_digest"] = registration_digest(server)
     subject = proofs.Subject(
@@ -163,9 +206,12 @@ async def card_case(db_committing_engine, db_clean, request):
         ProofEvidence.model_validate(evidence),
     )
     case = Case(
-        sessions, principal.tenant_id, run_id(principal.tenant_id, "11", "33", "22", "66"), subject
+        sessions,
+        principal.tenant_id,
+        run_id(principal.tenant_id, "11", "33", thread, "66"),
+        subject,
     )
-    if mode := getattr(request, "param", None):
+    if mode not in (None, "private"):
         args = {
             "fence": {"name": "a ``` b", "n": 1},
             "multipart": {"name": "a" * 2500, "n": "b" * 2500},
@@ -183,21 +229,24 @@ async def card_case(db_committing_engine, db_clean, request):
         server=server,
         facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
     )
-    assert isinstance(approval, ThreadApproval)
+    assert isinstance(approval, PrivateApproval if private else ThreadApproval)
     return case, IssuedApproval(row, approval), server
 
 
 class RunningCard:
     def __init__(self, card_case):
         self.case, self.issued, self.server = card_case
-        self.transport = DiscordTransport()
+        private = self.issued.row.evidence.source.private
+        self.transport = PrivateTransport() if private else DiscordTransport()
         self.cards = RoomWriteApprovals(timeout_at=self.timeout_at)
         self.timer = None
         self.invalidate_on = None
+        self.lose_lease_on = None
         self.after_press = None
         self.stopped = asyncio.Event()
         self.now: datetime = at(1)
         self.db_available = True
+        self.db_failures = 0
         self.events = []
         self.ack = asyncio.Event()
 
@@ -207,6 +256,8 @@ class RunningCard:
 
     async def apply_live(self, build):
         event = build(compare)
+        if isinstance(event, self.lose_lease_on or ()):
+            raise ExecutionRefused("changed")
         if isinstance(event, self.invalidate_on or ()):
             event = build(only(LIVE, {self.issued.row.id: proofs.Unavailable.INVALIDATED}))
         self.events.append(event)
@@ -218,7 +269,8 @@ class RunningCard:
         return result
 
     async def db_clock(self, db):
-        if not self.db_available:
+        if not self.db_available or self.db_failures:
+            self.db_failures = max(0, self.db_failures - 1)
             raise OSError("database unavailable")
         return await fixed_clock(self.now)(db)
 
@@ -243,10 +295,80 @@ class RunningCard:
 
 
 @pytest.mark.parametrize(
+    "loss", ["before_send", "before_enable", "queued_enable", "before_delete", "before_retry"]
+)
+async def test_card_writes_stop_at_lease_loss(card_case, loss):
+    card = RunningCard(card_case)
+    held = loss != "before_send"
+    card.cards = RoomWriteApprovals(
+        may_edit=lambda: held,
+        wait_for_edit_retry=lambda _: lose_lease(),
+    )
+
+    async def lose_lease():
+        nonlocal held
+        held = False
+
+    original_apply = card.apply_live
+    edit_attempts = []
+
+    async def apply(build):
+        event = build(compare)
+        if isinstance(event, proofs.Post):
+            if loss == "before_delete":
+                await lose_lease()
+                raise ExecutionRefused("changed")
+            if loss == "before_retry":
+                raise ExecutionRefused("changed")
+            result = await original_apply(build)
+            if loss == "before_enable":
+                await lose_lease()
+            return result
+        return await original_apply(build)
+
+    async def stop_if_enabled(_view):
+        card.stopped.set()
+
+    async def edit_if_held(_view):
+        edit_attempts.append(held)
+        raise OSError("Discord disconnected")
+
+    card.apply_live = apply
+    card.transport.before_enable_ack = stop_if_enabled
+    if loss == "before_retry":
+        card.transport.reject_delete = True
+        card.transport.before_edit = edit_if_held
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        if loss == "queued_enable":
+            release = asyncio.Event()
+            blocker = queue_card_edit(
+                release.wait(), card_key=("discord", 44), failure_errors=(), failed_event="blocked"
+            )
+            run = tasks.create_task(card.run())
+            try:
+                while not card.cards._waiters:
+                    await asyncio.sleep(0)
+                await lose_lease()
+            finally:
+                release.set()
+                await blocker
+            assert not (await run).allow
+        else:
+            assert not (await card.run()).allow
+        assert await drain_card_edits(1) == 0
+    assert len(card.transport.sent) == int(loss != "before_send")
+    assert len(card.transport.visible) == len(card.transport.sent)
+    assert not card.transport.edits
+    assert edit_attempts == ([True] if loss == "before_retry" else [])
+    assert not any(isinstance(event, proofs.EnableAck) for event in card.events)
+
+
+@pytest.mark.parametrize(
     ("answer_index", "state", "notice"), [(0, "approved", "Approved."), (1, "denied", "Cancelled")]
 )
 async def test_only_the_asker_can_answer_once(card_case, answer_index, state, notice):
     card = RunningCard(card_case)
+    card.issued = replace(card.issued, hold_until=at(60))
 
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
@@ -272,7 +394,9 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         first.response.defer.assert_awaited_once()
         second.response.defer.assert_awaited_once()
 
-    assert (await card.stored()).status == state
+    stored = await card.stored()
+    assert stored.status == state
+    assert stored.expires_at == card.issued.row.expires_at
     assert [type(event) for event in card.events] == [
         proofs.Post,
         proofs.EnableAck,
@@ -294,6 +418,136 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         assert (
             await card.case.commit(card.case.claim(), seconds=3)
         ).outcome is not proofs.Outcome.CLAIMED
+
+
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True)
+@pytest.mark.parametrize(
+    "answer",
+    ["expired", "denied", "approved", "first_refused", "permission", "lease", "stop", "turn_end"],
+)
+async def test_approved_change_survives_the_other_card(card_case, answer):
+    first = RunningCard(card_case)
+    first.issued = replace(first.issued, hold_until=at(60))
+    args = {"person": {"name": "item-b", "n": 2}}
+    issue = replace(first.case.issue("second"), arguments=args)
+    row = (await first.case.commit(issue, seconds=2)).row
+    assert row is not None
+    approval = render_stored_approval(
+        row,
+        server=first.server,
+        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+    )
+    assert isinstance(approval, ThreadApproval | PrivateApproval)
+    second = RunningCard(
+        (first.case, IssuedApproval(row, approval, hold_until=at(60)), first.server)
+    )
+    second.now = at(3)
+
+    provider = FakeAnthropic()
+    _script(provider, ("first", "sample", "change"), ("second", "sample", "change"))
+    provider.beta.sessions.events.stream_scripts.append(
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))]
+    )
+    cards = {"first": first, "second": second}
+    approved = asyncio.Event()
+    approval_text = []
+    second_approved = answer in ("approved", "first_refused")
+
+    async def record_approval(view):
+        body = _text(view)
+        if "Approved." in body:
+            approval_text.append(body)
+            approved.set()
+
+    async def decide(call):
+        return await cards[call.tool_use_id].run()
+
+    first.transport.before_edit = record_approval
+    original_apply = first.apply_live
+
+    async def slow_first_recheck(build):
+        if second_approved and isinstance(build(compare), proofs.CheckApproved):
+            first.now = second.now = at(23)
+        return await original_apply(build)
+
+    first.apply_live = slow_first_recheck
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(
+            run_turn_on_leg(
+                provider,
+                user_message="Save both",
+                tool_confirmation=PolicyApproval(decide),
+                cancel=first.stopped,
+                interrupt_timeout_s=0.05,
+            )
+        )
+        await first.ack.wait()
+        await second.ack.wait()
+        await first.press(_buttons(first.transport.edits[0])[0])
+        await approved.wait()
+        assert _confirmations(provider) == []
+        assert (await first.stored()).expires_at == at(60)
+        assert (await second.stored()).expires_at == row.expires_at
+
+        first.now = second.now = at(22 if answer == "expired" else 21)
+        if second_approved:
+            first.now = second.now = row.expires_at - timedelta(seconds=5)
+        if answer == "stop":
+            first.stopped.set()
+        elif answer == "turn_end":
+            turn.cancel()
+        elif answer == "expired":
+            assert second.timer is not None
+            second.timer.reschedule(asyncio.get_running_loop().time() - 1)
+        else:
+            if answer in ("permission", "first_refused"):
+                first.invalidate_on = proofs.CheckApproved
+            if answer == "lease":
+                first.lose_lease_on = proofs.CheckApproved
+            await second.press(_buttons(second.transport.edits[0])[int(not second_approved)])
+
+    if answer in {"permission", "lease", "stop", "turn_end"}:
+        assert all(event["result"] == "deny" for event in _confirmations(provider))
+        assert (await first.stored()).status == "retired"
+        assert "Nothing changed." in _text(first.transport.edits[-1])
+        return
+
+    assert turn.result().error is None
+    assert (await second.stored()).status == ("approved" if second_approved else answer)
+    batches = [
+        batch
+        for _, batch in provider.beta.sessions.events.sent_events
+        if any(event["type"] == "user.tool_confirmation" for event in batch)
+    ]
+    assert len(batches) == 1
+    allowed = [event["tool_use_id"] for event in batches[0] if event["result"] == "allow"]
+    expected = ["first"] if answer != "first_refused" else []
+    if second_approved:
+        expected.append("second")
+    assert allowed == expected
+    if second_approved:
+        second_row = await second.stored()
+        assert second_row.answered_at == row.expires_at - timedelta(seconds=5)
+        assert second_row.expires_at == at(60)
+        assert "The change will start in a moment." in _text(second.transport.edits[-1])
+        assert all(
+            "It starts when every other request" not in _text(view)
+            for view in second.transport.edits
+        )
+        assert (
+            await second.case.commit(second.case.claim(args), clock=fixed_clock(second.now))
+        ).outcome is proofs.Outcome.CLAIMED
+    if answer == "first_refused":
+        assert (await first.stored()).status == "retired"
+        assert "Nothing changed." in _text(first.transport.edits[-1])
+        return
+    claim = await first.case.commit(first.case.claim(), clock=fixed_clock(first.now))
+    assert claim.outcome is proofs.Outcome.CLAIMED
+    assert (await first.case.commit(first.case.claim(), clock=fixed_clock(first.now))).outcome is (
+        proofs.Outcome.WAIT
+    )
+    assert "It starts when every other request is answered or expires." in approval_text[0]
+    assert "The change will start in a moment." in approval_text[-1]
 
 
 @pytest.mark.parametrize("end", ["stop", "expiry", "early_expiry"])
@@ -677,11 +931,15 @@ async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(c
     assert "Nothing changed." in _text(card.transport.edits[-1])
 
 
-@pytest.mark.parametrize("during", ["enable", "approved"])
+@pytest.mark.parametrize(
+    "during", ["enable", "approved", "approved_outage", "approved_brief_outage"]
+)
 async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
     card = RunningCard(card_case)
     approved_edit = asyncio.Event()
     release_edit = asyncio.Event()
+    database_recovered = asyncio.Event()
+    card.cards = RoomWriteApprovals(wait_for_poll=database_recovered.wait)
 
     async def delay_approved(view):
         reached = bool(_buttons(view)) if during == "enable" else "Approved." in _text(view)
@@ -692,19 +950,68 @@ async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
     card.transport.before_edit = delay_approved
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
-        if during == "approved":
+        if during != "enable":
             await card.ack.wait()
             await card.press(_buttons(card.transport.edits[0])[0])
         await approved_edit.wait()
         assert (await card.stored()).status == ("pending" if during == "enable" else "approved")
+        if during == "approved_outage":
+            card.db_available = False
+        elif during == "approved_brief_outage":
+            card.db_failures = 1  # the cancellation isn't stored, and the next read works
         running.cancel()
         release_edit.set()
 
     assert running.cancelled()
     assert _buttons(card.transport.edits[0])
-    assert (await card.stored()).status == "retired"
-    assert "Nothing changed." in _text(card.transport.edits[-1])
+    if during == "approved_outage":
+        assert (await card.stored()).status == "approved"
+        assert "This request has ended." in _text(card.transport.edits[-1])
+        card.db_available = True
+        database_recovered.set()
+        async with asyncio.timeout(4):
+            await asyncio.gather(*card.cards._refreshing.values())
+        assert "This request has ended." in _text(card.transport.edits[-1])
+    elif during == "approved_brief_outage":
+        assert (await card.stored()).status == "approved"
+        assert "This request has ended." in _text(card.transport.edits[-1])
+        assert not card.cards._refreshing
+    else:
+        assert (await card.stored()).status == "retired"
+        assert "Nothing changed." in _text(card.transport.edits[-1])
     assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("loss", ["before_press", "after_acknowledgement"])
+async def test_gateway_lease_loss_drops_approval_press(card_case, loss):
+    card = RunningCard(card_case)
+    held = True
+    card.cards = RoomWriteApprovals(may_edit=lambda: held)
+
+    async def lose_lease():
+        nonlocal held
+        held = False
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
+        click = card.transport.click(_buttons(card.transport.edits[0])[0])
+        if loss == "before_press":
+            await lose_lease()
+        else:
+            click.response.defer.side_effect = lose_lease
+        assert await card.cards.handle_press(click)
+        if loss == "before_press":
+            # With no press delivered, the turn still waits for its stop signal.
+            card.stopped.set()
+
+    if loss == "before_press":
+        click.response.defer.assert_not_awaited()
+    else:
+        click.response.defer.assert_awaited_once()
+    click.response.send_message.assert_not_awaited()
+    assert not running.result().allow
+    assert not any(isinstance(event, proofs.Press) for event in card.events)
 
 
 @pytest.mark.parametrize("card_case", ["multipart"], indirect=True)
@@ -840,6 +1147,243 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         assert len(_text(view).encode("utf-16-le")) // 2 <= 3400
 
 
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True, ids=["room", "private"])
+@pytest.mark.parametrize(
+    ("order", "outcome"),
+    [
+        ("stop", "unknown"),
+        ("turn_end", "unknown"),
+        ("lost_answer", "unknown"),
+        ("sweep", "unknown"),
+        ("expired", "unknown"),
+        ("suppressed", "unknown"),
+        ("before_sweep", "unknown"),
+        ("lost_answer", "saved"),
+        ("restart_pending", "saved"),
+        ("lost_answer", "refused"),
+        ("other_change", "unknown"),
+        ("lookup_failed", "unknown"),
+        ("deleted", "unknown"),
+    ],
+)
+async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatch):
+    first = RunningCard(card_case)
+    issue = first.case.issue("second", seconds=9 if order == "expired" else 20)
+    if order in ("other_change", "lookup_failed"):
+        issue = replace(issue, arguments={"person": {"name": "item-b", "n": 2}})
+    created = -1 if order == "suppressed" else 1
+    row = (await first.case.commit(issue, seconds=created)).row
+    assert row is not None
+    approval = render_stored_approval(
+        row,
+        server=first.server,
+        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+    )
+    second = RunningCard((first.case, IssuedApproval(row, approval), first.server))
+    second.transport = first.transport
+    case = first.case
+
+    ticks = {}
+    changed = asyncio.Event()
+
+    async def poll():
+        tick = asyncio.get_running_loop().create_future()
+        ticks[asyncio.current_task()] = tick
+        changed.set()
+        await tick
+
+    async def refresh(cards):
+        watches = set(cards._refreshing.values())
+        for task in watches:
+            task.add_done_callback(lambda _: changed.set())
+
+        async def parked():
+            while not all(task.done() or task in ticks for task in watches):
+                changed.clear()
+                await changed.wait()
+
+        await parked()
+        for task in watches & ticks.keys():
+            ticks.pop(task).set_result(None)
+        await parked()
+
+    async def approve(card):
+        card.now = at(3)
+        card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
+        decision = await card.run()
+        assert decision.allow and decision.retire_unsent is not None
+        return decision.retire_unsent
+
+    second.cards = RoomWriteApprovals(wait_for_poll=poll, timeout_at=second.timeout_at)
+    restarted = RoomWriteApprovals(
+        wait_for_poll=poll, wait_for_edit_retry=lambda _: asyncio.sleep(0)
+    )
+    check = "Check whether it was saved before asking again."
+    unchanged = "Nothing changed.\n\nAsk again if you still want this."
+    handled = "Already handled.\n\nThis request was not sent again."
+    try:
+        async with asyncio.timeout(4):
+            await approve(first)
+            deleted_snapshot = None
+            if order == "restart_pending":
+                await first.transport.send(
+                    view=_view(
+                        "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                assert (
+                    await case.commit(
+                        proofs.Post(row.id, 0, "45", True, compare=compare), seconds=4
+                    )
+                ).outcome is proofs.Outcome.POSTED
+            if order == "expired":
+
+                async def expire(_view):
+                    second.now = at(10)
+                    second.timer.reschedule(asyncio.get_running_loop().time())
+
+                second.transport.before_enable_ack = expire
+
+            if order == "suppressed":
+                retire_second = await approve(second)
+                suppressed = await case.claimed(seconds=4)
+                assert suppressed.id == row.id
+                await case.commit(
+                    settlement(suppressed, proofs.WriteResolution.SUPPRESSED), seconds=5
+                )
+            if order == "expired":
+                assert not (await second.run()).allow
+                assert (await second.stored()).status == "expired"
+                # Poll past expiry before a claim that started earlier becomes visible.
+                second.now = at(21)
+                await refresh(second.cards)
+                claimed = await case.claimed(seconds=19)
+                assert claimed.id == first.issued.row.id
+            else:
+                if order not in ("suppressed", "restart_pending"):
+                    retire_second = await approve(second)
+                claimed = await case.claimed(seconds=6)
+                assert claimed.id == first.issued.row.id
+                if order == "stop":
+                    second.stopped.set()
+                if order in ("lost_answer", "other_change", "lookup_failed", "deleted"):
+                    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=7)
+                if order == "lookup_failed":
+                    fail_once = True
+                    read = proofs.observe_card_proof
+
+                    async def fail_for_unsent_card(db, *, proof, **kwargs):
+                        nonlocal fail_once
+                        if proof == row.id and fail_once:
+                            fail_once = False
+                            raise OSError("database unavailable")
+                        return await read(db, proof=proof, **kwargs)
+
+                    monkeypatch.setattr(proofs, "observe_card_proof", fail_for_unsent_card)
+                second.now = at(8)
+                if order == "deleted":
+                    async with case.factory.begin() as db:
+                        deleted_snapshot = await proofs.recent_posted_cards(
+                            db, clock=second.db_clock
+                        )
+                        assert row.id in {candidate.id for candidate in deleted_snapshot}
+                        await db.execute(
+                            text("DELETE FROM write_proofs WHERE id = :id"), {"id": row.id}
+                        )
+                if order != "restart_pending":
+                    await retire_second()
+                if order == "deleted":
+                    assert row.id not in await case.rows()
+
+            live_initial = _text(first.transport.visible[45])
+            first.now = at(37 if order in ("sweep", "before_sweep") else 22)
+            if order == "sweep":
+                assert await proofs.sweep(case.factory, clock=first.db_clock) == 0
+            elif order in ("stop", "turn_end", "expired", "suppressed"):
+                await case.commit(
+                    settlement(claimed, proofs.WriteResolution.LOST), clock=first.db_clock
+                )
+            second.now = first.now
+            await refresh(second.cards)
+            live_unresolved = _text(first.transport.visible[45])
+            author, original_views = SimpleNamespace(id=12), dict(first.transport.visible)
+            messages = {
+                message_id: SimpleNamespace(
+                    id=message_id,
+                    author=author,
+                    components=[discord.Container(view.to_components()[0], None)],
+                    edit=AsyncMock(),
+                )
+                for message_id, view in original_views.items()
+            }
+            channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=messages.__getitem__))
+            async with case.factory() as db:
+                candidates = await proofs.recent_posted_cards(db, clock=first.db_clock)
+            if order == "lookup_failed":
+                # A finished card gets one failed startup read too.
+                fail_once = True
+            await restarted.reconcile_startup(
+                deleted_snapshot if deleted_snapshot is not None else candidates,
+                client=SimpleNamespace(
+                    user=author, get_partial_messageable=lambda *_, **__: channel
+                ),
+                servers=(first.server,),
+                sessions=case.factory,
+                db_clock=first.db_clock,
+            )
+
+            def displayed(message_id):
+                edit = messages[message_id].edit.await_args
+                return _text(edit.kwargs["view"] if edit else original_views[message_id])
+
+            if order == "restart_pending":
+                assert displayed(45).endswith(check)
+                assert (await second.stored()).status == "pending"
+                await case.commit(settlement(claimed, proofs.Success("saved")), seconds=23)
+                await refresh(restarted)
+                assert displayed(45).endswith(handled)
+                return
+            assert displayed(44).endswith(check)
+            if order == "deleted":
+                assert live_initial.endswith("Approved.\n\nThe change will start in a moment.")
+                messages[45].edit.assert_not_awaited()
+                return
+            if order == "lookup_failed":
+                assert live_initial.endswith(check)
+                assert live_unresolved.endswith(unchanged)
+                assert [call.args[0] for call in channel.fetch_message.await_args_list].count(
+                    45
+                ) == 2
+                assert displayed(45).endswith(unchanged)
+                messages[45].edit.assert_not_awaited()
+                return
+            expected = unchanged if order == "other_change" else check
+            assert live_unresolved.endswith(expected) and displayed(45).endswith(expected)
+            if order == "expired":
+                assert live_initial.endswith(unchanged.replace("\n\n", " "))
+            elif order != "other_change":
+                assert live_initial.endswith(check)
+            if outcome != "unknown":
+                resolution = (
+                    proofs.Success("saved")
+                    if outcome == "saved"
+                    else proofs.WriteResolution.REFUSED
+                )
+                await case.commit(settlement(claimed, resolution), seconds=23)
+                first.now = second.now = at(23)
+                await refresh(second.cards)
+                await refresh(restarted)
+                expected = handled if outcome == "saved" else unchanged
+                assert _text(first.transport.visible[45]).endswith(expected)
+                assert displayed(45).endswith(expected)
+    finally:
+        tasks = [*second.cards._refreshing.values(), *restarted._refreshing.values()]
+        second.cards.stop_refreshes()
+        restarted.stop_refreshes()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.parametrize("state", ["done", "unknown_retirement"])
 async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     _, issued, server = card_case
@@ -858,6 +1402,161 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
     else:
         assert "I couldn't confirm whether the change was saved." in text
         assert "Nothing changed." not in text
+
+
+async def _start_card_lease(card: RunningCard, *, ttl: int) -> Lease:
+    row = card.issued.row
+    source = row.evidence.source
+    origin_id = UUID(row.evidence.execution.origin_id)
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(
+                tenant_id=str(row.tenant_id), platform="discord", channel_id="lease-channel"
+            ),
+            thread_id=source.thread_id,
+        ),
+        account_id=str(row.account_id),
+    )
+    async with card.case.factory.begin() as db:
+        lease = await mux_state.acquire_lease(
+            db,
+            slot,
+            holder="worker",
+            turn_id="first",
+            clock=fixed_clock(at(0)),
+            ttl=timedelta(seconds=ttl),
+        )
+        await turn_origins.create_origin(
+            db,
+            origin_id=origin_id,
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            platform="discord",
+            parent_channel_id=source.parent_channel_id,
+            thread_id=source.thread_id,
+            responder_ma_agent_id="agent",
+            responder_name="Agent",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=at(120),
+            now=at(0),
+            sender_foreign=False,
+            shared_channel=False,
+            platform_message_id=source.message_id,
+        )
+        await bind_origin_to_lease(db, origin_id=origin_id, holder=lease.holder, fence=lease.fence)
+    return lease
+
+
+@pytest.mark.parametrize("card_case", [None, "private"], indirect=True)
+@pytest.mark.parametrize("loss", ["lease_expires", "new_turn", "origin_gone", "long_expired"])
+async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss):
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    lease = await _start_card_lease(card, ttl=20)
+    card.now = at(200 if loss == "long_expired" else 10)
+    guild, place = proofs.press_route(row.evidence.source)
+    await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+    held = await card.case.commit(
+        proofs.Press(
+            row.id, "55", guild, place, "44", True, proofs.Answer.APPROVE, at(60), compare=compare
+        ),
+        seconds=2,
+    )
+    assert held.row is not None and held.row.expires_at == at(60)
+    sibling = await card.case.issue_row("second", created=3)
+    posted = await card.case.commit(
+        proofs.Post(sibling.id, 0, "45", True, compare=compare), seconds=4
+    )
+    assert posted.row is not None
+
+    def message(id, view):
+        return SimpleNamespace(
+            id=id,
+            author=SimpleNamespace(id=12),
+            components=[discord.Container(view.to_components()[0], None)],
+            edit=AsyncMock(),
+        )
+
+    held_message = message(
+        44,
+        _view(
+            "First request",
+            notice=Notice(
+                "Approved.", "It starts when every other request is answered or expires."
+            ),
+            proof=row.id,
+        ),
+    )
+    open_message = message(
+        45,
+        _view(
+            "Second request",
+            notice=approval.card.decision,
+            card=approval.card,
+            proof=sibling.id,
+            enabled=True,
+        ),
+    )
+    ticks = asyncio.Queue()
+
+    async def wait_for_poll():
+        tick = asyncio.get_running_loop().create_future()
+        ticks.put_nowait((asyncio.current_task(), tick))
+        await tick
+
+    restarted = RoomWriteApprovals(wait_for_poll=wait_for_poll)
+    if loss == "new_turn":
+        async with card.case.factory.begin() as db:
+            await mux_state.release_lease(db, lease)
+            await mux_state.acquire_lease(
+                db,
+                lease.slot,
+                holder=lease.holder,
+                turn_id="second",
+                clock=card.db_clock,
+                ttl=timedelta(seconds=90),
+            )
+    if loss == "origin_gone":
+        async with card.case.factory.begin() as db:
+            await turn_origins.delete_origin(db, origin_id=UUID(row.evidence.execution.origin_id))
+
+    async with card.case.factory() as db:
+        rows = await proofs.recent_posted_cards(db, clock=card.db_clock)
+    assert [item.id for item in rows] == [sibling.id, row.id]
+
+    try:
+        await restarted.reconcile_startup(
+            rows,
+            client=SimpleNamespace(
+                user=held_message.author,
+                get_partial_messageable=lambda *_, **__: SimpleNamespace(
+                    fetch_message=AsyncMock(side_effect={44: held_message, 45: open_message}.get)
+                ),
+            ),
+            servers=(card.server,),
+            sessions=card.case.factory,
+            db_clock=card.db_clock,
+        )
+        if loss == "lease_expires":
+            assert "couldn't confirm" in _text(open_message.edit.await_args.kwargs["view"])
+            async with asyncio.timeout(4):
+                polling = dict([await ticks.get(), await ticks.get()])
+                held_message.edit.assert_not_awaited()
+                assert (await card.stored()).status == "approved"
+                card.now = at(21)
+                for proof_id in (row.id, sibling.id):
+                    watch = restarted._refreshing[proof_id]
+                    polling[watch].set_result(None)
+                    await asyncio.shield(watch)
+        assert "This request has ended." in _text(open_message.edit.await_args.kwargs["view"])
+        assert (await card.stored()).status == ("expired" if loss == "long_expired" else "retired")
+        assert "Nothing changed." in _text(held_message.edit.await_args.kwargs["view"])
+    finally:
+        watches = list(restarted._refreshing.values())
+        restarted.stop_refreshes()
+        await asyncio.gather(*watches, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -882,9 +1581,8 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
 async def test_startup_closes_recent_cards_from_stored_message_ids(
     card_case, state, notice, status, monkeypatch
 ):
-    from packages.core.tests.write_proof_support import settlement
-
     card = RunningCard(card_case)
+    await _start_card_lease(card, ttl=120)
     row, approval = card.issued.row, card.issued.approval
     assert approval is not None
     if state == "pending":
@@ -957,8 +1655,8 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     card.now = at(40 if state in ("stale_claim", "expired_at_start") else 10)
     if state == "old_unconfirmed":
         card.now = at(93)  # The claim is 90 seconds old. The loss is only one second old.
-    read = AsyncMock(wraps=proofs.read_card_proof)
-    monkeypatch.setattr(proofs, "read_card_proof", read)
+    read = AsyncMock(wraps=proofs.observe_card_proof)
+    monkeypatch.setattr(proofs, "observe_card_proof", read)
     async with card.case.factory() as db:
         assert await proofs.recent_posted_cards(db, clock=fixed_clock(at(3601))) == []
         candidates = await proofs.recent_posted_cards(db, clock=card.db_clock)
@@ -982,7 +1680,6 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
             candidates,
             client=client,
             servers=(server,),
-            may_edit=lambda: True,
             sessions=card.case.factory,
             db_clock=card.db_clock,
         )
@@ -996,7 +1693,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     fetch.assert_awaited_once_with(44)
     fetch.side_effect = None
     if state == "old_unconfirmed":
-        assert not restarted._startup_refreshes
+        assert not restarted._refreshing
     if state in ("approved_buttons", "claim_ages"):
         message.edit.assert_awaited_once()
         expected = "Approved." if state == "approved_buttons" else "Making the change…"
@@ -1024,35 +1721,39 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
                 card.now = row.expires_at
                 tick.set_result(None)
             elif state == "shutdown":
-                # Hold five reads open while a sixth startup watch reaches its poll.
+                # Stop startup and live watchers while their reads are blocked.
                 entered = []
-                first_five = asyncio.Event()
+                reads_blocked = asyncio.Event()
                 hold = asyncio.Event()
 
                 async def hold_read(_db, *, proof, **_kwargs):
                     entered.append(proof)
-                    if len(entered) == 5:
-                        first_five.set()
+                    if len(entered) == 6:
+                        reads_blocked.set()
                     await hold.wait()
 
                 read.side_effect = hold_read
                 approved = await card.stored()
-                for _ in range(5):
+                for startup in (True, True, True, True, True, False):
                     restarted._start_settlement_refresh(
-                        approved.model_copy(update={"id": uuid4()}),
+                        proofs.CardObservation(
+                            approved.model_copy(update={"id": uuid4()}),
+                            card.now,
+                            twin_watch_at=approved.expires_at,
+                        ),
                         sessions=card.case.factory,
                         show=AsyncMock(),
-                        observed_at_startup=card.now,
+                        startup=startup,
                         db_clock=card.db_clock,
                     )
-                other_ticks = [await ticks.get() for _ in range(5)]
+                other_ticks = [await ticks.get() for _ in range(6)]
                 for resume in (tick, *other_ticks):
                     resume.set_result(None)
-                await first_five.wait()
-                assert len(entered) == 5
-                watches = set(restarted._startup_refreshes)
-                assert len(watches) == 6
-                restarted.stop_startup_refreshes()
+                await reads_blocked.wait()
+                assert len(entered) == 6
+                watches = set(restarted._refreshing.values())
+                assert len(watches) == 7
+                restarted.stop_refreshes()
                 outcomes = await asyncio.gather(*watches, return_exceptions=True)
                 assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
             else:
@@ -1100,8 +1801,6 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
 async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement(
     card_case, db_committing_engine
 ):
-    from packages.core.tests.write_proof_support import settlement
-
     card = RunningCard(card_case)
     ticks = asyncio.Queue()
     pollers = set()
@@ -1153,3 +1852,86 @@ async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement
         await asyncio.gather(*pollers)
     assert len(pollers) == 1
     assert "Change saved" in _text(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize(
+    ("card_case", "transport"),
+    [("private", DiscordTransport), (None, PrivateTransport)],
+    indirect=["card_case"],
+)
+async def test_card_is_not_posted_in_the_other_kind_of_place(card_case, transport):
+    card = RunningCard(card_case)
+    card.transport = transport()
+    assert not (await card.run()).allow
+    assert not card.transport.sent and (await card.stored()).status == "pending"
+
+
+@pytest.mark.parametrize("card_case", ["private"], indirect=True)
+@pytest.mark.parametrize(("answer_index", "state"), [(0, "approved"), (1, "denied")])
+async def test_private_card_is_answered_from_its_own_channel(card_case, answer_index, state):
+    card = RunningCard(card_case)
+    ended = "This request has ended. Ask again."
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        result = tasks.create_task(card.run())
+        await card.ack.wait()
+        enabled = _buttons(card.transport.edits[0])
+        for route, expected in [
+            ({"user": 56}, "Only the person who asked can answer this."),
+            ({"channel": 34}, ended),
+            ({"message": 45}, ended),
+            # A server id, even the authorizing one, does not belong on a private press.
+            ({"guild": 11}, ended),
+        ]:
+            click = await card.press(enabled[0], **route)
+            refusal = click.response.send_message.await_args.kwargs
+            assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            assert (await card.stored()).status == "pending"
+        click = await card.press(enabled[answer_index])
+        click.response.defer.assert_awaited_once()
+
+    assert (await card.stored()).status == state
+    assert result.result().allow is (state == "approved")
+    press = card.events[-1]
+    assert (press.guild, press.thread) == (None, "33")
+    assert not _buttons(card.transport.edits[-1])
+
+
+@pytest.mark.parametrize("card_case", ["private"], indirect=True)
+async def test_startup_closes_an_open_private_card(card_case):
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+    active = _view(
+        "Request", notice=approval.card.decision, card=approval.card, proof=row.id, enabled=True
+    )
+    message = SimpleNamespace(
+        id=44,
+        author=SimpleNamespace(id=12),
+        components=[discord.Container(active.to_components()[0], None)],
+        edit=AsyncMock(),
+    )
+    places = []
+
+    def place(channel_id, *, guild_id):
+        places.append((channel_id, guild_id))
+        return SimpleNamespace(fetch_message=AsyncMock(return_value=message))
+
+    restarted = RoomWriteApprovals()
+    await restarted.reconcile_startup(
+        [await card.stored()],
+        client=SimpleNamespace(user=message.author, get_partial_messageable=place),
+        servers=(card.server,),
+        sessions=card.case.factory,
+        db_clock=card.db_clock,
+    )
+    assert places == [(33, None)]
+    message.edit.assert_awaited_once()
+    view = message.edit.await_args.kwargs["view"]
+    assert "This request has ended." in _text(view) and not _buttons(view)
+    click = card.transport.click(_buttons(active)[0])
+    assert await restarted.handle_press(click)
+    assert "This request has ended. Ask again." in _text(
+        click.response.send_message.await_args.kwargs["view"]
+    )
+    assert (await card.stored()).status == "pending"

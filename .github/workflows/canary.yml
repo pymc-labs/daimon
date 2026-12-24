@@ -2,7 +2,8 @@ name: Canary
 
 # One tiny real turn per backend every hour, in staging and production
 # (scripts/canary.py), and once more right after every promote (promote.yml
-# calls this with production only). A failed turn writes an ERROR
+# calls this with production only). Staging waits for a deploy, then retries
+# once if a failed check overlapped a deploy. A final failure writes an ERROR
 # `daimon-canary` log entry in that environment's project, which its alert
 # policy watches, and turns this run red.
 #
@@ -47,7 +48,7 @@ jobs:
   canary:
     name: Canary turn per backend (${{ matrix.environment }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.environment == 'staging' && 45 || 10 }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +60,7 @@ jobs:
       group: canary-${{ github.workflow }}-${{ matrix.environment }}
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -101,8 +103,13 @@ jobs:
           ENVIRONMENT: ${{ matrix.environment }}
           NO_OUTCOMES: ${{ matrix.environment != 'staging' && '--no-outcomes' || '' }}
           FORCE_FAIL: ${{ inputs.force_fail && '--force-fail' || '' }}
+          GITHUB_TOKEN: ${{ matrix.environment == 'staging' && github.token || '' }}
+          DEPLOY_REPO: ${{ matrix.environment == 'staging' && github.repository || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 scripts/canary.py --env "$ENVIRONMENT" --run-url "$RUN_URL" $NO_OUTCOMES $FORCE_FAIL
+        run: |
+          set --
+          if [ -n "$DEPLOY_REPO" ]; then set -- --wait-for-deploys "$DEPLOY_REPO"; fi
+          python3 scripts/canary.py --env "$ENVIRONMENT" --run-url "$RUN_URL" $NO_OUTCOMES $FORCE_FAIL "$@"
 
       # The script reports each backend itself; this catches a run that died
       # before it could (or whose own log write failed), so the alert still fires.

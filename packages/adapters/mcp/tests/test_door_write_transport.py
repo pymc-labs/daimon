@@ -16,7 +16,7 @@ import ssl
 import textwrap
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1149,8 +1149,11 @@ def _component(name: str | None) -> bool:
     return name is not None and "door_write_transport" in name.split(".")
 
 
+_SENDERS = ("exchange_write", "exchange_guarded")
+
+
 def scan(source: str) -> list[int]:
-    if "door_write_transport" not in source and "exchange_write" not in source:
+    if not any(name in source for name in ("door_write_transport", *_SENDERS)):
         return []
     found: list[int] = []
     for node in ast.walk(ast.parse(source)):
@@ -1159,7 +1162,7 @@ def scan(source: str) -> list[int]:
                 found.append(node.lineno)
         elif isinstance(node, ast.ImportFrom):
             if _component(node.module) or any(
-                alias.name in ("door_write_transport", "exchange_write") for alias in node.names
+                alias.name in ("door_write_transport", *_SENDERS) for alias in node.names
             ):
                 found.append(node.lineno)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -1169,9 +1172,9 @@ def scan(source: str) -> list[int]:
                 found.append(node.lineno)
         elif (
             isinstance(node, ast.Name)
-            and node.id == "exchange_write"
+            and node.id in _SENDERS
             or isinstance(node, ast.Attribute)
-            and node.attr == "exchange_write"
+            and node.attr in _SENDERS
         ):
             found.append(node.lineno)
     return found
@@ -1185,6 +1188,7 @@ def test_write_transport_has_only_the_approved_send_importer() -> None:
     positive_controls = [
         "import daimon.adapters.mcp.door_write_transport as transport",
         "from .door_write_transport import exchange_write as send",
+        "from .door_send import exchange_guarded",
         "from . import door_write_transport as transport",
         "from daimon.adapters.mcp import door_write_transport",
         'importlib.import_module("daimon.adapters.mcp.door_write_transport")',
@@ -1211,14 +1215,10 @@ def test_write_transport_has_only_the_approved_send_importer() -> None:
     initializer = "packages/adapters/mcp/daimon/adapters/mcp/__init__.py"
     assert initializer in sources
 
-    importers = [
-        (relative, line)
-        for relative, source in sources.items()
-        if "door_write_transport" in source or "exchange_write" in source
-        for line in scan(source)
-    ]
+    importers = [(relative, line) for relative, source in sources.items() for line in scan(source)]
     send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
-    assert {relative for relative, _ in importers} == {send_path}
+    confirm_path = "packages/adapters/mcp/daimon/adapters/mcp/company_data_changes.py"
+    assert {relative for relative, _ in importers} == {send_path, confirm_path}
 
 
 # Verified exchange and exact response values
@@ -1267,6 +1267,82 @@ async def test_one_verified_exchange_returns_exact_values(world: World, transpor
     assert rig.lock_calls == [(world.claim.tenant_id, world.claim.run_id, world.claim.id)]
     assert await settle_peers(rig) == []
     await assert_released(world)
+
+
+async def guarded(world: World, owner: Owner, guard: Any, **changes: Any) -> Any:
+    return await world.rig.transport.exchange_guarded(
+        server=owner.server,
+        token=owner.token,
+        protocol=owner.protocol,
+        body=owner.body,
+        dispatch_deadline=owner.dispatch_deadline,
+        request_deadline=owner.request_deadline,
+        consume=owner.holder,
+        guard=guard,
+        **changes,
+    )
+
+
+async def test_a_guard_can_commit_and_close_before_the_first_byte(world: World) -> None:
+    """The order one stored change needs: a stop after the commit can never lead to a send."""
+    rig = world.rig
+    rig.provide(world.server_context)
+
+    @asynccontextmanager
+    async def commit_first(deadline: float) -> AsyncIterator[None]:
+        assert deadline <= rig.dispatch_deadline
+        assert "handshake" in rig.trace and "send" not in rig.trace
+        async with world.engine.begin() as db:
+            await db.execute(text("SELECT 1"))
+        rig.trace.append("committed")
+        yield
+
+    owner = bind(world)
+    result = await guarded(world, owner, commit_first)
+    assert result == (200, "application/json", False, ANSWER)
+    order = [step for step in rig.trace if step in ("committed", "consume", "send")]
+    assert order[:3] == ["committed", "consume", "send"]
+    assert (owner.consumptions, rig.first_attempts, rig.guard_entries) == (1, 1, 0)
+    assert await settle_peers(rig) == []
+
+
+async def test_a_guard_that_refuses_sends_nothing(world: World, transport) -> None:
+    rig = world.rig
+    rig.provide(world.server_context)
+
+    @asynccontextmanager
+    async def refuse(_deadline: float) -> AsyncIterator[None]:
+        raise ValueError("no longer allowed")
+        yield
+
+    owner = bind(world)
+    result, error = await captured(lambda: guarded(world, owner, refuse))
+    assert result is None and type(error) is transport.WriteSuppressed
+    assert (owner.consumptions, rig.first_attempts) == (0, 0)
+    assert peer_at(rig).application_bytes == 0
+
+
+@pytest.mark.parametrize(("seconds", "limit"), [(None, 30.0), (125.0, 125.0)])
+async def test_the_caller_can_wait_longer_for_the_answer(
+    world: World, transport, monkeypatch: pytest.MonkeyPatch, seconds: float | None, limit: float
+) -> None:
+    rig = world.rig
+    recorder = TimeoutRecorder()
+    monkeypatch.setattr(transport, "asyncio", Forwarding(asyncio, timeout_at=recorder.timeout_at))
+    rig.provide(world.server_context)
+    owner = bind(world, request_deadline=rig.sample + 500)
+    given = {} if seconds is None else {"io_seconds": seconds}
+    await guarded(world, owner, lambda _deadline: nullcontext(), **given)
+    assert recorder.deadlines[-1] == rig.sample + limit
+    assert await settle_peers(rig) == []
+
+
+async def test_a_wait_with_no_end_is_refused(world: World, transport) -> None:
+    for seconds in (math.inf, math.nan):
+        owner = bind(world)
+        with pytest.raises(transport.WriteSuppressed):
+            await guarded(world, owner, lambda _deadline: nullcontext(), io_seconds=seconds)
+    assert (world.rig.connects, owner.consumptions) == (0, 0)
 
 
 # Registered destination and exact request framing
@@ -1442,7 +1518,7 @@ BYPASSED_URLS = {
     "port-zero": "https://127.0.0.1:0/tools",
     "port-high": "https://127.0.0.1:65536/tools",
 }
-REVALIDATION = (*BYPASSED_URLS, "bad-ca", "declaration")
+REVALIDATION = (*BYPASSED_URLS, "bad-ca", "declaration", "no-workspaces")
 CLAIM_MISMATCHES = (
     "claim-status",
     "claim-time",
@@ -1494,6 +1570,8 @@ async def test_preparation_refuses_before_connect(world: World, transport, name:
         server = server.model_copy(update={"url": BYPASSED_URLS[name]})
     elif name == "bad-ca":
         server = server.model_copy(update={"ca_certificate": "not a certificate"})
+    elif name == "no-workspaces":
+        server = server.model_copy(update={"workspaces": None})
     elif name == "declaration":
         server = server.model_copy(update={"audience": "other"})
         claim = claim.model_copy(
@@ -2764,7 +2842,7 @@ HOLDERS = (
 
 
 def assert_consumption_adjacent_to_send(transport: Any) -> None:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(transport.exchange_write)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(transport.exchange_guarded)))
     guards = [
         node
         for node in ast.walk(tree)
@@ -2772,7 +2850,7 @@ def assert_consumption_adjacent_to_send(transport: Any) -> None:
         and any(
             isinstance(item.context_expr, ast.Call)
             and isinstance(item.context_expr.func, ast.Name)
-            and item.context_expr.func.id == "_guard"
+            and item.context_expr.func.id == "guard"
             for item in node.items
         )
     ]

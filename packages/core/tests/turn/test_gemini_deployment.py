@@ -44,7 +44,6 @@ from mux.profiles.gemini import OPT_IN_MODELS
 from mux.state.lease import Slot
 from pydantic import JsonValue
 
-from .test_agent_native_runtime import clone_source as clone_source
 from .test_native_counterpart import clean_sdk_environment as clean_sdk_environment
 from .test_native_counterpart import owned as owned
 from .test_openai_deployment import application as application

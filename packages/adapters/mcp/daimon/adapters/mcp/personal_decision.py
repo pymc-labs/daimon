@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
-from typing import Literal, Protocol
+from typing import Literal
 from uuid import UUID
 from weakref import ReferenceType, ref
 
@@ -20,19 +22,12 @@ from daimon.adapters.mcp.door_transport import (
     request_envelope,
     supported_door_protocol,
 )
-from daimon.adapters.mcp.hub.personal import PersonalLogin, PersonalResource
 from daimon.adapters.mcp.personal_access import (
     personal_read_names,
     personal_tool_decision,
     personal_tool_refusal,
 )
-from daimon.adapters.mcp.personal_auth import (
-    AccountCredential,
-    AccountRefusal,
-    PersonalAccountVerifier,
-    confirm_account_credential,
-    inspect_account_credential,
-)
+from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db_transient import is_database_io_failure
@@ -47,12 +42,13 @@ from daimon.core.door_execution import (
 )
 from daimon.core.door_registration import PersonalRegistration, personal_registration
 from daimon.core.door_selection import door_declaration
-from daimon.core.mcp_auth import PersonalKeyFacts
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.personal_access import (
     ConfirmedPersonalScope,
     PersonalEvidenceRequest,
     PersonalScope,
     personal_read_document,
+    personal_write_document,
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_evidence import (
@@ -62,30 +58,69 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
-from daimon_door import Document, JsonValue, document_text, read_document
+from daimon.core.stores.session_settle_state import find_agent_chat_session
+from daimon_door import (
+    CardWrite,
+    Document,
+    FileGrantWrite,
+    JsonValue,
+    document_text,
+    may_run_under_sitting,
+    needs_exact_card,
+    read_document,
+)
 from mux.contracts.errors import MuxError
-from starlette.responses import Response
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
-class HubAuthority(Protocol):
-    async def authenticate(
-        self,
-        resource: PersonalResource,
-        token: str,
-    ) -> PersonalLogin | Response: ...
+@dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
+class AgentChatDriver:
+    """The person signed in to the hub who drives an agent-chat session's latest turn."""
 
-    def access_expiry(self, resource: PersonalResource, token: str) -> datetime | None: ...
+    tenant_id: UUID
+    account_id: UUID
+    platform_user_id: str
+    agent_id: UUID
+    grant: str
+    expires_at: datetime
+
+    async def confirm(self, sessions: Sessions) -> bool:
+        async with sessions() as db:
+            found = await find_agent_chat_session(db, grant=self.grant, account_id=self.account_id)
+        return found is not None and await driver_signed_in(
+            sessions, managed_session_id=found.managed_session_id, unplaced=True
+        )
 
 
-type Entrance = PersonalAccountVerifier | HubAuthority
-type Reason = AccountRefusal | Literal["connection", "spaces_off", "hub", "tool", "changed"]
+@dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
+class HubPerson:
+    """The person signed in to the hub, confirming a change one agent prepared for them."""
+
+    tenant_id: UUID
+    account_id: UUID
+    platform_user_id: str
+    agent_id: UUID
+    expires_at: datetime
+
+
+type Entrance = AgentChatDriver | HubPerson
+type Reason = Literal[
+    "invalid",
+    "membership",
+    "unavailable",
+    "connection",
+    "spaces_off",
+    "tool",
+    "changed",
+    "driver",
+]
 
 
 class PersonalRefused(Exception):
     def __init__(
         self,
         reason: Reason,
-        detail: Response | dict[str, JsonValue] | None = None,
+        detail: dict[str, JsonValue] | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason: Reason = reason
@@ -94,7 +129,7 @@ class PersonalRefused(Exception):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Binding:
-    credential: AccountCredential | datetime
+    expires_at: datetime
     fingerprint: bytes
     identity: PersonalIdentity
     target: PersonalRegistration
@@ -114,12 +149,33 @@ class PersonalDecision:
     deadline: float
 
     @property
+    def changes(self) -> tuple[str, ...]:
+        """The changes and opened-file tools this person's own app may use."""
+        return tuple(
+            name
+            for name, use in self.server.door.from_apps.items()
+            if (
+                use == "file"
+                or (use in ("everyday", "sensitive") and name in self.server.door.cards)
+            )
+            and name not in self.scope.tools.denied
+        )
+
+    @property
     def admitted(self) -> DoorRequest:
         return DoorRequest(request_envelope(self.body), self.protocol)
 
     @property
     def document(self) -> Document | None:
         return None if self.audience is None else read_document(self.audience)
+
+
+type FileUse = Literal["file", "facts"]
+type Step = Callable[[AsyncSession, PersonalDecision], Awaitable[None]]
+
+
+async def _run_step(step: Step, decision: PersonalDecision, db: AsyncSession) -> None:
+    await step(db, decision)
 
 
 def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
@@ -134,71 +190,28 @@ def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
 
 async def _authenticate(
     sessions: Sessions,
-    settings: Settings,
     entrance: Entrance,
     token: str,
     target: PersonalRegistration,
 ) -> _Binding:
-    principal: UUID | None
-    credential: AccountCredential | datetime
-    if isinstance(entrance, PersonalAccountVerifier):
-        account = await inspect_account_credential(
-            sessions,
-            settings=settings,
-            verifier=entrance,
-            token=token,
-        )
-        if isinstance(account, str):
-            raise PersonalRefused(account)
-        if isinstance(account, PersonalKeyFacts):
-            tenant_id = account.owner.tenant_id
-            account_id = account.owner.account_id
-            user = account.owner.platform_user_id
-            principal = account.owner.principal_id
-        else:
-            tenant_id = account.row.tenant_id
-            account_id = account.row.account_id
-            user = account.platform_user_id
-            principal = None
-        credential = account
-    else:
-        if target.hub_url is None:
-            raise PersonalRefused("connection")
-        resource = PersonalResource(
-            target.platform,
-            target.workspace_id,
-            target.registration.name,
-            target.hub_url,
-        )
-        login = await entrance.authenticate(resource, token)
-        if isinstance(login, Response):
-            raise PersonalRefused("hub", login)
-        if login.resource != resource or login.tenant.workspace_id != target.workspace_id:
-            raise PersonalRefused("membership")
-        expiry = entrance.access_expiry(resource, token)
-        if not valid_evidence_timestamp(expiry):
-            raise PersonalRefused("invalid")
-        credential = expiry
-        tenant_id = login.tenant.tenant_id
-        account_id = login.tenant.account_id
-        user = login.platform_user_id
-        principal = login.principal_id
-
+    if isinstance(entrance, AgentChatDriver) and not await entrance.confirm(sessions):
+        raise PersonalRefused("driver")
+    if not valid_evidence_timestamp(entrance.expires_at):
+        raise PersonalRefused("invalid")
     async with sessions() as db:
-        identity = await personal_identity(db, tenant_id=tenant_id, account_id=account_id)
+        identity = await personal_identity(
+            db, tenant_id=entrance.tenant_id, account_id=entrance.account_id
+        )
     if isinstance(identity, str):
-        if isinstance(entrance, PersonalAccountVerifier):
-            raise PersonalRefused(identity)
         raise PersonalRefused("membership")
     if (
         identity.platform != target.platform
         or identity.workspace_id != target.workspace_id
-        or identity.platform_user_id != user
-        or (principal is not None and identity.principal_id != principal)
+        or identity.platform_user_id != entrance.platform_user_id
     ):
         raise PersonalRefused("membership")
     fingerprint = sha256(token.encode("utf-8")).digest()
-    return _Binding(credential, fingerprint, identity, target, ref(entrance))
+    return _Binding(entrance.expires_at, fingerprint, identity, target, ref(entrance))
 
 
 def _require_live(deadline: float) -> None:
@@ -206,13 +219,38 @@ def _require_live(deadline: float) -> None:
         raise PersonalRefused("unavailable")
 
 
+def _needs_open_file(request: DoorRequest) -> dict[str, JsonValue]:
+    message = "Nothing changed. This works on one file you open from a Daimon conversation."
+    return {
+        "jsonrpc": "2.0",
+        "id": request.body["id"],
+        "error": {"code": -32003, "message": message, "data": {"changed": False}},
+    }
+
+
 def _admit(
     evidence: ConfirmedPersonalScope,
     server: DoorServer,
     tool: str | None,
     request: DoorRequest,
+    approved: CardWrite | FileGrantWrite | None,
+    file_use: FileUse | None,
 ) -> tuple[tuple[str, ...], str | None]:
     tools = evidence.scope.tools
+    declared = None if tool is None else server.door.from_apps.get(tool)
+    if (declared if declared in ("file", "facts") else None) != file_use:
+        # Only the file desk asks for a tool that works on an opened file, or for a file's facts.
+        raise PersonalRefused("tool", _needs_open_file(request))
+    if approved is not None:
+        # An "ask" rule is met by the person's confirmation; a deny never is.
+        kind = None if tool is None else dict(server.door.tools).get(tool)
+        fits = may_run_under_sitting if isinstance(approved, FileGrantWrite) else needs_exact_card
+        if tool is None or tool in tools.denied or not fits(kind):
+            raise PersonalRefused("tool")
+        document = personal_write_document(evidence, approved)
+        if not isinstance(document, Document):
+            raise PersonalRefused("unavailable")
+        return (), document_text(document)
     if tool is None:
         reads = personal_read_names(
             server.door,
@@ -259,6 +297,9 @@ async def _observe(
     target: PersonalRegistration,
     admitted: DoorRequest,
     ready_by: float,
+    approved: CardWrite | FileGrantWrite | None,
+    step: Step | None,
+    file_use: FileUse | None,
 ) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
@@ -279,7 +320,7 @@ async def _observe(
         _require_live(limit)
         if pinned is not None and pinned.authority() is not entrance:
             raise PersonalRefused("membership")
-        binding = await _authenticate(sessions, settings, entrance, token, target)
+        binding = await _authenticate(sessions, entrance, token, target)
         if pinned is not None and binding != pinned:
             raise PersonalRefused("membership")
         pinned = binding
@@ -326,18 +367,7 @@ async def _observe(
             platform_user_id=identity.platform_user_id,
             deadline=limit,
         ) as locked:
-            fact = binding.credential
-            if isinstance(fact, datetime):
-                end = await locked.lock_hub(fact)
-            else:
-                end = await confirm_account_credential(
-                    locked,
-                    settings=settings,
-                    token=token,
-                    expected=fact,
-                )
-                if isinstance(end, str):
-                    raise PersonalRefused(end)
+            end = await locked.lock_hub(binding.expires_at)
             _require_live(end)
             credential_end = end if credential_end is None else min(credential_end, end)
             await locked.lock_identity(identity)
@@ -346,8 +376,14 @@ async def _observe(
                 confirmed_end = result.credential_deadline
                 if confirmed_end is None or not finite_number(confirmed_end):
                     raise PersonalRefused("unavailable")
+                if entrance.agent_id not in {
+                    derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent)
+                    for agent in result.scope.tools.agents
+                }:
+                    # The agent that calls must itself be one this person may use here.
+                    raise PersonalRefused("connection")
                 credential_end = min(credential_end, confirmed_end)
-                reads, audience = _admit(result, server, tool, request)
+                reads, audience = _admit(result, server, tool, request, approved, file_use)
                 deadline = min(limit, credential_end, result.deadline)
                 outcome = PersonalDecision(
                     binding,
@@ -361,13 +397,13 @@ async def _observe(
                     deadline,
                 )
                 _require_live(deadline)
+                if step is not None:
+                    await locked.record(partial(_run_step, step, outcome))
             elif result != "synchronizing":
                 if result == "connection":
                     raise PersonalRefused("connection")
                 if result == "spaces_off":
                     raise PersonalRefused("spaces_off")
-                if result == "link" and isinstance(entrance, PersonalAccountVerifier):
-                    raise PersonalRefused("link")
                 if result in ("membership", "link"):
                     raise PersonalRefused("membership")
                 raise PersonalRefused("unavailable")
@@ -391,7 +427,12 @@ async def decide_personal(
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
+    approved: CardWrite | FileGrantWrite | None = None,
+    step: Step | None = None,
+    file_use: FileUse | None = None,
 ) -> PersonalDecision:
+    """Decide one request. `step` is written in the same transaction, under the same locks, as
+    the last check, so it commits only if everything still holds."""
     started = asyncio.get_running_loop().time()
     ready_by = started + FACTS_WAIT_S
     try:
@@ -409,12 +450,13 @@ async def decide_personal(
                 target,
                 admitted,
                 ready_by,
+                approved,
+                step,
+                file_use,
             )
     except PersonalRefused:
         raise
-    except PersonalIdentityChanged as error:
-        if isinstance(entrance, PersonalAccountVerifier):
-            raise PersonalRefused(error.failure) from None
+    except PersonalIdentityChanged:
         raise PersonalRefused("membership") from None
     except ExecutionRefused as error:
         if error.reason == "changed":

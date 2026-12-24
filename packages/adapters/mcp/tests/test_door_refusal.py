@@ -549,52 +549,47 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE
     from daimon.core import bundle_handle
     from daimon.core.billing import BillingConfig
-    from daimon.core.mcp_auth import mint_personal_read_key
     from daimon.core.slack_file_token import verify_file_token
     from daimon.core.stores.accounts import set_role
-    from daimon.core.stores.domain import PersonalKeyOwner, Role
-    from daimon.core.stores.workspace_members import replace_members
-    from daimon.testing.factories import (
-        make_account,
-        make_platform_principal,
-        make_tenant,
-        make_web_person,
-    )
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+    from daimon.testing.factories import make_account, make_tenant
     from stripe import HTTPClient
 
     settings = _settings(mixed=True)
     secret = "synthetic-personal-credential-signing-material"
     settings.mcp.jwt_secret = SecretStr(secret)
-    now = datetime.now(UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
+    expiry = now + timedelta(days=30)
+    jti = uuid4()
     async with sessionmaker.begin() as db:
         tenant = await make_tenant(db, workspace_id="1")
         account = await make_account(db, tenant=tenant)
         await set_role(db, account.id, Role(role))
-        person = await make_web_person(db, tenant=tenant, account=account)
-        principal = await make_platform_principal(
+        await create_mcp_token_row(
             db,
-            tenant=tenant,
-            account=account,
-            platform="discord",
-            external_id="1001",
-        )
-        await replace_members(
-            db,
-            tenant_id=tenant.id,
-            members={"1001": role == "admin"},
-            workspace_name="Example",
-            now=now,
-        )
-        owner = PersonalKeyOwner(
-            tenant_id=tenant.id,
+            jti=jti,
             account_id=account.id,
-            person_id=person.id,
-            principal_id=principal.id,
-            platform="discord",
-            workspace_id="1",
-            platform_user_id="1001",
+            tenant_id=tenant.id,
+            agent_id=None,
+            label="company-data-read",
+            kind="cli",
+            purpose="internal",
+            created_at=now,
+            expires_at=expiry,
         )
-        issued = await mint_personal_read_key(db, settings=settings, owner=owner)
+    token = jwt.encode(
+        {
+            "sub": f"urn:daimon:personal:{account.id}:{uuid4()}:{uuid4()}:1001",
+            "jti": str(jti),
+            "iat": int(now.timestamp()),
+            "exp": int(expiry.timestamp()),
+            "kind": "personal_read",
+            "aud": "https://app.example/personal/discord/mcp-identity/1",
+        },
+        secret,
+        algorithm="HS256",
+    )
 
     def unexpected_http(_request):
         pytest.fail("the personal key reached a provider or receiver")
@@ -609,7 +604,7 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
         legacy_token_cutoff=now + timedelta(hours=1),
     )
     for verifier in (auth, legacy_auth):
-        refused = await verifier.verify_token(issued.token) is None
+        refused = await verifier.verify_token(token) is None
         assert refused
 
     payment = AsyncMock(spec=HTTPClient)
@@ -634,7 +629,7 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                 transport=httpx.ASGITransport(app=app),
                 base_url="https://app.example",
                 headers={
-                    "authorization": f"Bearer {issued.token}",
+                    "authorization": f"Bearer {token}",
                     "accept": "application/json, text/event-stream",
                 },
             ) as client:
@@ -656,11 +651,11 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                 reserved = await client.post("/mcp-identity/orchard-ledger")
                 assert (reserved.status_code, reserved.content) == (503, b"")
 
-    assert verify_file_token(issued.token, secret=secret, now=int(now.timestamp())) is None
+    assert verify_file_token(token, secret=secret, now=int(now.timestamp())) is None
     assert (
         bundle_handle.verify(
             secret,
-            issued.token,
+            token,
             tenant_id=tenant.id,
             agent_id=uuid4(),
             now=now,

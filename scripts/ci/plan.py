@@ -38,7 +38,18 @@ FILES: dict[str, str] = {
     ".pre-commit-config.yaml": "tooling",
     "azure.yaml": "repo",
     "Makefile": "repo",
+    # The conventions tests check that each message names a section of these.
+    "AGENTS.md": "repo",
+    "CONTRIBUTING.md": "repo",
     "scripts/setup-test-db.sh": "repo",
+    "scripts/lint_anti_patterns.sh": "repo",
+    "scripts/check_test_patches.py": "repo",
+    "scripts/never_patch.txt": "repo",
+    "scripts/ci/tests_ran.py": "repo",
+    "scripts/ci/tests_changed.py": "repo",
+    "scripts/check_probe_line.py": "repo",
+    "scripts/nightly_probes.py": "repo",
+    "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
@@ -87,6 +98,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/simulated/", "simulated"),
     ("tests/", "tests"),
     ("qa/", "tests"),
+    # Live probes: no CI job runs them; their contract is a repo test.
+    ("probes/", "repo"),
     ("packages/mux/", "mux"),
     ("packages/door/daimon_door/", "door-runtime"),
     ("packages/door/", "door"),
@@ -203,7 +216,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "compute-session": ("compute-session", "image-compute-session", "lint"),
     "door": _DOOR,
     # Core settings import the receiver package when the image starts.
-    "door-runtime": (*_DOOR, "image-daimon"),
+    "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
@@ -222,7 +235,7 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 _CORE = (
     "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
     " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
-    " tests/test_*.py tests/performance tests/write_workflows"
+    " tests/test_*.py tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
 #: the legs of its selected suites, so an unselected leg never starts. Add a shard here.

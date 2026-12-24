@@ -23,6 +23,7 @@ from daimon.adapters.discord.checks import is_member_guild_admin
 from daimon.core.connections import requests as connection_requests
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
+from daimon.core.stores.file_grants import end_for_member, end_for_tenant
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -159,6 +160,8 @@ class MemberSync:
         tenant_id = tenant_of(guild_id)
         self._changes.note(tenant_id, str(user_id), None)
         async with self._sessionmaker.begin() as session:
+            # Accounts before the member list, the order a person's own request locks them in.
+            await end_for_member(session, tenant_id=tenant_id, platform_user_id=str(user_id))
             await members_store.delete_member(
                 session, tenant_id=tenant_id, platform_user_id=str(user_id)
             )
@@ -180,6 +183,8 @@ class MemberSync:
             )
 
     async def removed(self, guild_id: int) -> None:
-        """The bot left the server: forget its list."""
+        """The bot left the server: forget its list and close its file permissions."""
+        tenant_id = tenant_of(guild_id)
         async with self._sessionmaker.begin() as session:
-            await members_store.clear_members(session, tenant_id=tenant_of(guild_id))
+            await end_for_tenant(session, tenant_id=tenant_id)
+            await members_store.clear_members(session, tenant_id=tenant_id)

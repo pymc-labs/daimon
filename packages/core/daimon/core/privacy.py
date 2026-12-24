@@ -89,6 +89,9 @@ class PurgePreview(BaseModel):
     dm_carry_overs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     held_timers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     tag_opt_outs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    door_offers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    company_data_changes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    file_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_picks: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_rules: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_grant_users: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -176,6 +179,9 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.dm_carry_overs, "imported earlier conversation"),
         (preview.held_timers, "imported timer"),
         (preview.tag_opt_outs, "never-tag setting"),
+        (preview.door_offers, "file or team lookup"),
+        (preview.company_data_changes, "company data change from your app"),
+        (preview.file_grants, "permission to edit a file"),
         (preview.dm_picks, "private conversation agent choice"),
         (preview.dm_rules, "private conversation routing rule"),
         (preview.dm_grant_users, "private conversation access entry"),
@@ -285,6 +291,10 @@ def _plural(label: str) -> str:
         return "posts agents made for you"
     if label == "mention on someone's artifact page":
         return "mentions on other people's artifact pages"
+    if label == "company data change from your app":
+        return "company data changes from your app"
+    if label == "permission to edit a file":
+        return "permissions to edit a file"
     if label == "record admins can read":
         return "records admins can read"
     return f"{label}s"

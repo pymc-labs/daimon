@@ -206,7 +206,12 @@ async def cursor_fence_and_gap(ctx: CaseContext) -> None:
 
     everything = await _session_tail(ctx)
     check(_strictly_increasing(everything), "sequence not strictly increasing after a gap")
-    check(sum(e.type == "history_gap" for e in everything) == 1, "more than one history_gap")
+    # Another case that ran before this one in the same session may have left a gap of its own.
+    gaps_before = sum(e.type == "history_gap" for e in full)
+    check(
+        sum(e.type == "history_gap" for e in everything) == gaps_before + 1,
+        "more than one history_gap",
+    )
     start = full[-3].seq
     replay = await ctx.client.events(ctx.session_id, fence, replay_after_seq=start)
     check(

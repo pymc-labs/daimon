@@ -764,6 +764,7 @@ class ThreadSession(Base):
     __table_args__ = (
         Index("ix_thread_sessions_tenant_last_turn", "tenant_id", "last_turn_at"),
         Index("ix_thread_sessions_tenant_session", "tenant_id", "ma_session_id"),
+        Index("ix_thread_sessions_ma_session", "ma_session_id"),
         Index("thread_sessions_lookup_idx", "tenant_id", "platform", "thread_id"),
         Index("thread_sessions_tenant_idx", "tenant_id"),
         Index(
@@ -1242,6 +1243,11 @@ class TenantLedger(Base):
             "channel_id",
             "occurred_at",
             postgresql_where=text("channel_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_tenant_ledger_payment_intent",
+            "payment_intent",
+            postgresql_where=text("payment_intent IS NOT NULL"),
         ),
         CheckConstraint(
             "estimate IS NULL OR estimate IN ('cache_writes_unreported')",
@@ -2937,6 +2943,135 @@ class DeploymentIdentity(Base):
     created_at: Mapped[TsNow]
 
 
+class CompanyDataSwitch(Base):
+    """Whether people's own apps may change company data. One row; turning it off adds one to
+    `generation`, which voids every change prepared under an earlier number."""
+
+    __tablename__ = "company_data_switch"
+    __table_args__ = (CheckConstraint("singleton", name="ck_company_data_switch_singleton"),)
+
+    singleton: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    enabled: Mapped[bool]
+    generation: Mapped[int]
+    changed_at: Mapped[TsNow]
+
+
+class CompanyDataChange(Base):
+    """One change an agent prepared, which only the same person's own app can confirm.
+
+    `conversation` is the agent chat's grant. `arguments` is what is sent; `change` and
+    `details` are the words the person saw. `dispatch_started_at` is committed before the first
+    byte leaves. The values go a day after the change ended; the row goes after 30 days.
+    """
+
+    __tablename__ = "company_data_changes"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_company_data_changes_code"),
+        CheckConstraint(
+            "status IN ('waiting','expired','claimed','changed','unchanged','needs_input',"
+            "'partial','refused','not_sent','unknown')",
+            name="ck_company_data_changes_status",
+        ),
+        CheckConstraint(
+            "kind IN ('everyday','sensitive','file')", name="ck_company_data_changes_kind"
+        ),
+        CheckConstraint(
+            "(claimed_at IS NULL) = (claim_id IS NULL)"
+            " AND (dispatch_started_at IS NULL OR claimed_at IS NOT NULL)",
+            name="ck_company_data_changes_claim",
+        ),
+        Index(
+            "uq_company_data_changes_waiting",
+            "platform_user_id",
+            "tenant_id",
+            "agent_id",
+            "conversation",
+            "server",
+            "tool",
+            "match_hash",
+            unique=True,
+            postgresql_where=text("status = 'waiting'"),
+        ),
+        Index("ix_company_data_changes_person", "platform_user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+    platform_user_id: Mapped[str]
+    agent_id: Mapped[uuid.UUID]
+    conversation: Mapped[str]
+    server: Mapped[str]
+    registration: Mapped[str]
+    tool: Mapped[str]
+    kind: Mapped[str]
+    arguments: Mapped[str]
+    match_hash: Mapped[str]
+    change: Mapped[str]
+    details: Mapped[str | None]
+    code: Mapped[str]
+    generation: Mapped[int]
+    status: Mapped[str]
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+    claimed_at: Mapped[datetime | None]
+    claim_id: Mapped[uuid.UUID | None]
+    dispatch_started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    result: Mapped[str | None]
+    data: Mapped[str | None]
+
+
+class CompanyDataCall(Base):
+    """One call to a company-data server: who, which tool, where and how it ended.
+
+    Ids, fixed words and times only: no argument, answer, file or room name. A tool nobody
+    declared is `other`. `sitting_id` groups the edits made under one permission for a file and
+    points at nothing. A confirmed change from a person's own app has that change's id. Deleting
+    an account keeps the row and clears `account_id`.
+    """
+
+    __tablename__ = "company_data_calls"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('answered','tool_error','refused','failed','unknown')",
+            name="ck_company_data_calls_outcome",
+        ),
+        CheckConstraint(
+            "entry IN ('chat','routine','workflow','coding_tool')",
+            name="ck_company_data_calls_entry",
+        ),
+        CheckConstraint("place IN ('room','private','app')", name="ck_company_data_calls_place"),
+        # One tool over time, and which tools a workspace never calls.
+        Index("ix_company_data_calls_tool", "tenant_id", "tool", "at"),
+        # Everything a workspace did in a time window.
+        Index("ix_company_data_calls_time", "tenant_id", "at"),
+        # A person's calls in time order, and the account's deletion.
+        Index("ix_company_data_calls_account", "account_id", "at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    at: Mapped[datetime]
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountSetNull]
+    agent_id: Mapped[uuid.UUID | None]
+    server: Mapped[str]
+    tool: Mapped[str]
+    place: Mapped[str | None]
+    entry: Mapped[str]
+    routine_id: Mapped[uuid.UUID | None]
+    platform: Mapped[str]
+    outcome: Mapped[str]
+    reason: Mapped[str | None]
+    sitting_id: Mapped[uuid.UUID | None]
+    ms: Mapped[int | None]
+    server_ms: Mapped[int | None]
+
+
 class HubOAuthKv(Base):
     """Backing table for the hub login proxies' key-value store.
 
@@ -4103,7 +4238,7 @@ class GitHubIssuedToken(Base):
     __tablename__ = "github_issued_tokens"
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'stored', 'delivered', 'revoked')"),
-        # Revoked rows are most of the table and no query reads them.
+        # Revoked rows are most of the table and only the prune reads them.
         Index(
             "ix_github_issued_tokens_live_session",
             "session_id",
@@ -4114,6 +4249,22 @@ class GitHubIssuedToken(Base):
             "router_session_id",
             postgresql_where=text("router_session_id IS NOT NULL AND status = 'delivered'"),
         ),
+        Index(
+            "ix_github_issued_tokens_live_expiry",
+            "expires_at",
+            postgresql_where=text("status IN ('stored', 'delivered')"),
+        ),
+        Index(
+            "ix_github_issued_tokens_due",
+            "revoke_after",
+            postgresql_where=text("status = 'delivered' AND revoke_after IS NOT NULL"),
+        ),
+        Index(
+            "ix_github_issued_tokens_closed",
+            "expires_at",
+            postgresql_where=text("status IN ('revoked', 'pending')"),
+        ),
+        Index("ix_github_issued_tokens_requester", "requester_account_id"),
     )
     token_id: Mapped[UuidPk]
     # Tenant deletion must revoke live installation tokens before this row cascades.
@@ -4226,6 +4377,12 @@ class SecurityAuditEvent(Base):
             "agent_id",
             "occurred_at",
             postgresql_where=text("turn_ref IS NOT NULL"),
+        ),
+        Index(
+            "ix_security_audit_account",
+            "account_id",
+            "tenant_id",
+            postgresql_where=text("account_id IS NOT NULL"),
         ),
     )
     id: Mapped[UuidPk]
@@ -5133,6 +5290,8 @@ class Journal(Base):
         UniqueConstraint(
             "session_id", "source_key", "revision", "preview", name="uq_journal_source"
         ),
+        Index("ix_journal_session_turn", "session_id", text("(event ->> 'turn_id')"), "sequence"),
+        Index("ix_journal_tenant_id", "tenant_id"),
     )
 
     session_id: Mapped[str] = mapped_column(
@@ -5414,6 +5573,9 @@ class SessionSettleState(Base):
     agent_chat_grant: Mapped[str | None]
     agent_chat_channel: Mapped[str | None]
     agent_chat_account_id: Mapped[uuid.UUID | None]
+    # When the session first read company data. Never cleared: from then on only
+    # `daimon.core.after_company_data` runs in it.
+    agent_chat_company_data_read_at: Mapped[datetime | None]
     updated_at: Mapped[TsNow]
 
 
@@ -9088,3 +9250,137 @@ class AgentChatBundle(Base):
     sha256: Mapped[str]
     content: Mapped[bytes]
     expires_at: Mapped[datetime]
+
+
+class DoorOffer(Base):
+    """What a data server said about one file, or one tool's teams, in a conversation.
+
+    Shown on the approval of a change the same person asks for next. Not used after
+    30 minutes (`stores.door_offers`), and deleted with the person.
+    """
+
+    __tablename__ = "door_offers"
+    __table_args__ = (
+        CheckConstraint("kind IN ('file', 'teams')", name="ck_door_offers_kind"),
+        Index("ix_door_offers_account_id", "account_id"),
+        Index("ix_door_offers_seen_at", "seen_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    conversation: Mapped[str] = mapped_column(primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    server: Mapped[str] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    subject: Mapped[str] = mapped_column(primary_key=True)
+    facts: Mapped[dict[str, Any]]
+    asked_at: Mapped[datetime]
+    seen_at: Mapped[datetime]
+
+
+class FileGrant(Base):
+    """One person's permission to edit one file for a while, from one conversation.
+
+    `chat`: a card in a private chat asks first. `app`: the person's own app asked. Only
+    `stores.file_grants` writes it.
+    """
+
+    __tablename__ = "file_grants"
+    __table_args__ = (
+        CheckConstraint("status IN ('asking','live','ended')", name="ck_file_grants_status"),
+        CheckConstraint(
+            "(status = 'ended') = (ended_at IS NOT NULL)"
+            " AND (status = 'ended') = (end_reason IS NOT NULL)"
+            " AND (status <> 'live' OR expires_at IS NOT NULL)"
+            " AND (status <> 'asking' OR expires_at IS NULL)",
+            name="ck_file_grants_times",
+        ),
+        CheckConstraint(
+            "end_reason IN ('cancelled','unanswered','not_shown','stopped','expired','limit',"
+            "'card_lost','switched_off','agent_changed','agent_gone','access_lost')",
+            name="ck_file_grants_end_reason",
+        ),
+        CheckConstraint(
+            "(origin = 'chat' AND tool IS NOT NULL AND channel_id IS NOT NULL"
+            " AND asked_by IS NOT NULL AND ask_until IS NOT NULL"
+            " AND setup IS NULL AND generation IS NULL)"
+            " OR (origin = 'app' AND status <> 'asking' AND tool IS NULL"
+            " AND num_nonnulls(workspace_id, channel_id, ask_message_id, message_id, asked_by,"
+            " ask_until, next_refresh_at) = 0"
+            " AND setup IS NOT NULL AND generation IS NOT NULL)",
+            name="ck_file_grants_origin",
+        ),
+        Index(
+            "uq_file_grants_open",
+            "tenant_id",
+            "account_id",
+            "platform_user_id",
+            "conversation",
+            "agent_id",
+            "server",
+            "origin",
+            "file_id",
+            text("coalesce(tool, '')"),
+            unique=True,
+            postgresql_where=text("status <> 'ended'"),
+        ),
+        Index("ix_file_grants_account_id", "account_id"),
+        Index("ix_file_grants_tenant_id", "tenant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    conversation: Mapped[str]
+    agent_id: Mapped[uuid.UUID]
+    server: Mapped[str]
+    platform_user_id: Mapped[str]
+    origin: Mapped[str]
+    tool: Mapped[str | None]
+    file_id: Mapped[str]
+    file_kind: Mapped[str]
+    title: Mapped[str]
+    title_asked_at: Mapped[datetime | None]
+    status: Mapped[str]
+    end_reason: Mapped[str | None]
+    created_at: Mapped[datetime]
+    ask_until: Mapped[datetime | None]
+    answered_at: Mapped[datetime | None]
+    expires_at: Mapped[datetime | None]
+    ended_at: Mapped[datetime | None]
+    opened_by: Mapped[str | None]
+    # From an app: the agent's setup and the number of the switch when the person said yes.
+    setup: Mapped[str | None]
+    generation: Mapped[int | None]
+    # From a chat: where the card is, which process waits for the press, and what it shows.
+    workspace_id: Mapped[str | None]
+    channel_id: Mapped[str | None]
+    ask_message_id: Mapped[str | None]
+    message_id: Mapped[str | None]
+    asked_by: Mapped[str | None]
+    version: Mapped[int]
+    shown_version: Mapped[int]
+    refresh_failures: Mapped[int]
+    next_refresh_at: Mapped[datetime | None]
+
+
+class FileGrantAttempt(Base):
+    """One edit made under a permission, recorded before it is sent."""
+
+    __tablename__ = "file_grant_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('open','confirmed','failed','uncertain')"
+            " AND (state = 'open') = (settled_at IS NULL)",
+            name="ck_file_grant_attempts_state",
+        ),
+        Index("ix_file_grant_attempts_grant_id", "grant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    grant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("file_grants.id", ondelete="CASCADE"))
+    state: Mapped[str]
+    started_at: Mapped[datetime]
+    settled_at: Mapped[datetime | None]

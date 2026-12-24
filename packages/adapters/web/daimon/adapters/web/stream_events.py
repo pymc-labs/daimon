@@ -50,7 +50,8 @@ def view_of(
     shown_text: str = "",
 ) -> ReplyView:
     """The reply in `content`. `hidden` are steps an earlier segment showed finished;
-    `shown_text` is its answer before display formatting."""
+    `shown_text` is the earlier answer before display formatting, when no tool call
+    separates it from the current answer."""
     text = extract_final_response(list(content))
     if shown_text and text.startswith(shown_text):
         text = text[len(shown_text) :].lstrip()

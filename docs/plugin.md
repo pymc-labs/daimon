@@ -25,9 +25,36 @@ reads run with your own Slack visibility. The `artifact_*` tools publish and
 manage [pages](artifacts.md) as you, under the daimon you name. On Discord a
 login also reaches the [connections](connections.md) you can use.
 
+Reading from the Spaces you belong to requires a Discord sign-in and an agent
+set up for company data. Start a fresh conversation without attaching a file.
+You can reopen it only with the same Discord sign-in. After reading company
+data, the agent can keep reading and working with company data. Start a new
+conversation for other work, or ask in a Daimon chat. If an admin enables
+`monitor_mcp`, workspace admins can read these answers, including company data.
+Monitoring is off by default.
+
 If you see no daimons, the plugin is rarely the cause. You may not have
 authenticated that server with `/mcp`, Daimon may not be installed in any of
 your workspaces, or the deployment may have no mount for that platform.
+
+## Confirm changes and edit Google files
+
+With a Discord sign-in, the agent prepares a change and your app asks you to
+confirm it. To edit a Google file, approve the request for that file in your
+app. Daimon can read its outline and make up to 100 edits in that conversation
+for 30 minutes. To end the permission early, ask your app to stop editing
+(`stop_document_edits`).
+
+Keep confirmation on for these tools. Apps that offer "always allow" remember
+your choice by tool name.
+
+The approval prompt was tried in Claude Code and command-line Codex.
+Claude Code prompts because Daimon marks the tools for confirmation, even
+with allow rules. In command-line Codex, skip "always allow" to keep the prompt.
+
+ChatGPT, Claude in a browser or on desktop, and Codex desktop can remember
+"always allow". Keep the prompt on. OpenCode skips the prompt by default.
+Set it to ask.
 
 ## Before you install
 
@@ -81,9 +108,11 @@ every call. Membership is re-read when a login token is issued or refreshed. A
 Slack token stops working as soon as its user leaves the workspace. Someone
 removed from a Discord server keeps that server's daimons until their Discord
 token expires.
+
 [`DAIMON_HUB__ALLOWED_CLIENT_REDIRECT_URIS`](configuration.md#daimon_hub__allowed_client_redirect_uris)
-limits which clients may complete a login. The default covers coding agents on
-loopback and claude.ai.
+limits which apps may complete a login. The default covers apps on your own
+computer, Claude, ChatGPT, Cursor in a browser and VS Code. A custom list replaces
+the default, so copy the entries you want to keep.
 
 Run the scheduler alongside the mounts. It prunes expired login state, and
 without it the table grows by a row per login attempt.

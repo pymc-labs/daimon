@@ -1,0 +1,1 @@
+- **Confirm a change to company data in your own app.** Sign in with Discord, ask a Daimon to prepare the change, then confirm it in your app. Daimon sends each confirmed request at most once and lets you check what happened. An operator must turn this on.

@@ -23,6 +23,7 @@ from daimon.core.stores.github_router_sessions import renew as renew_router_sess
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import CursorResult, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import ColumnElement
 
 #: A revoked row is kept this long past its `expires_at` as a short forensic
 #: trail. GitHub installation tokens live one hour, so the token is long dead.
@@ -38,6 +39,11 @@ REVOKED_RETENTION: Final = timedelta(days=7)
 #: to store, though nothing bounds a store's delay. See
 #: formal/github_issued_tokens_prune/README.md.
 PENDING_GRACE: Final = timedelta(hours=1)
+#: A `stored` or `delivered` row this far past `expires_at` holds a dead token:
+#: `expires_at` is set 55 minutes out and GitHub's token lives an hour from the
+#: mint, so closing a row at `expires_at` would lose track of a live token. The
+#: hour also covers clock skew. See formal/github_issued_tokens_prune/README.md.
+EXPIRED_GRACE: Final = timedelta(hours=1)
 
 
 class IssuedToken(BaseModel):
@@ -217,8 +223,8 @@ async def prune_closed_tokens(session: AsyncSession, *, now: datetime, batch: in
 
     Closed means `revoked` more than REVOKED_RETENTION past `expires_at`, or
     `pending` (never stored) more than PENDING_GRACE past `expires_at`. `stored`
-    and `delivered` rows are never deleted, whatever their age: they are the
-    record of a token that may still be live and of the session that holds it.
+    and `delivered` rows are never deleted here, whatever their age:
+    `close_expired_tokens` marks them `revoked` once their token is dead.
 
     One statement selects, locks and deletes. The subquery locks its rows with
     FOR UPDATE SKIP LOCKED, so a row another transaction is storing, revoking or
@@ -252,6 +258,36 @@ async def prune_closed_tokens(session: AsyncSession, *, now: datetime, batch: in
     )
     result = await session.execute(
         delete(GitHubIssuedToken).where(GitHubIssuedToken.token_id.in_(select(victims.c.token_id)))
+    )
+    return cast(CursorResult[object], result).rowcount or 0
+
+
+async def close_expired_tokens(session: AsyncSession, *, now: datetime, batch: int) -> int:
+    """Mark up to `batch` tokens long past expiry `revoked`; return how many. The caller commits.
+
+    GitHub has already ended these tokens, so nothing is sent to it and no audit
+    row is written: the mint row records the expiry. Locked rows wait for the
+    next run, as in `prune_closed_tokens`, which later deletes what this closes.
+    """
+    if batch <= 0:
+        raise ValueError("batch must be positive")
+    expired = (
+        select(GitHubIssuedToken.token_id)
+        .where(
+            GitHubIssuedToken.status.in_(("stored", "delivered")),
+            GitHubIssuedToken.expires_at < now - EXPIRED_GRACE,
+        )
+        .order_by(GitHubIssuedToken.expires_at, GitHubIssuedToken.token_id)
+        .limit(batch)
+        .with_for_update(skip_locked=True)
+        .cte("expired")
+        .prefix_with("MATERIALIZED")
+    )
+    result = await session.execute(
+        update(GitHubIssuedToken)
+        .where(GitHubIssuedToken.token_id.in_(select(expired.c.token_id)))
+        .values(status="revoked", revoked_at=now)
+        .execution_options(synchronize_session=False)
     )
     return cast(CursorResult[object], result).rowcount or 0
 
@@ -856,21 +892,59 @@ async def recheck_token_revoke_due(
     return IssuedToken.model_validate(row), naturally_expired
 
 
+def _delivered_mapping_token() -> ColumnElement[bool]:
+    return and_(
+        GitHubIssuedToken.session_id == ThreadSession.ma_session_id,
+        GitHubIssuedToken.status == "delivered",
+        GitHubIssuedToken.superseded_at.is_(None),
+    )
+
+
+async def list_live_app_session_ids(session: AsyncSession) -> set[str]:
+    """IDs for pruning scheduler state, including idle sessions."""
+    snapshot = ThreadSession.effective_config
+    has_token = select(GitHubIssuedToken.token_id).where(_delivered_mapping_token()).exists()
+    return set(
+        await session.scalars(
+            select(ThreadSession.ma_session_id)
+            .where(
+                ThreadSession.status == "live",
+                snapshot["github_mode"].as_string() == "app",
+                # The full listing can also get the agent from a delivered token.
+                or_(
+                    snapshot["ma_agent_id"].as_string() != "",
+                    ThreadSession.ma_agent_id != "",
+                    has_token,
+                ),
+            )
+            .distinct()
+        )
+    )
+
+
 async def list_live_app_sessions(
-    session: AsyncSession, *, session_id: str | None = None
+    session: AsyncSession, *, session_id: str | None = None, refresh_at: datetime | None = None
 ) -> list[LiveAppSession]:
+    """List mapped app sessions, optionally limiting them to refresh candidates at a given time."""
     statement = (
         select(ThreadSession, GitHubIssuedToken)
-        .outerjoin(
-            GitHubIssuedToken,
-            (GitHubIssuedToken.session_id == ThreadSession.ma_session_id)
-            & (GitHubIssuedToken.status == "delivered")
-            & (GitHubIssuedToken.superseded_at.is_(None)),
-        )
+        .outerjoin(GitHubIssuedToken, _delivered_mapping_token())
         .where(ThreadSession.status == "live")
     )
     if session_id is not None:
         statement = statement.where(ThreadSession.ma_session_id == session_id)
+    if refresh_at is not None:
+        # Select sessions without narrowing the outer join. Expired tokens
+        # still contribute to the earliest expiry and permissions.
+        has_live_token = (
+            select(GitHubIssuedToken.token_id)
+            .where(_delivered_mapping_token(), GitHubIssuedToken.expires_at > refresh_at)
+            .correlate(ThreadSession)
+            .exists()
+        )
+        statement = statement.where(
+            or_(ThreadSession.active_turn_message_id.is_not(None), has_live_token)
+        )
     rows = await session.execute(statement)
     grouped: dict[str, LiveAppSession] = {}
     for mapping, token in rows:

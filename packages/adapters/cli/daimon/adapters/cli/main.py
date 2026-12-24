@@ -15,6 +15,7 @@ from daimon.adapters.cli.commands.artifacts import artifacts_app
 from daimon.adapters.cli.commands.audit import audit_app
 from daimon.adapters.cli.commands.backup import backup_app
 from daimon.adapters.cli.commands.channels import channels_app
+from daimon.adapters.cli.commands.company_data import company_data_app
 from daimon.adapters.cli.commands.config import config_app
 from daimon.adapters.cli.commands.context_provider import context_provider_app
 from daimon.adapters.cli.commands.crypto import crypto_app
@@ -59,6 +60,7 @@ app.add_typer(agents_app, name="agents")
 app.add_typer(admins_app, name="admins")
 app.add_typer(backup_app, name="backup")
 app.add_typer(channels_app, name="channels")
+app.add_typer(company_data_app, name="company-data")
 app.add_typer(deployment_app, name="deployment")
 app.add_typer(environments_app, name="environments")
 app.add_typer(evals_app, name="evals")

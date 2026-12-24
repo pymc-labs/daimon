@@ -258,7 +258,7 @@ class World:
         self.shared_auth = None
         self.while_creating = self.while_running = None
         self.while_routine_running = None
-        self.next_stream = None
+        self.next_stream = self.allowed_call = None
         self.refuse_receivers = False
         self.lose_first_send = False
         self.discovered = []
@@ -280,6 +280,8 @@ class World:
         management=False,
         reads=("read",),
         writes=(),
+        cards=None,
+        file_edits=(),
         other_servers=(),
         dm=False,
         guest=False,
@@ -289,13 +291,19 @@ class World:
         declared_tools = [
             *((name, "read") for name in reads),
             *((name, "write") for name in writes),
+            *((name, "file_edit") for name in file_edits),
         ]
+        from_apps = dict.fromkeys(writes, "chat_only") | dict.fromkeys(
+            ("read", *file_edits), "file"
+        )
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
             workspaces=[f"discord:{workspace}"],
             agents=list(agents),
-            door={"tools": declared_tools},
+            door={"tools": declared_tools}
+            | ({"cards": cards} if cards else {})
+            | ({"from_apps": from_apps, "personal_claims": True} if file_edits else {}),
             other_servers=other_servers,
         )
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))
@@ -410,6 +418,7 @@ class World:
                 if event["type"] == "user.message" and self.while_routine_running is not None:
                     await asyncio.create_task(self.while_routine_running(), context=Context())
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
+                    self.allowed_call = event["tool_use_id"]
                     if self.while_running is not None:
                         await asyncio.create_task(self.while_running(), context=Context())
                     if not self.own_connector_call:
@@ -520,26 +529,66 @@ class World:
                 await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
             yield
 
-    async def ask(self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE):
+    def read_pause_stream(self, call):
+        return session_turn_sse(
+            make_mcp_tool_use(
+                event_id=call,
+                name="read",
+                mcp_server_name="tools",
+                input=relay.CALL["params"]["arguments"],
+            ),
+            make_status_idle(
+                event_id=f"{call}_pause", stop_reason=make_requires_action(event_ids=[call])
+            ),
+            make_agent_message(event_id=f"{call}_answer", text="There are 28."),
+            make_status_idle(event_id=f"{call}_end", stop_reason=make_end_turn()),
+        )
+
+    @asynccontextmanager
+    async def refused_read_pause(self, *, timeout):
+        from daimon.core import session_ports_compat
+
+        retrieve = session_ports_compat.retrieve_session_record
+        reads = 0
+
+        async def evidence(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            if timeout:
+                raise TimeoutError
+            live = await retrieve(*args, **kwargs)
+            return live.model_copy(update={"id": "different-session"})
+
+        before = len(self.wire.calls)
+        with self.monkeypatch.context() as patch, capture_logs() as logs:
+
+            async def fail_evidence():
+                patch.setattr(session_ports_compat, "retrieve_session_record", evidence)
+
+            patch.setattr(self, "while_routine_running", fail_evidence)
+            yield
+        assert reads == 1
+        assert len(self.wire.calls) == before
+        failures = relay._events(logs, "turn.door_pause_unavailable")
+        assert [event["error_type"] for event in failures] == (["TimeoutError"] if timeout else [])
+
+    def read_confirmation(self, call):
+        (answer,) = [
+            event
+            for _, batch in self.transport.state.sent_batches
+            for event in batch
+            if event["type"] == "user.tool_confirmation" and event["tool_use_id"] == call
+        ]
+        return answer
+
+    async def ask(
+        self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE, deny_message=None
+    ):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
         admission = prepared.admission
         call = f"sevt_read_{len(self.transport.state.sent_batches)}"
         self.own_connector_call = own_connector
-        self.transport.state.stream_scripts[prepared.ma_session_id] = [
-            session_turn_sse(
-                make_mcp_tool_use(
-                    event_id=call,
-                    name="read",
-                    mcp_server_name="tools",
-                    input=relay.CALL["params"]["arguments"],
-                ),
-                make_status_idle(
-                    event_id=f"{call}_pause", stop_reason=make_requires_action(event_ids=[call])
-                ),
-                make_agent_message(event_id=f"{call}_answer", text="There are 28."),
-                make_status_idle(event_id=f"{call}_end", stop_reason=make_end_turn()),
-            )
-        ]
+        self.transport.state.stream_scripts[prepared.ma_session_id] = [self.read_pause_stream(call)]
         sent = len(self.transport.state.sent_batches)
 
         async def card(prompt):
@@ -592,6 +641,11 @@ class World:
             for event in batch
             if event["type"] == "user.tool_confirmation"
         ]
+        if deny_message is not None:
+            assert answers == [(call, "deny")]
+            assert self.read_confirmation(call)["deny_message"] == deny_message
+            assert not self.reads and not self.cards
+            return
         assert answers == [(call, "allow")]
         if own_connector:
             assert not self.reads
@@ -629,7 +683,7 @@ class World:
 
 
 @pytest.fixture
-async def world(db_clean, db_committing_engine, monkeypatch, wire):
+async def world(db_clean, db_committing_engine, monkeypatch, wire, room_admission_db_budget):
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     built = World(sessions, monkeypatch, wire)
     try:
@@ -979,6 +1033,20 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert new_jti != old_jti
     await world.ask(again)
     assert len(world.creates) == 1 and not world.credentials
+
+
+READ_PAUSE_REFUSALS = (
+    (True, "The check couldn't be completed just now. Nothing ran. Call the tool again once."),
+    (False, "You can't use this tool here."),
+)
+
+
+@pytest.mark.parametrize(("timeout", "message"), READ_PAUSE_REFUSALS, ids=["timeout", "refused"])
+async def test_room_read_pause_reports_evidence_failure(world, timeout, message):
+    await world.start(management=True)
+    prepared = await world.bind()
+    async with world.refused_read_pause(timeout=timeout):
+        await world.ask(prepared, deny_message=message)
 
 
 async def test_an_old_receiver_mount_is_replaced_once_and_the_next_read_works(world):
@@ -2396,6 +2464,16 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     status, content = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
     assert status == 200
     assert_catalogue(content)
+
+    if prior == "no-draft":
+        for suffix, (timeout, message) in enumerate(READ_PAUSE_REFUSALS, start=7):
+            call = f"sevt_private_read_{suffix}"
+            world.next_stream = world.read_pause_stream(call)
+            async with world.refused_read_pause(timeout=timeout):
+                await reply_in(chat, suffix)
+            confirmation = world.read_confirmation(call)
+            assert confirmation["result"] == "deny"
+            assert confirmation["deny_message"] == message
 
     if admin_case:
         return

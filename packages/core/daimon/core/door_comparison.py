@@ -56,6 +56,7 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
@@ -165,7 +166,8 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
                 for value in (
                     row.ma_session_id,
                     row.ma_agent_id,
-                    row.channel_id,
+                    # A private chat's session row has no channel, only its `dm:` scope.
+                    row.thread_id if row.thread_id.startswith("dm:") else row.channel_id,
                     row.thread_id,
                     place.channel_id,
                     snapshot.ma_agent_id,
@@ -313,6 +315,13 @@ def effective_session_matches(
     if snapshot is None or type(snapshot.agent_version) is not int:
         return False
     try:
+        if pin.private:
+            _effective_arrays(session)
+            return (
+                type(session.resources) is list
+                and pin.agent_name == snapshot.agent_name
+                and private_session_matches(session, private_pin(execution), execution.mapping)
+            )
         if not {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set:
             return False
         agent = session.agent
@@ -341,6 +350,11 @@ def effective_session_matches(
         return False
 
 
+def private_pin(execution: ExecutionFacts) -> PrivateReadPin:
+    pin = execution.pin
+    return PrivateReadPin(pin.origin_id, pin.grant, execution.lease, pin.message_id)
+
+
 def private_session_matches(
     session: BetaManagedAgentsSession, pin: PrivateReadPin, mapping: ThreadSessionRow
 ) -> bool:
@@ -367,6 +381,16 @@ def private_session_matches(
     )
 
 
+def _private_session(session: BetaManagedAgentsSession) -> bool:
+    """Which cards the session could have been offered. This grants nothing."""
+    metadata = session.metadata
+    return (
+        _string_metadata(metadata)
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and session_kind_for_thread(metadata.get(MA_METADATA_KEY_PRIVATE_DM, "")) == "private"
+    )
+
+
 def installed_session_door_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
@@ -379,7 +403,12 @@ def installed_session_door_choice(
     except ValueError:
         return None
     return installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
+        private=_private_session(session),
     )
 
 
@@ -593,7 +622,11 @@ def installed_door_pairs(
         if declaration is None or snapshot.agent_name not in declaration.agents:
             continue
         choice = installed_door_choice(
-            registration, declaration, servers=live_servers, tools=live_tools
+            registration,
+            declaration,
+            servers=live_servers,
+            tools=live_tools,
+            private=_private_session(session),
         )
         if choice is not None and not door_conflicts(
             registration,

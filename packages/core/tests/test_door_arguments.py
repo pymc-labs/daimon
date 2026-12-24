@@ -9,11 +9,19 @@ from typing import cast
 
 import pytest
 from daimon.core.door_approval import Decision, decide, decision_id, proof_id, run_id
-from daimon.core.door_arguments import prepare_arguments
+from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
 from daimon.core.observability import _SECRET_NAME_EXACT, _SECRET_NAME_STEMS, _SECRET_NAME_SUFFIXES
 from daimon_door import ToolKind, strict_json
 from hypothesis import given
 from hypothesis import strategies as st
+
+
+def test_an_out_of_range_number_does_not_make_an_edit_too_large() -> None:
+    with pytest.raises(ValueError) as invalid:
+        prepare_edit_arguments("sample", "change", b'{"file":"1AbCdEf","number":1e400}')
+    assert (
+        edit_words(invalid.value) == "Nothing changed. I can't send this edit exactly as written."
+    )
 
 
 @given(st.dictionaries(st.sampled_from(["α", "é", "w"]), st.integers(), min_size=1))
@@ -347,6 +355,7 @@ def test_decision_identity_preserves_unicode() -> None:
     [
         ("write", {"reserved": False, "verified": False}, Decision.ORDINARY),
         ("read", {"verified": False}, Decision.REFUSE),
+        ("file_edit", {}, Decision.REFUSE),
         (None, {}, Decision.UNDECLARED),
         (cast("ToolKind", "unknown"), {"automatic": False}, Decision.REFUSE),
         ("needs_a_person", {"denied": True, "explicit_ask": True}, Decision.REFUSE),

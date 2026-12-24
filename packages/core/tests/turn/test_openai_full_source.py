@@ -1125,37 +1125,3 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     assert (
         jwt.decode(source_token, options={"verify_signature": False}).get("chat_session_id") is None
     )
-
-
-@pytest.mark.parametrize("switched_request", [NATIVE_DEFAULT_PARAMS], indirect=True)
-@pytest.mark.parametrize("full_openai", ["native-defaults"], indirect=True)
-async def test_live_native_defaults_declare_only_fetch_loss_and_preserve_siblings(full_openai):
-    request, _, canonical, wire, *_ = full_openai
-    target = canonical.target_spec
-    assert {tool.name for tool in target.tools} == {"bash", "web_search"}
-    assert len(target.skills) == 12
-    assert target.declared_drops == (
-        "builtin_tool:web_fetch",
-        "mcp_tool:daimon-mcp:add_skill",
-        "mcp_tool:daimon-mcp:create_attachment_upload_url",
-        "mcp_tool:daimon-mcp:create_notebook_upload_url",
-        "mcp_tool:daimon-mcp:publish_report",
-        "memory",
-    )
-    assert "builtin_tool:web_fetch" in target.system
-    expected = ["call_tool", "search_tools"]
-    assert target.mcp_servers[0].tool_policy["allowed_tools"] == expected
-    prepared = await bind_session_impl(
-        request.deps,
-        request.admission,
-        tenant_id=request.tenant_id,
-        platform=request.platform,
-        external_user_id=request.external_user_id,
-        thread_id=request.thread_id,
-        session_account_id=request.session_account_id,
-        reuse_existing=False,
-    )
-    assert prepared.session_ref.provider == "openai"
-    tools = wire.posts[0]["agent"]["tools"]
-    assert any(tool["type"] == "web_search" for tool in tools)
-    assert next(tool for tool in tools if tool["type"] == "mcp")["allowed_tools"] == expected

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,7 +32,9 @@ from daimon.core.teams_threads import new_setup_thread_id
 from daimon.core.turn.admission import AdmissionDenied
 from daimon.core.turn.errors import AdmissionDenialReason, SessionAgentMismatch, SessionBusyError
 from daimon.core.turn.notices import admission_refusal_text
+from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.slots import release_turn_slot
+from daimon.core.turn_origin import HandoffNotice, build_handoff_notice
 from daimon.testing.builders import provision_workspace
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -50,6 +53,7 @@ from .conftest import (
     build_teams_runtime,
     make_inbound,
     patched_admission,
+    patched_turns,
     shown_text,
     teams_settings,
 )
@@ -164,8 +168,41 @@ async def test_a_handoff_runs_after_the_turn_as_the_requester(
         "dm",
     )
     assert follow.thread_id == (setup or CONVERSATION_ID), "a setup handoff stays in setup"
-    assert kw["reraise"] is True and kw["handoff"] is not None
+    assert kw["reraise"] is True
+    assert kw["handoff"](ContinuityOutcome()).requested_work == "finish the writeup"
     assert await _status(db_session_factory, keys[0]) == ("delivered", None)
+
+
+@pytest.mark.usefixtures("instant_output_settle")
+async def test_the_receiving_agent_gets_the_handoff_note(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    teams, _ = await _app(db_session_factory, FakeSender())
+
+    def handoff(continuity: ContinuityOutcome) -> HandoffNotice:
+        return build_handoff_notice(
+            from_name="research-bot",
+            from_ma_agent_id="ag_research",
+            requested_by="the requester",
+            requested_work="finish the writeup",
+            transfer_kind=continuity.transfer_kind,
+        )
+
+    with patched_turns() as turns:
+        await teams._run_turn(
+            make_inbound("continue the work", kind="channel", conversation=CHANNEL_ID),
+            TENANT,
+            handoff=handoff,
+            reraise=True,
+        )
+
+    (turn,) = turns
+    controls = turn["user_message"].split("<turn_controls>\n", 1)[1].split("\n", 1)[0]
+    note = json.loads(controls).get("handoff", {})
+    assert (note.get("from_name"), note.get("requested_work")) == (
+        "research-bot",
+        "finish the writeup",
+    ), "the receiving agent is told who handed over what"
 
 
 async def test_a_newer_message_supersedes_the_queued_work(

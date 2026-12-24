@@ -162,21 +162,6 @@ class TurnObservation:
         default_factory=lambda: dict[tuple[str, str], UsageSample]()
     )
 
-    def check_root_usage(self, root_turn_id: str, values: tuple[UsageObservation, ...]) -> None:
-        """Validate a delegated batch before its transaction, without capture."""
-        existing = tuple(sample.usage for sample in self._samples.values())
-        for value in (*existing, *values):
-            if (
-                not accounting_mode_for(value.session.provider).settles_natively
-                or value.session.tenant_id != str(self.tenant_id)
-                or (self.session_id is not None and value.session.id != self.session_id)
-                or value.turn_id != root_turn_id
-            ):
-                raise ValueError("root usage differs from the active outcome attribution")
-        for value in values:
-            existing = replace_observation(existing, value)
-        disjoint_observations(existing)
-
     def note_usage(
         self,
         event: BetaManagedAgentsSpanModelRequestEndEvent | UsageObservation,

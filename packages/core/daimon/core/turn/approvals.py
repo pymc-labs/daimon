@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -83,6 +83,8 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon_door import may_run_under_sitting, needs_exact_card
+from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -101,6 +103,7 @@ if TYPE_CHECKING:
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon.core.stores.platform_names import KnownName
+    from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
     from mux.state.lease import Lease
@@ -462,6 +465,10 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
 
 
 _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+DOOR_CHECK_UNAVAILABLE = ToolConfirmationResult(
+    allow=False,
+    deny_message="The check couldn't be completed just now. Nothing ran. Call the tool again once.",
+)
 
 
 DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
@@ -472,6 +479,8 @@ class RoomWriteHost:
     discord: DiscordAdmission
     requester: KnownName
     wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
+    file_edits: FileEditCards | None = None
+    """Set in a private chat: the cards that ask once before edits to one file."""
 
 
 def declared_write(
@@ -483,10 +492,7 @@ def declared_write(
     for registration in eligible_door_registrations(settings):
         if registration.name == server_name:
             declaration = door_declaration(settings, registration)
-            if declaration is not None and dict(declaration.door.tools).get(tool) in (
-                "write",
-                "needs_a_person",
-            ):
+            if declaration is not None and needs_exact_card(dict(declaration.door.tools).get(tool)):
                 return registration, declaration
     return None
 
@@ -515,6 +521,7 @@ async def decide_room_write(
     turn_ends_at: float,
     clock: Callable[[], datetime],
 ) -> ToolConfirmationResult:
+    from daimon.core import door_issue
     from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
@@ -522,9 +529,11 @@ async def decide_room_write(
     from daimon.core.stores.audience_facts import FACTS_WAIT_S
 
     if (
-        snapshot.receiver_vault_id is None
+        (pin.private and not door_issue.PRIVATE_WRITES_OPEN)
+        or snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
-        or call.tool_name not in declared_door_choice(registration, declaration).writes
+        or call.tool_name
+        not in declared_door_choice(registration, declaration, private=pin.private).writes
         or (installed := installed_door_registration(settings, snapshot, registration)) is None
     ):
         return DOOR_WRITE_DENIED
@@ -545,6 +554,7 @@ async def decide_room_write(
                     sessions=sessions,
                     scope=scope,
                     now=clock(),
+                    session_kind="private" if pin.private else "room",
                 )
         except Exception as error:
             if stopped.is_set() or loop.time() >= turn_ends_at or not _temporary(error):
@@ -593,13 +603,18 @@ def installed_read_pause(
     tools: Sequence[MaTool],
     policy: ToolSafetyPolicy,
     private_draft: bool = False,
+    private: bool = False,
+    file_edit: bool = False,
 ) -> ToolConfirmationResult:
-    """Filter the provider pause for a bound receiver. The relay authorizes the call."""
+    """Filter the provider pause for a bound receiver. The relay authorizes the call.
+
+    `file_edit`: the caller asks the person about the file next, before the call goes on."""
     from daimon.core.door_selection import (
         PRIVATE_DRAFT,
         installed_door_choice,
         operator_permits_door_read,
         private_draft_permitted,
+        private_write_permitted,
     )
 
     if (
@@ -613,7 +628,12 @@ def installed_read_pause(
     ):
         return _DOOR_ACCESS
     choice = installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=call.tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=call.tool_name,
+        private=private,
     )
     if choice is None:
         return _DOOR_ACCESS
@@ -622,6 +642,15 @@ def installed_read_pause(
             private_draft
             and PRIVATE_DRAFT in choice.writes
             and private_draft_permitted(policy, server=slot.name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if may_run_under_sitting(dict(declaration.door.tools).get(call.tool_name)):
+        if (
+            file_edit
+            and private
+            and call.tool_name in choice.writes
+            and private_write_permitted(policy, server=slot.name, tool=call.tool_name)
         ):
             return ToolConfirmationResult(allow=True)
         return _DOOR_ACCESS
@@ -716,17 +745,35 @@ def door_posture(
     return PolicyApproval(decide=decide_call, observe=posture.observe)
 
 
+def refuse_routine_file_edits(
+    posture: PolicyApproval, edits: frozenset[tuple[str, str]]
+) -> PolicyApproval:
+    """Explain a refused edit even if the provider remembered a tool now hidden from it."""
+
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if (call.server_name, call.tool_name) in edits:
+            return DOOR_WRITE_DENIED
+        return await posture.decide(call)
+
+    return replace(posture, decide=decide_call)
+
+
 async def read_pause_stamp(
     sessions: async_sessionmaker[AsyncSession],
     *,
     origin_id: uuid.UUID,
     binding: tuple[str, str, int],
     lease: Lease,
-    message_id: str,
+    message_id: str | None,
     author_id: str,
 ) -> ReadStamp | None:
-    """Capture the committed invocation without risking the ordinary execution grant."""
+    """Capture the committed invocation without risking the ordinary execution grant.
+
+    `message_id` is None only for a private chat, whose origin alone names its message."""
     from daimon.core.stores.turn_origins import read_stamp_in
+
+    if message_id is None and not lease.slot.thread.thread_id.startswith("dm:"):
+        return None
 
     try:
         async with sessions() as db:
@@ -738,7 +785,7 @@ async def read_pause_stamp(
     if (
         stamp is None
         or stamp.origin_id != origin_id
-        or stamp.message_id != message_id
+        or (message_id is not None and stamp.message_id != message_id)
         or stamp.author_id != author_id
         or (stamp.grant, stamp.holder, stamp.fence) != binding
     ):
@@ -768,7 +815,7 @@ async def decide_door_pause(
         door_space_allows,
         installed_door_choice,
     )
-    from daimon.core.place_decision import Operation, decide_operation
+    from daimon.core.place_decision import Operation, Unreadable, decide_operation
 
     if _is_unseen(call):
         return _unseen_refusal(call)
@@ -864,6 +911,8 @@ async def decide_door_pause(
             execution.ma_agent_id, registration.name, registration.local_url, call.tool_name
         )
         decision = await decide_operation(sessions, caller, operation, clock=clock)
+        if isinstance(decision, Unreadable) and decision.retryable:
+            return DOOR_CHECK_UNAVAILABLE
         if not door_space_allows(decision, registration.name):
             return _DOOR_ACCESS
         return door_pause(
@@ -875,12 +924,12 @@ async def decide_door_pause(
             restrictions=decision.restrictions,
             direct_mention_message_id=stamp.message_id,
         )
-    except ExecutionRefused:
+    except (ExecutionRefused, ScopeViolation, UnsupportedCapability):
         return _DOOR_ACCESS
     except Exception as error:
         # A failed evidence read must never fall through to ordinary approval.
         log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-        return _DOOR_ACCESS
+        return DOOR_CHECK_UNAVAILABLE
 
 
 def pending_confirmation_ids(

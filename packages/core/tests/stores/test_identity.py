@@ -38,7 +38,6 @@ from daimon.core.stores.identity import (
     list_platform_principals_for_account,
     list_principals_by_external_ids,
     mark_principal_foreign,
-    personal_key_owner,
 )
 from daimon.testing.factories import (
     link_principals,
@@ -648,9 +647,6 @@ async def test_personal_identity_does_not_require_a_web_profile(
             workspace_id="219",
             platform_user_id="27",
         ), "the current platform identity does not depend on a web profile"
-        assert (
-            await personal_key_owner(reader, tenant_id=tenant.id, account_id=account.id) == "link"
-        ), "a dedicated key still requires a web profile"
 
 
 @pytest.mark.parametrize(

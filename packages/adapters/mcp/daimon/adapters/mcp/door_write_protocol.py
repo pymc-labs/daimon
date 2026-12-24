@@ -44,8 +44,10 @@ class WriteRequestTooLarge(ValueError):
 type WriteAnswer = (
     tuple[Success, dict[str, JsonValue]]
     | tuple[Literal[WriteResolution.REFUSED], str | None]
-    | tuple[Literal[WriteResolution.LOST], None]
+    | tuple[Literal[WriteResolution.LOST], str | None]
 )
+type WriteEffect = Literal["changed", "unchanged", "needs_input", "partial"]
+_EFFECTS: tuple[WriteEffect, ...] = ("changed", "unchanged", "needs_input", "partial")
 
 
 def _bad_constant(_: str) -> Never:
@@ -265,14 +267,16 @@ def _visible_content(result: dict[str, JsonValue]) -> str | None:
     return receipt.text
 
 
-def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswer:
+def _classify(
+    request_id: int | str, answer: dict[str, JsonValue]
+) -> tuple[WriteAnswer, WriteEffect | None]:
     original = answer.get("result")
-    uncertain = False
+    metadata: dict[str, JsonValue] = {}
     if isinstance(original, dict) and "_meta" in original:
-        metadata = original["_meta"]
-        if not isinstance(metadata, dict):
+        meta = original["_meta"]
+        if not isinstance(meta, dict):
             raise ValueError("invalid receiver response")
-        uncertain = all(metadata.get(key) == value for key, value in UNCONFIRMED.items())
+        metadata = meta
 
     admitted = DoorRequest(
         {"jsonrpc": "2.0", "method": "tools/call", "id": request_id},
@@ -283,18 +287,22 @@ def _classify(request_id: int | str, answer: dict[str, JsonValue]) -> WriteAnswe
         raise ValueError("invalid receiver response")
     if isinstance(error := public.get("error"), dict):
         if error.get("code") not in REFUSED_BEFORE_RUNNING:
-            return WriteResolution.LOST, None
+            return (WriteResolution.LOST, None), None
         message = error.get("message")
         assert isinstance(message, str)
-        return WriteResolution.REFUSED, ProofReceipt(text=message).text
+        return (WriteResolution.REFUSED, ProofReceipt(text=message).text), None
     result = public.get("result")
     if not isinstance(result, dict):
         raise ValueError("invalid receiver response")
+    receipt = _visible_content(result)
+    said = metadata.get("daimon/effect")
+    effect: WriteEffect | None = next((effect for effect in _EFFECTS if effect == said), None)
     if result.get("isError") is True:
-        if uncertain:
-            return WriteResolution.LOST, None
-        return WriteResolution.REFUSED, _visible_content(result)
-    return Success(_visible_content(result)), result
+        if all(metadata.get(key) == value for key, value in UNCONFIRMED.items()):
+            # The words say what is known; a stopped list says it item by item.
+            return (WriteResolution.LOST, receipt), effect
+        return (WriteResolution.REFUSED, receipt), effect
+    return (Success(receipt), result), effect
 
 
 def classify_write_response(
@@ -306,6 +314,26 @@ def classify_write_response(
     body: bytes,
 ) -> WriteAnswer:
     """Interpret one complete answer from the original authenticated exchange."""
+    answer, _ = classify_write_response_with_effect(
+        request_id=request_id,
+        status_code=status_code,
+        content_type=content_type,
+        mcp_session_id_present=mcp_session_id_present,
+        body=body,
+    )
+    return answer
+
+
+def classify_write_response_with_effect(
+    *,
+    request_id: int | str,
+    status_code: int,
+    content_type: str,
+    mcp_session_id_present: bool,
+    body: bytes,
+) -> tuple[WriteAnswer, WriteEffect | None]:
+    """Include the stated effect only from an accepted tool result."""
+    lost: WriteAnswer = (WriteResolution.LOST, None)
     if (
         type(request_id) not in (int, str)
         or type(status_code) is not int
@@ -314,16 +342,16 @@ def classify_write_response(
         or type(body) is not bytes
         or len(body) > MAX_RESPONSE_BYTES
     ):
-        return WriteResolution.LOST, None
+        return lost, None
     try:
         if isinstance(request_id, str):
             request_id.encode("utf-8")
         elif not -_INTEGER_LIMIT < request_id < _INTEGER_LIMIT:
-            return WriteResolution.LOST, None
+            return lost, None
         if status_code == 403 and content_type == "application/json" and body == b"{}":
-            return WriteResolution.REFUSED, None
+            return (WriteResolution.REFUSED, None), None
         if status_code != 200:
-            return WriteResolution.LOST, None
+            return lost, None
         return _classify(request_id, _answer_object(body, content_type))
     except ValueError:
-        return WriteResolution.LOST, None
+        return lost, None

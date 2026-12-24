@@ -117,17 +117,25 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
-from daimon.core.stores import erasure_work, write_proofs
+from daimon.core.stores import (
+    company_data_calls,
+    company_data_changes,
+    erasure_work,
+    file_grants,
+    write_proofs,
+)
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
 from daimon.core.stores.github_connect import delete_expired_flows
 from daimon.core.stores.github_issued_tokens import (
     LiveMcpAppSession,
+    close_expired_tokens,
     closed_app_session_for_id,
     decrypt_issued_token,
     finish_headless_app_session,
     list_closed_app_sessions,
+    list_live_app_session_ids,
     list_live_app_sessions,
     list_live_mcp_app_sessions,
     list_session_tokens,
@@ -749,6 +757,31 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         log.exception("scheduler.pending_carry_over_sweep.failed")
 
 
+@scheduler_step
+async def _sweep_company_data_changes(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Count changes that ended as calls, then drop their values; errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await company_data_calls.add_confirmed_changes(
+                session, keep_days=settings.retention.company_data_calls_days
+            )
+            await company_data_changes.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.company_data_change_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_file_grants(sm: async_sessionmaker[AsyncSession]) -> None:
+    """End permissions to edit a file that ran out; database errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await file_grants.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.file_grant_sweep.failed")
+
+
 async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
     """Report whether recovery finished so a single-pass run can signal skips."""
     skipped = await write_proofs.sweep(sm, clock=database_clock)
@@ -945,6 +978,10 @@ def _never_stopping() -> bool:
     return False
 
 
+#: One statement a tick; a backlog drains over the next ticks.
+_EXPIRED_TOKEN_BATCH = 2000
+
+
 # The three GitHub session steps end between two sessions once `stopping` is true:
 # a token swap cut in the middle can leave a session without its GitHub access.
 @scheduler_step
@@ -956,6 +993,12 @@ async def _sweep_github_app_tokens(
 ) -> None:
     if fernet is None:
         return
+    async with sm.begin() as session:
+        closed = await close_expired_tokens(
+            session, now=datetime.now(UTC), batch=_EXPIRED_TOKEN_BATCH
+        )
+    if closed:
+        log.info("scheduler.github_tokens_expired.closed", count=closed)
     async with sm() as session:
         stale = await select_stale_tokens(session)
         stale.extend(await select_abandoned_pending_tokens(session))
@@ -1182,7 +1225,7 @@ async def _refresh_github_app_sessions(
     if fernet is None:
         return
     async with sm() as session:
-        live = await list_live_app_sessions(session)
+        live = await list_live_app_sessions(session, refresh_at=datetime.now(UTC))
     for candidate in live:
         if stopping():
             return
@@ -1460,7 +1503,7 @@ async def _refresh_github_app_sessions(
             )
     # Drop state for sessions that died or closed since the last sweep.
     async with sm() as session:
-        tracked = {item.mapping.ma_session_id for item in await list_live_app_sessions(session)}
+        tracked = await list_live_app_session_ids(session)
         tracked.update(
             item.session_id
             for item in await list_live_mcp_app_sessions(
@@ -2235,6 +2278,8 @@ async def run(
                     await _sweep_retired_turn_card_intents(sm)
                     approval_recovery_complete = await _sweep_write_proofs(sm)
                     await _sweep_pending_carry_overs(sm)
+                    await _sweep_company_data_changes(sm, settings)
+                    await _sweep_file_grants(sm)
                     await _sweep_hub_oauth_kv(sm)
                     await _sweep_mcp_tokens(sm)
                     await _sweep_lead_intake(sm)
@@ -2306,6 +2351,8 @@ async def run(
             await _sweep_retired_turn_card_intents(sm)
             await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
+            await _sweep_company_data_changes(sm, settings)
+            await _sweep_file_grants(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
             await _sweep_lead_intake(sm)

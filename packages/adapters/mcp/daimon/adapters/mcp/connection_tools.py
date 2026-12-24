@@ -57,7 +57,7 @@ _FOUND_AT_MOST: Final = 10
 
 
 class Source(Named, Protocol):
-    """One server in the list: a `Connection`, or a company data server (`Company`)."""
+    """One server in the list. `Connection` is the only kind."""
 
     @property
     def workspace(self) -> str:
@@ -77,20 +77,6 @@ class Source(Named, Protocol):
     async def read_knowledge(self, uri: str) -> str: ...
 
 
-class Company(Protocol):
-    """The company data servers where the caller is. Their own rules decide who may know of
-    one, once per request, so none is among `Found.sources` until it is asked for."""
-
-    async def shown(self, found: Found) -> Found:
-        """`found` with the servers the caller may read now, for a list or a search."""
-        ...
-
-    def named(self, handle: str) -> Source | None:
-        """The server with that handle, undecided: each use of it is decided by itself, and
-        answers `Found.missing` to a caller who may read nothing there."""
-        ...
-
-
 @dataclass(frozen=True, slots=True)
 class Found:
     """What the caller may use here. `missing` answers a name that is not among `sources`, the
@@ -101,11 +87,6 @@ class Found:
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
-    company: Company | None = None
-
-    async def listed(self) -> Found:
-        """This, with the company data the caller may read."""
-        return self if self.company is None else await self.company.shown(self)
 
 
 Look = Callable[[Context], Awaitable[Found]]
@@ -193,14 +174,10 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
 
 
 def _pick(found: Found, wanted: str) -> Source:
-    picked = pick(found.sources, wanted, missing="")
-    if not isinstance(picked, NotPicked):
-        return picked
-    # Last, so an answer never tells that company data has a connection's name too.
-    company = None if picked.text or found.company is None else found.company.named(wanted)
-    if company is None:
-        raise ToolError(picked.text or found.missing)
-    return company
+    picked = pick(found.sources, wanted, missing=found.missing)
+    if isinstance(picked, NotPicked):
+        raise ToolError(picked.text)
+    return picked
 
 
 class _Verbatim(ToolResult):
@@ -236,7 +213,6 @@ _Arguments = Annotated[
 
 async def overview(found: Found) -> str:
     """Everything the caller may use here, for them to choose from."""
-    found = await found.listed()
     if not found.sources:
         return "\n\n".join(filter(None, [found.empty, *found.notes]))
     parts: list[str] = []
@@ -264,7 +240,7 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None
         """Search the tools of your connections by what you want to do. Each match shows its
         connection, its name and what it takes. Run one that reads with use_tool, and any other
         with make_change."""
-        found = await (await look(ctx)).listed()
+        found = await look(ctx)
         listed = await asyncio.gather(*(s.tools() for s in found.sources))
         entries = [(s, t) for s, tools in zip(found.sources, listed, strict=True) for t in tools]
         index = _BM25Index()
@@ -324,7 +300,6 @@ __all__ = [
     "HUB_NOTE",
     "NONE",
     "READS",
-    "Company",
     "Connection",
     "Found",
     "Look",

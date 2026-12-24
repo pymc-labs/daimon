@@ -19,6 +19,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_CHANNEL,
     MA_METADATA_KEY_PRIVATE_DM,
+    is_private_person_stamp,
     is_private_routine_stamp,
 )
 from daimon.core.membership_subject import resolve_subject
@@ -209,6 +210,7 @@ def session_belongs_to_caller(session: Stamped, auth: AuthIdentity) -> bool:
     `authorize` read admits another account's channel conversation too.
     Discord private scopes carry
     no execution credential, so all MCP session introspection is denied there.
+    A signed-in person's stamp opens to that person's hub login, never to a key.
     A routine's private stamp is its owner's own: no grant is needed, and no
     one else's hub read opens it.
     """
@@ -220,6 +222,9 @@ def session_belongs_to_caller(session: Stamped, auth: AuthIdentity) -> bool:
     if private is None or is_private_routine_stamp(private):
         # A routine's owner reads its transcript like any of theirs; the seal still applies.
         return True
+    if is_private_person_stamp(private):
+        # A coding-tool conversation with company data: its person's own hub login only.
+        return auth.signed_in_person
     return (
         auth.slack_turn_context_id is not None
         and auth.agent_id is None

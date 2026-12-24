@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from daimon.core._models import (
     GitHubAccessRequest,
     GitHubRemovalNotice,
-    Tenant,
     TenantGitHubRepo,
 )
 from pydantic import BaseModel, ConfigDict
@@ -95,22 +94,6 @@ async def cancel_unconfirmed_removal(session: AsyncSession, *, installation_id: 
             GitHubRemovalNotice.confirmed_at.is_(None),
         )
     )
-
-
-async def pending_tenants(session: AsyncSession, *, platform: str) -> tuple[uuid.UUID, ...]:
-    rows = await session.scalars(
-        select(GitHubRemovalNotice.tenant_id)
-        .join(Tenant, Tenant.id == GitHubRemovalNotice.tenant_id)
-        .where(
-            Tenant.platform == platform,
-            Tenant.archived_at.is_(None),
-            GitHubRemovalNotice.delivered_at.is_(None),
-            GitHubRemovalNotice.confirmed_at.is_not(None),
-        )
-        .distinct()
-        .limit(50)
-    )
-    return tuple(rows)
 
 
 async def claim_notice(

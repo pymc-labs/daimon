@@ -87,6 +87,7 @@ from daimon.core.channel_skills import (
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
+from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
 from daimon.core.errors import TurnError
 from daimon.core.features.model_input import (
     CHAT_KEYS,
@@ -1477,7 +1478,7 @@ async def _admit_gates(
             category_id=category_id,
             category_unresolved=category_unresolved,
         )
-        _require_turn_start(policy, subject, turn_place, hold)
+        require_turn_start(policy, subject, turn_place, hold)
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
@@ -2744,7 +2745,7 @@ def _log_shadow_hold(
     )
 
 
-def _require_turn_start(
+def require_turn_start(
     policy: TenantAccessPolicy, subject: Subject, place: Place, hold: TurnHold | None
 ) -> None:
     """Protection, then the invoker allowlist; any denial refuses the turn."""
@@ -2783,11 +2784,6 @@ async def _helper_reach(
         )
     here = target.ma_agent_id == helper.asked_by or channel.agent_name == target.name
     return here, owned
-
-
-def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Subject:
-    """Cold chats and unattended turns check agent access with member privileges."""
-    return replace(subject, is_admin=False) if cold_dm or unattended else subject
 
 
 def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
@@ -2866,7 +2862,7 @@ def require_public_discord_permission(
     agent: AgentRef,
     place: Place,
 ) -> None:
-    _require_turn_start(policy, subject, place, None)
+    require_turn_start(policy, subject, place, None)
     _require_agent_action(
         policy,
         subject=subject,
@@ -2976,19 +2972,9 @@ async def _tightened_hold(
     external_id = grant.subject.platform_user_id
     if grant.platform is None or external_id is None:
         return grant, shared, None
-    principal = await find_platform_principal(
-        session, tenant_id=grant.tenant_id, platform=grant.platform, external_id=external_id
-    )
     if grant.is_dm:
-        # A DM is never held, so what was learned since admission refuses it:
-        # its requester is now known to be from another organisation, or the
-        # channel it was moved from is now known to be shared.
-        if principal is not None and principal.foreign_home_id is not None:
-            raise AdmissionDenied(reason="client_requester")
-        # A DM moved from a channel is budgeted to it, so that is its source
-        # even when the DM path has not attached the source's seal facts.
-        # A DM that has no source by design (a private answer) has none: the budget
-        # channel stands in for a source only when none was recorded.
+        # A DM moved from a channel is budgeted to it. A private answer has
+        # no source by design, even when it bills a room.
         source = (
             grant.dm_source.channel_id
             if grant.dm_source is not None
@@ -2996,16 +2982,21 @@ async def _tightened_hold(
             if grant.dm_no_source
             else admission.budget_channel_id
         )
-        if (
-            source is not None
-            and (
-                await channel_has_outsiders(
-                    session, tenant_id=grant.tenant_id, platform=grant.platform, channel_id=source
-                )
-            ).contained
-        ):
-            raise DmSourceSealedError("dm_source_shared")
+        refusal = await private_turn_hold_refusal(
+            session,
+            tenant_id=grant.tenant_id,
+            platform=grant.platform,
+            user_id=external_id,
+            source_channel_id=source,
+        )
+        if refusal == "client_requester":
+            raise AdmissionDenied(reason=refusal)
+        if refusal is not None:
+            raise DmSourceSealedError(refusal)
         return grant, shared, None
+    principal = await find_platform_principal(
+        session, tenant_id=grant.tenant_id, platform=grant.platform, external_id=external_id
+    )
     client = grant.subject.client or (
         principal is not None and principal.foreign_home_id is not None
     )
@@ -3157,7 +3148,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         )
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
-    _require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
+    require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
     require_run_agent(policy, grant)
     if deps.backend_selection_enabled and admission.backend_revision is not None:
         try:

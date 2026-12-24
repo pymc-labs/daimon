@@ -1,9 +1,9 @@
 """Root-gated proof that the per-notebook uid jail actually holds.
 
-These tests do not run in default CI and are not expected to. The
-``pytest-notebook-host`` job runs on an unprivileged GitHub runner, and the
-root ``addopts`` in ``pyproject.toml`` already deselect the ``slow`` marker
-every test in this module carries. Dropping into another uid via
+The root ``addopts`` in ``pyproject.toml`` deselect the ``slow`` marker every
+test in this module carries, and the GitHub runner is unprivileged, so the
+``pytest-notebook-host`` job runs this file in a step of its own, as root in a
+container. Dropping into another uid via
 ``os.setuid`` requires ``CAP_SETUID``, which an unprivileged process never
 has — so unlike the rest of the suite, these cannot be faked with a
 monkeypatched ``preexec_fn``; they exist specifically to prove the property
@@ -15,10 +15,6 @@ Run them explicitly, as root:
 
 or inside a container built from ``apps/notebook-host/Dockerfile``, which
 runs as root by default.
-
-An automated home for these belongs with the already-anticipated
-notebook-host ``slow`` tier on a Linux runner (tracked as a future
-requirement) — this plan does not add that CI job.
 """
 
 from __future__ import annotations
@@ -45,6 +41,19 @@ from notebook_host.pids_store import save_pids
 
 _UID_A = 100001
 _UID_B = 100002
+
+
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    """pytest makes its own folders above ``tmp_path`` 0700, where production's parents are
+    open. Every test here needs them open: a dropped uid that cannot walk to ``tmp_path``
+    is refused by pytest's folder, not by the jail."""
+    for parent in tmp_path.parents:
+        mode = parent.stat().st_mode
+        if mode & 0o001:
+            break
+        parent.chmod(mode | 0o111)
+    return tmp_path
 
 
 def _run_as_uid(

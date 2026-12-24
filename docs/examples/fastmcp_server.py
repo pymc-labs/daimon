@@ -166,7 +166,8 @@ class DoorMiddleware(Middleware):
         if getattr(get_http_request().state, "null_meta", False):
             params["_meta"] = None  # sent as null: refused as such
         elif meta is not None:  # `_meta` only when the call sent one
-            params["_meta"] = meta.model_extra or {}
+            # A model on FastMCP 3, a plain dict on FastMCP 4.
+            params["_meta"] = (meta if isinstance(meta, dict) else meta.model_extra) or {}
         try:
             call = self.door.call(token.identity, params)
             call = self.door.recheck(call, call.tool)

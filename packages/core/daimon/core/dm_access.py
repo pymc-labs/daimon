@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -21,6 +22,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_identity import agent_display_name
 from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authorize, build_agent_ref
+from daimon.core.channel_audience import channel_has_outsiders, requester_standing
 from daimon.core.config import Settings, env_admits
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
@@ -38,9 +40,21 @@ from daimon.core.dm_routing import (
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
+from daimon.core.permissions import dm_source_limited
 from daimon.core.stores import dm_access as store
-from daimon.core.stores.direct_messages import dm_enabled, dm_turned_off, get_dm_agent_name
+from daimon.core.stores.direct_messages import (
+    DirectMessageRow,
+    dm_enabled,
+    dm_turned_off,
+    get_conversation,
+    get_dm_agent_name,
+)
+from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -345,6 +359,162 @@ async def decide_dm(
         default=routing.default,
         pick=None if picked is None else picked.agent_name,
     )
+
+
+def source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow) -> bool:
+    """Whether any recorded source of this conversation is sealed now (fails closed)."""
+    return not conversation.is_cold and dm_source_limited(
+        policy,
+        source_channel_id=conversation.source_channel_id,
+        source_thread_id=conversation.source_thread_id,
+        source_thread_keys=tuple(conversation.source_thread_keys or ()),
+    )
+
+
+def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:
+    """A provisioned, unarchived tenant, on `platform` when one is named."""
+    return (
+        tenant is not None
+        and (platform is None or tenant.platform == platform)
+        and tenant.archived_at is None
+        and tenant.provision_status == "ready"
+    )
+
+
+def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Subject:
+    """Cold chats and unattended turns check agent access with member privileges."""
+    return replace(subject, is_admin=False) if cold_dm or unattended else subject
+
+
+async def private_chat_refusal(
+    session: AsyncSession,
+    settings: Settings | None,
+    policy: TenantAccessPolicy,
+    *,
+    conversation: DirectMessageRow,
+    subject: Subject,
+    resolved_roles: tuple[str, ...],
+    agent: AgentRef,
+    cold_dm: bool,
+    unattended: bool,
+    ma_agent_id: str | None = None,
+    check_claim: bool = False,
+) -> str | None:
+    """Read whether this conversation can still reach its answering agent.
+
+    Delivery checks its claim before the policy and resolves the conversation's binding.
+    Approval already has a proved conversation and an exact agent id. Resolved roles describe
+    what the membership lookup found, even when delivery has to use admitted roles for policy.
+    """
+    tenant_id = conversation.tenant_id
+    tenant = await get_tenant(session, tenant_id)
+    enabled = await dm_enabled(session, tenant_id=tenant_id)
+    if not enabled or not tenant_ready(tenant) or subject.verified_membership is False:
+        return "delivery_access_revoked"
+    if check_claim:
+        current = await get_conversation(
+            session,
+            platform=conversation.platform,
+            route_key=conversation.route_key,
+            external_user_id=conversation.external_user_id,
+        )
+        if (
+            current is None
+            or current.scope_id != conversation.scope_id
+            or current.account_id != conversation.account_id
+        ):
+            return "delivery_access_revoked"
+        if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
+            return "claim_superseded"
+    if not authorize(policy, subject=subject, action=Action.START_TURN):
+        return "delivery_access_revoked"
+    if (
+        conversation.platform == "discord"
+        and await requester_standing(
+            session,
+            tenant_id=tenant_id,
+            user_id=conversation.external_user_id,
+            is_dm=True,
+            event_role_ids=resolved_roles,
+        )
+        is RequesterOrg.OUTSIDER
+    ):
+        return "delivery_outsider"
+    if source_is_sealed(policy, conversation):
+        return "source_sealed"
+
+    runner = dm_agent_subject(
+        subject, cold_dm=conversation.is_cold or cold_dm, unattended=unattended
+    )
+    for action in (Action.DIRECT_MESSAGE, Action.RUN_AGENT):
+        decision = authorize(
+            policy,
+            subject=runner,
+            action=action,
+            surface=Surface.DM,
+            agent=agent,
+            place=Place(),
+            recipient_id=conversation.external_user_id,
+        )
+        if not decision:
+            return f"delivery_{decision.reason}"
+
+    if ma_agent_id is None:
+        binding = await get_binding(
+            session,
+            tenant_id=tenant_id,
+            platform=conversation.platform,
+            parent_channel_id=conversation.channel_id,
+            thread_id=conversation.scope_id,
+        )
+        if binding is None:
+            return "delivery_agent_unbound"
+        ma_agent_id = binding.responder_ma_agent_id
+    if not agent.names or agent.names[0] is None:
+        return "delivery_agent_unbound"
+    permitted = await permits_dm(
+        session,
+        settings,
+        policy,
+        tenant_id=tenant_id,
+        platform=conversation.platform,
+        agent=DmAgent(agent.names[0], ma_agent_id, agent),
+        subject=runner,
+        groups=frozenset(runner.role_ids),
+        admin_exempt=True,
+    )
+    return None if permitted else "delivery_dm_grant"
+
+
+async def private_turn_hold_refusal(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    user_id: str,
+    source_channel_id: str | None,
+    report_shadow: bool = True,
+) -> Literal["client_requester", "dm_source_shared"] | None:
+    """Refuse a private turn when its requester is foreign or its source is shared."""
+    principal = await find_platform_principal(
+        session, tenant_id=tenant_id, platform=platform, external_id=user_id
+    )
+    if principal is not None and principal.foreign_home_id is not None:
+        return "client_requester"
+    if (
+        source_channel_id is not None
+        and (
+            await channel_has_outsiders(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=source_channel_id,
+                report_shadow=report_shadow,
+            )
+        ).contained
+    ):
+        return "dm_source_shared"
+    return None
 
 
 async def permits_dm(

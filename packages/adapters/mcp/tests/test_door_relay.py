@@ -9,7 +9,7 @@ import json
 import ssl
 import traceback
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -29,6 +29,7 @@ from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
 from daimon.core import door_decision, door_routine
+from daimon.core.company_data_calls import CallLog, OpenCall
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -52,8 +53,8 @@ from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic import SecretStr
-from sqlalchemy import event, exc
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event, exc, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -75,6 +76,7 @@ from packages.core.tests.test_signed_evidence import certified_room as certified
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
 PATH = "/mcp/connectors/tools"
+_STORED = "SELECT * FROM company_data_calls ORDER BY at"
 PING = {"jsonrpc": "2.0", "id": 9, "method": "ping"}
 LIST = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 NOTIFICATION = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -242,6 +244,26 @@ async def test_live_discord_room_factory(read_setup):
     assert await setup.stored() == (None, None)
 
 
+@pytest.fixture
+async def call_log(db_nullpool_engine):
+    calls = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
+    try:
+        yield calls
+    finally:
+        await calls.close()
+
+
+@contextmanager
+def _recorded(ended):
+    """Run what is inside as one recorded call and keep how it ended. Nothing is stored."""
+    call = OpenCall(uuid4(), None, None, "tools", "read", "chat", "discord")
+    try:
+        with CallLog(None, capacity=0).call(call):
+            yield call
+    finally:
+        ended.append((call.outcome, call.reason))
+
+
 class Entry:
     def __init__(
         self,
@@ -260,6 +282,7 @@ class Entry:
         self.sessions = sessions
         self.credential = credential
         self.receives = []
+        self.ended = []
 
     async def request(
         self,
@@ -286,7 +309,8 @@ class Entry:
             session_request = door_relay.SessionRequest(
                 credential or self.credential, *served, json.loads(raw), raw
             )
-            return await handler(session_request)
+            with _recorded(self.ended) as self.last:
+                return await handler(session_request)
 
         mounted = Starlette(routes=[Route(path, relayed, methods=["POST"])])
 
@@ -747,6 +771,7 @@ async def test_a_session_call_returns_decision_refusals_as_tool_errors(
         "id": CALL["id"],
         "result": {"isError": True, "content": [{"type": "text", "text": message}]},
     }
+    assert entry.ended == [("failed" if reason == "unavailable" else "refused", reason)]
 
 
 @pytest.fixture
@@ -789,16 +814,23 @@ async def _running(awaitable):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _arrive(event):
-    # This watchdog only fails a test whose expected step is never reached.
+async def _arrive(event: asyncio.Event, request: asyncio.Task) -> None:
+    """Wait for the step, not for a clock: the request ending first reports its own error.
+
+    A real-time timer on another thread (some tests freeze the loop's clock) ends a run in
+    which neither happens. Its 30 seconds are never reached otherwise.
+    """
     loop = asyncio.get_running_loop()
-    watchdog = asyncio.Event()
-    timer = Timer(3, loop.call_soon_threadsafe, args=(watchdog.set,))
+    wedged = asyncio.Event()
+    timer = Timer(30, loop.call_soon_threadsafe, args=(wedged.set,))
     timer.start()
     try:
-        async with _running(event.wait()) as observation, _running(watchdog.wait()) as failed:
-            await asyncio.wait((observation, failed), return_when=asyncio.FIRST_COMPLETED)
-            assert event.is_set(), "the request did not reach the expected operation"
+        async with _running(event.wait()) as observation, _running(wedged.wait()) as stuck:
+            await asyncio.wait((observation, request, stuck), return_when=asyncio.FIRST_COMPLETED)
+            if not event.is_set():
+                if request.done():
+                    await request
+                pytest.fail("the request did not reach the expected operation")
     finally:
         timer.cancel()
 
@@ -846,7 +878,7 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
-    signed_call, read_setup, wire, profile, case, monkeypatch
+    signed_call, read_setup, wire, profile, case, monkeypatch, call_log
 ):
     from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
     from daimon.core.mux_compat import create_owned_agent, retrieve_agent, source_agent_record
@@ -867,6 +899,15 @@ async def test_hosted_company_reads_through_the_connector_relay(
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
     settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    if case == "private":
+        # These agents are offered no change, so they are never asked to settle a team.
+        (door,) = settings.mcp_identity.doors
+        entry = door.model_dump(mode="json")
+        entry["door"]["tools"].append(["connected_teams", "read"])
+        settings = Settings.model_validate(
+            settings.model_dump() | {"mcp_identity": {"servers": [entry]}}
+        )
+        signed_call.signer = wire.signer_for(settings.mcp_identity.doors[0])
     pack = case in {"unscoped-relay", "scoped-relay"}
     if pack:
         from daimon.core.mcp_identity import relay_url
@@ -1085,7 +1126,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
                 seal_ids=(GENERAL,) if case == "sealed" else (),
             )
-        with current_execution_origin_id.set(origin.id):
+        origin_token = current_execution_origin_id.set(origin.id)
+        try:
             return await bind_execution_session(
                 setup.sessions,
                 token=token,
@@ -1095,6 +1137,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 now=_at(3),
                 requester_account_id=origin.account_id if case == "shared" else None,
             )
+        finally:
+            current_execution_origin_id.reset(origin_token)
 
     token = await turn_token(origin, lease, routine=case == "routine")
     if case == "missing-mention":
@@ -1166,6 +1210,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
         token_for=unexpected,
         post_card=unexpected,
         clock=lambda: _at(3),
+        calls=call_log,
         signed_door=door_relay.build_door_handler(
             settings=settings,
             discord=signed_call.discord,
@@ -1178,8 +1223,11 @@ async def test_hosted_company_reads_through_the_connector_relay(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://app.example"
     ) as client:
+        tool_calls = 0
 
         async def send(body):
+            nonlocal tool_calls
+            tool_calls += body["method"] == "tools/call"
             response = await client.post(
                 "/mcp" + CONNECTOR_ROUTE.format(server_key="tools"),
                 json=body,
@@ -1196,7 +1244,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 "result": {
                     "tools": [
                         {"name": name, "inputSchema": {"type": "object"}}
-                        for name in ("read", "google_mail_draft", "revise")
+                        for name in ("read", "google_mail_draft", "revise", "connected_teams")
                     ],
                 },
             }
@@ -1251,6 +1299,13 @@ async def test_hosted_company_reads_through_the_connector_relay(
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
             assert refused["content"][0]["text"] == write_refusal
+        if case == "private":
+            sent = len(wire.calls)
+            refused = await send(
+                CALL | {"params": {"name": "connected_teams", "arguments": {"tool": "note"}}}
+            )
+            assert refused.get("isError") is True
+            assert len(wire.calls) == sent
         stop_reads.clear()
         with capture_logs() as logs:
             result = await send(CALL)
@@ -1345,6 +1400,24 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert await send(CALL) == json.loads(RESULT)["result"]
             assert stop_reads == [f"{lease.turn_id}:cancel:0"] * 3
 
+    await call_log.close()
+    async with setup.sessions() as db:
+        rows = [dict(r) for r in (await db.execute(text(_STORED))).mappings()]
+    assert len(rows) == tool_calls, "each call is one row, the refused ones too"
+    first_by_tool = {}
+    for row in rows:
+        first_by_tool.setdefault(row["tool"], row)
+    refused = "failed" if case == "source-unavailable" else "refused"
+    assert first_by_tool["revise"]["outcome"] == refused
+    ended = (first_by_tool["read"]["outcome"], first_by_tool["read"]["reason"])
+    if eligible and case != "stopped":
+        assert ended == ("answered", None)
+        assert first_by_tool["read"]["place"] == ("private" if case == "private" else "room")
+        assert first_by_tool["read"]["server_ms"] <= first_by_tool["read"]["ms"]
+    else:
+        assert ended[0] == refused and ended[1], ended
+    assert {row["account_id"] for row in rows} == {setup.issued.credential.account_id}
+
     if case == "source-unavailable":
         assert loads == 4, "a failed source read is never cached"
     assert len(wire.calls) == (2 if eligible else 0) + (2 if case == "private" else 0)
@@ -1388,7 +1461,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as task:
-                await _arrive(committing)
+                await _arrive(committing, task)
                 assert not wire.signatures and not wire.calls
                 assert not task.done()
                 finish_commit.set()
@@ -1404,7 +1477,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                     _refusal(logs, 200, "unavailable")
                     return
 
-                await _arrive(receiving)
+                await _arrive(receiving, task)
                 assert not setup.checkouts
                 assert await setup.stored() == (None, None)
                 assert len(wire.signatures) == len(wire.calls) == 1
@@ -1480,7 +1553,10 @@ async def test_signed_read_releases_only_the_projected_answer(
     if "error" in json.loads(upstream):
         assert not _read_events(logs, "door.read_released")
         _refusal(logs, 200, "exchange_failed")
+        assert signed_call.ended == [("failed", "exchange_failed")]
     else:
+        wrong = json.loads(upstream)["result"].get("isError") is True
+        assert signed_call.ended == [("tool_error" if wrong else "answered", None)]
         assert _read_events(logs, "door.read_released") == matches
     for private in (
         read_setup.issued.token,
@@ -1658,11 +1734,11 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     assert await read_setup.stored() == (None, None)
     assert len(_read_events(logs, "door.read_signed")) == 1
     assert not _read_events(logs, "door.read_released")
-    _refusal(
-        logs,
-        200,
-        "invalid_response" if case in ("wrong-audience", "missing-digest") else "exchange_failed",
+    reason = (
+        "invalid_response" if case in ("wrong-audience", "missing-digest") else "exchange_failed"
     )
+    _refusal(logs, 200, reason)
+    assert signed_call.ended == [("failed", reason)]
 
 
 async def test_signed_read_revocation_applies_to_the_next_request(signed_call, read_setup, wire):
@@ -1735,9 +1811,9 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as first_answer:
-                await _arrive(first_receiving)
+                await _arrive(first_receiving, first_answer)
                 async with _running(signed_call.request(second_call)) as second_answer:
-                    await _arrive(second_receiving)
+                    await _arrive(second_receiving, second_answer)
                     release_second.set()
                     later = await second_answer
                     assert not first_answer.done()
@@ -1829,7 +1905,7 @@ async def test_signed_read_cancellation_discards_private_material(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL, content=content)) as task:
-                await _arrive(reached)
+                await _arrive(reached, task)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -1936,7 +2012,7 @@ async def test_door_handler_bounds_the_entire_request(
         with capture_logs() as logs:
             async with _running(request) as task:
                 if case == "exchange":
-                    await _arrive(blocked)
+                    await _arrive(blocked, task)
                     assert not task.done()
                     now = 119.0
                     for _ in range(3):
@@ -2029,6 +2105,7 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
         "lost_commit",
         "commit_deadline",
         "receiver_refused",
+        "receiver_unsure",
         "signing_error",
         "classification_error",
         "cancel_after_send",
@@ -2115,6 +2192,8 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 reply = RESULT
                 if case == "receiver_refused":
                     reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                if case == "receiver_unsure":
+                    reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"_meta":{"daimon/outcome":"unconfirmed"},"content":[{"type":"text","text":"1 saved, 2 not tried"}]}}'
                 if case == "rpc_internal_error":
                     reply = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32603,"message":"internal error"}}'
                 writer.write(
@@ -2187,6 +2266,12 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             sessions=read_setup.sessions,
             utc_now=lambda: now,
         )
+        ended, answered = [], handler
+
+        async def handler(request):
+            with _recorded(ended):
+                return await answered(request)
+
         if case == "private":
             credential = replace(credential, session_kind="private")
         if case == "held":
@@ -2313,6 +2398,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                     await server_task
                     (row,) = await _rows(read_setup)
                     assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                    assert ended == [("unknown", "answer_lost")]
                     return
                 send_reply.set()
                 response = await handler_task
@@ -2320,6 +2406,22 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         assert response.status_code == 200
         result = json.loads(response.body)["result"]
         (row,) = await _rows(read_setup)
+        assert ended[-1] == {
+            "private": ("refused", "ineligible_session"),
+            "held": ("refused", "ineligible_session"),
+            "invalid_number": ("refused", "invalid"),
+            "removed_agent": ("refused", "access"),
+            "lost_commit": ("failed", "unavailable"),
+            "commit_deadline": ("failed", "claim_not_sent"),
+            "signing_error": ("failed", "not_sent"),
+            "stop_before_send": ("failed", "not_sent"),
+            "stamp_withdrawn": ("failed", "not_sent"),
+            "receiver_refused": ("tool_error", "receiver_refused"),
+            "receiver_unsure": ("unknown", "answer_lost"),
+            "lost_reply": ("unknown", "answer_lost"),
+            "classification_error": ("unknown", "answer_lost"),
+            "rpc_internal_error": ("unknown", "answer_lost"),
+        }.get(case, ("answered", None))
         if case in {"private", "held", "invalid_number"}:
             assert row.status == "approved" and calls == []
             assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
@@ -2340,6 +2442,11 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             if case in {"lost_reply", "classification_error", "rpc_internal_error"}:
                 assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
                 assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
+            elif case == "receiver_unsure":
+                assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                assert result["isError"] and result["content"][0]["text"] == (
+                    "I couldn't confirm whether the change was saved.\n1 saved, 2 not tried"
+                )
             elif case == "receiver_refused":
                 assert row.status == "failed" and row.receipt.reason == "receiver_refused"
                 (summary,) = result["content"]

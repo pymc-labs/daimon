@@ -28,19 +28,25 @@ from daimon.core.stores.domain import (
     ProofExecution,
     ProofIdentifier,
     ProofReceipt,
+    ProofSource,
     WriteProofRow,
     WriteProofStatus,
 )
 from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
-from daimon.core.stores.mux_state import Clock, database_clock
+from daimon.core.stores.mux_state import Clock, current_lease, database_clock, held_lease_channel
+from daimon.core.stores.turn_origins import get_active_origin
 from daimon_door import strict_json
+from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.errors import ScopeViolation
+from mux.state.lease import Slot
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 _log = structlog.get_logger(__name__)
 
@@ -48,7 +54,8 @@ _UNUSED = ("pending", "approved")
 CLAIM_ABANDON_AFTER = timedelta(seconds=30)
 _BATCH_SIZE = 100
 _RECENT_CARD_AGE = timedelta(hours=1)
-_RECENT_CARD_LIMIT = 50
+_RECENT_CARD_LIMIT = 1000
+_CARD_PEER_LIMIT = 100
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
 _PRINCIPAL = WriteProof.evidence.op("#>>", return_type=WriteProof.platform_user_id.type)(
@@ -155,12 +162,25 @@ class Answer(StrEnum):
 
 @dataclass(frozen=True)
 class Press(_ForProof, _LiveEvent):
+    """What the interaction itself carried. A private chat has no server, so `guild` is None."""
+
     requester: str
-    guild: str
+    guild: str | None
     thread: str
     message: str
     enabled_control: bool
     answer: Answer
+    hold_until: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CheckApproved(_ForProof, _LiveEvent):
+    """Recheck a held approval against the running turn before sending its allow."""
+
+
+@dataclass(frozen=True)
+class _RecoverApproved(_ForProof, _LiveEvent):
+    """End a posted approval whose execution can no longer claim it."""
 
 
 @dataclass(frozen=True)
@@ -202,7 +222,9 @@ class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
 
-type AuthorityEvent = Issue | Claim | BeforePost | Post | EnableAck | Press
+type AuthorityEvent = (
+    Issue | Claim | BeforePost | Post | EnableAck | Press | CheckApproved | _RecoverApproved
+)
 type Event = (
     AuthorityEvent | PostFailed | EnableFailed | ConfirmFailed | Stop | Expire | Settlement | _Sweep
 )
@@ -524,6 +546,19 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             return await _retire_pending(session, facts, row)
         case Press():
             return await _answer(session, event, facts, row)
+        case CheckApproved():
+            authority = facts.target_authority(row)
+            row, ended = await _refresh_unused(session, facts, row, authority)
+            if ended is not None:
+                return Result(ended, row)
+            if row.status == "approved" and isinstance(authority, Live):
+                return Result(Outcome.UNCHANGED, row)
+            return Result(Outcome.REFUSED)
+        case _RecoverApproved():
+            if row.status == "approved":
+                row, ended = await _refresh_unused(session, facts, row, facts.target_authority(row))
+                return Result(ended or Outcome.UNCHANGED, row)
+            return Result(Outcome.UNCHANGED, row)
         case ConfirmFailed():
             return await _confirm_failed(session, facts, row)
         case Expire():
@@ -600,21 +635,24 @@ def _valid_identifier(value: str) -> bool:
 def _repeat_group(
     rows: Sequence[WriteProofRow], subject: Subject, arguments: ExactArguments
 ) -> list[WriteProofRow]:
+    return [
+        row
+        for row in rows
+        if (row.server, row.tool) == (subject.server, subject.tool)
+        and _matches_repeat(
+            subject, arguments, row.evidence.authority.destination_key, row.arguments
+        )
+    ]
+
+
+def _matches_repeat(subject: Subject, arguments: ExactArguments, target: str, stored: str) -> bool:
     destination = subject.evidence.authority.destination_key
-    group: list[WriteProofRow] = []
-    for row in rows:
-        if (row.server, row.tool) != (subject.server, subject.tool):
-            continue
-        target = row.evidence.authority.destination_key
-        if destination != target and INDISTINGUISHABLE_DESTINATION not in (destination, target):
-            continue
-        if arguments.matches(_stored_arguments(row)):
-            group.append(row)
-    return group
+    return (
+        destination == target or INDISTINGUISHABLE_DESTINATION in (destination, target)
+    ) and arguments.matches(prepare_arguments(subject.server, subject.tool, strict_json(stored)))
 
 
 def _stored_arguments(row: WriteProofRow) -> ExactArguments:
-    # The matcher already proved that the receiver reads these bytes with the same comparison value.
     return prepare_arguments(row.server, row.tool, strict_json(row.arguments))
 
 
@@ -793,12 +831,22 @@ async def _enable_ack(session: AsyncSession, facts: _Facts, row: WriteProofRow) 
     return Result(Outcome.DISABLE, row)
 
 
+def press_route(source: ProofSource) -> tuple[str | None, str]:
+    """The server id and channel id that a genuine press on this row's card carries.
+
+    A private row names the workspace that authorized it, but its press comes from the
+    private channel and carries no server. Never fill in a server for it.
+    """
+    if source.private:
+        return None, source.parent_channel_id
+    return source.guild_id, source.thread_id
+
+
 def _authentic_press(event: Press, row: WriteProofRow) -> bool:
-    source = row.evidence.source
     return (
         event.enabled_control
-        and (event.requester, event.guild, event.thread)
-        == (row.platform_user_id, source.guild_id, source.thread_id)
+        and event.requester == row.platform_user_id
+        and (event.guild, event.thread) == press_route(row.evidence.source)
         and row.card.message_ids[-1:] == (event.message,)
     )
 
@@ -825,7 +873,19 @@ async def _answer(session: AsyncSession, event: Press, facts: _Facts, row: Write
     # Live requester approves or denies a complete pending card.
     match event.answer:
         case Answer.APPROVE:
-            answered = await _change(session, row, status="approved", answered_at=when)
+            expires = row.expires_at
+            if event.hold_until is not None:
+                expires = max(
+                    expires,
+                    min(
+                        event.hold_until,
+                        row.evidence.execution.recovery_deadline - timedelta(seconds=5),
+                        authority.origin_expires_at,
+                    ),
+                )
+            answered = await _change(
+                session, row, status="approved", answered_at=when, expires_at=expires
+            )
         case Answer.DENY:
             answered = await _finish(session, row, "denied", facts.now, answered_at=when)
         case _:
@@ -1009,33 +1069,183 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
     return await _expire(session, facts, row)
 
 
-async def read_card_proof(
-    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID, clock: Clock = database_clock
-) -> tuple[WriteProofRow, datetime] | None:
-    """Read the proof and its observation time in the same polling query."""
+async def _approval_execution_ended(
+    session: AsyncSession,
+    tenant: UUID,
+    subject: Subject,
+    *,
+    lock: bool,
+    clock: Clock,
+) -> bool:
+    origin = await get_active_origin(
+        session,
+        origin_id=UUID(subject.evidence.execution.origin_id),
+        tenant_id=tenant,
+        account_id=subject.account_id,
+        platform="discord",
+        now=await clock(session),
+    )
+    if origin is None:
+        return True
+    channel = await held_lease_channel(session, origin=origin)
+    if channel is None:
+        return True
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=channel),
+            thread_id=origin.thread_id,
+        ),
+        account_id=str(origin.account_id),
+    )
+    lease = await current_lease(session, slot, lock=lock, clock=clock)
+    if lease == "invalid":
+        return False
+    if isinstance(lease, str):
+        return True
+    active, now = lease
+    return origin.expires_at <= now or (active.holder, active.fence) != (
+        origin.lease_holder,
+        origin.lease_fence,
+    )
+
+
+async def startup_approval_needs_recovery(
+    session: AsyncSession, row: WriteProofRow, *, now: datetime, clock: Clock
+) -> bool:
+    """Check whether to re-read the approval and its execution under the store's locks."""
+    return row.status == "approved" and (
+        now >= row.expires_at
+        or await _approval_execution_ended(
+            session, row.tenant_id, _subject(row), lock=False, clock=clock
+        )
+    )
+
+
+async def recover_approved(session: AsyncSession, row: WriteProofRow, *, clock: Clock) -> Result:
+    async def compare(
+        db: AsyncSession, tenant: UUID, subject: Subject, _records: Mapping[UUID, Subject]
+    ) -> LockedAuthority:
+        ended = await _approval_execution_ended(db, tenant, subject, lock=True, clock=clock)
+        authority = Unavailable.INVALIDATED if ended else Unavailable.UNKNOWN
+        return LockedAuthority(authority, {})
+
+    return await apply(
+        session,
+        tenant=row.tenant_id,
+        run=row.run_id,
+        event=_RecoverApproved(row.id, compare=compare),
+        clock=clock,
+    )
+
+
+def unsent_card(row: WriteProofRow) -> bool:
+    return (
+        row.status == "expired"
+        or (row.status == "retired" and row.claimed_at is None)
+        or (
+            row.status == "failed"
+            and row.receipt is not None
+            and row.receipt.reason == WriteResolution.SUPPRESSED
+        )
+    )
+
+
+@dataclass(frozen=True)
+class CardObservation:
+    row: WriteProofRow
+    now: datetime
+    check_before_retry: bool = False
+    already_handled: bool = False
+    twin_watch_at: datetime | None = None
+
+
+async def observe_card_proof(
+    session: AsyncSession,
+    *,
+    tenant: UUID,
+    run: UUID,
+    proof: UUID,
+    clock: Clock = database_clock,
+    include_pending: bool = True,
+) -> CardObservation | None:
+    """Read the card and the outcomes of possible repeats in one database snapshot."""
+    peer = aliased(WriteProof)
+    states = ("approved", "claimed", "unconfirmed", "done")
+    unsent_states = ("expired", "retired") if include_pending else ("expired", "retired", "pending")
+    candidates = (
+        select(
+            peer.arguments,
+            peer.evidence["authority"]["destination_key"].astext.label("destination"),
+            peer.status,
+            func.coalesce(peer.claimed_at, peer.expires_at).label("watch_at"),
+        )
+        .where(
+            or_(
+                WriteProof.status.in_(unsent_states),
+                (WriteProof.status == "failed")
+                & (WriteProof.receipt["reason"].astext == WriteResolution.SUPPRESSED.value),
+            ),
+            peer.tenant_id == WriteProof.tenant_id,
+            peer.run_id == WriteProof.run_id,
+            peer.server == WriteProof.server,
+            peer.tool == WriteProof.tool,
+            peer.status.in_((*states, "pending") if include_pending else states),
+        )
+        .correlate(WriteProof)
+        .limit(_CARD_PEER_LIMIT + 1)
+        .subquery()
+    )
+    peers = select(
+        func.jsonb_agg(func.jsonb_build_array(*candidates.c), type_=JSONB)
+    ).scalar_subquery()
     observed = (
         await session.execute(
-            select(WriteProof, func.clock_timestamp()).where(
-                WriteProof.tenant_id == tenant,
-                WriteProof.run_id == run,
-                WriteProof.id == proof,
+            select(WriteProof, func.statement_timestamp(), peers).where(
+                WriteProof.tenant_id == tenant, WriteProof.run_id == run, WriteProof.id == proof
             )
         )
     ).one_or_none()
     if observed is None:
         return None
-    row, now = observed
-    return WriteProofRow.model_validate(row), now if clock is database_clock else await clock(
-        session
-    )
+    record, now, siblings = observed
+    row = WriteProofRow.model_validate(record)
+    if clock is not database_clock:
+        now = await clock(session)
+    if not siblings or not (unsent_card(row) or (not include_pending and row.status == "pending")):
+        return CardObservation(row, now)
+    if len(siblings) > _CARD_PEER_LIMIT:
+        return CardObservation(row, now, check_before_retry=True)
+    warn = handled = False
+    anchors: list[datetime] = []
+    try:
+        subject, arguments = _subject(row), _stored_arguments(row)
+        for stored, target, status, timestamp in siblings:
+            if not _matches_repeat(subject, arguments, _IDENTIFIER.validate_python(target), stored):
+                continue
+            warn |= status in ("claimed", "unconfirmed") or (
+                row.status == "pending" and status == "approved"
+            )
+            handled |= status == "done"
+            watch_at = datetime.fromisoformat(timestamp)
+            # An approved twin can be claimed before expiry and commit just after it.
+            if status != "done" and (status != "pending" or watch_at > now):
+                anchors.append(watch_at)
+    except ValueError:
+        warn = True
+    return CardObservation(row, now, warn, handled, max(anchors, default=None))
 
 
 async def recent_posted_cards(
-    session: AsyncSession, *, clock: Clock = database_clock
+    session: AsyncSession,
+    *,
+    guild_ids: Sequence[str] | None = None,
+    clock: Clock = database_clock,
 ) -> list[WriteProofRow]:
-    """Snapshot recent approval locators before a new Discord gateway accepts turns."""
-    now = await clock(session)
-    rows = await session.scalars(
+    """Read up to 1000 recent approval locators for the gateway's workspaces."""
+    if guild_ids is not None and not guild_ids:
+        return []
+    now = func.statement_timestamp() if clock is database_clock else await clock(session)
+    query = (
         select(WriteProof)
         .where(
             WriteProof.created_at.between(now - _RECENT_CARD_AGE, now),
@@ -1044,6 +1254,11 @@ async def recent_posted_cards(
         .order_by(WriteProof.created_at.desc(), WriteProof.id)
         .limit(_RECENT_CARD_LIMIT)
     )
+    if guild_ids is not None:
+        query = query.where(WriteProof.evidence["source"]["guild_id"].astext.in_(guild_ids))
+    rows = (await session.scalars(query)).all()
+    if len(rows) == _RECENT_CARD_LIMIT:
+        _log.warning("door.approval_startup_card_limit", count=len(rows))
     return [WriteProofRow.model_validate(row) for row in rows]
 
 

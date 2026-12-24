@@ -123,9 +123,7 @@ def _answer(
     assert type(answer[0]) in (Success, WriteResolution)
     if type(answer[0]) is WriteResolution:
         assert answer[0] in (WriteResolution.REFUSED, WriteResolution.LOST)
-        assert answer[1] is None or (
-            answer[0] is WriteResolution.REFUSED and isinstance(answer[1], str)
-        )
+        assert answer[1] is None or (isinstance(answer[1], str))
     return answer
 
 
@@ -638,7 +636,10 @@ def test_write_answer_projects_public_content_and_removes_receiver_links() -> No
 
 def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
     assert _answer(_result(write_result("Refused.", outcome="failed"))) == _refused("Refused.")
-    assert _answer(_result(write_result("Sent.", outcome="unconfirmed"))) == LOST
+    assert _answer(_result(write_result("Sent.", outcome="unconfirmed"))) == (
+        WriteResolution.LOST,
+        "Sent.",
+    )
 
     content = [{"type": "text", "text": "Added."}]
     with_link = {
@@ -646,7 +647,7 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
         "isError": True,
         "_meta": {"daimon/outcome": "unconfirmed", "daimon/link": "https://records.example/42"},
     }
-    assert _answer(_result(with_link)) == LOST
+    assert _answer(_result(with_link)) == (WriteResolution.LOST, "Added.")
     for marker in ("fine", "UNCONFIRMED"):
         result = {"content": content, "isError": True, "_meta": {"daimon/outcome": marker}}
         assert _answer(_result(result)) == _refused("Added."), marker
@@ -663,6 +664,31 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
         body = template.replace(b'"n":0', b'"n":' + token)
         _before_answer_json(body)
         _before_answer_json(b"data: " + body + b"\n\n", media=SSE)
+
+
+@pytest.mark.parametrize("effect", ["changed", "unchanged", "needs_input", "partial"])
+def test_the_receiver_says_what_its_tool_did(effect: str) -> None:
+    def stated(body: bytes, media: str = JSON) -> protocol.WriteEffect | None:
+        _, claimed = protocol.classify_write_response_with_effect(
+            request_id=1,
+            status_code=200,
+            content_type=media,
+            mcp_session_id_present=False,
+            body=body,
+        )
+        return claimed
+
+    for wrong in (False, True):
+        said = {"content": [], "isError": wrong, "_meta": {"daimon/effect": effect}}
+        assert stated(_result(said)) == effect
+        assert stated(b"data: " + _result(said) + b"\n\n", SSE) == effect
+    for meta in ({}, {"daimon/effect": effect.upper()}, {"daimon/effect": [effect]}, None):
+        assert stated(_result({"content": [], "_meta": meta})) is None
+    assert stated(OK) is None
+    assert stated(ERROR) is None
+    assert stated(b"{") is None
+    both = b'{"jsonrpc":"2.0","id":1,"error":{},"result":{"_meta":{"daimon/effect":"unchanged"}}}'
+    assert stated(both) is None
 
 
 def test_write_answer_keeps_only_the_public_rpc_refusal_message() -> None:
@@ -922,7 +948,7 @@ def test_write_answer_accepts_one_complete_event_stream_answer() -> None:
     assert _answer(b"data: " + REFUSAL + b"\n\n", media=SSE) == _refused("refused")
     assert _answer(b"data: " + ERROR + b"\n\n", media=SSE) == LOST
     marked = _result(write_result("Sent.", outcome="unconfirmed"))
-    assert _answer(b"data: " + marked + b"\n\n", media=SSE) == LOST
+    assert _answer(b"data: " + marked + b"\n\n", media=SSE) == (WriteResolution.LOST, "Sent.")
 
 
 def test_write_answer_requires_exactly_one_finished_event() -> None:
@@ -1033,7 +1059,8 @@ def test_write_answer_matches_every_frozen_receiver_outcome() -> None:
                     expected_reason = None
                 assert (resolution, result) == _refused(expected_reason), case["case"]
             case "unconfirmed":
-                assert (resolution, result) == LOST, case["case"]
+                words = "Added." if '"result"' in case["body"] else None
+                assert (resolution, result) == (WriteResolution.LOST, words), case["case"]
             case _:
                 pytest.fail("unrecognized receiver outcome")
         counts[case["card_moves_to"]] += 1
@@ -1141,5 +1168,8 @@ def test_write_protocol_has_only_the_approved_send_importer() -> None:
             continue
         for line in _protocol_references(ast.parse(text, filename=str(path))):
             importers.append((path.relative_to(REPO_ROOT).as_posix(), line))
-    send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
-    assert {path for path, _ in importers} == {send_path}
+    adapter = "packages/adapters/mcp/daimon/adapters/mcp"
+    assert {path for path, _ in importers} == {
+        f"{adapter}/door_send.py",
+        f"{adapter}/company_data_changes.py",
+    }

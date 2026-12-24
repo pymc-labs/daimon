@@ -58,6 +58,8 @@ Deliberate carve-outs:
   `spend_allowances` rows belong to the tenant's configuration like the caps: they name a
   person only by platform user id, and erasure nulls `created_by_account_id` of the admin
   who set one, through ON DELETE SET NULL.
+  `company_data_calls` rows stay for the workspace's usage counts; they hold ids and
+  fixed words, and account deletion clears whose call it was, through ON DELETE SET NULL.
   `promo_redemptions` rows stay with the tenant too; account deletion only
   clears who redeemed the code, through ON DELETE SET NULL.
 - Uploaded MA skill files (user_skills rows) are our DB ledger: the DB row is
@@ -200,6 +202,9 @@ class PurgeReport(BaseModel):
     dm_carry_overs: int = 0
     held_timers: int = 0
     tag_opt_outs: int = 0
+    door_offers: int = 0
+    company_data_changes: int = 0
+    file_grants: int = 0
     dm_picks: int = 0
     dm_rules: int = 0
     dm_grant_users: int = 0

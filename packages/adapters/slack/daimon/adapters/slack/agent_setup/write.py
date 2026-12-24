@@ -38,13 +38,7 @@ _log = structlog.get_logger()
 
 
 def owner_repo_from_url(url: str) -> str:
-    """Extract canonical ``owner/repo`` from a GitHub URL or short path.
-
-    Must stay byte-identical to
-    ``daimon.core.stores.agent_repo_binding._normalize_owner_repo`` — a probe
-    run against a differently-canonicalized string would verify a different
-    repo than the one the binding actually records.
-    """
+    """Extract canonical ``owner/repo`` from a GitHub URL or short path."""
     return (
         url.removeprefix("https://github.com/")
         .removeprefix("http://github.com/")

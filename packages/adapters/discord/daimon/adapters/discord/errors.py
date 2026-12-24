@@ -7,6 +7,9 @@ the last six characters of the request id, and the full id is logged with it.
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 import anthropic
 import structlog
 from daimon.core.anthropic_spend import spend_limit_error
@@ -31,6 +34,15 @@ from ulid import ULID
 import discord
 
 log = structlog.get_logger(__name__)
+
+
+def log_bg_task_exception(task: asyncio.Task[Any]) -> None:
+    """Log an escaped background-task exception as soon as the task ends."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("bg_task_failed", task_name=task.get_name(), exc_info=exc)
 
 
 def generate_request_id() -> str:

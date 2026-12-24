@@ -6,7 +6,7 @@ from typing import cast
 
 from daimon.core.config import DoorSettings
 from daimon.core.door_approval import Decision, decide
-from daimon_door import JsonValue, ToolKind
+from daimon_door import JsonValue, ToolKind, is_write
 
 
 def _declared_kind(door: DoorSettings, name: str) -> ToolKind | None:
@@ -43,6 +43,8 @@ def personal_read_names(
 ) -> tuple[str, ...]:
     reads: list[str] = []
     for name, _ in door.tools:
+        if name in door.from_apps:
+            continue  # One file the person opened first, from a Daimon conversation.
         decision = personal_tool_decision(
             door, name, denied=denied, asks=asks, operator_writes=operator_writes
         )
@@ -76,7 +78,7 @@ def personal_tool_refusal(
             "message": "This is not set up yet. Nothing changed. An admin can fix it.",
             "data": {"changed": False, "code": "not_set_up", "reason": "tool_unclassified"},
         }
-    elif name not in denied and _declared_kind(door, name) in ("write", "needs_a_person"):
+    elif name not in denied and is_write(_declared_kind(door, name)):
         error = {
             "code": -32003,
             "message": "Nothing changed. Ask in a Daimon chat so you can approve it.",

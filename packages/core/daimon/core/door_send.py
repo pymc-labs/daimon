@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import isfinite
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core import door_issue
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_WRITE_NEEDS_PERSON,
 )
+from daimon.core.company_data_calls import note
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_approval import WRITE_ALREADY_DONE, WRITE_CHECK_FIRST
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
-from daimon.core.door_comparison import read_document_for
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_execution import (
     LEASE_MARGIN,
@@ -28,12 +30,17 @@ from daimon.core.door_execution import (
     Sessions,
     run_proof_transaction,
 )
-from daimon.core.door_issue import WriteAuthorityRefused, identify_write, write_comparison
+from daimon.core.door_issue import (
+    WriteAuthorityRefused,
+    WriteDocument,
+    identify_write,
+    write_comparison,
+)
 from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_teams import TEAM_LEFT
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.session_fence_retry import retry_fences
-from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.domain import WriteProofRow
@@ -61,7 +68,20 @@ _CONFIRM_IN_CHAT = "A person needs to request and confirm this in chat."
 
 def refuse_write(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refusal:
     log.info("door.write_refused", reason=reason)
+    note("failed" if reason in ("unavailable", "claim_not_sent") else "refused", reason)
     return Refusal(message, "")
+
+
+def may_send_write(credential: SessionCredential) -> bool:
+    """A person's own turn in a room or private chat. A routine's credential is neither."""
+    return (
+        (
+            credential.session_kind == "room"
+            or (credential.session_kind == "private" and door_issue.PRIVATE_WRITES_OPEN)
+        )
+        and credential.hold is None
+        and credential.routine_execution is None
+    )
 
 
 async def claim_write(
@@ -77,18 +97,18 @@ async def claim_write(
     deadline: float,
 ) -> ClaimedWrite | Refusal:
     """Return a send candidate only after the claim's commit is acknowledged."""
-    if credential.session_kind != "room" or credential.hold is not None:
+    if not may_send_write(credential):
         return refuse_write("ineligible_session")
     if not isfinite(deadline):
         return refuse_write("invalid", _CONFIRM_IN_CHAT)
 
     ready_by = min(deadline, asyncio.get_running_loop().time() + FACTS_WAIT_S)
-    confirmed: tuple[SignedEvidence, float, ExecutionFacts] | None = None
+    confirmed: tuple[WriteDocument, float, ExecutionFacts] | None = None
     acknowledged: WriteProofRow | None = None
 
-    def remember(evidence: SignedEvidence, cutoff: float, current: ExecutionFacts) -> None:
+    def remember(build: WriteDocument, cutoff: float, current: ExecutionFacts) -> None:
         nonlocal confirmed
-        confirmed = evidence, cutoff, current
+        confirmed = build, cutoff, current
 
     def committed(row: WriteProofRow) -> None:
         nonlocal acknowledged
@@ -141,13 +161,13 @@ async def claim_write(
         row = acknowledged
         if row is None or row.claimed_at is None or confirmed is None:
             raise ValueError("incomplete write claim")
-        evidence, cutoff, current = confirmed
+        document_for, cutoff, current = confirmed
         # The store matched canonical values. The proof and wire use the exact
         # representation displayed on the approval card.
         stored = prepare_arguments(row.server, row.tool, row.arguments.encode())
         if stored.ordered != row.arguments:
             raise ValueError("stored write arguments changed during encoding")
-        document = replace(read_document_for(evidence), operation=CardWrite(str(row.id), stored.op))
+        document = document_for(CardWrite(str(row.id), stored.op))
         authority_expiry = min(row.expires_at, current.lease.expires_at - LEASE_MARGIN)
         dispatch_deadline = min(
             cutoff,
@@ -176,9 +196,11 @@ async def claim_write(
         ):
             return refuse_write(
                 error.reason,
-                REFUSE_DISCORD_ACCESS_UNAVAILABLE
-                if error.reason == "unavailable"
-                else _CONFIRM_IN_CHAT,
+                {
+                    "unavailable": REFUSE_DISCORD_ACCESS_UNAVAILABLE,
+                    door_issue.NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
+                    "team_left": TEAM_LEFT,
+                }.get(error.reason, _CONFIRM_IN_CHAT),
             )
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)

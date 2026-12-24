@@ -9,6 +9,7 @@ a 1:1 chat fails this test until it is classified, so it cannot slip past a gues
 from __future__ import annotations
 
 import ast
+import functools
 
 from daimon.testing.source_scan import REPO_ROOT, docstring_ids
 
@@ -72,6 +73,7 @@ _CLASSIFIED: dict[tuple[str, str], str] = {
 }
 
 
+@functools.cache
 def _mentions() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for root in _ROOTS:

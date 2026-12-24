@@ -283,24 +283,6 @@ async def set_status(
     )
 
 
-async def is_live(
-    session: AsyncSession,
-    *,
-    workflow_id: uuid.UUID,
-    version: int,
-    owner_account_id: uuid.UUID | None,
-) -> bool:
-    """Whether `version` is still the live one, under the same owner."""
-    found = await session.scalar(
-        select(Workflow.id).where(
-            Workflow.id == workflow_id,
-            Workflow.live_version == version,
-            Workflow.owner_account_id.is_not_distinct_from(owner_account_id),
-        )
-    )
-    return found is not None
-
-
 async def pause_active(session: AsyncSession, *, workflow_id: uuid.UUID) -> bool:
     """Pause the workflow if it is active; whether this call paused it."""
     paused = await session.execute(

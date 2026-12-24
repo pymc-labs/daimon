@@ -23,11 +23,10 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.context import Context
 from fastmcp.server.transforms import Visibility
-from mcp.shared.exceptions import McpError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
-from .harness import auth_identity, production_identity_middleware
+from .harness import McpError, auth_identity, production_identity_middleware
 
 
 async def _list_tools(app: ASGIApp, *, token: str) -> list[str]:
@@ -264,8 +263,6 @@ async def test_identity_middleware_rejects_missing_tenant_id(
     async def whoami(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         auth = await ctx.get_state("auth")
         return f"account={auth.account_id}" if auth else "none"
-
-    from mcp.shared.exceptions import McpError
 
     # The middleware raises AuthorizationError on every request, including the
     # MCP initialize handshake. The Client.__aenter__ propagates this as McpError.
@@ -1231,7 +1228,6 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     from daimon.core.anthropic_guard import require_anthropic_allowed
     from daimon.core.mux_backend import managed_agents
     from fastmcp.exceptions import ToolError
-    from mcp.shared.exceptions import McpError
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
     # A keyed install with no Claude agent: agent records stay reachable, any other

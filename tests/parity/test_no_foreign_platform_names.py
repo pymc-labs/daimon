@@ -189,6 +189,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/adapters/mcp/daimon/adapters/mcp/tools/_own_card.py": frozenset({"teams"}),
     # Registered on Discord alone (tests/parity/test_connections_discord_only.py).
     "packages/adapters/mcp/daimon/adapters/mcp/tools/connections.py": frozenset({"discord"}),
+    # `teams` is a field of the data server's answer: the company's own teams.
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_company_data.py": frozenset({"teams"}),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py": frozenset({"teams"}),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/direct_messages.py": frozenset(
         {"discord", "slack"}
@@ -213,7 +215,11 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/microsoft_identity.py": frozenset({"teams"}),
     "packages/core/daimon/core/native_admins.py": frozenset({"discord"}),
     "packages/core/daimon/core/routine_delivery.py": frozenset(_APPS),
+    # Only a private Discord chat shows the file permission card.
+    "packages/core/daimon/core/turn/file_edits.py": frozenset({"discord"}),
     "packages/core/daimon/core/skills/add.py": frozenset({"teams"}),
+    # `teams` are the company's own teams, as the data server names them.
+    "packages/core/daimon/core/door_teams.py": frozenset({"teams"}),
     # A platform's destination check words its own refusals.
     "packages/core/daimon/core/slack_destination.py": frozenset({"slack"}),
     "packages/core/daimon/core/teams_destination.py": frozenset({"teams"}),

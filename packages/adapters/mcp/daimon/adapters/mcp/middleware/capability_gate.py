@@ -32,8 +32,10 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
+from daimon.core.after_company_data import after_company_data_refusal
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.door_registration import personal_registrations
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import (
@@ -53,12 +55,17 @@ from daimon.core.features.tool_gate import (
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
-from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
+from daimon.core.stores.session_settle_state import (
+    AgentChatSession,
+    find_agent_chat_session,
+    has_read_company_data,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
@@ -70,9 +77,10 @@ from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
 from daimon.core.workflows.runs import running_action_tool
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
+from sqlalchemy.exc import SQLAlchemyError
 
 import mcp.types as mt
 
@@ -301,6 +309,44 @@ async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
         return False
 
 
+async def _in_agent_chat(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the credential is from an unplaced Discord agent chat with a personal
+    registration in its workspace. A failed lookup keeps the tools hidden."""
+    if (
+        auth.platform != "discord"
+        or auth.hold is not None
+        or auth.requester_account_id is not None
+        or not any(
+            target.workspace_id == auth.external_id
+            for target in personal_registrations(runtime.settings)
+        )
+    ):
+        return False
+    try:
+        found = await _agent_chat_session(runtime, auth)
+    except SQLAlchemyError:
+        log.warning("capability_gate.agent_chat_read_failed", exc_info=True)
+        return False
+    return found is not None and found[0].channel_id is None
+
+
+async def _after_company_data(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, arguments: Mapping[str, Any]
+) -> str | None:
+    """The rule a paused call is answered by (`_agent_chat_safety`), held again on arrival.
+
+    It also stops a call that was allowed just before the read was recorded."""
+    call = ToolCall(
+        tool_use_id="", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=dict(arguments)
+    )
+    refusal = after_company_data_refusal(call)
+    if refusal is None or (found := await _agent_chat_session(runtime, auth)) is None:
+        return None
+    async with runtime.session_factory() as db:
+        read = await has_read_company_data(db, managed_session_id=found[0].managed_session_id)
+    return refusal if read else None
+
+
 _NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."
 
 
@@ -439,7 +485,15 @@ class CapabilityGateMiddleware(Middleware):
                 _SEARCHING.reset(token)
         if not isinstance(auth, AuthIdentity):
             return await call_next(context)
+        if (
+            tool in COMPANY_DATA_TOOLS
+            and auth.daimon_tools is not None
+            and tool not in auth.daimon_tools
+        ):
+            raise NotFoundError(f"Unknown tool: {tool!r}")
         arguments = context.message.arguments or {}
+        if refused := await _after_company_data(self._runtime, auth, tool, arguments):
+            raise ToolError(refused)
         origin_context_id = arguments.get("origin_context_id")
         parts = candidate_old_names(tool, arguments)
         # A new own tool is refused here only when every older tool its call can stand
@@ -473,6 +527,13 @@ class CapabilityGateMiddleware(Middleware):
             or not in_workspace(FEATURES[k], settings, auth.tenant_id)
         )
         tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
+        # Listed only where the agent's own tool list names them, so no list ever changes;
+        # any other agent finds them by search, in an agent chat alone.
+        if auth.daimon_tools is not None or not (
+            _SEARCHING.get() and await _in_agent_chat(self._runtime, auth)
+        ):
+            hidden = COMPANY_DATA_TOOLS - (auth.daimon_tools or frozenset())
+            tools = [t for t in tools if t.name not in hidden]
         pageless = _pageless(settings, auth.tenant_id)
         if _watchless(settings, auth):
             tools = [t for t in tools if t.name not in WATCH_TOOLS]

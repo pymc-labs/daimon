@@ -16,13 +16,13 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HUB_NOTE
-from daimon.adapters.mcp.hub.company import AGENT_NOTE
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_forms, connection_use
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
+from daimon.adapters.mcp.tools._company_note import AGENT_NOTE
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,

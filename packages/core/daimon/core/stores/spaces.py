@@ -34,6 +34,7 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.errors import StoreError
+from daimon.core.scope import answering_agent_pin
 from sqlalchemy import Nullable, and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -151,11 +152,6 @@ def pin_default(status: SpaceStatus | None, deployment: str | None) -> str | Non
     return deployment
 
 
-def competing_pin(agent: str | None, default: str | None, kind: str | None) -> bool:
-    """A named Space competes with a nondefault agent outside an agent's room set."""
-    return agent is not None and agent != default and kind != "room_set"
-
-
 async def room_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
     """Each room kept in a Space of its own, by room."""
     rows = await session.execute(
@@ -177,11 +173,15 @@ async def agent_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str
     `0263_named_space_pins_stay`), so `daimon spaces check` reads both to find the rooms
     pinned to two things."""
     rows = await session.execute(
-        select(ChannelConfig.channel_id, ChannelConfig.agent_name).where(
+        select(ChannelConfig.channel_id, ChannelConfig.mode, ChannelConfig.agent_name).where(
             ChannelConfig.tenant_id == tenant_id, ChannelConfig.agent_name.is_not(None)
         )
     )
-    return {r.channel_id: r.agent_name for r in rows}
+    return {
+        room: agent
+        for room, mode, name in rows.tuples()
+        if (agent := answering_agent_pin(mode, name))
+    }
 
 
 class RoomKeptForAgent(StoreError):

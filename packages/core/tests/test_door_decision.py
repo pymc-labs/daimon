@@ -356,6 +356,9 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                 account=account,
             )
             if private:
+                from daimon.core.stores.direct_messages import set_dm_enabled
+
+                await set_dm_enabled(db, tenant_id=tenant.id, enabled=True)
                 db.add(
                     DirectMessageConversation(
                         platform="discord",
@@ -1690,6 +1693,7 @@ INVALID_SKEW_FIELDS = {
 READ_COMPATIBLE_FIELDS = {
     "ca_certificate",
     "door.erasure",
+    "door.from_apps",
     "door.personal_claims",
     "door.private_answers",
 }
@@ -1766,7 +1770,8 @@ async def test_room_read_survives_other_declaration_changes(api, read_setup, fie
         ca, _ = _public_ca()
         settings = changed_declaration(settings, ca_certificate=ca)
     else:
-        door = server.door.model_dump(mode="json") | {field.removeprefix("door."): True}
+        value = {"revise": "everyday"} if field == "door.from_apps" else True
+        door = server.door.model_dump(mode="json") | {field.removeprefix("door."): value}
         settings = changed_declaration(settings, door=door)
     (registration,) = eligible_door_registrations(settings)
     assert (

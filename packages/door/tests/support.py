@@ -14,6 +14,7 @@ from daimon_door import (
     AgentCaller,
     CardWrite,
     Document,
+    FileGrantWrite,
     GateOff,
     History,
     LiveCaller,
@@ -181,8 +182,8 @@ def _person(draw: st.DrawFn) -> Drawn:
 
 OPERATIONS = {
     # What the contract lets each caller be authorized for (section 3, "The caller").
-    "live": ("read", "card_write", "operator", "rule", "admin"),
-    "personal": ("read",),
+    "live": ("read", "card_write", "operator", "rule", "admin", "file_grant"),
+    "personal": ("read", "card_write", "file_grant"),
     "unattended": ("read", "routine"),
     "observer": ("read",),
     "agent": ("read",),
@@ -201,6 +202,11 @@ def _operation(draw: st.DrawFn, caller: str) -> Drawn:
     if proof == "card_write":
         card = draw(WORDS)
         return {"kind": "card_write", "id": card, "op": op}, CardWrite(card, op)
+    if proof == "file_grant":
+        grant, until = draw(WORDS), draw(st.integers(1, 2**53))
+        file = draw(st.from_regex(r"\A[A-Za-z0-9_-]{1,128}\Z"))
+        wire = {"kind": proof, "id": grant, "op": op, "file": file, "until": until}
+        return wire, FileGrantWrite(grant, op, file, until)
     return {"kind": "gate_off", "by": proof, "op": op}, GateOff(proof, op)
 
 
@@ -219,6 +225,8 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
         kinds = ("private",)
     elif not read and kind == "unattended":
         outcomes = ("placed",)
+    if operation_wire["kind"] == "file_grant" or (kind == "personal" and not read):
+        outcomes, kinds = ("placed",), ("private",)
     if readable:
         outcomes = tuple(outcome for outcome in outcomes if outcome != "unreadable")
     place_wire, place = draw(_place(outcomes, kinds, read=read, live=kind == "live"))

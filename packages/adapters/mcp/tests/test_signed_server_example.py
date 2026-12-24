@@ -44,7 +44,11 @@ ROOT = Path(__file__).parents[4]
 EXAMPLES = ROOT / "docs" / "examples"
 FOLDER = ROOT / "packages" / "testing" / "daimon" / "testing" / "door_fixtures"
 REQUESTS = sorted(
-    path for path in FOLDER.glob("*.json") if json.loads(path.read_text())["path"] == "/mcp"
+    path
+    for path in FOLDER.glob("*.json")
+    if (request := json.loads(path.read_text()))["path"] == "/mcp"
+    # The two example servers declare no edits of a file and let a person's own client only read.
+    and not request.keys() & {"file_edits", "personal_writes"}
 )
 assert REQUESTS, "the examples are where this test looks"
 NOTES = [

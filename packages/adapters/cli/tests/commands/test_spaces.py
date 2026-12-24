@@ -37,6 +37,7 @@ from daimon.adapters.cli.commands.spaces import (
 )
 from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
+from daimon.core import spaces
 from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
@@ -191,7 +192,6 @@ async def _checked(w: World, path: Path, *, full: bool = False) -> tuple[str, in
         console=Console(file=out, width=400),
         selector=w.selector,
         path=path,
-        default_agent=DEFAULT_AGENT,
         full=full,
     )
     return out.getvalue(), code
@@ -262,7 +262,6 @@ async def _apply(w: World, path: Path, base: str, *, stage_only: bool) -> str:
         why=None,
         approved_by=None,
         os_user="operator",
-        default_agent=DEFAULT_AGENT,
     )
     return out.getvalue()
 
@@ -635,7 +634,10 @@ async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
     monkeypatch.setattr(space_store, "room_pins", pins)
     path = _file(tmp_path)
     report = await _check(w, path)
-    refusal = f'#south-room ({SOUTH_ROOM}) is kept for the agent "helper".'
+    refusal = (
+        f'#south-room ({SOUTH_ROOM}) is kept for the agent "helper". Unpin the agent, '
+        'apply, then pin it again: it will answer there with what the Space "south" gives.'
+    )
     assert f"Apply would refuse:\n- {refusal}" in report and "--base" not in report
     async with w.sessions() as session:
         _, base = await load_access_policy_and_revision(session, tenant_id=w.tenant)
@@ -967,10 +969,12 @@ async def test_a_place_that_cannot_be_decided_is_never_counted_the_same(
 ) -> None:
     w = await _world(schema_sessionmaker)
 
-    def undecided(facts: object, call: Call) -> Audience:
-        return Audience("unknown", (), (), (), "not decided")
+    def undecided(
+        snapshot: spaces.SpacesSnapshot, policy: Mapping[str, Any]
+    ) -> Callable[[Call], Audience]:
+        return lambda call: Audience("unknown", (), (), (), "not decided")
 
-    monkeypatch.setattr(spaces_cmd, "decide", undecided)
+    monkeypatch.setattr(spaces.SpacesSnapshot, "with_policy", undecided)
     report = await _check(w, _file(tmp_path))
     assert "Rooms where someone cannot be decided: 3" in report
     assert (
@@ -1112,38 +1116,74 @@ async def _pin_agent(w: World, room: str, agent: str) -> None:
         )
 
 
-async def test_a_room_pinned_to_a_space_and_to_an_agent_is_a_conflict_a_person_resolves(
+async def test_a_room_pinned_to_a_space_keeps_its_answering_agent(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
-    """The Space's pin wins over an agent pinned to the same room (migration
-    0263_named_space_pins_stay), so check names the room; live apply refuses it."""
     w = await _world(schema_sessionmaker)
     path = _file(tmp_path)
-    await _pin_agent(w, OPEN_ROOM, "helper")
-    await _pin_agent(w, SOUTH_ROOM, DEFAULT_AGENT)
-    assert "and to the agent" not in await _check(w, path), "the default agent"
-    await _pin_agent(w, SOUTH_ROOM, "helper")
-    report = await _check(w, path)
-    conflict = (
-        f'#south-room ({SOUTH_ROOM}) is pinned to the Space "south" and to the agent "helper". '
-        "Unpin the agent from the room, or leave the room out of the Space."
-    )
-    assert f"Warnings (apply refuses these once the spaces switch is On):\n- {conflict}\n" in (
-        report
-    ), "the open room is pinned to no Space"
-    out = await _apply(w, path, _base(report), stage_only=True)
-    assert f"apply refuses them once the switch is On:\n- {conflict}" in out
-    unpinned = _file(tmp_path, FILE.replace(f'    rooms: ["{SOUTH_ROOM}"]\n', ""), "next.yaml")
-    assert (
-        f'#south-room ({SOUTH_ROOM}) is pinned to the Space "south" and to the agent "helper". '
-        "The file does not pin it to a Space, so apply leaves the agent."
-    ) in await _check(w, unpinned)
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
     await _switch(w, "on")
-    report = await _check(w, path)
-    assert "Apply would refuse while the spaces switch is On" in report
-    shown = f"1:{(await _base_of(w)).digest[:16]}:{_proposal(report)[:16]}"
-    with pytest.raises(SpacesRefused, match=re.escape(conflict)):
-        await _apply(w, path, shown, stage_only=False)
+    await _pin_agent(w, OPEN_ROOM, "helper")
+    await _pin_agent(w, SOUTH_ROOM, "helper")
+    notice = (
+        f'#south-room ({SOUTH_ROOM}) is pinned to the Space "south"; '
+        'the agent "helper" answers there.'
+    )
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    assert report.count(notice) == 1
+    assert report.count('the agent "helper" answers there') == 1
+
+    await _apply(w, path, _base(report), stage_only=False)
+    assert notice in await _check(w, path)
+    async with w.sessions() as session:
+        assert (await space_store.agent_pins(session, tenant_id=w.tenant))[SOUTH_ROOM] == "helper"
+
+
+async def test_space_preview_ignores_a_kept_non_agent_channel_config(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+    await _switch(w, "on")
+    async with w.sessions.begin() as session:
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=w.tenant, channel_id=SOUTH_ROOM),
+            tenant_id=w.tenant,
+            agent_name="helper",
+            mode="user_active",
+        )
+
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    assert 'the agent "helper" answers there' not in report
+
+
+@pytest.mark.parametrize("agent", ["former-agent", None])
+async def test_space_agent_is_stored_but_does_not_choose_who_answers(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, agent: str | None
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path, FILE.replace("  south:\n", f"  south:\n    agent: {agent or 'null'}\n"))
+    notice = (
+        f'The Space "south" names the agent "{agent}". '
+        "That key chooses nothing: the room's agent pin decides who answers."
+    )
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    result = await _apply(w, path, _base(report), stage_only=True)
+    assert (notice in report) is (agent is not None)
+    assert (notice in result) is (agent is not None)
+    assert (await _stored_spaces(w))["south"]["agent"] == agent
+    assert _proposal(await _check(w, path)) == _proposal(report)
+
+    if agent is None:
+        assert _proposal(await _check(w, _file(tmp_path, FILE))) == _proposal(report)
+    else:
+        edited = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: other\n"))
+        assert "its agent former-agent becomes other" in await _check(w, edited)
 
 
 async def test_check_shows_why_a_prepared_workspace_must_be_checked_again(
@@ -1164,7 +1204,7 @@ async def test_check_shows_why_a_prepared_workspace_must_be_checked_again(
     await _pin_agent(w, SOUTH_ROOM, "helper")
     report = await _check(w, _file(tmp_path))
     assert f"Preparing this workspace for Spaces must be checked again: {reason}." in report
-    assert "and to the agent" not in report, "helper is this one's default"
+    assert 'the agent "helper" answers there.' in report
 
 
 async def test_space_order_survives_storage_and_export(
@@ -1201,6 +1241,7 @@ async def test_chat_is_compared_with_the_audience_holds_room_facts(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """With the audience hold On, a room with no room facts reads as kept to itself, so the
     check reads the stored ones, as a turn does: the open room's chat shows elsewhere."""
@@ -1224,7 +1265,32 @@ async def test_chat_is_compared_with_the_audience_holds_room_facts(
     path = _file(
         tmp_path, f'why: x\napproved_by: y\nexcluded_rooms: ["{OPEN_ROOM}"]\nspaces: {{}}\n'
     )
+    parse = spaces._parse
+    build_policy = spaces._policy
+    parses = policies = 0
+
+    def counted_parse(facts: Mapping[str, Any]) -> spaces._Facts | None:
+        nonlocal parses
+        parses += 1
+        return parse(facts)
+
+    def counted_policy(facts: Mapping[str, Any]) -> spaces._Policy | None:
+        nonlocal policies
+        policies += 1
+        return build_policy(facts)
+
+    monkeypatch.setattr(spaces, "_parse", counted_parse)
+    monkeypatch.setattr(spaces, "_policy", counted_policy)
+    ticks = iter((0, 9, 10, 19, 20))
+    monkeypatch.setattr(spaces_cmd, "monotonic", lambda: next(ticks, 20))
     report = await _check(w, path)
+    assert parses == 1
+    assert policies == 2  # Today's and the proposed policy each prepare one decision.
+    assert "Checking room" not in report
+    progress = [
+        line for line in capsys.readouterr().err.splitlines() if line.startswith("Checking ")
+    ]
+    assert len(progress) == 2
     assert (
         f"- #north-room ({NORTH_ROOM}), for 2 of its 2 viewers: loses chat from #open-room "
         f"({OPEN_ROOM}).\n" in report

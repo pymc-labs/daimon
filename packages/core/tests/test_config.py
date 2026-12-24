@@ -5,6 +5,7 @@ import json
 from decimal import Decimal
 from itertools import product
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import pytest
@@ -860,14 +861,22 @@ def test_hub_settings_rejects_a_signing_key_of_the_wrong_length() -> None:
         HubSettings(jwt_signing_key=SecretStr(short))
 
 
-def test_hub_settings_default_redirect_allowlist_is_loopback_and_claude() -> None:
+def test_hub_settings_default_redirect_allowlist() -> None:
     hub = HubSettings()
     assert hub.allowed_client_redirect_uris == [
         "http://localhost:*",
         "http://127.0.0.1:*",
         "https://claude.ai/*",
         "https://claude.com/*",
+        "https://chatgpt.com/connector/oauth/*",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://vscode.dev/redirect",
     ], f"got {hub.allowed_client_redirect_uris!r}"
+    assert all(
+        urlsplit(pattern).path not in {"", "/"}
+        for pattern in hub.allowed_client_redirect_uris
+        if pattern.startswith("https://")
+    )
 
 
 def test_hub_settings_redirect_allowlist_read_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1516,6 +1525,10 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"door": {"tools": [["x", "write"]], "cannot_undo": ["x", "x"]}}, "cannot_undo"),
         ({"door": {"tools": [["x", "read"]], "cannot_undo": ["x"]}}, "cannot_undo"),
         ({"door": {"tools": [], "extra": True}}, "tools"),
+        ({"door": {"tools": [["x", "read"]], "from_apps": []}}, "from_apps"),
+        ({"door": {"tools": [["x", "read"]], "from_apps": {"x": "other"}}}, "from_apps"),
+        ({"door": {"tools": [["x", "write"]], "from_apps": {}}}, "from_apps"),
+        ({"door": {"tools": [["x", "file_edit"]]}}, "from_apps"),
         ({"name": "daimon-mcp"}, "name"),
         ({"name": "daimon-actions"}, "name"),
         ({"audience": "billing"}, "audience"),
@@ -2082,6 +2095,14 @@ def _personal_registration_settings(
     )
 
 
+@pytest.mark.parametrize("claims", [True, False])
+def test_a_door_with_personal_claims_names_the_agent_chat_requester(claims: bool) -> None:
+    door = {"tools": [["summary", "read"]], "personal_claims": claims}
+    receiver = _personal_receiver("company", "https://company.example/mcp", door=door)
+    identity = _personal_registration_settings([receiver]).mcp_identity
+    assert identity.names_agent_chat_requester is claims
+
+
 @pytest.mark.parametrize(
     ("overrides", "ordinary_names"),
     [
@@ -2333,7 +2354,6 @@ def test_personal_registration_preserves_independent_roots(
     from daimon.core.door_registration import (
         personal_registration,
         personal_registrations,
-        personal_root,
     )
 
     settings = _personal_registration_settings(
@@ -2349,9 +2369,6 @@ def test_personal_registration_preserves_independent_roots(
     if public_url in (None, "http://app.example/mcp"):
         assert registrations == (), "an HTTPS application root is required"
         assert selected is None, "an invalid application root cannot supply an exact registration"
-        if public_url is not None:
-            with pytest.raises(ValueError, match="^invalid personal resource$"):
-                personal_root("http://app.example")
     else:
         assert selected is not None, "the account address is independent of the hub"
         assert registrations == (selected,)
@@ -2360,3 +2377,97 @@ def test_personal_registration_preserves_independent_roots(
             == "https://app.example/base/personal/discord/mcp-identity/19/receiver-a"
         )
         assert selected.hub_url == expected_hub_url
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "http://login.example.test/base",
+        "https:///base",
+        "https://login.example.test:65536/base",
+        "https://user@login.example.test/base",
+        "https://login.example.test/base?query",
+        "https://login.example.test/base#",
+        "https://login.example.test/base//inside",
+        "https://login.example.test/base/../inside",
+        "https://login.example.test/base/%20",
+        "https://login.example.test/base/with space",
+    ],
+)
+def test_personal_root_rejects_unsafe_urls(root: str) -> None:
+    from daimon.core.door_registration import personal_root
+
+    with pytest.raises(ValueError, match="^invalid personal resource$"):
+        personal_root(root)
+
+
+_APP_TOOLS = [
+    ["report", "read"],
+    ["file_outline", "read"],
+    ["file_facts", "read"],
+    ["file_insert", "file_edit"],
+    ["note_add", "write"],
+    ["note_share", "needs_a_person"],
+]
+_APP_MAP = {
+    "file_outline": "file",
+    "file_facts": "facts",
+    "file_insert": "file",
+    "note_add": "everyday",
+    "note_share": "sensitive",
+}
+
+
+def _app_door(tools: object = _APP_TOOLS, from_apps: object = _APP_MAP) -> DoorServer:
+    return DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": "records",
+            "workspaces": ["discord:19"],
+            "agents": ["item-a"],
+            "channel_scoped": False,
+            "door": {"tools": tools, **({} if from_apps is None else {"from_apps": from_apps})},
+        }
+    )
+
+
+def test_an_entry_says_for_every_change_how_it_works_from_an_app() -> None:
+    server = _app_door()
+    assert server.door.from_apps == _APP_MAP, "one map holds every classification"
+    assert DoorServer.model_validate(server.model_dump(mode="json")) == server, "and it survives"
+    assert _app_door(from_apps=_APP_MAP | {"note_share": "chat_only"}), "a change may stay in chat"
+    old = _app_door([["report", "read"], ["note_add", "write"]], None)
+    assert "from_apps" not in old.model_dump(mode="json")["door"], "an old entry keeps its bytes"
+
+
+@pytest.mark.parametrize(
+    ("tool", "use"),
+    [
+        ("note_add", None),
+        ("file_insert", None),
+        ("note_add", "file"),
+        ("note_share", "facts"),
+        ("file_insert", "everyday"),
+        ("file_insert", "chat_only"),
+        ("report", "everyday"),
+        ("file_outline", "chat_only"),
+        ("not_declared", "everyday"),
+        ("note_add", "unknown"),
+    ],
+)
+def test_an_entry_with_a_wrong_or_missing_classification_never_loads(
+    tool: str, use: str | None
+) -> None:
+    wrong = {name: value for name, value in _APP_MAP.items() if name != tool}
+    with pytest.raises(ValidationError):
+        _app_door(from_apps=wrong if use is None else wrong | {tool: use})
+
+
+def test_a_file_edit_needs_the_map() -> None:
+    with pytest.raises(ValidationError):
+        _app_door([["report", "read"], ["file_insert", "file_edit"]], None)
+    with pytest.raises(ValidationError, match="invalid door from_apps"):
+        _app_door([["report", "read"], ["note_add", "write"]], {})
+    assert "from_apps" not in _app_door([["report", "read"]], {}).model_dump(mode="json")["door"]

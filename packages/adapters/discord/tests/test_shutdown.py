@@ -38,11 +38,14 @@ from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.turn_fakes import deps_for
+from discord.ext import commands
 from sqlalchemy import Engine, text
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from .harness import make_bot
+from .test_room_write_approval import RunningCard, _buttons, _text
+from .test_room_write_approval import card_case as card_case
 
 
 @pytest.fixture
@@ -512,3 +515,94 @@ async def test_only_the_drains_cancel_keeps_a_turns_marker_for_recovery(
     with contextlib.suppress(asyncio.CancelledError):
         await asyncio.wait_for(task, 5)
     assert seen == [by_drain]
+
+
+async def test_drain_keeps_live_approval_edits_until_close(drain_poll, card_case) -> None:
+    bot = make_bot(replace(_make_runtime(), gateway_lease=MagicMock(spec=GatewayLease, held=True)))
+    card = RunningCard(card_case)
+    card.cards = bot._room_write_cards
+    unloading, finish = asyncio.Event(), asyncio.Event()
+
+    class ClosingCog(commands.Cog):
+        async def cog_unload(self) -> None:
+            unloading.set()
+            await finish.wait()
+
+    await bot.add_cog(ClosingCog())
+    bot._processing.add(789)
+    try:
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            running = tasks.create_task(card.run())
+            await card.ack.wait()
+            button = _buttons(card.transport.edits[0])[1]
+            drain = tasks.create_task(bot._drain_and_close())
+            await drain_poll.entered.wait()
+            assert bot.draining
+            assert bot._may_edit_write_cards()
+            assert bot._room_write_cards._may_edit()
+            click = await card.press(button)
+            click.response.defer.assert_awaited_once()
+            assert not (await running).allow
+            assert (await card.stored()).status == "denied"
+            assert _text(card.transport.edits[-1]).endswith("\n\nCancelled")
+            assert not _buttons(card.transport.edits[-1])
+            bot._processing.clear()
+            drain_poll.release.set()
+            await unloading.wait()
+            assert not bot.is_closed()  # The Discord client closes after unloading its cogs.
+            assert not bot._may_edit_write_cards()
+            assert not bot._room_write_cards._may_edit()
+            late_click = await card.press(button)
+            late_click.response.defer.assert_not_awaited()
+            late_click.response.send_message.assert_not_awaited()
+            finish.set()
+            await drain
+    finally:
+        bot._processing.clear()
+        drain_poll.release.set()
+        finish.set()
+    assert bot.is_closed()
+
+
+async def test_drain_cancels_running_approval_recovery(drain_poll) -> None:
+    bot = make_bot(replace(_make_runtime(), gateway_lease=MagicMock(spec=GatewayLease, held=True)))
+    started = asyncio.Event()
+
+    async def recover():
+        started.set()
+        await asyncio.Event().wait()
+
+    async with asyncio.timeout(4):
+        recovery = bot._spawn(recover())
+        bot._room_write_recovery_task = recovery
+        await started.wait()
+        bot._processing.add(789)
+        drain = asyncio.create_task(bot._drain_and_close())
+        try:
+            await drain_poll.entered.wait()
+            assert recovery.cancelling()
+        finally:
+            bot._processing.clear()
+            drain_poll.release.set()
+            recovery.cancel()
+            await asyncio.gather(drain, recovery, return_exceptions=True)
+    assert recovery.cancelled()
+    assert bot.is_closed()
+
+
+async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) -> None:
+    bot = make_bot(
+        replace(
+            _make_runtime(),
+            gateway_lease=MagicMock(spec=GatewayLease, held=True),
+            sessionmaker=async_sessionmaker(db_committing_engine),
+        )
+    )
+    try:
+        assert bot._may_edit_write_cards()
+        bot.draining = True
+        await bot._start_room_write_card_recovery()
+        assert not bot._room_write_recovery_started
+        assert bot._room_write_recovery_task is None
+    finally:
+        await bot.close()

@@ -129,7 +129,7 @@ claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
 In the web app, the **Use from a coding tool** button on the Connections tab shows the address and the Claude Code command, each with a copy button.
 <!-- /knowledge -->
 
-The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace, with the company data its sign-in may read. Changes to that data are made in chat with an agent.
+The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. For company data, ask an agent from the coding tool. [The hub](plugin.md) page says how.
 
 `find_tools` searches their tools. `use_tool` runs a tool an admin reviewed as a read, or one the server marks as a read while only you reach the connection. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
 

@@ -23,6 +23,7 @@ from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from structlog.testing import capture_logs
 
 from .write_proof_support import LIVE, Case, at, compare, only, press, settlement
 from .write_proof_support import case as case
@@ -68,6 +69,62 @@ async def race(
             else:
                 await session.commit()
     return before, competing.result()
+
+
+@pytest.mark.parametrize("peer_case", ["over_limit", "unreadable", "indistinguishable"])
+async def test_observe_unsent_card_warns_when_a_peer_cannot_be_ruled_out(
+    case: Case, peer_case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await case.answered()
+    unsent = await case.issue_row("unsent", seconds=5)
+    claimed = await case.claimed()
+    await case.commit(proofs.Expire(unsent.id), seconds=6)
+    if peer_case == "over_limit":
+        monkeypatch.setattr(proofs, "_CARD_PEER_LIMIT", 1)
+        extra = await case.issue_row("extra")
+        async with case.factory.begin() as session:
+            await session.execute(
+                update(WriteProof)
+                .where(WriteProof.id.in_((claimed.id, extra.id)))
+                .values(arguments='{"person":{"name":"another item"}}')
+            )
+    else:
+        evidence = unsent.evidence.model_dump(mode="json")
+        evidence["authority"]["destination_key"] = "known-destination"
+        proof, values = (
+            (claimed.id, {"arguments": "{"})
+            if peer_case == "unreadable"
+            else (unsent.id, {"evidence": evidence})
+        )
+        async with case.factory.begin() as session:
+            await session.execute(update(WriteProof).where(WriteProof.id == proof).values(**values))
+    async with case.factory() as session:
+        observed = await proofs.observe_card_proof(
+            session, tenant=case.tenant, run=case.run, proof=unsent.id, clock=fixed_clock(at(7))
+        )
+    assert observed is not None
+    assert observed.row.status == "expired"
+    assert observed.check_before_retry
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_observe_unsent_card_watches_approved_twin_past_expiry(
+    case: Case, approved: bool
+) -> None:
+    twin = await (case.answered("twin") if approved else case.issue_row("twin"))
+    unsent = await case.issue_row("unsent", seconds=5)
+    await case.commit(proofs.Expire(unsent.id), seconds=6)
+    async with case.factory() as session:
+        observed = await proofs.observe_card_proof(
+            session,
+            tenant=case.tenant,
+            run=case.run,
+            proof=unsent.id,
+            clock=fixed_clock(at(21 if approved else 7)),
+            include_pending=False,
+        )
+    assert observed is not None
+    assert observed.twin_watch_at == (twin.expires_at if approved else None)
 
 
 @pytest.mark.parametrize("rollback", [False, True])
@@ -530,6 +587,69 @@ async def test_lost_reply_blocks_approved_twin(case: Case) -> None:
     assert (await case.rows())[twin.id].status == "retired"
 
 
+async def test_recent_posted_cards_reads_newest_matching_cards_in_one_query(
+    case: Case, db_committing_engine: AsyncEngine
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    async with case.factory.begin() as session:
+        await session.execute(
+            text("""
+                INSERT INTO write_proofs
+                SELECT (jsonb_populate_record(proof, jsonb_build_object(
+                    'id', gen_random_uuid(), 'decision_id', 'more-' || number,
+                    'created_at', proof.created_at + number * interval '1 millisecond'
+                ))).*
+                FROM write_proofs proof CROSS JOIN generate_series(1, 1000) AS number
+                WHERE proof.id = :id
+                """),
+            {"id": row.id},
+        )
+        await session.execute(
+            text("""
+                INSERT INTO write_proofs
+                SELECT (jsonb_populate_record(proof, jsonb_build_object(
+                    'id', gen_random_uuid(), 'decision_id', 'other-workspace',
+                    'created_at', proof.created_at + interval '2 seconds',
+                    'evidence', jsonb_set(proof.evidence, '{source,guild_id}', '"other"')
+                ))).*
+                FROM write_proofs proof WHERE proof.id = :id
+                """),
+            {"id": row.id},
+        )
+    queries: list[str] = []
+
+    def record(sql: str) -> bool:
+        queries.append(sql)
+        return False
+
+    async with case.factory() as session:
+        with observe_sql(db_committing_engine, record):
+            assert await proofs.recent_posted_cards(session, guild_ids=()) == []
+        assert queries == []
+
+        clock = fixed_clock(at(10))
+        with capture_logs() as logs:
+            found = await proofs.recent_posted_cards(
+                session, guild_ids=(row.evidence.source.guild_id,), clock=clock
+            )
+        assert logs == [
+            {"event": "door.approval_startup_card_limit", "count": 1000, "log_level": "warning"}
+        ]
+
+        with observe_sql(db_committing_engine, record):
+            await proofs.recent_posted_cards(session)
+        assert len(queries) == 1
+        assert "LIMIT" in queries[0]
+
+    assert len({card.id for card in found}) == 1000
+    assert row.id not in {card.id for card in found}
+    assert {card.evidence.source.guild_id for card in found} == {row.evidence.source.guild_id}
+    assert [card.created_at for card in found] == sorted(
+        (card.created_at for card in found), reverse=True
+    )
+
+
 @pytest.mark.parametrize(
     "resolution",
     [proofs.Success("created 42"), proofs.WriteResolution.REFUSED],
@@ -782,6 +902,80 @@ async def test_locked_lease_expires_before_mutation(case: Case, expires: str) ->
         assert result.outcome is proofs.Outcome.UNCHANGED
     state = (await case.rows())[row.id]
     assert state.status == "retired" and state.claimed_at is None
+
+
+@pytest.mark.parametrize(
+    ("hold", "origin", "pressed", "deadline", "outcome"),
+    [
+        (60, 180, 19, 60, proofs.Outcome.ANSWERED),
+        (600, 600, 19, 295, proofs.Outcome.ANSWERED),
+        (600, 45, 19, 45, proofs.Outcome.ANSWERED),
+        (60, 180, 20, 20, proofs.Outcome.EXPIRED),
+    ],
+    ids=["requested", "recovery-margin", "origin", "late-press"],
+)
+async def test_press_holds_only_a_timely_approval_within_its_bounds(
+    case: Case, hold: int, origin: int, pressed: int, deadline: int, outcome: proofs.Outcome
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    authority = proofs.Live(at(origin), at(180))
+    result = await case.commit(
+        replace(
+            press(row),
+            hold_until=at(hold),
+            compare=only(authority, {row.id: authority}),
+        ),
+        seconds=pressed,
+    )
+    assert result.outcome is outcome
+    assert result.row is not None and result.row.expires_at == at(deadline)
+    assert result.row.status == ("expired" if outcome is proofs.Outcome.EXPIRED else "approved")
+    assert result.row.answered_at == (None if outcome is proofs.Outcome.EXPIRED else at(pressed))
+
+
+@pytest.mark.parametrize(
+    ("authority", "checked", "outcome", "status"),
+    [
+        (LIVE, 10, proofs.Outcome.UNCHANGED, "approved"),
+        (LIVE, 20, proofs.Outcome.EXPIRED, "expired"),
+        (proofs.Unavailable.INVALIDATED, 10, proofs.Outcome.RETIRED, "retired"),
+        (proofs.Unavailable.UNKNOWN, 10, proofs.Outcome.REFUSED, "approved"),
+    ],
+    ids=["live", "expired", "retired", "unreadable"],
+)
+async def test_check_approved_requires_current_readable_authority(
+    case: Case,
+    authority: proofs.Authority,
+    checked: int,
+    outcome: proofs.Outcome,
+    status: str,
+) -> None:
+    row = await case.answered()
+    result = await case.commit(
+        proofs.CheckApproved(row.id, compare=only(LIVE, {row.id: authority})),
+        seconds=checked,
+    )
+    assert result.outcome is outcome
+    stored = (await case.rows())[row.id]
+    assert result.row == (None if outcome is proofs.Outcome.REFUSED else stored)
+    assert stored.status == status
+    if status in ("expired", "retired"):
+        repeated = await case.commit(
+            proofs.CheckApproved(row.id, compare=compare), seconds=checked + 1
+        )
+        assert repeated == proofs.Result(proofs.Outcome.REFUSED)
+        assert (await case.rows())[row.id] == stored
+
+
+async def test_startup_recovery_keeps_a_claim_committed_after_the_card_read(case: Case) -> None:
+    approved = await case.answered()
+    claimed = await case.claimed()
+    async with case.factory.begin() as db:
+        result = await proofs.recover_approved(db, approved, clock=fixed_clock(at(21)))
+    assert result.outcome is proofs.Outcome.UNCHANGED
+    assert result.row == claimed
+    assert (await case.rows())[approved.id] == claimed
 
 
 async def test_invalid_or_unknown_proof_check_cannot_consume(case: Case) -> None:
@@ -1211,3 +1405,34 @@ async def test_purge_wins_against_maintenance_discovered_before_deletion(
             await holder.rollback()
     assert purged.result().db.write_proofs == 1
     assert await case.rows() == {}
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_press_must_come_from_the_rows_own_place(case: Case, private: bool) -> None:
+    if private:
+        evidence = case.subject.evidence
+        source = evidence.source.model_copy(update={"thread_id": "dm:chat"})
+        case = replace(
+            case,
+            subject=replace(case.subject, evidence=evidence.model_copy(update={"source": source})),
+            run=run_id(case.tenant, "workspace", "room", "dm:chat", "message"),
+        )
+    row = await case.issue_row()
+    assert row.evidence.source.private is private
+    await case.post(row)
+    in_room = press(row)
+    in_chat = replace(in_room, guild=None, thread="room")
+    genuine, other_kind = (in_chat, in_room) if private else (in_room, in_chat)
+    for forged in (
+        other_kind,
+        replace(genuine, requester="another"),
+        replace(genuine, thread="another"),
+        replace(genuine, message="another"),
+        replace(genuine, guild="workspace" if private else None),
+        replace(genuine, guild="None"),
+        replace(genuine, enabled_control=False),
+        replace(genuine, thread="dm:chat"),
+    ):
+        assert (await case.commit(forged, seconds=2)).outcome is proofs.Outcome.REFUSED
+    assert (await case.rows())[row.id].status == "pending"
+    assert (await case.commit(genuine, seconds=2)).outcome is proofs.Outcome.ANSWERED

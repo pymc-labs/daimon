@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -154,6 +155,25 @@ async def _rows(setup: ReadSetup) -> list[WriteProofRow]:
             select(WriteProof).where(WriteProof.tenant_id == setup.room.tenant_id)
         )
         return [WriteProofRow.model_validate(row) for row in rows]
+
+
+def test_write_subject_refuses_a_file_edit(issuer):
+    from daimon.core.door_execution import ExecutionRefused, ReadPin
+    from daimon.core.door_issue import write_subject
+
+    (server,) = issuer["settings"].mcp_identity.doors
+    door = server.door.model_copy(update={"tools": (("revise", "file_edit"),)})
+    server = server.model_copy(update={"door": door})
+    with pytest.raises(ExecutionRefused, match="^invalid$"):
+        write_subject(
+            ReadPin(execution=Mock(), stamp=Mock()),
+            Mock(),
+            issuer["registration"],
+            server,
+            GUILD,
+            "revise",
+            prepare_arguments("tools", "revise", {"file": "1AbC"}),
+        )
 
 
 async def test_issue_stores_the_exact_write_and_replays_without_a_card(read_setup, issuer):
@@ -442,6 +462,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
     import httpx
     from anthropic import APIStatusError
     from daimon.core import mcp_vault
+    from daimon.core.door_execution import identify_read
     from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
 
     async def fail(*args, **kwargs):
@@ -453,6 +474,8 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
 
     monkeypatch.setattr(mcp_vault, "mounted_room_credential", fail)
     credential = issuer["credential"]
+    async with read_setup.sessions() as db:
+        pin, _ = await identify_read(db, facts=credential)
     (declaration,) = issuer["settings"].mcp_identity.doors
     result = await decide_room_write(
         issuer["call"],
@@ -467,7 +490,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
             account_id=str(credential.account_id),
             authorization_id="approval",
         ),
-        pin=credential,
+        pin=pin.execution,
         asker_user_id=ASKER,
         owner=issuer["owner"],
         snapshot=read_setup.snapshot,
@@ -670,9 +693,9 @@ async def test_issue_requires_the_installed_write_without_connection_conflict(
     ]
 
 
-@pytest.mark.parametrize("ends", [False, True], ids=["shorten-timeout", "ends-during-read"])
+@pytest.mark.parametrize("bound", ["turn", "credential", "ends-during-read"])
 async def test_issue_measures_turn_time_left_after_provider_read(
-    read_setup, issuer, monkeypatch, ends
+    read_setup, issuer, monkeypatch, bound
 ):
     from daimon.core.door_issue import IssuedApproval, issue_approval
 
@@ -680,17 +703,19 @@ async def test_issue_measures_turn_time_left_after_provider_read(
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
     issuer["turn_ends_at"] = now + 10
+    if bound == "credential":
+        issuer["credential"] = replace(issuer["credential"], expires_at=_at(8))
 
     async def advance(request):
         nonlocal now
         if request.url.path == SESSION_PATH:
-            now += 11 if ends else 4
+            now += 11 if bound == "ends-during-read" else 4
 
     read_setup.interleave = advance
     read_setup.queue()
     with capture_logs() as logs:
         result = await issue_approval(read_setup.sessions, **issuer)
-    if ends:
+    if bound == "ends-during-read":
         assert isinstance(result, Refusal)
         assert [entry["reason"] for entry in logs if entry["event"] == "door.approval_refused"] == [
             "expired"
@@ -698,7 +723,9 @@ async def test_issue_measures_turn_time_left_after_provider_read(
         assert await _rows(read_setup) == []
     else:
         assert isinstance(result, IssuedApproval)
-        assert result.row.expires_at == _at(9)
+        expected = issuer["credential"].expires_at if bound == "credential" else _at(9)
+        assert result.row.expires_at == expected
+        assert result.hold_until == expected
 
 
 async def test_renewed_credential_cannot_reuse_the_original_approval(read_setup, issuer):

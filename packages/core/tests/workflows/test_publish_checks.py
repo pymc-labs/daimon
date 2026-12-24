@@ -29,6 +29,7 @@ from daimon.core.stores import (
     agent_tool_rules,
     identity,
     platform_names,
+    shared_channels,
     tenants,
     workflow_runs,
     workflow_triggers,
@@ -451,6 +452,31 @@ async def test_a_step_is_admitted_at_its_place_as_the_publisher(db_session: Asyn
     errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
     assert ("a", "tenant_archived") in {(p.node, p.code) for p in errors}, f"{errors}"
     assert all("routine" not in p.message for p in errors), "X19: workflow words"
+
+
+async def test_a_step_that_asks_in_a_held_channel_is_told_to_turn_off_its_questions(
+    db_session: AsyncSession,
+) -> None:
+    """Its publisher can fix this alone, so the words don't send them to an admin."""
+    nodes = {**FLOW, "a": {**STEP, "can_ask": True, "at": "home"}}
+    world = await make_world(db_session, nodes, "a", home="C111", platform="slack")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await shared_channels.mark_channel_shared(
+        db_session, tenant_id=tenant.id, platform="slack", channel_id="C111", source="platform"
+    )
+    await db_session.commit()
+    env = _env(world)
+    draft = await service.get_draft(env, world.workflow_id)
+    errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
+    assert [p.message for p in errors if p.code == "ask_held"] == [
+        "Step a: it can ask people questions, but its channel is limited to itself. "
+        "Turn off its questions, or move it to another channel."
+    ], errors
 
 
 async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(

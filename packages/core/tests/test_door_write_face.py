@@ -7,6 +7,7 @@ from typing import get_args
 from uuid import uuid4
 
 import pytest
+from daimon.core import door_write_face
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_registration import registration_digest
@@ -16,6 +17,7 @@ from daimon.core.door_write_face import (
     Facts,
     Line,
     Notice,
+    PrivateApproval,
     Quote,
     Refusal,
     Requester,
@@ -105,7 +107,8 @@ def _lines(*pairs: tuple[str, str]) -> tuple[Line, ...]:
 
 
 def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
-    raw = {"remove": _WORDS | {"private": True}, "change": _WORDS}
+    note = "The team is told."
+    raw = {"remove": _WORDS | {"private": True, "app_note": note}, "change": _WORDS}
     server = _server(cards=raw)
     assert server.model_dump(mode="json")["door"]["cards"] == raw
     assert DoorServer.model_validate(server.model_dump()) == server
@@ -117,6 +120,7 @@ def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
         {"button": "Save"},
         {"done": "Saved."},
         {"private": True},
+        {"app_note": note},
         {"fields": _FIELDS[::-1]},
         {"fields": [["name", "Title"], *_FIELDS[1:]]},
         {"fields": [["title", "Name"], *_FIELDS[1:]]},
@@ -163,6 +167,8 @@ _SAME = "must differ in its letters"
         ),
         ({"done": "x" * 255}, "at most 254"),
         ({"done": "a\nb"}, _WORDING),
+        ({"app_note": "x" * 121}, "at most 120"),
+        ({"app_note": "<@123>"}, _WORDING),
         ({"fields": [["name"]]}, "Field required"),
         ({"fields": [["name", "a\u202eb"]]}, _WORDING),
         ({"fields": [["name", "REQUESTER"]]}, _SAME),
@@ -386,6 +392,10 @@ def test_a_write_without_a_public_card_has_no_face() -> None:
     assert _render({}, cards={"change": _WORDS | {"private": True}}) == _NO_CARD
     unknown = render_write_face(server=_server(), tool="<@123>", arguments="{}", facts=_FACTS)
     assert unknown == _refused("It has no approval card for a shared thread.", "This tool")
+    private = render_write_face(
+        server=_server(cards={}), tool="change", arguments="{}", facts=_FACTS, private=True
+    )
+    assert private == _refused("It has no approval card.")
 
 
 def test_record_and_requester_must_be_displayable() -> None:
@@ -437,6 +447,13 @@ def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:
             assert len(shown) == 1 and _TOO_LONG not in faces, "every state shows every value"
         else:
             assert faces == [_TOO_LONG] * len(statuses), "no state was ever offered"
+
+
+def test_waiting_notice_counts_toward_card_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = {"name": "x" * 5906, "change": {"before": "y" * 5906}}
+    assert isinstance(_render(data), Card)
+    monkeypatch.setattr(door_write_face, "WAITING_APPROVAL_NOTICE", Notice("Approved.", "x" * 200))
+    assert _render(data) == _TOO_LONG
 
 
 def test_first_post_uses_the_stored_request_and_current_registration() -> None:
@@ -650,3 +667,21 @@ def test_realistic_requests_show_every_argument(
     card = _render(data, cards={"change": _WORDS | {"fields": fields}})
     assert isinstance(card, Card)
     assert card.lines == (*_lines(*expected), _REQUESTER)
+
+
+def test_a_private_row_shows_a_private_card_for_its_real_channel() -> None:
+    server = _server(cards={"change": _WORDS | {"private": True}})
+    row = WriteProofRow.model_validate(proof_values(uuid4(), uuid4(), uuid4()))
+    evidence = row.evidence.model_copy(
+        update={
+            "attachment": row.evidence.attachment.model_copy(
+                update={"registration_digest": registration_digest(server)}
+            )
+        }
+    )
+    in_room = row.model_copy(update={"evidence": evidence})
+    assert render_stored_approval(in_room, server=server, facts=_FACTS) == _NO_CARD
+    source = evidence.source.model_copy(update={"thread_id": "dm:chat", "parent_channel_id": "777"})
+    private = row.model_copy(update={"evidence": evidence.model_copy(update={"source": source})})
+    shown = render_stored_approval(private, server=server, facts=_FACTS)
+    assert isinstance(shown, PrivateApproval) and shown.channel_id == "777"

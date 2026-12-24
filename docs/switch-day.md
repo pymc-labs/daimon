@@ -100,14 +100,14 @@ Require an exact match.
 daimon spaces convert "$POLICY" --server "$RECEIVER" --output "$CONVERTED"
 ```
 
-Review the converted file, including its servers and settings. Before switch day, agree on the
-file and which agent answers in each room pinned to both a Space and an agent.
+Approve the converted file before switch day. Review
+[room pins and tool rules](permissions.md#rooms-pinned-to-a-space).
 
 <!-- step report-only -->
 ### 3. Collect Discord facts and review access
 
-Record the Spaces setting, then set it to Report only. Wait for fresh Discord facts.
-Step 8 needs Report only.
+With Discord running, record the Spaces setting and set it to Report only.
+Wait for fresh Discord facts.
 
 ```bash
 daimon features set spaces shadow --tenant "$TENANT"
@@ -118,8 +118,10 @@ daimon features set spaces shadow --tenant "$TENANT"
 daimon spaces check "$CONVERTED" --tenant "$TENANT" --full
 ```
 
-Review the access changes and look for **fits** under **Data server fit** for each room
-that should use it. Set `BASE` to the printed value. If facts are incomplete, refresh and rerun.
+Review access changes and look for **fits** under **Data server fit** in each
+room that should use the server. If facts are incomplete, wait for a fresh
+publish and rerun. Keep the approved file, proposed digest and
+**What apply would change** list.
 
 ## Procedure
 
@@ -133,9 +135,8 @@ For room data, type a bot @mention in a fresh message. Reply pings, role mention
 edits and forum starters do not count. Repeat a queued mention when the bot is free.
 After moving a room into or out of a pinned Space, start new threads there.
 
-Pause deploys through acceptance or rollback. Before stopping services, pause new work
-and let deliveries and approval cards finish. Record and remove each conflicting agent
-pin. Repeat the full check in step 3 until it is clean, then stop services and back up.
+Pause deploys through acceptance or rollback. Pause new work and let deliveries
+and approval cards finish. Handle room-set moves in step 8 with services stopped.
 
 Save and detach the old server connections on OpenAI and Gemini agents before
 shutting down. Any such connection blocks the preview in step 10 and the move.
@@ -148,48 +149,75 @@ For a plain MCP server, choose **Remove server**, then review and apply the draf
 <!-- step stop -->
 ### 5. Stop the deployment
 
-For a container deployment, start a separate command container with the same
-image and settings, including database and provider access. Override its
-entrypoint with an idle command such as `sleep`. Mount the private working
-directory there and run the outage's `daimon` commands in that container.
+For container deployments, start a command container with the same image and
+settings, including database and provider access. Use an idle entrypoint like
+`sleep`. Mount the private working directory and run the outage's `daimon`
+commands there.
 
 Stop all bots, APIs, relay processes, schedulers and background jobs, and the
 new server and its sync jobs. Keep the database running.
 
-The move and undo refuse while the database shows a process lock, an active
-conversation or a long job. Check services that hold no database lock
-yourself. After a hard stop, wait for conversation and job leases to expire.
+The move and undo refuse while a process lock, active conversation or long
+job remains. Check services that hold no database lock yourself. After a hard
+stop, wait for conversation and job leases to expire.
 
 <!-- step backup -->
 ### 6. Take the final backup
 
-For bundled Postgres, run
-`docker compose --profile backup run --rm backup backup "/backups/$STAMP"`
-with a fresh timestamp in `STAMP`. Verify the dump and checksum and record the
-backup path. [Local backup procedure](operations.md#create-a-backup).
+Set `STAMP` to a fresh timestamp for bundled Postgres. Run
+`docker compose --profile backup run --rm backup backup "/backups/$STAMP"`.
+Verify the dump and checksum, then record the path.
+[Local backup procedure](operations.md#create-a-backup).
 
-For managed Postgres, take an on-demand backup with your provider. On Cloud SQL,
-with `INSTANCE` set to the database instance, run
-`gcloud sql backups create --instance "$INSTANCE"`. Confirm success and record
-the backup ID. [Cloud SQL backup procedure](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/manage-standard-backups).
+Take an on-demand backup for managed Postgres. On Cloud SQL, run
+`gcloud sql backups create --instance "$INSTANCE"` with the instance name.
+Confirm success and save the backup ID.
+[Cloud SQL backup procedure](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/manage-standard-backups).
 
 <!-- step exports -->
 ### 7. Take the final exports
 
-Confirm that the approved exports are complete. Keep the account-link export at
-the path named by `LINKS`.
+Confirm the approved exports are complete. Save the account-link export at
+`LINKS`.
 
 <!-- step apply-policy -->
 ### 8. Store the reviewed permissions
 
-This step stores permissions without changing access while Spaces is in
-Report only. If Spaces is On, set it to Report only and repeat the access
-check in step 3 for a fresh `BASE`. If the check needs fresh Discord facts,
-restart Discord for the refresh, then repeat steps 5 through 7 before retrying.
+Keep Spaces in Report only and Discord stopped. Expect "Daimon holds no fresh
+Discord facts for this workspace" in `spaces check` and `spaces apply`.
+
+For each room moving out of an agent's room set, set `ROOM_ID` and record
+the agent pin as `PINNED_AGENT`.
+
+```bash
+daimon config --tenant "$TENANT" get --scope "channel:$ROOM_ID"
+daimon agents --tenant "$TENANT" tool-rules list "$PINNED_AGENT"
+```
+
+Stop if the list shows `deny` or `ask` and review what the move would drop.
+Unpin each affected room before apply.
+
+```bash
+daimon config --tenant "$TENANT" unset agent_name --scope "channel:$ROOM_ID"
+```
+
+Run the check from step 3 again. Stop if the file, proposed digest or change
+list differs from the approved version. Set `BASE` to the value from this check.
 
 ```bash
 daimon spaces apply "$CONVERTED" --tenant "$TENANT" --base "$BASE" --stage-only --why "Scheduled server replacement" --approved-by "$APPROVER"
 ```
+
+Restore every pin even if apply is refused. An unpinned room uses the default
+agent while services run.
+
+```bash
+daimon config --tenant "$TENANT" set "agent_name=$PINNED_AGENT" --scope "channel:$ROOM_ID"
+daimon config --tenant "$TENANT" get --scope "channel:$ROOM_ID"
+daimon spaces check "$CONVERTED" --tenant "$TENANT" --full
+```
+
+Before restarting, verify each pin and the check's answering-agent line.
 
 <!-- step enable-spaces -->
 ### 9. Turn on Spaces
@@ -201,25 +229,24 @@ daimon features set spaces on --tenant "$TENANT"
 <!-- step preview -->
 ### 10. Review the agent move
 
-Run this preview after step 8. It reads stored permissions, even before
-Spaces is turned On.
+Preview after step 8, even with Spaces in Report only.
 
 ```bash
 daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES" --dry-run
 ```
 
-Repeat `--from` for each old server. The preview lists every agent, prompt and
-rule, and exits 1 when something needs a person.
+Repeat `--from` for each old server. Review the fresh-thread preview.
+Exit 1 requires review.
 
-- Allowances and restrictions become ordinary saved rules for the receiver.
-  When two old tools become one, the stricter rule wins.
+- Allowances and restrictions become saved rules for the receiver.
+  When two old tools merge, the stricter rule wins.
 - A tool switched off on the agent becomes a `deny` rule. When the old
   connection was off by default, every listed tool that was not switched on
-  gets one. A merged tool stays on if an old connection explicitly switched on
-  one of its old names and none switched one off by name. Review each tool
-  added to the receiver's list because it starts on.
-- The preview checks whether a saved restriction or switched-off tool would lose
-  effect in any place the agent can run.
+  gets one. A merged tool stays on if any old name was explicitly on and none
+  was off by name. Review tools new on the receiver: they start on.
+  If a setting does not carry over, switch off its replacements by name.
+- The preview flags a saved restriction or switched-off tool that would lose
+  effect anywhere the agent can run.
 - A read with a saved `ask` rule is refused by the receiver, which has no
   approval step for reads. Clear that rule first if people need the read.
 - This command moves Claude agents. OpenAI and Gemini agents can use receivers
@@ -275,45 +302,47 @@ link to make the totals match.
 <!-- step start -->
 ### 15. Start for acceptance
 
-Keep deploys paused and the outage in effect. Record the deployed images and
-save the configuration privately for rollback. With services stopped, apply
-both reviewed registrations and refresh worker settings. If interrupted,
-restore the saved configuration before retrying.
+Keep deploys paused and the outage in effect. Record the images and save the
+configuration privately for rollback. With services stopped, apply both
+reviewed registrations and refresh worker settings. If interrupted, restore
+the configuration before retrying.
 
 Optionally [disable memory](isolation.md#turn-memory-off-for-a-workspace).
 
-Start the new server, check readiness, then start MCP. Recreate only the
+Start the new server and check readiness before starting MCP. Recreate only
 interactive workers on their recorded images. Skip the deploy refresh to keep
 the scheduler stopped. Match names and digests in the MCP and Discord
-`door.declaration` startup logs. Repoint incoming events as needed.
+`door.declaration` logs. Repoint incoming events as needed.
 
-When company data becomes available, the next eligible message in an open
-Discord thread or private chat replaces the session once. The first reply can
-take longer while Daimon carries over a summary and files, or recent text.
-Budget one extra billed turn per person and conversation when Daimon
-summarizes an answered session.
+Once company data is available, the next eligible message in an open Discord
+thread or private chat replaces the session once. The first reply can take
+longer as Daimon carries over a summary and files, or recent text. Budget one
+extra billed turn per person and conversation for each summarized session.
 
-On this and later deploys, if a restart interrupts an answer in a Discord
-thread with a recorded receiver session, Daimon shows a restart notice
-instead of recovering the answer. Retry in the same thread.
+If a restart interrupts an answer in a Discord thread with a recorded
+receiver session, Daimon shows a restart notice. Retry in the same thread.
 
 <!-- step check -->
 ### 16. Check the working system
 
-Use three test accounts with different access to the same data. Check an
-allowed room read and search, a refused room read, and a private read that a
-guest cannot make. Check one read each with OpenAI and Gemini, an approved
-room write, an unsent Gmail draft in a Claude DM and incoming events.
+Wait for `bot_ready` and the server's `discord.audience.published` with
+`raw_facts=true` before the first test question. If you see
+`discord.audience.switch_unread`, watch for `discord.audience.switch_recovered`.
 
-Record and pause other enabled routines. Make an owner's private routine and a
-room routine due with [`Run now`](routines.md#who-may-do-what) or schedule both
-for the test window. Recreate the scheduler on its recorded image with the
-refreshed settings. Match its `door.declaration` log to MCP and Discord and
-verify that both reads arrive.
+Use three test accounts with different access to the same data. Check a room
+read and search that succeed, a refused room read and a private read refused
+to a guest. Test one read each with OpenAI and Gemini, an approved room write,
+an unsent Gmail draft in a Claude DM and incoming events.
 
-After acceptance, stop the affected services, remove the old registration and
-refresh settings. Recreate workers on their recorded images and resume
-ordinary routines. Confirm worker progress before resuming deploys.
+Record and pause other enabled routines. Use
+[`Run now`](routines.md#who-may-do-what) or schedule an owner's private routine
+and a room routine for the test window. Recreate the scheduler on its
+recorded image with the refreshed settings. Match its `door.declaration` log
+to MCP and Discord and verify both reads arrive.
+
+After acceptance, stop affected services, remove the old registration and
+refresh settings. Recreate workers on their recorded images. Resume routines
+and confirm worker progress before resuming deploys.
 
 <!-- step finish-reword -->
 ### 17. Finish the skipped routines
@@ -334,34 +363,38 @@ Retire it later, after acceptance and with a separate authorization.
 
 ## Undo the move
 
-Roll back to a release with the session connector route. Older releases can recover
-answers without the receiver's audience check. Removing the declaration blocks
-receiver calls from existing sessions and can interrupt a running Gemini turn.
+Use a release with the session connector route. Older releases can recover
+answers without checking room access. Removing the declaration blocks receiver
+calls and risks interrupting Gemini.
 
-Pause the deployment pipelines and stop the services in step 5. Reconcile any
-completed external writes, including acceptance writes. Use the command
-container to restore each agent's saved system prompt, server connections
-and tool list. Run the command once per file from step 11, newest first.
+Pause deploys, stop services (step 5) and reconcile completed external writes.
+In the command container, restore agents from step 11 files newest first.
 
 <!-- step undo -->
 ```bash
 daimon cutover swap-server --restore "$COPY"
 ```
 
-An agent that was edited after the move stays as it is, and the command names
-it and exits 1. Resolve those agents before restarting.
+The command names and skips agents edited after the move and exits 1.
+Resolve skips before restarting.
 
-Then restore the backup from step 6 to recover Spaces permissions, tool rules,
-reworded routine prompts and approvals, and imported or pending account links.
-For local Postgres, restore into an empty database and repoint Daimon.
-[Database restore steps](operations.md#restore-a-database).
+Restore permissions, rules, routine prompts, approvals and account links from
+step 6. Restore local Postgres into an empty database and repoint Daimon, or
+follow your managed provider's procedure. Use targeted recovery after work
+resumes. [Database restore steps](operations.md#restore-a-database).
 
-For managed Postgres, follow your provider's restore procedure. Once work resumes, use
-targeted recovery to preserve changes made since the backup.
+Restore deployment and worker settings, event routes, Spaces and agent pins.
+Use recorded images. Start MCP and workers that reattach OpenAI and Gemini.
+Verify the old path, start remaining workers and resume deploys.
 
-Restore saved deployment and worker settings while services are stopped.
-Restore event routes and the Spaces setting. Restore recorded agent pins by hand. Restore MCP on its
-recorded image, then recreate the worker containers needed to reattach saved
-OpenAI and Gemini connections on their recorded images. Verify the old path,
-then recreate the remaining containers on their recorded images and resume
-deployment pipelines.
+The next message in an open thread or private chat that cannot sign in to a
+restored signed server replaces the session once, as step 15 describes.
+
+Save files from Claude chats missing restored tools. Use `/new` in Discord DMs.
+In threads Daimon started, [`/new`](direct-messages.md#settings-for-direct-messages)
+resets on the next message when enabled.
+
+For many chats, stop services before running `daimon sessions start-fresh --tenant "$TENANT"`.
+It resets all live Claude chats in the workspace without unsaved files or carried
+text and archives failed or timed-out workflow lanes. OpenAI and Gemini chats
+are unaffected.

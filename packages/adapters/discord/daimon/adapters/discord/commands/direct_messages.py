@@ -1836,6 +1836,9 @@ class DirectMessageCog(commands.Cog):
                             account_id=admission.account_id,
                             admission=admission,
                         ),
+                        approval_host_for=lambda _claimed, channel=message.channel: (
+                            self.bot.write_host(channel, message.author)
+                        ),
                         card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
                         platform_channel_id=str(message.channel.id),
                     )

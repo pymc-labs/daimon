@@ -727,14 +727,16 @@ async def refresh_mounted_mcp_vaults(
     ordinary_seed: OrdinaryRelaySeed | None = None,
     receiver_session_vault_id: str | None = None,
     receiver_session_urls: Sequence[str] = (),
-) -> None:
+) -> frozenset[str]:
     """Renew every actually mounted Daimon slot, without creating missing slots.
 
     With ``relay_urls`` (the agent's signed-identity relays) a mounted relay vault
-    is renewed too and gains any of them attached since the session started.
+    is renewed too and gains any of them attached since the session started. Returns
+    the ones the session can now reach: a session that mounts no relay vault gains none.
     ``agent_chat`` binds that relay vault to the agent-chat session it is mounted in
     (`refresh_relay_vault`).
     """
+    reachable: set[str] = set()
     for vault_id in dict.fromkeys(vault_ids):
         await refresh_agent_mcp_vault(
             client,
@@ -752,7 +754,7 @@ async def refresh_mounted_mcp_vaults(
             ),
         )
         if relay_urls:
-            await refresh_relay_vault(
+            reachable |= await refresh_relay_vault(
                 client,
                 vault_id=vault_id,
                 account_id=account_id,
@@ -766,6 +768,7 @@ async def refresh_mounted_mcp_vaults(
                 receiver_urls=receiver_urls if vault_id == receiver_vault_id else (),
                 ordinary_seed=ordinary_seed if vault_id == receiver_vault_id else None,
             )
+    return frozenset(reachable)
 
 
 async def _ensure_agent_mcp_vault_locked(
@@ -1054,6 +1057,7 @@ async def mounted_room_credential(
     sessions: async_sessionmaker[AsyncSession],
     scope: Scope,
     now: dt.datetime,
+    session_kind: SessionKind = "room",
 ) -> SessionCredential | None:
     """Identify the actual receiver credential without minting a twin."""
     _require_door_scope(scope, account_id, tenant_id)
@@ -1069,7 +1073,7 @@ async def mounted_room_credential(
     if (
         metadata.get("daimon_chat_identity") != str(agent_id)
         or metadata.get("daimon_chat_session") != grant
-        or metadata.get("daimon_session_kind") != "room"
+        or metadata.get("daimon_session_kind") != session_kind
         or metadata.get(_SESSION_RECEIVER, receiver) != receiver
         or HOLD_METADATA_KEY in metadata
         or execution_from_metadata(metadata) is not None
@@ -1104,7 +1108,7 @@ async def mounted_room_credential(
         jti,
         dt.datetime.fromtimestamp(int(row.expires_at.timestamp()), dt.UTC),
         asker_user_id,
-        "room",
+        session_kind,
     )
 
 
@@ -1251,8 +1255,13 @@ async def refresh_relay_vault(
     agent_chat: str | None = None,
     receiver_urls: Sequence[str] = (),
     ordinary_seed: OrdinaryRelaySeed | None = None,
-) -> None:
+) -> frozenset[str]:
     """Renew a session's relay credentials and add any relay URL attached since.
+
+    Returns the relay URLs this vault serves: those with a relay slot, and those that
+    match a mounted receiver's own address, counting uncertain matches as reachable
+    to avoid an unnecessary billed replacement.
+    Empty for a vault that is no relay vault.
 
     Use an ordinary slot's binding, hold and Slack context when one exists. A
     receiver-only vault can gain an ordinary relay from a trusted ordinary seed.
@@ -1264,15 +1273,17 @@ async def refresh_relay_vault(
     slots, excluded = _ordinary_relay_slots(
         credentials, agent_id=agent_id, receiver_urls=receiver_urls
     )
+    receiving = frozenset(
+        url
+        for url in relay_urls
+        if any(same_receiver_endpoint(url, receiver) is not False for receiver in excluded)
+    )
     if not slots and (ordinary_seed is None or agent_chat is not None):
-        return
+        return receiving
     # One slot per server: a URL differing only in form from a slot is that slot.
     held = {canonical_mcp_url(url) for url in slots}
     missing = [
-        url
-        for url in relay_urls
-        if canonical_mcp_url(url) not in held
-        and all(same_receiver_endpoint(url, receiver) is False for receiver in excluded)
+        url for url in relay_urls if canonical_mcp_url(url) not in held and url not in receiving
     ]
     if slots:
         metadata = next(iter(slots.values())).metadata or {}
@@ -1298,7 +1309,7 @@ async def refresh_relay_vault(
             and expires_at is not None
             and dt.datetime.fromisoformat(expires_at) > now + CHAT_TOKEN_REFRESH_MARGIN
         ):
-            return
+            return frozenset(relay_urls)
         context = metadata.get("daimon_chat_context")
         seed = OrdinaryRelaySeed(
             relay_binding_from_metadata(metadata, agent_chat=agent_chat if rebind else None),
@@ -1308,7 +1319,7 @@ async def refresh_relay_vault(
         first_url = next(iter(slots))
     else:
         if not missing or ordinary_seed is None:
-            return
+            return receiving
         seed = ordinary_seed
         first_url = missing[0]
     # No vault lock: only the session that mounts this vault refreshes it, while
@@ -1337,6 +1348,7 @@ async def refresh_relay_vault(
             await update_credential(
                 client, vault_id, existing.id, {**payload, "auth": auth}, scope=scope
             )
+    return frozenset(relay_urls)
 
 
 def same_server_url(left: str, right: str) -> bool:

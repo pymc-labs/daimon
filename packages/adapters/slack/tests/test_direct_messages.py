@@ -47,6 +47,13 @@ _dm_conversation = partial(
 )
 
 
+@pytest.fixture(autouse=True)
+def _answer_each_dm_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default quiet gap is 3 s, and a test that is not about bursts waited it out.
+    `_burst_setup` sets its own gap after this runs."""
+    monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=0.0))
+
+
 @pytest.mark.parametrize(
     ("role", "action", "expected"),
     [
