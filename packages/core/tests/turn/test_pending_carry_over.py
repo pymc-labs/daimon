@@ -76,6 +76,7 @@ async def _turn(
     fails_after_send: bool = False,
     reused: bool = True,
     snapshot: SessionSnapshot | None = None,
+    profile: str | None = None,
 ) -> ContinuityOutcome:
     """Run one turn; return the continuity the driver was handed."""
     handed: list[ContinuityOutcome] = []
@@ -130,7 +131,11 @@ async def _turn(
             agent=SimpleNamespace(id="agt", name="daimon"),
             backend_footer_profile=None,
             features=None,
-            backend_revision=None,
+            backend_revision=(
+                None
+                if profile is None
+                else SimpleNamespace(backend="openai", profile=profile, model="test")
+            ),
         ),
         continuity=continuity,
         ma_session_id=session_id,
@@ -353,6 +358,55 @@ async def test_a_second_replacement_before_the_first_send_keeps_the_conversation
     )
     assert retry.user_prefix == merged, "R2's retry still carries R0's conversation"
     assert await _kept(db_session_factory, tenant.id, "sess_r2") is None, "sent, so dropped"
+
+
+@pytest.mark.parametrize("profile", [None, "openai.persistent_workspace"])
+async def test_a_space_change_discards_an_unsent_predecessors_framing(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    profile: str | None,
+) -> None:
+    """A -> unsent A replacement -> B: neither turn in B receives A's saved text."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    common: dict[str, Any] = {"tenant_id": tenant.id, "account_id": account.id, "origin": "chat"}
+    await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=replace(REPLACED, predecessor_session_id="sess_a0"),
+        sends=False,
+        session_id="sess_a1",
+        profile=profile,
+        **common,
+    )
+    assert await _kept(db_session_factory, tenant.id, "sess_a1") == REPLACED.user_prefix
+
+    into_b = ContinuityOutcome(
+        state="replaced", applied=("space_binding",), predecessor_session_id="sess_a1"
+    )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=into_b,
+        sends=False,
+        session_id="sess_b",
+        profile=profile,
+        **common,
+    )
+    assert handed.user_prefix == "" and handed.system_blocks == ()
+    assert await _kept(db_session_factory, tenant.id, "sess_a1") is None
+    assert await _kept(db_session_factory, tenant.id, "sess_b") is None
+    retry = await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=CONTINUED,
+        sends=True,
+        session_id="sess_b",
+        profile=profile,
+        **common,
+    )
+    assert retry == CONTINUED
 
 
 async def test_a_kept_framing_goes_ahead_of_a_retrys_own_prefix(

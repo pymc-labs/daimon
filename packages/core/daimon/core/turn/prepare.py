@@ -849,6 +849,7 @@ async def create_ma_session(
     predecessor_session_id: str | None = None,
     platform: str,
     door_candidates: tuple[DoorRegistration, ...] = (),
+    space_binding: str | None = None,
 ) -> CreatedSession:
     """Create a brand-new MA session and snapshot the configuration it froze.
 
@@ -1268,7 +1269,7 @@ async def create_ma_session(
                     raise ValueError("receiver adoption mismatch") from None
             return CreatedSession(
                 ma_session_id=ma_session.id,
-                snapshot=snapshot,
+                snapshot=snapshot.model_copy(update={"space_binding": space_binding}),
                 admission=admission,
                 seal_ids=frozenset(seal),
                 mapping_id=mapping_id,
@@ -2155,7 +2156,9 @@ async def bind_session_impl(
             else None,
         )
 
-        async def find_carry_over() -> Callable[[str], Awaitable[ContinuityOutcome]] | None:
+        async def find_carry_over(
+            space_binding: str | None,
+        ) -> tuple[Callable[[str], Awaitable[ContinuityOutcome]], str | None] | None:
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
             from daimon.core.turn.carry_over import (
@@ -2169,7 +2172,7 @@ async def bind_session_impl(
             channel = carry_over_channel(current, tenant_id=tenant_id, platform=platform)
             if channel is None or not deps.channel_backends:
                 return None
-            carrying = replace(request, admission=current)
+            carrying = replace(request, admission=current, space_binding=space_binding)
             store = deps.state_store or PostgresStateStore(deps.sessionmaker)
             slot = Slot(
                 thread=ThreadRef(channel=channel, thread_id=thread_id),
@@ -2191,7 +2194,8 @@ async def bind_session_impl(
                 )
                 return carried.continuity
 
-            return seed
+            inherited_space = predecessor.native_refs.get("space_binding")
+            return seed, inherited_space
 
         settings = deps.settings
         candidates = (

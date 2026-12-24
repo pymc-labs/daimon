@@ -14,13 +14,18 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
+    record_pending_carry_over,
 )
-from daimon.core.stores.thread_sessions import create_thread_session, get_thread_session_by_id
+from daimon.core.stores.thread_sessions import (
+    create_thread_session,
+    get_thread_session_by_id,
+    record_snapshot,
+)
 from daimon.core.turn import prepare as prep_mod
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
-from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_locked
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -30,9 +35,11 @@ from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_action_time_races import setup
+from .test_session_compat import make_snapshot
 from .test_session_preparation import _agent, _register
 from .turn.test_run_prepared_turn import (
     _admission,
+    _archived_session_log,
     _deps,
     _prepared_turn,
     _recovery_lifecycle,
@@ -94,7 +101,9 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     assert recovered.admission.memory_read_only
 
 
-async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str, vault: bool):
+async def _dead_session_turn(
+    db_session, db_committing_engine, *, thread_id: str, vault: bool, replay: bool = False
+):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
@@ -109,7 +118,12 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
     )
     await db_session.commit()
     bodies, batches = [], []
-    router = _router(session_bodies=bodies, dead_session_ids={"sess_old"}, sent_batches=batches)
+    router = _router(
+        session_bodies=bodies,
+        dead_session_ids={"sess_old"},
+        sent_batches=batches,
+        events_by_session={"sess_old": _archived_session_log()} if replay else None,
+    )
     deps = _deps(sessionmaker=db_session_factory, router=router)
     agent = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
     env = ma_environment(id="env_1", tenant_id=tenant.id)
@@ -141,6 +155,69 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
         session_account_id=account.id,
     )
     return tenant, db_session_factory, deps, prepared, bodies, batches
+
+
+@pytest.mark.parametrize(
+    ("current", "carries", "binding"),
+    [("north", True, "north"), (None, True, "north"), ("south", False, "south")],
+)
+async def test_recovery_checks_the_room_before_replaying_its_predecessor(
+    db_session, db_committing_engine, current, carries, binding
+):
+    tenant, factory, deps, prepared, _bodies, _batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-recovery-space",
+        vault=False,
+        replay=True,
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="sess_old",
+            account_id=None,
+            user_prefix="old Space context",
+            system_blocks=(),
+        )
+    prepared = replace(prepared, snapshot=old, space_binding="north")
+    checks = 0
+
+    async def room_space():
+        nonlocal checks
+        checks += 1
+        return current
+
+    recovered = await _replace_dead_session_locked(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-recovery-space",
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+        space_check=room_space,
+    )
+    assert checks == 1
+    assert (recovered.previous_session is not None) is carries
+    if carries:
+        assert "MARKER-K7VD22" in recovered.previous_session
+    assert recovered.snapshot is not None and recovered.snapshot.space_binding == binding
+    async with factory() as db:
+        row = await get_thread_session_by_id(db, id=recovered.mapping_id)
+    assert row is not None and row.effective_config is not None
+    assert row.effective_config.space_binding == binding
+    async with factory() as db:
+        kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_old")
+    assert (kept is not None) is carries
 
 
 async def test_ceiling_during_reseed_leaves_adopted_session_and_usage_to_its_holder(

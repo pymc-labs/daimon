@@ -26,6 +26,7 @@ import structlog
 from daimon.core.channel_backend import backend_refusal_causes, channel_ref
 from daimon.core.errors import DaimonError
 from daimon.core.mux_backend import TurnRuntime, managed_agents, resource_ref
+from daimon.core.session_compat import space_binding_changed
 from daimon.core.stores.thread_sessions import get_thread_session_at
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.persistence import TurnPersistence
@@ -72,6 +73,7 @@ def carry_over_channel(
 class CarriedOver:
     continuity: ContinuityOutcome
     mounts: tuple[ResourceBinding, ...] = ()
+    space_binding: str | None = None
 
 
 async def thread_predecessor(
@@ -110,7 +112,9 @@ async def thread_predecessor(
                 "provider": refs["provider"],
                 "profile": refs["profile"],
                 "config_revision": int(refs["config_revision"]),
-                "native_refs": {k: refs[k] for k in (SESSION_REF, "account_scope") if k in refs},
+                "native_refs": {
+                    k: refs[k] for k in (SESSION_REF, "account_scope", "space_binding") if k in refs
+                },
             }
         )
     legacy = released is not None and released_at is None
@@ -124,7 +128,15 @@ async def thread_predecessor(
             thread=slot.thread,
             provider=MANAGED_AGENTS.provider,
             profile=MANAGED_AGENTS.profile_id,
-            native_refs={SESSION_REF: row.ma_session_id},
+            native_refs={
+                SESSION_REF: row.ma_session_id,
+                **(
+                    {"space_binding": row.effective_config.space_binding}
+                    if row.effective_config is not None
+                    and row.effective_config.space_binding is not None
+                    else {}
+                ),
+            },
             generation=released.generation if released is not None else 1,
             config_revision=0,
             legacy_account_id=slot.account_id,
@@ -296,6 +308,11 @@ async def carry_over(
             has_previous_session=framing.has_previous_session,
         ),
         mounts=mounts,
+        space_binding=(
+            request.space_binding
+            if request.space_binding is not None
+            else predecessor.native_refs.get("space_binding")
+        ),
     )
 
 
@@ -309,7 +326,12 @@ async def adoption_predecessor(
     """
     if not request.reuse_existing:
         return None
-    return await thread_predecessor(request, store, slot)
+    predecessor = await thread_predecessor(request, store, slot)
+    if predecessor is None or space_binding_changed(
+        predecessor.native_refs.get("space_binding"), request.space_binding
+    ):
+        return None
+    return predecessor
 
 
 async def carry_on_adoption(
@@ -324,7 +346,7 @@ async def carry_on_adoption(
 ) -> CarriedOver | None:
     """What a host's first session on `slot` starts with; None when nothing came before."""
     predecessor = await adoption_predecessor(request, store, slot)
-    if predecessor is None or predecessor.native_refs.get("space_binding") != request.space_binding:
+    if predecessor is None:
         return None
     return await carry_over(
         request,

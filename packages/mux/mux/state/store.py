@@ -102,7 +102,11 @@ def released_successor(
             "provider": current.provider,
             "profile": current.profile,
             "config_revision": str(current.config_revision),
-            **{k: v for k, v in current.native_refs.items() if k in ("session", "account_scope")},
+            **{
+                k: v
+                for k, v in current.native_refs.items()
+                if k in ("session", "account_scope", "space_binding")
+            },
         }
         if SESSION_REF in current.native_refs
         else previous_refs(current)

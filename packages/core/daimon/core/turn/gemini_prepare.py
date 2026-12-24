@@ -411,6 +411,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
         binding = await created(era)
         try:
             # A released slot is adopted at its next generation: keep what was written.

@@ -784,6 +784,7 @@ async def _prepare_with_runtime(
         planned = spec
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
             if carried.mounts:
                 planned = spec.model_copy(update={"resources": (*spec.resources, *carried.mounts)})
         with native_mcp_session(request.scope, chat_session_id):

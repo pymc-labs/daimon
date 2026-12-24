@@ -75,6 +75,7 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
+from daimon.core.session_compat import space_binding_changed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
@@ -193,6 +194,7 @@ from daimon.core.turn.prepare import (
     insert_mapping,
     private_receiver_listing,
     private_routine_receiver,
+    room_space_for_turn,
     stamp_session_seal,
 )
 from daimon.core.turn.progress_plans import progress_plans_prefix
@@ -846,10 +848,12 @@ class _Replacement:
     ma_session_id: str
     mapping_id: uuid.UUID
     model_id: str
-    transfer_kind: TransferKind
+    transfer_kind: TransferKind | None
     previous_session: str | None
     adopted: bool
     """True when another turn had already replaced the dead session."""
+    crossed_space: bool = False
+    """True when the dead session's known Space no longer fits the room."""
     admission: Admission | None = None
     """The admission as decided again for the replacement (`reauthorize`)."""
     skill_notice: str | None = None
@@ -992,6 +996,7 @@ async def _replace_dead_session_locked(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> _Replacement:
     """Mark the dead mapping dead and move onto one live replacement.
 
@@ -1116,6 +1121,24 @@ async def _replace_dead_session_locked(
             # the snapshot the dead session actually froze, or the responder
             # resolved for this turn on a row written before snapshots existed.
             dead_snapshot = dead_row.effective_config if dead_row is not None else None
+            recorded_space = (
+                dead_snapshot.space_binding if dead_snapshot is not None else prepared.space_binding
+            )
+            current_space = await (
+                space_check()
+                if space_check is not None
+                else room_space_for_turn(
+                    deps,
+                    admission,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    now=lambda: datetime.now(UTC),
+                )
+            )
+            crossed_space = space_binding_changed(recorded_space, current_space)
+            successor_space = current_space if current_space is not None else recorded_space
+            if crossed_space:
+                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=dead_session_id)
             from_agent_name = (
                 dead_snapshot.agent_name if dead_snapshot is not None else admission.agent.name
             )
@@ -1129,18 +1152,26 @@ async def _replace_dead_session_locked(
                 and "profile" not in port_kwargs
                 else None
             )
-            previous_session = await _replay_previous_session(
-                turn_io(deps.anthropic, dead_session_id, **port_kwargs),
-                session_id=dead_session_id,
-                from_agent_name=from_agent_name,
-                legacy_io=legacy_io,
+            previous_session = (
+                None
+                if crossed_space
+                else await _replay_previous_session(
+                    turn_io(deps.anthropic, dead_session_id, **port_kwargs),
+                    session_id=dead_session_id,
+                    from_agent_name=from_agent_name,
+                    legacy_io=legacy_io,
+                )
             )
 
             # What the successor actually inherited, recorded on its row as the
             # rung it came in on: `transcript` when the archived log read,
             # `history` when nothing of the old session was left to read.
-            loss_transfer_kind: TransferKind = (
-                "transcript" if previous_session is not None else "history"
+            loss_transfer_kind: TransferKind | None = (
+                None
+                if crossed_space
+                else "transcript"
+                if previous_session is not None
+                else "history"
             )
             # The upstream session first, then its row IN this locked transaction:
             # a cancel or ceiling landing anywhere up to the commit rolls back the
@@ -1151,8 +1182,9 @@ async def _replace_dead_session_locked(
                 deps,
                 admission,
                 tenant_id=tenant_id,
-                predecessor_session_id=dead_session_id,
+                predecessor_session_id=None if crossed_space else dead_session_id,
                 platform=platform,
+                space_binding=successor_space,
             )
             fresh = await insert_mapping(
                 db,
@@ -1212,6 +1244,7 @@ async def _replace_dead_session_locked(
         transfer_kind=loss_transfer_kind,
         previous_session=previous_session,
         adopted=False,
+        crossed_space=crossed_space,
         snapshot=fresh.snapshot,
         admission=created.admission or admission,
         skill_notice=created.skill_notice,
@@ -1249,6 +1282,7 @@ async def _with_handoff_summary(
             thread_id=thread_id,
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
+            space_binding=getattr(prepared, "space_binding", None),
         )
     if taken is None:
         return user_message, None
@@ -1274,6 +1308,7 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
+    crossed_space = "space_binding" in continuity.applied
     # Only a replacement's, or a new, session not yet sent to can hold one.
     if not replaced and prepared.watermark is not None:
         return prepared, False
@@ -1289,9 +1324,12 @@ async def _with_pending_carry_over(
     try:
         async with deps.sessionmaker.begin() as db:
             held = continuity.predecessor_session_id if replaced else session_id
+            if crossed_space and held is not None:
+                # The predecessor's unsent framing belongs to its old Space forever.
+                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
             kept = (
                 await get_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
-                if held is not None
+                if held is not None and not crossed_space
                 else None
             )
             merged = continuity
@@ -1408,6 +1446,7 @@ async def _restore_handoff_summary(
                 account_id=prepared.admission.account_id,
                 from_name=from_name,
                 summary=summary,
+                space_binding=prepared.space_binding,
             )
     except Exception as error:  # a lost summary must never mask the turn's own outcome
         log.warning("turn.handoff_summary_restore_failed", error=type(error).__name__)
@@ -3446,7 +3485,7 @@ async def run_prepared_turn_impl(
             # An adopted replacement was framed by the turn that created it;
             # telling it about the same loss a second time would only repeat
             # the quoted conversation, so this turn sends its message bare.
-            if recovery.adopted:
+            if recovery.adopted or recovery.crossed_space:
                 loss_user_prefix = ""
                 loss_system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
             else:
@@ -3464,7 +3503,7 @@ async def run_prepared_turn_impl(
                 )
             continuity_cell[0] = replace(
                 prepared.continuity,
-                state="replaced_after_loss",
+                state="replaced" if recovery.crossed_space else "replaced_after_loss",
                 transfer_kind=loss_transfer_kind,
                 user_prefix=loss_user_prefix,
                 system_blocks=loss_system_blocks,
@@ -3517,7 +3556,7 @@ async def run_prepared_turn_impl(
             # died. What goes instead is this loss's own framing -- daimon's
             # words on the privileged channel where the replacement's model
             # takes one, the quoted conversation always in the user message.
-            reseed = await reseed_user_message()
+            reseed = user_message if recovery.crossed_space else await reseed_user_message()
             # A replacement needs the full state even if the old session already
             # had it. Reuse this turn's single read, only for the same principal
             # and repo-binding agent under an equally eligible admission.

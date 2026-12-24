@@ -166,7 +166,9 @@ CONTINUED = ContinuityOutcome()
 
 SeedCarryOver = Callable[[str], Awaitable[ContinuityOutcome]]
 """Carries a thread's earlier provider into the session just created, by its id."""
-FindCarryOver = Callable[[], Awaitable[SeedCarryOver | None]]
+FoundCarryOver = tuple[SeedCarryOver, str | None]
+"""The seed and the predecessor's recorded Space, carried together."""
+FindCarryOver = Callable[[str | None], Awaitable[FoundCarryOver | None]]
 """What a new session should carry over, found before it is created: once its row
 commits it is the thread's newest, and the earlier session is no longer found."""
 
@@ -891,7 +893,7 @@ async def _prepare_session_for_turn_locked(
             continuity=continuity,
             session_model_id=model_id,
             snapshot=snapshot,
-            space_binding=space_binding,
+            space_binding=snapshot.space_binding if snapshot is not None else space_binding,
         )
 
     async def from_fresh(
@@ -982,12 +984,13 @@ async def _prepare_session_for_turn_locked(
         )
 
         if row is None:
-            seed = (
-                await find_carry_over()
-                if find_carry_over is not None
-                and not admission.relay_scoped
-                and space_binding is None
+            found = (
+                await find_carry_over(space_binding)
+                if find_carry_over is not None and not admission.relay_scoped
                 else None
+            )
+            inherited_space = (
+                found[1] if found is not None and space_binding is None else space_binding
             )
             fresh = await ops.create_fresh(
                 deps,
@@ -996,9 +999,9 @@ async def _prepare_session_for_turn_locked(
                 platform=platform,
                 thread_id=thread_id,
                 session_account_id=session_account_id,
-                space_binding=space_binding,
+                space_binding=inherited_space,
             )
-            carried = await seed(fresh.ma_session_id) if seed is not None else None
+            carried = await found[0](fresh.ma_session_id) if found is not None else None
             return await from_fresh(fresh, carried or CONTINUED)
 
         fresh_start = row.fresh_start_requested_at is not None
@@ -1359,13 +1362,13 @@ async def _prepare_session_for_turn_locked(
                     retry_after=moment + dt.timedelta(seconds=BUSY_RETRY_S),
                 )
             # A fresh start may be a move here from another provider: carry that over.
-            seed = (
-                await find_carry_over()
-                if fresh_start
-                and not admission.relay_scoped
-                and find_carry_over is not None
-                and space_binding is None
+            found = (
+                await find_carry_over(space_binding)
+                if fresh_start and not admission.relay_scoped and find_carry_over is not None
                 else None
+            )
+            inherited_space = (
+                found[1] if found is not None and space_binding is None else space_binding
             )
             outcome = await _run_replacement(
                 deps,
@@ -1382,7 +1385,7 @@ async def _prepare_session_for_turn_locked(
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
                 transfer=None if tightening_memory or leaving_memory or not carry else transfer,
-                space_binding=space_binding,
+                space_binding=inherited_space,
                 tenant_id=tenant_id,
                 platform=platform,
                 thread_id=thread_id,
@@ -1392,7 +1395,7 @@ async def _prepare_session_for_turn_locked(
             )
             if isinstance(outcome, PreparationFailure):
                 return outcome
-            carried = await seed(outcome.fresh.ma_session_id) if seed is not None else None
+            carried = await found[0](outcome.fresh.ma_session_id) if found is not None else None
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 
         assert recorded is not None, "an in-place path always has a recorded snapshot"

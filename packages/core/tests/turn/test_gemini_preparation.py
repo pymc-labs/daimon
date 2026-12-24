@@ -232,6 +232,16 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     assert changed.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
+    from mux.state.store import released_successor
+
+    await host.journal.state_store.put_binding(
+        released_successor(changed, released_at=datetime.now(UTC)),
+        expected_generation=changed.generation,
+    )
+    successor = await with_space(None)
+    inherited = await host.journal.state_store.get_binding(slot)
+    assert inherited is not None and inherited.native_refs["space_binding"] == final_space
+    assert successor.space_binding == final_space
 
 
 async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(

@@ -509,6 +509,29 @@ async def test_openai_adopts_room_space_without_losing_its_session(composed, fin
     assert moved.continuity.transfer_kind is None
 
 
+async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):
+    from datetime import UTC, datetime
+
+    from mux.state.store import released_successor
+
+    request, _, store, _, _ = composed
+    await prepare_openai(replace(request, space_binding="north"))
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    old = await store.get_binding(slot)
+    assert old is not None
+    await store.put_binding(
+        released_successor(old, released_at=datetime.now(UTC)),
+        expected_generation=old.generation,
+    )
+    successor = await prepare_openai(request)
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert successor.space_binding == "north"
+
+
 async def test_creation_unknown_is_never_resent(composed):
     request, wire, _, _, _ = composed
     wire.fail_create = True

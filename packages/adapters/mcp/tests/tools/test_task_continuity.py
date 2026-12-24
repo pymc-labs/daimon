@@ -1491,21 +1491,24 @@ async def test_a_hand_off_to_another_provider_moves_only_with_a_summary(
         assert taken == ("daimon", _SUMMARY) and again is None, "taken once"
 
 
+@pytest.mark.parametrize("next_space", ["north", "south"])
 async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    next_space: str,
 ) -> None:
     """J2 in the other order: hand to the copy while both are on Claude (nothing
     moves, the summary waits), then the copy's confirmed switch moves this
     conversation, and its first turn there still has the summary."""
     from daimon.adapters.mcp.tools.agents import _move_this_thread
     from daimon.core.stores.thread_agent_bindings import take_handoff_summary
+    from daimon.core.stores.thread_sessions import record_snapshot
     from daimon.core.thread_release import pending_releases
     from daimon.testing.factories import make_thread_session
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await make_thread_session(
+    row = await make_thread_session(
         db_session,
         tenant=tenant,
         account=caller,
@@ -1513,6 +1516,13 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
         channel_id="C_PARENT",
         ma_session_id="sess_old",
         ma_agent_id=_RESPONDER_ID,
+    )
+    await record_snapshot(
+        db_session,
+        id=row.id,
+        snapshot=_snapshot(repo_url=None).model_copy(update={"space_binding": "north"}),
+        identity_fingerprint="identity",
+        mutable_fingerprint="mutable",
     )
     await _unsealed(db_session, "sess_old")
     await db_session.commit()
@@ -1524,10 +1534,10 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
         tenant.id,
         platform="discord",
         platform_user_id="42",
-        chat_session_id="test-session",
+        chat_session_id="sess_old",
     )
     async with discord_turn_origin(
-        committing_sessionmaker, tenant, caller, role=Role.ADMIN
+        committing_sessionmaker, tenant, caller, role=Role.ADMIN, chat_session_id="sess_old"
     ) as origin:
         result = await _hand_off_task_impl(
             runtime,
@@ -1554,8 +1564,9 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
             thread_id="T_THREAD",
             responder_ma_agent_id=_DESTINATION_ID,
             account_id=caller.id,
+            space_binding=next_space,
         )
-    assert taken == ("daimon", _SUMMARY)
+    assert taken == (("daimon", _SUMMARY) if next_space == "north" else None)
 
 
 @pytest.mark.parametrize("why", ["sealed_elsewhere", "another_participant"])

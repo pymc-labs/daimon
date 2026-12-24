@@ -1738,13 +1738,19 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     assert second.continuity.applied == (), "a fresh start is not a configuration change"
 
 
-async def _released_openai(store: MemoryStateStore, slot: Slot, *, at: datetime) -> None:
+async def _released_openai(
+    store: MemoryStateStore, slot: Slot, *, at: datetime, space_binding: str | None = None
+) -> None:
     old = ProviderBinding(
         id=f"binding-{slot.thread.thread_id}",
         thread=slot.thread,
         provider="openai",
         profile="openai.persistent_workspace",
-        native_refs={"session": f"openai-{slot.thread.thread_id}", "account_scope": "scope-1"},
+        native_refs={
+            "session": f"openai-{slot.thread.thread_id}",
+            "account_scope": "scope-1",
+            **({"space_binding": space_binding} if space_binding is not None else {}),
+        },
         generation=1,
         config_revision=1,
         legacy_account_id=slot.account_id,
@@ -1765,10 +1771,12 @@ def _carry_finder(
         thread_id=slot.thread.thread_id,
         session_account_id=account.id,
         reuse_existing=True,
+        space_binding=None,
         now=lambda: datetime.now(UTC) + timedelta(hours=1),
     )
 
-    async def find() -> Any:
+    async def find(space_binding: str | None) -> Any:
+        request.space_binding = space_binding
         found = await adoption_predecessor(cast(Any, request), store, slot)
         if found is None:
             return None
@@ -1778,7 +1786,7 @@ def _carry_finder(
                 state="replaced", user_prefix=f"carried {found.native_refs['session']}"
             )
 
-        return seed
+        return seed, found.native_refs.get("space_binding")
 
     return find
 
@@ -1843,6 +1851,39 @@ async def test_a_move_back_to_claude_carries_the_earlier_provider_on_both_create
     assert isinstance(back, PreparedTurn), back
     assert back.ma_session_id != earlier.ma_session_id, "the fresh start makes a new session"
     assert back.continuity.user_prefix == "carried openai-t-2", "fresh start carried nothing"
+
+
+async def test_claude_successor_keeps_the_predecessors_space_when_room_facts_are_unknown(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    deps = _deps(db_session_factory, _Transport())
+    admission = _admission(account=account)
+    store = MemoryStateStore()
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="c")
+    slot = Slot(thread=ThreadRef(channel=channel, thread_id="t-stale"), account_id="a")
+    await _released_openai(
+        store, slot, at=datetime.now(UTC) - timedelta(minutes=1), space_binding="north"
+    )
+    prepared = await prepare_session_for_turn(
+        deps,
+        admission,
+        ops=_OPS,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="user-1",
+        thread_id="t-stale",
+        session_account_id=account.id,
+        reuse_existing=True,
+        now=lambda: _NOW,
+        find_carry_over=_carry_finder(deps, store, slot, tenant=tenant, account=account),
+    )
+    assert isinstance(prepared, PreparedTurn)
+    assert prepared.continuity.user_prefix == "carried openai-t-stale"
+    assert prepared.snapshot is not None and prepared.snapshot.space_binding == "north"
 
 
 async def test_a_marked_active_session_is_not_returned_for_reuse(

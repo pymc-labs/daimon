@@ -35,6 +35,7 @@ from daimon.adapters.mcp.tools._words import admin_noun
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core.agent_fork import awaits_its_switch
 from daimon.core.authz import Action, build_agent_ref
+from daimon.core.call_place import of_turn
 from daimon.core.continuity.continuation import (
     HANDOFF_PICKUP_SEED,
     MAX_REQUESTED_WORK,
@@ -59,6 +60,7 @@ from daimon.core.handoff_context import redact_handoff_summary
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.native_admins import AdminCaller
 from daimon.core.relay_scope import agent_has_identity_relay
+from daimon.core.room_space import room_space_binding
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import load_access_policy
@@ -272,6 +274,22 @@ async def _hand_off_task_impl(
             thread_id=origin.thread_id,
             account_id=auth.account_id,
         )
+    summary_space: str | None = None
+    if summary is not None and platform == "discord":
+        if (
+            live_session is not None
+            and live_session.ma_session_id == origin.chat_session_id
+            and live_session.effective_config is not None
+        ):
+            summary_space = live_session.effective_config.space_binding
+        if summary_space is None:
+            summary_space = await room_space_binding(
+                runtime.session_factory,
+                of_turn(
+                    origin, person=auth.account_id, asker_user_id=auth.platform_user_id, held=None
+                ),
+                clock=lambda: datetime.now(UTC),
+            )
 
     # We cannot know whether the checkout is dirty without spending a turn in
     # the session, so the rule is: ask only for a meaningful choice involving loss — when a
@@ -435,6 +453,7 @@ async def _hand_off_task_impl(
                     account_id=auth.account_id,
                     from_name=origin.responder_name,
                     summary=summary,
+                    space_binding=summary_space,
                 )
             if request is not None and not (
                 # The next bind won't carry this session to the destination, so
