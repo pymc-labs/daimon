@@ -1,8 +1,10 @@
-"""What a message carries of the connections given to the agent, end to end: the line that names
-them, and their answers to it. Only the provider's and the connection's HTTP are fake."""
+"""What a message carries of the connections the agent can use, end to end: the line that names
+them, and what a named one answers to it. Only the provider's and the connection's HTTP are
+fake."""
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,13 +13,16 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.given_context import GivenContext
+from daimon.core.connections.model import Person
 from daimon.core.connections.turn_line import agent_chat_line, connections_line, routine_line
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import create_routine
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.builders import admit_chat, plain_turn_deps
@@ -28,10 +33,10 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_config,
 )
-from daimon.testing.given_connections import FakeServer, GivenConnection, give_connection, tool
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.turn_fakes import run_prepared
 from daimon.testing.turn_router import build_turn_router
@@ -41,7 +46,9 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
 )
 from mux.testing.isolated_sdk import build_async_anthropic
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .test_agent_use import DM
 
@@ -51,19 +58,20 @@ CONTEXT = tool("context", reads=True, prompt="string", session="string")
 
 
 class Chat:
-    """One Discord thread with an agent that was given `docs`."""
+    """One Discord thread in a workspace where everyone has `docs`."""
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession], home: Path) -> None:
         self.sessions, self.home = sessions, home
         self.settings = make_settings()
         self.server = FakeServer([CONTEXT], answer="Acme renews in May.")
-        self.given: GivenConnection
+        self.docs: SharedConnection
         self.tenant: Any
+        self.writer: Any
 
     async def start(self) -> Chat:
         async with self.sessions.begin() as db:
             self.tenant = await make_tenant(db, platform="discord")
-            writer = await make_account(db, tenant=self.tenant)
+            self.writer = writer = await make_account(db, tenant=self.tenant)
             await make_platform_principal(
                 db, tenant=self.tenant, account=writer, platform="discord", external_id="writer"
             )
@@ -71,9 +79,9 @@ class Chat:
                 db, tenant=self.tenant, agent_name="daimon", environment_name="default"
             )
             await make_ledger_entry(db, tenant=self.tenant, delta_usd=Decimal(10))
-        self.given = await give_connection(
+        self.docs = await share_connection(
             self.sessions, self.settings,
-            tenant_id=self.tenant.id, agent_id=AGENT, server=self.server,
+            tenant_id=self.tenant.id, server=self.server,
         )  # fmt: skip
         agent = ma_agent(id=AGENT, name="daimon", tenant_id=self.tenant.id)
         env = ma_environment(id="env_1", name="default", tenant_id=self.tenant.id)
@@ -100,10 +108,17 @@ class Chat:
                 transport=httpx.MockTransport(transport),
             ),
             self.sessions, defaults_root=self.home, settings=self.settings,
-            given_context=GivenContext(self.given.deps, McpContextSettings(), b"k"),
+            given_context=GivenContext(self.docs.deps, McpContextSettings(), b"k"),
             turn_context=_no_servers,
         )  # fmt: skip
         return self
+
+    def turn(self, place: CallPlace = DM, **more: Any) -> AgentTurn:
+        """A turn of the writer's in `place`, or one with nobody known."""
+        person = more.pop("person", self.writer.id)
+        place = replace(place, tenant_id=self.tenant.id, person=person)
+        who = person and Person(self.tenant.id, person, "discord", "writer")
+        return AgentTurn(place, AGENT, who, **more)
 
     async def message(self, text: str = "When does acme renew?") -> str:
         """What the provider is sent for a person's message."""
@@ -145,49 +160,83 @@ async def chat(committing_sessionmaker: async_sessionmaker[AsyncSession], tmp_pa
     return await Chat(committing_sessionmaker, tmp_path).start()
 
 
-async def test_a_message_names_given_connections_and_carries_what_they_know(chat: Chat) -> None:
+async def test_a_message_names_the_connections_that_run_here(chat: Chat) -> None:
     sent = await chat.message()
-    assert LINE in sent and "Acme renews in May." in sent, sent
-    assert sent.index(LINE) < sent.index("Acme renews") < sent.index("When does acme renew?")
-    [(name, arguments)] = chat.server.calls
-    assert name == "context" and arguments["prompt"] == "When does acme renew?", arguments
-    assert len(arguments["session"]) == 32, "an id only this Daimon can derive"
-    assert await chat.given.records() == [("docs/context", "ran")], "recorded as any use is"
+    assert sent.index(LINE) < sent.index("When does acme renew?"), sent
+    assert not chat.server.calls, "no message is sent to a server everyone has"
 
 
 async def test_a_message_follows_what_changed_since_the_last(chat: Chat) -> None:
-    """A tool that waits for review again, a pause and a connection taken away all count from
-    the next message of a running session."""
+    """A pause and a share that ends count from the next message of a running session."""
     assert LINE in await chat.message(), "the session runs with it"
-    chat.server.calls.clear()
-    await chat.given.reword()
-    sent = await chat.message()
-    assert LINE in sent and not chat.server.calls, "named, but its context tool waits for review"
-    await chat.given.approve()
-    await chat.given.pause()
-    sent = await chat.message()
-    assert "<connections>" not in sent and not chat.server.calls, "paused: neither"
-    conn = chat.given.conn
+    await chat.docs.pause()
+    assert "<connections>" not in await chat.message(), "paused"
+    ids = {"tenant_id": chat.docs.conn.tenant_id, "connection_id": chat.docs.conn.id}
     async with chat.sessions.begin() as session:
-        await store.set_paused(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, paused=False
-        )
-        await store.ungive_agent(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=AGENT
-        )
-    sent = await chat.message()
-    assert "<connections>" not in sent and not chat.server.calls, "taken away: neither"
+        await store.set_paused(session, **ids, paused=False)
+    assert LINE in await chat.message()
+    async with chat.sessions.begin() as session:
+        for share in await store.list_shares(session, tenant_id=chat.tenant.id):
+            await store.drop_share(session, tenant_id=chat.tenant.id, share_id=share.id)
+    assert "<connections>" not in await chat.message(), "nobody shares it with them now"
+
+
+async def test_connections_that_cannot_be_read_cost_the_message_that_line_alone(
+    chat: Chat,
+) -> None:
+    """Whom the turn is for is read while the message is made. The reply goes out without it."""
+
+    def down(_c: object, _cu: object, statement: str, *_: object) -> None:
+        if "platform_principals.foreign_home_id" in statement and "tenants.platform" in statement:
+            raise RuntimeError("down")
+
+    engine = chat.sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", down)
+    try:
+        with capture_logs() as logs:
+            sent = await chat.message()
+    finally:
+        event.remove(engine, "before_cursor_execute", down)
+    assert "<connections>" not in sent and "When does acme renew?" in sent
+    assert "connections.line_unreadable" in [entry["event"] for entry in logs]
+
+
+async def test_a_named_connection_answers_a_message_once_its_tool_is_approved(chat: Chat) -> None:
+    ask = GivenContext(chat.docs.deps, McpContextSettings(), b"k")
+
+    async def told(turn: AgentTurn, *names: uuid.UUID) -> str:
+        return await ask(
+            turn, ToolSafetyPolicy(enabled=True), connections=names, thread_scope="t",
+            prompt="When does acme renew?",
+        )  # fmt: skip
+
+    docs, turn = chat.docs.conn.id, chat.turn()
+    assert await told(turn) == "" and not chat.server.calls, "only what the caller names is asked"
+    assert "Acme renews in May." in await told(turn, docs)
+    [(name, arguments)] = chat.server.calls
+    assert name == "context" and arguments["prompt"] == "When does acme renew?", arguments
+    assert len(arguments["session"]) == 32, "an id only this Daimon can derive"
+    assert await chat.docs.records() == [("docs/context", "ran")], "recorded as any use is"
+
+    chat.server.calls.clear()
+    assert await told(chat.turn(person=None), docs) == "", "with nobody known nothing is asked"
+    await chat.docs.reword()
+    assert await told(turn, docs) == "", "its context tool waits for review again"
+    await chat.docs.approve()
+    await chat.docs.pause()
+    assert await told(turn, docs) == "" and not chat.server.calls, "paused"
 
 
 async def test_the_line_says_only_what_works_here(chat: Chat) -> None:
-    async def line(place: Any, **more: Any) -> str:
-        turn = AgentTurn(replace(place, tenant_id=chat.tenant.id), AGENT)
-        return await connections_line(chat.sessions, chat.settings, turn, **more)
+    async def line(place: CallPlace, **more: Any) -> str:
+        return await connections_line(chat.sessions, chat.settings, chat.turn(place), **more)
 
-    nobody = replace(DM, entry="routine", attended=False)
-    assert "You have docs: use_tool to read.\n" in await line(nobody), "nobody approves a change"
-    assert await line(nobody, only={"other"}) == "", "a step's tool list leaves it out"
+    run = replace(DM, entry="routine", attended=False)
+    assert "You have docs: use_tool to read.\n" in await line(run), "nobody approves a change"
+    assert await line(run, only={"other"}) == "", "a step's tool list leaves it out"
     assert await line(replace(DM, held="100")) == "", "people from outside read it"
+    nobody = chat.turn(run, person=None)
+    assert await connections_line(chat.sessions, chat.settings, nobody) == "", "for nobody"
 
 
 async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
@@ -195,6 +244,7 @@ async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
         row = await create_routine(
             session, tenant_id=chat.tenant.id, created_by_user_id="writer", agent_id=AGENT,
             agent_name="daimon", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="go",
+            destination_kind="channel", destination_id="100",
         )  # fmt: skip
     where: dict[str, Any] = {"platform": "discord", "agent_id": AGENT}
     assert "You have docs: use_tool to read.\n" in await routine_line(
@@ -206,10 +256,8 @@ async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
 
 @pytest.mark.parametrize("room", [None, "channel"])
 async def test_an_agent_chat_is_told_what_it_may_read(chat: Chat, room: str | None) -> None:
-    by = chat.given.conn.added_by
-    assert by is not None
     line = await agent_chat_line(
-        chat.sessions, chat.settings, tenant_id=chat.tenant.id, person=by, agent_id=AGENT,
-        platform="discord", room=room, by_key=True,
+        chat.sessions, chat.settings, tenant_id=chat.tenant.id, person=chat.writer.id, agent_id=AGENT,
+        platform="discord", room=room,
     )  # fmt: skip
     assert "You have docs: use_tool to read.\n" in line, line

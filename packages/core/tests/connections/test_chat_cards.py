@@ -8,15 +8,12 @@ from datetime import datetime
 
 import pytest
 from daimon.core._models import ConnectionRequest, PlatformPrincipal
-from daimon.core.connections import chat_cards, inbox, requests, review
+from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
-from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import ToolNote
-from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import set_dm_enabled
-from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget, Role
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_links import TenantLinks
 from daimon.testing.workflows import make_settings
@@ -29,8 +26,6 @@ class _Chat:
     def __init__(self, world: World) -> None:
         self.world = world
         self.sent: list[tuple[str, PostedCard]] = []
-        self.under: list[tuple[str, PostedCard]] = []
-        self.thread_gone = False
         self.broken = False
         self.down = False
         self.requester_down = False
@@ -39,12 +34,6 @@ class _Chat:
         if self.down and (user != "u2" or self.requester_down):
             raise RuntimeError("the chat is down")
         self.sent.append((user, card))
-        return object()
-
-    async def _under(self, form: CredentialRequestRow, card: PostedCard) -> object | None:
-        if self.thread_gone:
-            raise RuntimeError("the thread is gone")
-        self.under.append((form.token, card))
         return object()
 
     async def _links(self, *_: object) -> TenantLinks | None:
@@ -59,7 +48,6 @@ class _Chat:
             make_settings(),
             platform="discord",
             send=self._send,
-            under=self._under,
             links=self._links,
             now=now,
         )
@@ -284,34 +272,3 @@ async def test_the_person_a_share_names_is_told_once_and_nobody_else(world: Worl
         "Use it from your coding tool.",
         "Address to add to it: https://h.example.com/mcp",
     )
-
-
-@pytest.mark.parametrize("thread_gone", [False, True])
-async def test_an_admin_who_connected_it_approves_the_tools_under_their_card(
-    world: World, thread_gone: bool
-) -> None:
-    chat = await _chat(world)
-    chat.thread_gone = thread_gone
-    added = await requests.add(
-        world.deps, world.admin, name="Docs", url="https://docs.example.com/mcp", sign_in="none"
-    )
-    assert isinstance(added, Done) and added.connection is not None
-    conn, person = added.connection, world.admin.person
-    async with world.deps.sessions.begin() as session:
-        form = await create_credential_request(
-            session, token="form", kind="connect", tenant_id=world.tenant_id,
-            agent_id=uuid.uuid4(), account_id=person.account_id, target=conn.name,
-            mcp_server_url=conn.url, connection_id=conn.id, platform="discord",
-            requester_platform_user_id=person.platform_user_id, channel_id="c-1",
-            expires_at=NOW, idempotency_key=uuid.uuid4(),
-            target_ma_agent_id=None, target_name=None, requested_work=None,
-        )  # fmt: skip
-        await store.note_tools(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id,
-            listed=[ToolNote("find", "d1", "read", {})],
-        )  # fmt: skip
-        assert await review.ask_admins(session, conn, form_id=form.token)
-    await chat.round()
-    assert [token for token, _ in chat.under] == ([] if thread_gone else ["form"])
-    assert sorted(user for user, _ in chat.sent) == (["u0", "u1"] if thread_gone else [])
-    assert await chat.round() == 0

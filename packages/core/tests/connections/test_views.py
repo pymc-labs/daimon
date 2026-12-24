@@ -1,5 +1,5 @@
 """What a list and one connection's screen show each reader: who sees which connection, who
-sees its shares, every tool and the agents that hold it, and what the server is asked."""
+sees its shares and every tool, and what the server is asked."""
 
 from __future__ import annotations
 
@@ -110,11 +110,6 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
     await scene.build()
     await scene.share_with_everyone()
     await scene.approve("search", "read")
-    async with scene.sessions.begin() as session:
-        await store.give_agent(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
-            agent_id="agent_1", name="docs", given_by=scene.adder.account_id,
-        )  # fmt: skip
 
     owner = await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)
     member = await detail(scene.deps, Actor(scene.colleague, admin=False), scene.conn.id)
@@ -124,11 +119,11 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
         ("delete", "waiting"),
         ("search", "approved"),
     ]
-    assert [s.uri for s in owner.skills] == [SKILL_URI] and owner.agents == ("agent_1",)
+    assert [s.uri for s in owner.skills] == [SKILL_URI]
     assert owner.knowledge == member.knowledge == (("FAQ", "docs://faq"),)
     assert (owner.can_edit, owner.can_review) == (True, False)
     assert [t.name for t in member.tools] == ["search"], "only what they may use now"
-    assert member.skills == () and member.agents == ()
+    assert member.skills == ()
     assert (member.can_edit, member.can_resume, member.entry.shares) == (False, False, ())
     assert scene.server.methods.count("tools/list") == 1, "the listing was asked once"
 

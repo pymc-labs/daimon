@@ -10,7 +10,6 @@ import pytest
 from daimon.core._models import Tenant
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
-from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionTaken, ToolNote
@@ -314,21 +313,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         state="pending",
         requested_by=admin.id,
     )
-    await store.give_agent(
-        db_session,
-        tenant_id=tenant.id,
-        connection_id=connection.id,
-        agent_id="agent_1",
-        name="docs",
-        given_by=admin.id,
-    )
-    await agent_people.allow(
-        db_session,
-        tenant_id=tenant.id,
-        connection_id=connection.id,
-        agent_id="agent_1",
-        account_id=admin.id,
-    )
     await store.note_skills(
         db_session,
         tenant_id=tenant.id,
@@ -358,8 +342,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connection_shares",
         "connection_tools",
         "connection_skills",
-        "connection_agents",
-        "connection_agent_people",
         "connection_requests",
         "connection_consents",
     ):

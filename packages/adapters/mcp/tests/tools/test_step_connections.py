@@ -9,7 +9,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.workflows.agent_step import LISTED_ONLY
-from daimon.testing.given_connections import FakeServer, GivenConnection, give_connection, tool
+from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.workflows import make_world
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,7 +24,7 @@ SEARCH = {"connection": "Docs", "tool": "search", "arguments": {"q": "x"}}
 
 async def _step(
     db_session: AsyncSession, listed: list[str] | None
-) -> tuple[Scene, GivenConnection, AuthIdentity]:
+) -> tuple[Scene, SharedConnection, AuthIdentity]:
     """A running agent step with `listed` as its tool list, and its session's credential."""
     turns = await agent_turns(async_sessionmaker(db_session.bind, expire_on_commit=False))
     node: dict[str, Any] = {"kind": "agent", "agent": "Analyst", "instructions": "Go"}
@@ -32,7 +32,7 @@ async def _step(
         node["tools"] = listed
     world = await make_world(db_session, {"a": node}, "a", tenant=turns.tenant)
     await world.grant_all()
-    held = await give_connection(
+    held = await share_connection(
         world.sm, world.settings, tenant_id=world.tenant_id, agent_id=AGENT,
         server=FakeServer(TOOLS),
     )  # fmt: skip

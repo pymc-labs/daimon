@@ -16,8 +16,6 @@ TABLES = {
     "connection_shares",
     "connection_tools",
     "connection_skills",
-    "connection_agents",
-    "connection_agent_people",
     "connection_requests",
     "connection_consents",
 }

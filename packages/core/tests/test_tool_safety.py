@@ -301,7 +301,6 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "decide_connection_request",
                 "delete_allowance",
                 "delete_post",
-                "give_connection_to_agent",
                 "make_change",
                 "remove_connection",
                 "remove_my_data",

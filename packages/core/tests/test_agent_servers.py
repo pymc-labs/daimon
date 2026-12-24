@@ -5,12 +5,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.agent_servers import definition_may_hold, usable_by
+from daimon.core.agent_servers import AgentServer, definition_may_hold, reached_by, usable_by
 from daimon.core.channel_settings import ChannelChangeRefused, tool_server_url
 from daimon.core.config import SignedIdentityServer
 from daimon.core.evals.agents import server_lookup
 from daimon.core.stores import connections as store
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -47,38 +47,39 @@ def test_definition_may_hold_when_built_in_or_the_operators(url: str, may: bool)
     assert definition_may_hold(url, settings) is may, url
 
 
-async def test_usable_by_when_an_agent_has_both_kinds_then_lists_both_with_their_tools(
+async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
-        adder = await make_account(session, tenant=tenant)
-        conn = await store.create_connection(
-            session,
-            tenant_id=tenant.id,
-            key="docs",
-            name="Docs",
-            url="https://docs.example.com/mcp",
-            sign_in="none",
-            signed_server=None,
-            added_by=None,
-        )
-        ids = {"tenant_id": tenant.id, "connection_id": conn.id}
-        await store.give_agent(session, **ids, agent_id=AGENT, name="papers", given_by=None)
+        adder, stranger = [await make_account(session, tenant=tenant) for _ in range(2)]
+        for who, account in (("u1", adder), ("u2", stranger)):
+            await make_platform_principal(
+                session, platform=tenant.platform, external_id=who, tenant=tenant, account=account
+            )
+        made = [
+            await store.create_connection(
+                session, tenant_id=tenant.id, key=key, name=key, sign_in="none",
+                url=f"https://{key}.example.com/mcp", signed_server=None, added_by=adder.id,
+            )
+            for key in ("docs", "tracker")
+        ]  # fmt: skip
+        ids = {"tenant_id": tenant.id, "connection_id": made[0].id}
         notes = [
             store.ToolNote(name, f"d-{name}", kind, {})
             for name, kind in (("search", "read"), ("save", "change"), ("old", "read"))
         ]
         await store.note_tools(session, **ids, listed=notes)
-        for name, state, kind in (("search", "approved", "read"), ("save", "approved", "change")):
+        for name, kind in (("search", "read"), ("save", "change")):
             await store.set_tool(
-                session, **ids, name=name, state=state, kind=kind, by=adder.id, now=conn.created_at
-            )
+                session, **ids, name=name, state="approved", kind=kind, by=adder.id,
+                now=made[0].created_at,
+            )  # fmt: skip
     agent = ma_agent(
         id=AGENT,
         tenant_id=tenant.id,
         mcp_servers=[
-            {"name": "tracker", "type": "url", "url": "https://tracker.example.com/mcp"},
+            {"name": "tracker", "type": "url", "url": "https://own.example.com/mcp"},
             {"name": "bare", "type": "url", "url": "https://bare.example.com/mcp"},
         ],
         tools=[
@@ -100,27 +101,30 @@ async def test_usable_by_when_an_agent_has_both_kinds_then_lists_both_with_their
         ],
     )
 
-    async with committing_sessionmaker() as session:
-        tracker, bare, papers = await usable_by(
-            session, tenant_id=tenant.id, agent=agent, person=None
-        )
+    async def reached(account: uuid.UUID | None) -> list[AgentServer]:
+        return await reached_by(committing_sessionmaker, tenant_id=tenant.id, account_id=account)
 
+    tracker, bare, docs = usable_by(agent, await reached(adder.id))
     assert tracker.allows("find") and not tracker.allows("wipe"), "the toolset's own choices"
+    assert tracker.connection is None, "a name the definition uses means its server"
     assert not bare.allows("find"), "a server with no toolset has no tool on"
-    assert papers.name == "papers" and papers.connection is not None, "by the agent's name for it"
-    assert papers.address == "https://docs.example.com/mcp", "where it is"
-    assert papers.allows("search"), "an approved read"
-    assert not papers.allows("save"), "the connection takes reads only"
-    assert not papers.allows("old") and not papers.allows("new"), "nothing unreviewed"
+    assert (docs.name, docs.address) == ("docs", "https://docs.example.com/mcp")
+    assert docs.allows("search"), "an approved read"
+    assert not docs.allows("save"), "the connection takes reads only"
+    assert not docs.allows("old") and not docs.allows("new"), "nothing unreviewed"
+    for account in (stranger.id, None):
+        assert await reached(account) == [], "who reaches none has only the definition's"
 
     async with committing_sessionmaker() as session:
-        ids = {"tenant_id": tenant.id, "agent": agent}
-        url = await tool_server_url(session, **ids, tool_key="papers/search")
-        assert url == papers.address, "a tool rule may name a given connection's tool"
+        who = {"tenant_id": tenant.id, "agent": agent}
+        url = await tool_server_url(session, **who, tool_key="docs/search")
+        assert url == docs.address, "a tool rule may name any connection of the workspace"
+        own = await tool_server_url(session, **who, tool_key="tracker/find")
+        assert own == "https://own.example.com/mcp", "but the definition's name comes first"
         with pytest.raises(ChannelChangeRefused):
-            await tool_server_url(session, **ids, tool_key="unknown/search")
+            await tool_server_url(session, **who, tool_key="unknown/search")
     client = build_fake_anthropic(
         make_fake_ma_handler(FakeMAState(agents={AGENT: agent.model_dump(mode="json")}))
     )
-    reached = await server_lookup(committing_sessionmaker, client)(tenant.id)
-    assert papers.address in reached, "an eval may not use a given connection's live address"
+    live = await server_lookup(committing_sessionmaker, client)(tenant.id)
+    assert docs.address in live, "an eval may not use a connection's live address"

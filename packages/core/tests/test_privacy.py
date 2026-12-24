@@ -1150,7 +1150,6 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "connection_requests": "connection_requests",
         "connection_shares": "connection_shares",
         "connection_consents": "connection_consents",
-        "connection_agent_people": "connection_agent_people",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1455,7 +1454,6 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "connections",
             "connection_tools",
             "connection_skills",
-            "connection_agents",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

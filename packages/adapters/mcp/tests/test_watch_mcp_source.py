@@ -63,8 +63,8 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
 from daimon.testing.db import statements
-from daimon.testing.given_connections import FakeServer, GivenConnection, give_connection, tool
 from daimon.testing.mcp_fixture_server import build_fixture_server
+from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
@@ -1211,12 +1211,12 @@ async def test_checking_an_edit_through_the_relay_only_lists_tools(bridge, monke
 
 async def through_a_connection(
     fx: SimpleNamespace, credential: str, monkeypatch: pytest.MonkeyPatch
-) -> GivenConnection:
+) -> SharedConnection:
     """The same server given to the agent as a connection, and gone from its definition."""
     listed = [*NATIVE, entry("fixture_counter_read", credential=credential)]
     monkeypatch.setenv("DAIMON_WATCHES__POLLABLE_TOOLS", json.dumps(listed))
     fx.agent.return_value = agent_with()
-    held = await give_connection(
+    held = await share_connection(
         fx.runtime.session_factory, make_settings(), tenant_id=fx.native.tenant_id,
         agent_id=fx.native.agent_id, server=FakeServer([tool("fixture_counter_read", reads=True)]),
         name="fixture-bridge", url=BRIDGE,

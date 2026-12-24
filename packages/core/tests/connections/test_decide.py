@@ -22,7 +22,7 @@ from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores.connections import Changes, ConnectionToolRow, ToolKind, ToolState
 from pydantic import JsonValue
 
-from .support import NOW, connection, reach
+from .support import NOW, connection, reach, share
 
 READ = Offered("get", "reads", {}, "read")
 CHANGE = Offered("set", "changes", {}, "change")
@@ -56,7 +56,14 @@ def test_a_call_runs_only_when_every_rule_lets_it(
 
 
 GUESSED = replace(READ, known=False)
-GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("ask", "allowed")}
+SHARED = {
+    changes: replace(reach(changes=changes), shares=(share("everyone"),))
+    for changes in ("ask", "allowed")
+}
+OWN = replace(
+    SHARED["allowed"],
+    connection=SHARED["allowed"].connection.model_copy(update={"sign_in": "person"}),
+)
 
 
 @pytest.mark.parametrize(
@@ -69,11 +76,12 @@ GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("a
         (reach(changes="ask"), CHANGE, "allow", "needs_make_change", "ran"),
         (reach(changes="allowed"), CHANGE, "allow", "needs_make_change", "ran"),
         (reach(changes="allowed"), CHANGE, "deny", "rule_denied", "rule_denied"),
-        (GIVEN["ask"], READ, "allow", "ran", "needs_use_tool"),
-        (GIVEN["ask"], CHANGE, "allow", "needs_make_change", "ran"),
-        (GIVEN["allowed"], CHANGE, "allow", "ran", "ran"),
-        (GIVEN["allowed"], CHANGE, "ask", "needs_make_change", "ran"),
-        (GIVEN["allowed"], CHANGE, "deny", "rule_denied", "rule_denied"),
+        (SHARED["ask"], READ, "allow", "ran", "needs_use_tool"),
+        (SHARED["ask"], CHANGE, "allow", "needs_make_change", "ran"),
+        (SHARED["allowed"], CHANGE, "allow", "ran", "ran"),
+        (SHARED["allowed"], CHANGE, "ask", "needs_make_change", "ran"),
+        (SHARED["allowed"], CHANGE, "deny", "rule_denied", "rule_denied"),
+        (OWN, CHANGE, "allow", "needs_make_change", "ran"),
     ],
 )
 def test_use_tool_runs_what_needs_no_approval_and_make_change_the_rest(

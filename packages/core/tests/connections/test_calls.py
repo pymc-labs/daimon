@@ -14,9 +14,15 @@ import httpx
 import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import agents, calls, review
+from daimon.core.connections import calls, review
 from daimon.core.connections.access import reachable
-from daimon.core.connections.agent_use import NOBODY, UNKNOWN, AgentTurn
+from daimon.core.connections.agent_use import (
+    IN_A_RUN,
+    NOBODY,
+    UNKNOWN,
+    YOUR_OWN,
+    AgentTurn,
+)
 from daimon.core.connections.calls import (
     KNOWLEDGE_MAX_BYTES,
     NO_OWN_SIGN_IN,
@@ -24,6 +30,7 @@ from daimon.core.connections.calls import (
     ByAgent,
     CallDeps,
     CallReason,
+    Verdict,
     call,
     copy_skill,
     end_sign_in,
@@ -37,13 +44,13 @@ from daimon.core.connections.calls import (
     start_sign_in,
 )
 from daimon.core.connections.decide import Rule
-from daimon.core.connections.model import Actor, Deps, Offered, Person, Reach
+from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach
 from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.stores import connection_agent_people, connector_tokens
+from daimon.core.stores import connection_consents, connector_tokens
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -144,6 +151,13 @@ async def _public(_host: str, _port: int) -> str:
     return "93.184.216.34"
 
 
+def _says(rule: Rule) -> Verdict:
+    async def verdict(*_: object) -> Rule:
+        return rule
+
+    return verdict
+
+
 class Scene:
     """A workspace with the person who added a connection, a colleague and the server."""
 
@@ -228,31 +242,31 @@ class Scene:
                     set_by=None, surface="cli",
                 )  # fmt: skip
 
-    async def give(self, *, changes: store.Changes) -> None:
-        """Give the connection to the agent, reached with the connection's own key."""
+    async def with_shared_key(self, *, changes: store.Changes) -> None:
+        """Everyone has the connection, reached with its own key."""
         ids = {"tenant_id": self.conn.tenant_id, "connection_id": self.conn.id}
         key = encrypt_token(self.deps.upstream.fernet, "shared-key")
         async with self.sessions.begin() as session:
             await store.set_key(session, **ids, ciphertext=key)
             await store.set_changes(session, **ids, changes=changes)
-            await store.give_agent(session, **ids, agent_id=AGENT, name="docs", given_by=None)
+        await self.share_with_everyone()
 
-    def agent(self, person: Person | None, rule: Rule = "allow") -> ByAgent:
-        """The agent in a private chat with `person`, or in a routine with nobody there."""
-        tenant_id = self.conn.tenant_id
-        dm = CallPlace(tenant_id, "turn", "discord", "dm", None, "u-1", None, attended=True)
-        place = (
-            replace(dm, entry="routine", kind="channel", room_id="100", attended=False)
-            if person is None
-            else replace(dm, person=person.account_id)
-        )
+    def agent(self, person: Person, rule: Rule = "allow") -> ByAgent:
+        """The agent in a private chat with `person`, in a turn of their own."""
+        place = CallPlace(
+            person.tenant_id, "turn", "discord", "dm", person.account_id, "u-1", None,
+            attended=True,
+        )  # fmt: skip
+        turn = AgentTurn(place, AGENT, person, "t", own=True, asked=True)
+        return ByAgent(turn, _says(rule))
 
-        async def verdict(*_: object) -> Rule:
-            return rule
-
-        thread = "" if person is None else "t"
-        turn = AgentTurn(place, AGENT, person, thread, own=person is not None, signer=person)
-        return ByAgent(turn, verdict)
+    def routine(self, person: Person | None) -> ByAgent:
+        """The agent in a routine of `person`, with nobody there."""
+        place = CallPlace(
+            self.conn.tenant_id, "routine", "discord", "channel",
+            None if person is None else person.account_id, "u-1", "100", attended=False,
+        )  # fmt: skip
+        return ByAgent(AgentTurn(place, AGENT, person, task=("routine", "r-1")), _says("allow"))
 
     async def reach(self, person: Person):
         (found,) = await reachable(self.sessions, person, now=NOW)
@@ -398,7 +412,7 @@ async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to
     no_sign_in = await start_sign_in(scene.deps, adder, keyed.id)
 
     assert isinstance(link, str) and link.startswith("https://daimon.example.com/"), link
-    assert unseen == Refused(agents.GONE), "a connection they do not see reads as gone"
+    assert unseen == Refused(GONE), "a connection they do not see reads as gone"
     assert isinstance(admin, str), "an admin manages every connection"
     assert no_sign_in == Refused(NO_OWN_SIGN_IN)
     assert await sign_in_refusal(scene.deps, adder, keyed.id) == no_sign_in, "asked first"
@@ -433,43 +447,43 @@ async def test_a_person_connection_without_a_sign_in_says_where_to_sign_in(scene
     assert await scene.records() == [("docs/search", "sign_in_needed")]
 
 
-async def test_a_routine_uses_what_the_agent_was_given_with_the_connection_s_own_key(
+async def test_a_routine_uses_what_everyone_has_with_the_connection_s_own_key(
     scene: Scene,
 ) -> None:
     await scene.build(sign_in="key")
     await scene.for_agent()
-    routine = scene.agent(None)
+    routine = scene.routine(scene.colleague)
     refused = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
-    assert refused == Refused(NOBODY) and scene.server.methods == [], "never as who added it"
+    assert refused == Refused(IN_A_RUN) and scene.server.methods == [], "its owner lacks it"
 
-    await scene.give(changes="allowed")
+    await scene.with_shared_key(changes="allowed")
     await scene.approve("search", "read")
     await scene.approve("delete", "change")
     scene.server.keys.clear()
     read = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
     changed = await call(scene.deps, routine, "docs", "delete", {}, via="use_tool")
+    for_nobody = await call(scene.deps, scene.routine(None), "docs", "search", {}, via="use_tool")
 
     assert isinstance(read, dict) and isinstance(changed, dict), (read, changed)
-    assert set(scene.server.keys) == {"Bearer shared-key"}, "the connection's key, nobody's own"
+    assert for_nobody == Refused(NOBODY), "claim 3: with nobody known nothing runs"
+    assert scene.server.keys and set(scene.server.keys) == {"Bearer shared-key"}, "nobody's own"
     calls_ = await recent(scene.sessions, scene.conn.tenant_id)
     agent_id = derive_agent_uuid(tenant_id=scene.conn.tenant_id, ma_agent_id=AGENT)
-    assert {(c.agent_id, c.account_id, c.platform_user_id) for c in calls_} == {
-        (agent_id, None, None)
-    }, "the record names the agent, and no person"
-    assert [(c.tool, c.ran, c.why) for c in calls_] == [
-        ("delete", True, None),
-        ("search", True, None),
-        ("search", False, "Not for this agent and place"),
-    ]
+    owner = scene.colleague.account_id
+    assert [(c.agent_id, c.account_id, c.tool, c.ran, c.why) for c in calls_] == [
+        (agent_id, None, "search", False, "Not for this agent and place"),
+        (agent_id, owner, "delete", True, None),
+        (agent_id, owner, "search", True, None),
+        (agent_id, owner, "search", False, "Not for this agent and place"),
+    ], "the record names the agent and whom it ran for"
 
 
-async def test_a_given_own_sign_in_is_used_once_its_person_lets_the_agent(scene: Scene) -> None:
+async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(scene: Scene) -> None:
     """In their turn and in their routine, never in another person's."""
     await scene.build(sign_in="person")
+    await scene.share_with_everyone()
     await scene.for_agent()
-    ids = {"tenant_id": scene.conn.tenant_id, "connection_id": scene.conn.id}
     async with scene.sessions.begin() as session:
-        await store.give_agent(session, **ids, agent_id=AGENT, name="wiki", given_by=None)
         for person in (scene.adder, scene.colleague):
             await connector_tokens.upsert_connector_token(
                 session, tenant_id=person.tenant_id, account_id=person.account_id,
@@ -482,39 +496,29 @@ async def test_a_given_own_sign_in_is_used_once_its_person_lets_the_agent(scene:
                 token_endpoint_auth_method="none", scope=None, resource=None,
                 expires_at=None, refresh_owner="daimon", now=NOW,
             )  # fmt: skip
-    ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
-
-    async def used(agent: ByAgent) -> object:
-        return await call(scene.deps, agent, "wiki", "search", {}, via="use_tool")
-
-    routine = scene.agent(None)
-    place = replace(routine.turn.place, person=scene.colleague.account_id)
-    routine = replace(routine, turn=replace(routine.turn, place=place, signer=scene.colleague))
-    assert await used(scene.agent(scene.colleague)) == Refused(ask), "signed in, but no yes yet"
-    ask_me = (
-        "Docs needs your own sign-in, which I can't get here. Ask me directly in a private chat."
-    )
-    assert await used(routine) == Refused(ask_me), "nobody is there to press"
-    task = scene.agent(scene.colleague)
-    task = replace(task, turn=replace(task.turn, own=False, signer=None))
-    assert await used(task) == Refused(ask_me), "another agent's task: a sign-in would not help"
-
-    colleague = Actor(scene.colleague, admin=False)
-    refused = await sign_in_refusal(scene.deps, colleague, scene.conn.id, agent_id=AGENT)
-    assert refused is None, "who does not reach it may sign in where the agent has it"
-    async with scene.sessions.begin() as session:
-        await connection_agent_people.allow(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, agent_id=AGENT,
-            account_id=scene.colleague.account_id,
-        )  # fmt: skip
     await scene.approve("search", "read")
     scene.server.keys.clear()
-    assert isinstance(await used(scene.agent(scene.colleague)), dict)
-    assert isinstance(await used(routine), dict)
+
+    async def used(agent: ByAgent) -> object:
+        return await call(scene.deps, agent, "docs", "search", {}, via="use_tool")
+
+    own = scene.agent(scene.colleague)
+    task = replace(own, turn=replace(own.turn, own=False, asked=False))
+    routine = scene.routine(scene.colleague)
+    assert await used(task) == Refused(YOUR_OWN), "another agent's task"
+    assert await used(routine) == Refused(IN_A_RUN), "nobody is there to press"
+    assert scene.server.keys == []
+    yes = routine.turn.standing[0]
+    assert yes is not None
+    async with scene.sessions.begin() as session:
+        await connection_consents.allow(session, replace(yes, connection_id=scene.conn.id))
+    assert isinstance(await used(own), dict) and isinstance(await used(routine), dict)
     assert set(scene.server.keys) == {"Bearer u-2"}, "their own, nobody else's"
-    assert await used(scene.agent(scene.adder)) == Refused(ask), "the yes was not theirs"
+    others = scene.routine(scene.adder)
+    assert await used(others) == Refused(IN_A_RUN), "the yes was not theirs"
     assert await end_sign_in(scene.deps, scene.colleague, scene.conn.id)
-    assert await used(scene.agent(scene.colleague)) == Refused(ask), "signed out"
+    ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
+    assert await used(own) == Refused(ask), "signed out"
 
 
 async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scene) -> None:

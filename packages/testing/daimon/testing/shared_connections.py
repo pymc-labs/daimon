@@ -1,5 +1,5 @@
-"""A connection given to an agent, on a fake MCP server, for tests of what reads an agent's
-servers."""
+"""A connection everyone in a workspace has, on a fake MCP server, for tests of what an agent
+reaches for a person."""
 
 from __future__ import annotations
 
@@ -73,8 +73,8 @@ async def _public(_host: str, _port: int) -> str:
 
 
 @dataclass
-class GivenConnection:
-    """The connection `name` of `agent_id`, whose tools an admin approved as listed."""
+class SharedConnection:
+    """A connection everyone has, whose tools an admin approved as listed."""
 
     sessions: Sessions
     deps: CallDeps
@@ -121,19 +121,18 @@ async def _approve(
         )  # fmt: skip
 
 
-async def give_connection(
+async def share_connection(
     sessions: Sessions,
     settings: Settings,
     *,
     tenant_id: uuid.UUID,
-    agent_id: str,
     server: FakeServer,
     name: str = "docs",
     url: str = "https://docs.example.com/mcp",
     changes: store.Changes = "ask",
     key: str | None = "shared-key",
-) -> GivenConnection:
-    """A connection on `server`, with connections on, given to the agent as `name`."""
+) -> SharedConnection:
+    """A connection on `server`, with connections on, that everyone in the workspace has."""
     fernet = make_fernet()
     client = build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
@@ -155,8 +154,10 @@ async def give_connection(
         if key is not None:
             await store.set_key(session, **ids, ciphertext=encrypt_token(fernet, key))
         await store.set_changes(session, **ids, changes=changes)
-        await store.give_agent(session, **ids, agent_id=agent_id, name=name, given_by=None)
+        await store.add_share(
+            session, **ids, audience="everyone", state="approved", requested_by=admin
+        )
         await _approve(session, conn, server, admin)
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
-    return GivenConnection(sessions, deps, found, server, admin)
+    return SharedConnection(sessions, deps, found, server, admin)

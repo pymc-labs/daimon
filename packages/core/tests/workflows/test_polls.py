@@ -49,7 +49,13 @@ class Fake:
         self.error: Exception | None = None
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        **who: object,
     ) -> polls.Polled:
         self.calls += 1
         if self.error is not None:
@@ -194,7 +200,13 @@ async def test_a_failing_poll_does_not_stop_the_others(db_session: AsyncSession)
             self.good = Fake(rows(("a", 2, "Todo")))
 
         async def read(
-            self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+            self,
+            tenant_id: uuid.UUID,
+            agent: str,
+            tool: str,
+            args: dict[str, JsonValue],
+            /,
+            **who: object,
         ) -> polls.Polled:
             if agent == "broken":
                 raise RuntimeError("boom")
@@ -329,7 +341,7 @@ def test_polls_only_record_events_and_the_client_decides_every_call() -> None:
         for f in ast.walk(tree)
         if isinstance(f, ast.AsyncFunctionDef | ast.FunctionDef)
     }
-    for read in ("read", "_read_given"):
+    for read in ("read", "_read_connection"):
         assert "_checked" in called[read], f"{read} reads a tool without checking its listing"
     assert "decide_unattended_call" in called["_checked"], (
         "the poll client asks the one unattended decision"

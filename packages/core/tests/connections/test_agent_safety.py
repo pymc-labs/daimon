@@ -24,6 +24,7 @@ from daimon.core.connections.agent_safety import (
     connection_card_lookup,
     inner_verdict,
 )
+from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connections as store
@@ -74,6 +75,7 @@ def _prompt(call: ToolCall, card: ConnectionCard | None) -> ConfirmationPrompt:
 @pytest.fixture
 async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> World:
     """An asker whose own Tracker has the workspace's key and whose Calendar asks a sign-in."""
+    ids: dict[str, uuid.UUID] = {}
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
         asker = await make_account(s, tenant=tenant)
@@ -90,7 +92,8 @@ async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> W
                     s, tenant_id=tenant.id, connection_id=made.id, audience="everyone",
                     state="approved", requested_by=None,
                 )  # fmt: skip
-    world = World(committing_sessionmaker, tenant, asker)
+            ids[key] = made.id
+    world = World(committing_sessionmaker, tenant, asker, ids)
     await world.set("connections", "on")
     return world
 
@@ -314,7 +317,7 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
     assert await card(uuid.uuid4()) == agent_use.UNCHECKED, "nor for one that ended"
     assert await card(origin.id, held="C9") == agent_use.OUTSIDERS, "outsiders read it"
     unattended = await _origin(asking, attended=False, chat_session_id="grant-2")
-    assert await card(unattended.id) == agent_use.NOBODY, "claim 2: nobody asks"
+    assert await card(unattended.id) == agent_use.YOUR_OWN, "nobody is there to press"
 
 
 # --- The tool behind the call ---------------------------------------------------------
@@ -326,9 +329,13 @@ GUESS = Offered("get_issue", "", {}, "read", known=False)
 ON = ToolSafetyPolicy(enabled=True)
 
 
+def _turn(asking: World, attended: bool) -> AgentTurn:
+    return asking.turn() if attended else asking.run()
+
+
 def _tracker(conn: ConnectionRow) -> Reach:
-    """A connection the agent was given and calls `tracker`, whatever its own key is."""
-    return Reach(conn, tester=False, given=True, called="tracker")
+    """A connection an agent calls `tracker` by an older name, whatever its own key is."""
+    return Reach(conn, tester=False, called="tracker")
 
 
 @pytest.mark.parametrize(
@@ -351,7 +358,7 @@ async def test_the_tool_behind_the_call_meets_tool_safety(
     asking: World, policy: ToolSafetyPolicy, tool: Offered, attended: bool, verdict: str
 ) -> None:
     """Claim 5: judged as the same tool on a server attached to the agent would be."""
-    decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
+    decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
     assert await decide(_tracker(connection()), tool, {}) == verdict
 
 
@@ -419,7 +426,7 @@ async def test_an_agent_rule_for_a_connection_counts_with_both_switches_off(
 ) -> None:
     """Claim 6: "ask" and "deny" for the tool or for all of the connection hold at once."""
     await _keep(asking, key, rule)
-    decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
+    decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
     assert await decide(_tracker(connection()), READ, {}) == verdict
 
 
@@ -471,5 +478,5 @@ async def test_a_rule_nobody_can_read_refuses_with_the_switches_off(
     asking: World, policy: ToolSafetyPolicy, attended: bool, verdict: str
 ) -> None:
     """Claim 6: an unreadable rule never lets a call through."""
-    decide = inner_verdict(_Down(), policy, asking.turn(asked=attended))  # type: ignore[arg-type]
+    decide = inner_verdict(_Down(), policy, _turn(asking, attended))  # type: ignore[arg-type]
     assert await decide(_tracker(connection()), READ, {}) == verdict

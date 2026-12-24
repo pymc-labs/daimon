@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 from daimon.core._models import Space
 from daimon.core.connections.model import Reach
-from daimon.core.stores.connections import Changes, ConnectionRow
+from daimon.core.stores.connections import Audience, Changes, ConnectionRow, ShareRow
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -41,6 +41,15 @@ def connection(
 
 def reach(*, tester: bool = False, **fields: object) -> Reach:
     return Reach(connection(**fields), tester=tester)  # type: ignore[arg-type]
+
+
+def share(audience: Audience, space: uuid.UUID | None = None) -> ShareRow:
+    """An approved share."""
+    return ShareRow(
+        id=uuid.uuid4(), tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), agent_id=None,
+        audience=audience, person_id=None, space_id=space, state="approved", requested_by=None,
+        decided_by=None, decided_at=None, created_at=NOW,
+    )  # fmt: skip
 
 
 async def named_space(

@@ -13,7 +13,7 @@ from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
 from daimon.core.stores import connection_consents, routines, watches, workflows
 from daimon.core.stores import connections as connection_store
-from daimon.core.stores.connection_consents import ConsentKey, PlaceKind, allow, is_allowed
+from daimon.core.stores.connection_consents import ConsentKey, PlaceKind, allow
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import AccountRow, FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -29,6 +29,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime.now(UTC)
+
+
+async def is_allowed(session: AsyncSession, key: ConsentKey, *, now: datetime) -> bool:
+    """Whether a yes for the connection of `key`, or for all, stands at `now`."""
+    held = await connection_consents.held(session, key, now=now)
+    return key.connection_id in held or (key.account_id is not None and None in held)
 
 
 async def test_a_yes_holds_for_its_own_key_alone_and_ends_for_each_reason(
@@ -165,8 +171,6 @@ async def test_each_kind_of_yes_lasts_a_day_or_stands(
     await allow(db_session, key)
     now = datetime.now(UTC)
     assert await is_allowed(db_session, key, now=now)
-    (found,) = await connection_consents.held(db_session, key)
-    assert found.stands is lasts
     later = now + timedelta(days=30)
     assert await is_allowed(db_session, key, now=later) is lasts
     for other in (
@@ -222,8 +226,8 @@ async def test_only_a_channel_yes_may_have_no_person_and_the_table_holds_it(
     for kind in ("conversation", "routine", "watch", "workflow"):
         with pytest.raises(ValueError, match="only a channel"):
             _task(kind, tenant, None, "p1", connection_id=docs.id)
-    with pytest.raises(ValueError, match="only a channel"):
-        _task("channel", tenant, None, "c1")
+    with pytest.raises(ValueError, match="names its connection"):
+        await allow(db_session, _task("channel", tenant, None, "c1"))
     with pytest.raises(ValueError, match="names its agent"):
         ConsentKey(tenant.id, ana.id, "agent_1", "discord", "r1", "routine")
 
