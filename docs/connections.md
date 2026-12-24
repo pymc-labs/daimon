@@ -26,7 +26,7 @@ Daimon asks the server how people sign in, then posts one card. The card shows t
 
 If the server needs a key or a sign-in, the form or the link follows the press. The same press lets the agent use the connection in that conversation until tomorrow, and the agent goes on with the work by itself. Where people from outside read, there is no card: the agent says to ask it in a private chat.
 
-If someone already added the address, Daimon says so to those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it. One the person can already use needs no card.
+A server the person can already use needs no card. If someone already added the address, Daimon tells those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it.
 
 A coding tool adds a connection for the person alone, without a card.
 
@@ -79,7 +79,7 @@ Each tool of a connection has one level, for agents and coding tools alike:
 | Ask first | An agent asks the person on a card before each use. A coding tool is told to ask the person. |
 | Full access | The tool runs without a question. |
 
-Only an admin sets a level, higher or lower. A tool waits until an admin does, and nobody can use it before. A tool that only reads starts with Full access, and one that changes things with Ask first. Daimon goes by what the server says, else by the tool's name.
+Only an admin sets a level, higher or lower. A tool waits until an admin does, and nobody can use it before. A tool that reads starts with Full access, one that changes things with Ask first. Daimon goes by what the server says, else by the tool's name.
 
 A tool whose text changes waits again, with its old level proposed. So does one that turns from a read into a change, with the stricter level. No access holds for every wording. The first approved share approves the tools its card names, with the levels it shows. A later share approves none.
 
