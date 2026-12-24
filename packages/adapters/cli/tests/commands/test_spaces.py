@@ -184,39 +184,7 @@ def _file(tmp_path: Path, text: str = FILE, name: str = "spaces.yaml") -> Path:
     return path
 
 
-def _check_settings(
-    *,
-    agents: tuple[str, ...] = (DEFAULT_AGENT,),
-    scoped: bool = False,
-    report_scoped: bool = False,
-    outside_workspace: bool = False,
-) -> Settings:
-    report = {
-        **_records_declaration(),
-        "name": "reports",
-        "audience": "reports",
-        "agents": list(agents),
-        "channel_scoped": report_scoped,
-        "workspaces": ["discord:other-workspace"] if outside_workspace else [f"discord:{GUILD}"],
-    }
-    servers = [report]
-    if scoped:
-        servers.append(
-            {
-                **_records_declaration(),
-                "name": "scoped",
-                "audience": "scoped",
-                "url": "https://scoped.example/mcp",
-                "agents": [DEFAULT_AGENT],
-                "channel_scoped": True,
-            }
-        )
-    return _conversion_settings(*servers)
-
-
-async def _checked(
-    w: World, path: Path, *, full: bool = False, settings: Settings | None = None
-) -> tuple[str, int]:
+async def _checked(w: World, path: Path, *, full: bool = False) -> tuple[str, int]:
     """The check's report and exit code."""
     out = StringIO()
     code = await spaces_check(
@@ -224,8 +192,6 @@ async def _checked(
         console=Console(file=out, width=400),
         selector=w.selector,
         path=path,
-        settings=settings or _check_settings(),
-        default_agent_name=DEFAULT_AGENT,
         full=full,
     )
     return out.getvalue(), code
@@ -255,7 +221,7 @@ def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[R
     monkeypatch.setattr(
         spaces_cmd,
         "load_settings",
-        _check_settings,
+        lambda: SimpleNamespace(cli=SimpleNamespace(local_user="operator")),
     )
     return run
 
@@ -334,11 +300,6 @@ async def _switch(w: World, value: str) -> None:
         ("stage", "unsupported room type"),
         ("implicit", "no named Space is configured"),
         ("empty", "no human viewers"),
-        ("agent-not-listed", "the room's agent is not on the data server's agent list"),
-        ("scoped-agent", "the agent has a room-scoped identity server"),
-        ("pin-mismatch", "the stored pin differs from the proposed Space"),
-        ("server-scoped", "data server is unavailable here"),
-        ("server-outside-workspace", "data server is unavailable here"),
     ],
 )
 async def test_spaces_check_data_server_fit(
@@ -367,21 +328,13 @@ async def test_spaces_check_data_server_fit(
     north["mcp_servers"] = ["reports"]
     if case in ("guest", "contained"):
         north["guest_roles"] = [SOUTH_ROLE]
-    if case in ("contained", "pin-mismatch"):
+    if case == "contained":
         north["rooms"] = [NORTH_ROOM]
     elif case == "excluded":
         policy["excluded_rooms"] = [NORTH_ROOM]
     elif case == "implicit":
         policy["spaces"] = {}
-    settings = _check_settings(
-        agents=("another-agent",) if case == "agent-not-listed" else (DEFAULT_AGENT,),
-        scoped=case == "scoped-agent",
-        report_scoped=case == "server-scoped",
-        outside_workspace=case == "server-outside-workspace",
-    )
-    report, status = await _checked(
-        w, _file(tmp_path, yaml.safe_dump(policy)), full=True, settings=settings
-    )
+    report, status = await _checked(w, _file(tmp_path, yaml.safe_dump(policy)), full=True)
     assert status == 0
     assert f"#north-room ({NORTH_ROOM}) | data server: {reason}" in report, report
     fitting = int(reason == "fits")

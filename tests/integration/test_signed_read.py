@@ -1370,10 +1370,11 @@ def test_opening_thread_must_start_from_the_mention_message() -> None:
         "person-opened",
         "private-opened",
         "unlisted-opened",
+        "refresh-omits",
         "edited-opened",
     ],
 )
-async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
+async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, capsys):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -1430,6 +1431,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     answer = "I can answer in this thread."
     observed = []
     reads_before_session = []
+    followup = False
     refresh_entered = asyncio.Event()
     release_refresh = asyncio.Event()
     refused = {"refresh-failed", "refresh-raised", "timeout"}
@@ -1441,6 +1443,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         "person-opened",
         "private-opened",
         "unlisted-opened",
+        "refresh-omits",
         "edited-opened",
     }
     expire_refresh = None
@@ -1514,6 +1517,8 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             return
         events = json.loads(request.content)["events"]
         if not any(event["type"] == "user.message" for event in events):
+            return
+        if followup:
             return
 
         # The provider has the first question. The origin and lease must already
@@ -1658,7 +1663,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
                 guild._add_thread(discord.Thread(guild=guild, state=state, data=data))
             if case == "edit-before":
                 edit_message()
-            if case not in {"missing", "unlisted-opened"}:
+            if case not in {"missing", "unlisted-opened", "refresh-omits"}:
                 world.discord.server.threads.append(
                     {
                         "id": data["id"],
@@ -1726,6 +1731,25 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
                         interaction.response.edit_message.assert_awaited_once()
                 # The turn must leave the refresh wait with Discord still blocked.
                 await asyncio.gather(*bot.tasks)
+                if case == "read":
+                    opened = json.loads(http.creations[0].response_json)
+                    guild._add_thread(discord.Thread(guild=guild, state=state, data=opened))
+                    next_message = payload(
+                        int(MESSAGE) + 1, "Read another total", channel_id=int(MESSAGE)
+                    )
+                    next_message.update(
+                        guild_id=GUILD,
+                        author={**event["author"], "id": ASKER},
+                        mentions=[bot_user],
+                        content=f"<@{BOT}> Read another total",
+                    )
+                    next_message["member"]["roles"] = [TEAM]
+                    http.history[int(MESSAGE)].append(next_message.copy())
+                    followup = True
+                    with capture_logs() as in_thread_logs:
+                        state.parse_message_create(next_message)
+                        await asyncio.gather(*bot.tasks)
+                    assert not relay._events(in_thread_logs, "discord.opening_receiver_unbound")
             finally:
                 if blocker is not None:
                     blocker.release()
@@ -1745,6 +1769,16 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         await bot._audience_sync.settle()
         await drain_outcomes()
         await bot.close()
+
+    if case == "refresh-omits":
+        unbound = [
+            json.loads(line)
+            for line in capsys.readouterr().out.splitlines()
+            if '"event": "discord.opening_receiver_unbound"' in line
+        ]
+        assert len(unbound) == 1
+        assert unbound[0]["thread_id"] == int(MESSAGE)
+        assert unbound[0]["reason"] == "facts"
 
     if case == "webhook":
         assert not http.creations and not http.posts and not world.creates and not observed
@@ -1794,7 +1828,9 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             assert status == 200 and json.loads(content)["result"]["isError"]
         else:
             assert not world.reads
-        if case not in refused | {"missing", "edit-during"}:
+        if case == "refresh-omits":
+            assert reads_before_session == [1], "refresh read the thread list before session create"
+        elif case not in refused | {"missing", "edit-during"}:
             assert reads_before_session == [0]
         assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["daimon-mcp"]
         return

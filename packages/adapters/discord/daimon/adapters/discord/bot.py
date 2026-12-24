@@ -6096,20 +6096,23 @@ class DaimonBot(commands.Bot):
         tenant_id: uuid.UUID,
         cancel: asyncio.Event,
     ) -> bool:
-        if cancel.is_set():
-            return False
-        try:
-            async with self.runtime.sessionmaker() as session:
-                rows = await list_channel_facts(session, tenant_id=tenant_id)
-        except SQLAlchemyError as exc:
-            log.warning("discord.opened_thread_facts_failed", error_type=type(exc).__name__)
-            return False
-        if any(
-            row.channel_id == str(thread.id)
-            and row.parent_id == str(thread.parent_id)
-            and row.public_thread
-            for row in rows
-        ):
+        async def published() -> bool:
+            if cancel.is_set():
+                return False
+            try:
+                async with self.runtime.sessionmaker() as session:
+                    rows = await list_channel_facts(session, tenant_id=tenant_id)
+            except SQLAlchemyError as exc:
+                log.warning("discord.opened_thread_facts_failed", error_type=type(exc).__name__)
+                return False
+            return any(
+                row.channel_id == str(thread.id)
+                and row.parent_id == str(thread.parent_id)
+                and row.public_thread
+                for row in rows
+            )
+
+        if await published():
             return True
 
         # A create response can arrive before the gateway event. reconcile()
@@ -6126,7 +6129,9 @@ class DaimonBot(commands.Bot):
             done, _ = await asyncio.wait(
                 {refresh, stop}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
             )
-            return refresh in done and not cancel.is_set() and refresh.result()
+            if refresh not in done or cancel.is_set() or not refresh.result():
+                return False
+            return await published()
         except Exception as exc:
             log.warning("discord.opened_thread_refresh_failed", error_type=type(exc).__name__)
             return False
@@ -6831,11 +6836,15 @@ class DaimonBot(commands.Bot):
         hosted_receiver_backend = (
             revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
         )
-        if (
-            not hosted_receiver_backend
+        opening_receiver_candidate = (
+            not is_thread_mention
             and live_typed_mention
             and content_override is None
             and has_explicit_mention(request.text, self.user.id)
+        )
+        if (
+            not hosted_receiver_backend
+            and opening_receiver_candidate
             and receiver_settings is not None
             and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
         ):
@@ -7234,10 +7243,11 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
-        if prepared.hosted_receiver_mounted:
+        if prepared.hosted_receiver_mounted and opening_receiver_candidate:
             prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
         elif (
             hosted_receiver_backend
+            and opening_receiver_candidate
             and revision is not None
             and receiver_settings is not None
             and is_opening_mention(thread, self.user)

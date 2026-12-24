@@ -1,1 +1,1 @@
-- **Company data in an opened thread.** A first question can use an eligible data server when another bot or a person opened its public thread. The settings check reports room pins and agent settings that prevent attachment.
+- **Company data in an opened thread.** A first question can use an eligible data server when another bot or a person opened its public thread.

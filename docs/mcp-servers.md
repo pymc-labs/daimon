@@ -151,8 +151,8 @@ Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow`
 and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
 is `contained`. Daimon checks the room on every request with Spaces on or off.
 
-When a public thread starts from the message Daimon answers, `room` judges that thread
-while `channel` stays the message's channel, whoever opened the thread. A routine that posts to a
+When a public thread starts from the answered message, `room` judges it
+while `channel` stays the message's channel, whoever opened it; a new public thread reads as its channel. A routine that posts to a
 thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
 
 Signed servers receive every applicable claim and must ignore unused ones. A live routine run posting to a Discord room signs `routine`, `channel`,
