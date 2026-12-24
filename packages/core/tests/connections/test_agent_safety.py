@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -25,10 +26,11 @@ from daimon.core.connections.agent_safety import (
     inner_verdict,
 )
 from daimon.core.connections.agent_use import AgentTurn
+from daimon.core.connections.decide import Via, decide_call
 from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connections as store
-from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
@@ -114,7 +116,10 @@ async def test_the_first_question_says_what_the_yes_allows(asking: World) -> Non
     card = await _card(asking, call)
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
-    note = "It can look things up with your access until tomorrow. Changes ask you each time."
+    note = (
+        "It can use your connections until tomorrow. "
+        "Tools an admin set to ask first ask you each time."
+    )
     assert prompt.title == "Let Analyst use your connections in this conversation?"
     assert prompt.consequence == note, "one line, the same on every provider"
     assert "anything" not in str(prompt), "the model's words are not on it"
@@ -323,10 +328,10 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
 # --- The tool behind the call ---------------------------------------------------------
 
 
-READ = Offered("list_issues", "", {}, "read")
-WRITE = Offered("create_issue", "", {}, "change")
-GUESS = Offered("get_issue", "", {}, "read", known=False)
+READ = Offered("list_issues", "", {}, "read", "full")
+WRITE = Offered("create_issue", "", {}, "change", "full")
 ON = ToolSafetyPolicy(enabled=True)
+PINNED = ToolSafetyPolicy(enabled=True, effects={"tracker": "write"})
 
 
 def _turn(asking: World, attended: bool) -> AgentTurn:
@@ -344,20 +349,23 @@ def _tracker(conn: ConnectionRow) -> Reach:
         (ToolSafetyPolicy(enabled=False), WRITE, False, "allow"),
         (ON, READ, True, "allow"),
         (ON, READ, False, "allow"),
-        (ON, WRITE, True, "ask"),
-        (ON, WRITE, False, "deny"),
-        (ToolSafetyPolicy(enabled=True, unattended_writes=("tracker",)), WRITE, False, "allow"),
-        (ToolSafetyPolicy(enabled=True, effects={"tracker": "write"}), READ, True, "ask"),
+        (ON, WRITE, True, "allow"),
+        (ON, WRITE, False, "allow"),
+        (PINNED, WRITE, True, "ask"),
+        (PINNED, WRITE, False, "deny"),
+        (PINNED.model_copy(update={"unattended_writes": ("tracker",)}), WRITE, False, "allow"),
+        (PINNED, READ, True, "ask"),
     ],
     ids=[
-        "safety_off", "read", "routine_read", "change", "routine_change", "routine_listed",
-        "operator_pin",
+        "safety_off", "read", "routine_read", "change", "routine_change", "pinned_change",
+        "routine_pinned_change", "routine_listed", "pinned_read",
     ],
 )  # fmt: skip
 async def test_the_tool_behind_the_call_meets_tool_safety(
     asking: World, policy: ToolSafetyPolicy, tool: Offered, attended: bool, verdict: str
 ) -> None:
-    """Claim 5: judged as the same tool on a server attached to the agent would be."""
+    """Claim 5: the tool's level says whether a change asks first, so tool safety asks only for
+    what the operator pinned as a write."""
     decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
     assert await decide(_tracker(connection()), tool, {}) == verdict
 
@@ -380,9 +388,9 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
             )  # fmt: skip
     renamed = _tracker(conn.model_copy(update={"key": "issues", "name": "Issues"}))
     assert await decide(renamed, READ, {}) == "deny", "the agent's rule refuses a read"
-    assert await decide(renamed, WRITE, {}) == "allow", "and lets a change run after its own card"
+    assert await decide(renamed, WRITE, {}) == "allow"
     moved = conn.model_copy(update={"url": "https://other.example.com/mcp"})
-    assert await decide(_tracker(moved), WRITE, {}) == "ask", "a rule is for one address"
+    assert await decide(_tracker(moved), READ, {}) == "allow", "a rule is for one address"
     monkeypatch.setattr(
         agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
     )
@@ -393,14 +401,18 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
 
 OFF = ToolSafetyPolicy(enabled=False)
 RULES_OFF = ToolSafetyPolicy(enabled=True, agent_rules=False)
+PINNED_OFF = RULES_OFF.model_copy(update={"effects": {"tracker": "write"}})
 RULES_ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
 
 
-async def _keep(asking: World, key: str, rule: str, *, url: str | None = None) -> None:
+async def _keep(
+    asking: World, key: str, rule: str, *, url: str | None = None, room: str | None = None
+) -> None:
     async with asking.sessions.begin() as session:
         await agent_tool_rules.set_rule(
             session, tenant_id=asking.tenant.id, agent_id=AGENT, agent_name="Analyst",
             tool_key=key, server_url=url or connection().url, rule=rule,  # type: ignore[arg-type]
+            channel_id=room,
             set_by="admin", actor=Subject(is_admin=True),
         )  # fmt: skip
 
@@ -430,11 +442,12 @@ async def test_an_agent_rule_for_a_connection_counts_with_both_switches_off(
     assert await decide(_tracker(connection()), READ, {}) == verdict
 
 
-@pytest.mark.parametrize(("policy", "verdict"), [(OFF, "allow"), (RULES_OFF, "ask")])
+@pytest.mark.parametrize(("policy", "verdict"), [(OFF, "allow"), (PINNED_OFF, "ask")])
 async def test_a_stored_allow_takes_no_card_away_while_the_switches_are_off(
     asking: World, policy: ToolSafetyPolicy, verdict: str
 ) -> None:
-    """Claim 6: an "allow" that never counted does not start to; a change still has its card."""
+    """Claim 6: an "allow" that never counted does not start to; what the operator pinned still
+    has its card."""
     await _keep(asking, "tracker/create_issue", "allow")
     decide = inner_verdict(asking.sessions, policy, asking.turn())
     assert await decide(_tracker(connection()), WRITE, {}) == verdict
@@ -480,3 +493,37 @@ async def test_a_rule_nobody_can_read_refuses_with_the_switches_off(
     """Claim 6: an unreadable rule never lets a call through."""
     decide = inner_verdict(_Down(), policy, _turn(asking, attended))  # type: ignore[arg-type]
     assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+@pytest.mark.parametrize("scope", ["agent", "channel"])
+@pytest.mark.parametrize(
+    ("level", "rule", "use", "change", "alone"),
+    [
+        ("full", None, "ran", "ran", "ran"),
+        ("full", "ask", "needs_make_change", "ran", "rule_denied"),
+        ("full", "deny", "rule_denied", "rule_denied", "rule_denied"),
+        ("ask", None, "needs_make_change", "ran", "nobody_here"),
+        ("ask", "allow", "needs_make_change", "ran", "nobody_here"),
+        ("ask", "deny", "rule_denied", "rule_denied", "rule_denied"),
+        ("none", "allow", "tool_off", "tool_off", "tool_off"),
+        (None, "allow", "tool_waiting", "tool_waiting", "tool_waiting"),
+    ],
+)
+async def test_a_stored_rule_on_top_of_each_level_only_tightens_it(
+    asking: World, scope: str, level: Level | None, rule: str | None, use: str, change: str,
+    alone: str,
+) -> None:  # fmt: skip
+    """Claim 6: the agent's or the channel's own rule, through the whole way a call goes."""
+    if rule is not None:
+        room = ROOM.room_id if scope == "channel" else None
+        await _keep(asking, "tracker/create_issue", rule, room=room)
+    tracker, tool = _tracker(connection()), replace(WRITE, level=level)
+
+    async def code(turn: AgentTurn, via: Via) -> str:
+        said = await inner_verdict(asking.sessions, RULES_ON, turn)(tracker, tool, {})
+        attended = turn.place.attended
+        return decide_call(tracker, tool, via, app=False, rule=said, attended=attended).code
+
+    here = asking.turn(ROOM)
+    assert (await code(here, "use_tool"), await code(here, "make_change")) == (use, change)
+    assert await code(asking.run(ROOM), "use_tool") == alone

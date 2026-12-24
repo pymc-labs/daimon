@@ -11,7 +11,6 @@ from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import views
 from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
-from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import put_named_spaces, space_ids
@@ -90,7 +89,7 @@ async def test_a_reader_who_only_reaches_a_connection_sees_it_ready_unless_pause
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "read")  # "delete" still waits
+    await scene.approve("search", "full")  # "delete" still waits
     reader = Actor(scene.colleague, admin=False)
 
     (adder,) = await listing(scene.sessions, Actor(scene.adder, admin=False), now=NOW)
@@ -109,16 +108,13 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "read")
+    await scene.approve("search", "full")
 
     owner = await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)
     member = await detail(scene.deps, Actor(scene.colleague, admin=False), scene.conn.id)
 
     assert owner is not None and member is not None
-    assert [(t.name, t.state) for t in owner.tools] == [
-        ("delete", "waiting"),
-        ("search", "approved"),
-    ]
+    assert [(t.name, t.level) for t in owner.tools] == [("delete", None), ("search", "full")]
     assert [s.uri for s in owner.skills] == [SKILL_URI]
     assert owner.knowledge == member.knowledge == (("FAQ", "docs://faq"),)
     assert (owner.can_edit, owner.can_review) == (True, False)
@@ -143,16 +139,10 @@ async def test_a_connection_the_reader_does_not_reach_is_hidden_or_shown_without
     assert scene.server.methods == [], "an admin who does not reach it does not ask the server"
 
 
-async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_shown(
+async def test_a_missing_sign_in_is_noted_and_a_pause_is_shown(
     scene: Scene,
 ) -> None:
     await scene.build(sign_in="person")
-    async with scene.sessions.begin() as session:
-        await requests.open_request(
-            session, tenant_id=scene.conn.tenant_id, kind="changes",
-            connection_id=scene.conn.id, payload={"changes": "allowed"},
-            requested_by=scene.adder.account_id,
-        )  # fmt: skip
     actor = Actor(scene.adder, admin=False)
 
     signed_out = await detail(scene.deps, actor, scene.conn.id)
@@ -163,7 +153,7 @@ async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_sh
     paused = await detail(scene.deps, actor, scene.conn.id)
 
     assert signed_out is not None and paused is not None
-    assert (signed_out.signed_in, signed_out.requested_changes) == (False, "allowed")
+    assert signed_out.signed_in is False
     assert signed_out.note == "Sign in to Docs first." and not signed_out.can_resume
     assert paused.note is not None and "paused" in paused.note, "the refusal is told in words"
     assert paused.can_resume and paused.entry.status == "paused"

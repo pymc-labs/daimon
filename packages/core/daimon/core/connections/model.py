@@ -3,28 +3,26 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final, Literal
+from typing import Final
 from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connector_relay import Permission
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
     Audience,
-    Changes,
     ConnectionRow,
+    Level,
     ShareRow,
     ShareState,
     SignIn,
     SkillsMode,
     SkillState,
     ToolKind,
-    ToolState,
 )
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -46,12 +44,6 @@ KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
 
 #: How a connection signs in that uses each person's own account.
 OWN_ACCOUNT: Final[frozenset[SignIn]] = frozenset({"person", "signed"})
-
-_CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
-    "reads": "disabled",
-    "ask": "ask",
-    "allowed": "auto",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +151,7 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 @dataclass(frozen=True, slots=True)
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
-    it was shared with can use it: they try it out, and every tool is offered to them.
+    it was shared with can use it: they try it out, with the tools no admin has checked yet.
     `shares` are the approved shares that name the person. `called` is an agent's older name
     for it, where it had one."""
 
@@ -187,52 +179,33 @@ class Reach:
 
 @dataclass(frozen=True, slots=True)
 class Offered:
-    """A tool a person may be given: what the server lists, and whether it changes anything.
-    `digest` names the wording it was offered as. `known` is False where `kind` is only a guess
-    from the name: no admin reviewed the tool and its server does not mark it as a read, so it
-    never counts as one."""
+    """A tool the server lists, as one person finds it: whether it changes anything, and its
+    level for them, None while it waits for an admin. `digest` names the wording it was offered
+    as, `hints` are what its server says of it, as sent."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
+    level: Level | None
     digest: str = ""
-    known: bool = True
+    hints: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
     @property
     def reads(self) -> bool:
-        """It is a read, by an admin's review or, for the tester, by the server's mark."""
-        return self.known and self.kind == "read"
-
-
-@dataclass(frozen=True, slots=True)
-class Held:
-    """A tool the server lists that an admin has not approved, or turned off."""
-
-    name: str
-    why: Literal["waiting", "off"]
-
-
-def tool_permission(changes: Changes, kind: ToolKind) -> Permission:
-    """What a connection's `changes` setting allows for a tool of this kind: a read runs;
-    a change is refused under `reads`, needs the person's OK under `ask`, runs under
-    `allowed`."""
-    if kind == "read":
-        return "auto"
-    return _CHANGE_PERMISSION[changes]
+        return self.kind == "read"
 
 
 __all__ = [
     "ADMIN_ONLY",
     "Actor",
     "Audience",
-    "Changes",
     "Decided",
     "Deps",
     "Done",
     "GONE",
-    "Held",
     "KEYS_OFF",
+    "Level",
     "NOT_YOURS",
     "OWN_ACCOUNT",
     "Offered",
@@ -246,12 +219,10 @@ __all__ = [
     "SkillState",
     "SkillsMode",
     "ToolKind",
-    "ToolState",
     "Waiting",
     "keys_missing",
     "manages",
     "may_resume",
     "shown_address",
     "shown_host",
-    "tool_permission",
 ]

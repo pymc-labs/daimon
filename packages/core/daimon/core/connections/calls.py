@@ -4,7 +4,7 @@ knowledge, each through the one gate.
 Every path runs in the same order. The reach is decided before anything leaves Daimon
 (`decide_read`), then the server's listing is read (the tools through a cache, noted for an
 admin's review on a miss), the tool or skill is looked up as `review` finds it for the caller
-and decided (`decide_call`, `decide_via`, `decide_read`), and only then is the server dialled
+and decided (`decide_call`, `decide_read`), and only then is the server dialled
 for the call or the read. An agent's reach is `agent_use`, read afresh for each use, with the
 access of the person its turn runs for. Each use ends in
 one record (`record`) with its outcome and the agent that made it, never its arguments or
@@ -37,7 +37,6 @@ from daimon.core.connections.decide import (
     Via,
     decide_call,
     decide_read,
-    decide_via,
 )
 from daimon.core.connections.model import (
     GONE,
@@ -247,13 +246,12 @@ _WHY: Final[Mapping[str, str | None]] = {
     "not_here": "Not for this agent and place",
     "paused": "Paused",
     "tool_waiting": "This tool waits for review",
-    "tool_off": "An admin turned this tool off",
-    "reads_only": "Reads only",
+    "tool_off": "An admin gave this tool no access",
     "no_such_tool": "No such tool or skill",
     "skill_waiting": "This skill waits for review",
     "not_set_up": "Not set up for them",
     "needs_make_change": "Needed approval first",
-    "needs_use_tool": "Sent for approval it did not need",
+    "needs_own_name": "A change sent as a read",
     "nobody_here": "Nobody was there to approve it",
     "rule_denied": "A rule stops this tool for the agent",
     "sign_in_needed": "Sign-in needed",
@@ -616,7 +614,8 @@ async def list_tools(
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
         return Refused(stop.text)
-    return review.offered(reach, listed, await _tool_rows(deps, reach.connection))
+    rows = await _tool_rows(deps, reach.connection)
+    return review.offered(reach, listed, rows, app=isinstance(caller, Person))
 
 
 async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | None:
@@ -651,10 +650,7 @@ async def readable(
             listed = await _listed(deps, caller, reach, patient=True)
         rows = await _tool_rows(deps, reach.connection)
         standing = review.tool_standing(reach, listed, rows, tool)
-        if (decision := decide_call(reach, standing)).verdict == "refuse":
-            raise _Stop(decision.code, decision.text)
-        assert isinstance(standing, Offered), "anything else was refused above"
-        if (decision := decide_via(reach, standing, "read")).verdict == "refuse":
+        if (decision := decide_call(reach, standing, "read", app=False)).verdict == "refuse":
             raise _Stop(decision.code, decision.text)
     except _Stop as stop:
         return Refused(stop.text, stop.again)
@@ -686,17 +682,17 @@ async def call(
         conn = reach.connection
         listed = await _listed(deps, caller, reach, patient=True)
         standing = review.tool_standing(reach, listed, await _tool_rows(deps, conn), tool)
-        if (decision := decide_call(reach, standing)).verdict == "refuse":
-            raise _Stop(decision.code, decision.text)
-        assert isinstance(standing, Offered), "anything else was refused above"
         rule: Rule = "allow"
         attended = True
         if isinstance(caller, ByAgent):
-            rule = await caller.verdict(reach, standing, arguments)
             attended = caller.turn.asks or caller.approved
-        decision = decide_via(reach, standing, via, rule=rule, attended=attended)
+            if standing is not None:
+                rule = await caller.verdict(reach, standing, arguments)
+        app = isinstance(caller, Person)
+        decision = decide_call(reach, standing, via, app=app, rule=rule, attended=attended)
         if decision.verdict == "refuse":
             raise _Stop(decision.code, decision.text)
+        assert standing is not None, "a missing tool was refused above"
         sent = False
         limits = AGENT_LIMITS if isinstance(caller, ByAgent) else INTERACTIVE_LIMITS
         try:

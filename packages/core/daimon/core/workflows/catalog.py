@@ -22,7 +22,7 @@ from daimon.core.defaults.ma_index import (
     list_skills_strict,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
-from daimon.core.stores import connections, web_people
+from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
 from daimon.core.turn.approvals import RuleLookup, rule_for
@@ -298,7 +298,7 @@ async def live_listing(
     `Catalog`: each server an Action calls, listed with its agent's credential as the call
     sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
     Actions unchecked; one that refuses the credential needs a sign-in. A connection answers
-    with the tools an admin approved, as they were then: the call itself checks for a change."""
+    with the tools the person has, as they were last listed: the call itself checks for a change."""
     from daimon.core.mcp_server_url import ascii_mcp_url
     from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
     from daimon.core.workflows.action_step import ToolFailed
@@ -317,7 +317,7 @@ async def live_listing(
         agent = by_key.get(agent_of(spec, step) or default_agent or "")
         held: Sequence[AgentServer] = _held(agent, servers) if agent else ()
         urls = [s.address for s in held if s.name == server]
-        conn = next((s.connection for s in held if s.name == server), None)
+        conn = next((s for s in held if s.name == server and s.connection), None)
         if agent is None or len(urls) != 1 or is_daimon_server(server):
             live.add(step.tool)  # the validator names a tool the agent lacks
             continue
@@ -325,11 +325,7 @@ async def live_listing(
             listing: tuple[dict[str, JsonValue], ...] | None = None
             try:
                 if conn is not None:
-                    async with sm() as db:
-                        rows = await connections.list_tools(
-                            db, tenant_id=tenant_id, connection_id=conn.id
-                        )
-                    listing = tuple(row.snapshot for row in rows if row.state == "approved")
+                    listing = tuple(dict(tool) for tool in conn.listed)
                 else:
                     token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
                     async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:

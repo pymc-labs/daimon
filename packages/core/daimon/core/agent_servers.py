@@ -16,8 +16,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from daimon.core.config import Settings
+from daimon.core.connections import review
 from daimon.core.connections.access import Sessions, reachable
-from daimon.core.connections.model import tool_permission
 from daimon.core.connections.people import person_of
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import (
@@ -27,7 +27,7 @@ from daimon.core.mcp_server_url import (
     same_ascii_mcp_url,
 )
 from daimon.core.stores import connections as store
-from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
+from daimon.core.stores.connections import ConnectionRow
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -38,13 +38,15 @@ if TYPE_CHECKING:
 class AgentServer:
     """One server, under the agent's name for it. `connection` is the connection of the person
     it works for, None for a server in the agent's definition. `tools` says for each
-    tool known by name whether it is on, `others` whether the rest are."""
+    tool known by name whether it is on, `others` whether the rest are. `listed` is each tool of
+    a connection that is on, as its server last listed it."""
 
     name: str
     address: str
     connection: ConnectionRow | None
     tools: Mapping[str, bool]
     others: bool
+    listed: tuple[review.Listed, ...] = ()
 
     def allows(self, tool: str) -> bool:
         return self.tools.get(tool, self.others)
@@ -90,20 +92,6 @@ def definition_servers(agent: BetaManagedAgentsAgent) -> list[AgentServer]:
     return found
 
 
-def _on(conn: ConnectionRow, rows: Sequence[ConnectionToolRow]) -> dict[str, bool]:
-    """The tools an admin let through, as `decide_call` finds them: none turned off, and a
-    change only where the connection takes changes."""
-    off = {row.name for row in rows if row.state == "off"}
-    return {
-        row.name: True
-        for row in rows
-        if row.state == "approved"
-        and row.kind is not None
-        and row.name not in off
-        and tool_permission(conn.changes, row.kind) != "disabled"
-    }
-
-
 async def reached_by(
     sessions: Sessions, *, tenant_id: uuid.UUID, account_id: uuid.UUID | None
 ) -> list[AgentServer]:
@@ -118,7 +106,17 @@ async def reached_by(
         conn = reach.connection
         async with sessions() as session:
             rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-        found.append(AgentServer(reach.handle, conn.url, conn, _on(conn, rows), False))
+        on = review.usable(reach, rows)
+        found.append(
+            AgentServer(
+                reach.handle,
+                conn.url,
+                conn,
+                {row.name: True for row in on},
+                False,
+                tuple(row.snapshot for row in on),
+            )
+        )
     return found
 
 

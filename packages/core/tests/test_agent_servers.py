@@ -8,6 +8,8 @@ import pytest
 from daimon.core.agent_servers import AgentServer, definition_may_hold, reached_by, usable_by
 from daimon.core.channel_settings import ChannelChangeRefused, tool_server_url
 from daimon.core.config import SignedIdentityServer
+from daimon.core.connections import review
+from daimon.core.connections.model import Reach
 from daimon.core.evals.agents import server_lookup
 from daimon.core.stores import connections as store
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -47,6 +49,43 @@ def test_definition_may_hold_when_built_in_or_the_operators(url: str, may: bool)
     assert definition_may_hold(url, settings) is may, url
 
 
+async def test_who_tries_a_connection_out_alone_has_its_waiting_tools_as_in_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The workflow editor, watches and polls read `allows`; chat runs what `offered` lists."""
+    listed = [
+        {"name": "search", "annotations": {"readOnlyHint": True}},
+        {"name": "save", "annotations": {}},
+    ]
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        adder = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform=tenant.platform, external_id="u1", tenant=tenant, account=adder
+        )
+        conn = await store.create_connection(
+            session, tenant_id=tenant.id, key="docs", name="Docs", sign_in="none",
+            url="https://docs.example.com/mcp", signed_server=None, added_by=adder.id,
+        )  # fmt: skip
+        await review.note_listing(session, conn, listed)
+        rows = await store.list_tools(session, tenant_id=tenant.id, connection_id=conn.id)
+
+    async def allowed() -> set[str]:
+        (docs,) = await reached_by(
+            committing_sessionmaker, tenant_id=tenant.id, account_id=adder.id
+        )
+        return {name for name in ("search", "save", "unlisted") if docs.allows(name)}
+
+    in_chat = review.offered(Reach(conn, tester=True), listed, rows, app=False)
+    assert await allowed() == {tool.name for tool in in_chat} == {"search", "save"}
+    async with committing_sessionmaker.begin() as session:
+        await store.add_share(
+            session, tenant_id=tenant.id, connection_id=conn.id, audience="everyone",
+            state="approved", requested_by=adder.id,
+        )  # fmt: skip
+    assert await allowed() == set(), "once shared an admin decides"
+
+
 async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -65,14 +104,16 @@ async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
             for key in ("docs", "tracker")
         ]  # fmt: skip
         ids = {"tenant_id": tenant.id, "connection_id": made[0].id}
-        notes = [
-            store.ToolNote(name, f"d-{name}", kind, {})
-            for name, kind in (("search", "read"), ("save", "change"), ("old", "read"))
-        ]
-        await store.note_tools(session, **ids, listed=notes)
-        for name, kind in (("search", "read"), ("save", "change")):
+        await review.note_listing(
+            session, made[0], [{"name": name} for name in ("search", "save", "drop", "old")]
+        )
+        await store.add_share(
+            session, **ids, audience="person", person_id=adder.id, state="approved",
+            requested_by=adder.id,
+        )  # fmt: skip
+        for name, level in (("search", "full"), ("save", "ask"), ("drop", "none")):
             await store.set_tool(
-                session, **ids, name=name, state="approved", kind=kind, by=adder.id,
+                session, **ids, name=name, level=level, by=adder.id,
                 now=made[0].created_at,
             )  # fmt: skip
     agent = ma_agent(
@@ -110,7 +151,8 @@ async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
     assert not bare.allows("find"), "a server with no toolset has no tool on"
     assert (docs.name, docs.address) == ("docs", "https://docs.example.com/mcp")
     assert docs.allows("search"), "an approved read"
-    assert not docs.allows("save"), "the connection takes reads only"
+    assert docs.allows("save"), "and a change that asks first"
+    assert not docs.allows("drop"), "but none with no access"
     assert not docs.allows("old") and not docs.allows("new"), "nothing unreviewed"
     for account in (stranger.id, None):
         assert await reached(account) == [], "who reaches none has only the definition's"

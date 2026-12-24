@@ -31,6 +31,35 @@ Sessions = async_sessionmaker[AsyncSession]
 Call = tuple[str, dict[str, Any]]
 """A called tool and its arguments."""
 
+#: What happens to a tool of each level and kind, by who calls it and how: by its own name, with
+#: `use_tool` or `make_change`; for an agent with its person there, or `alone`; in a workflow's
+#: run, `approved` by a person or not; and where Daimon only reads for someone.
+WAYS = (
+    "app direct", "app use_tool", "app make_change",
+    "agent use_tool", "agent make_change", "alone use_tool", "alone make_change",
+    "approved run", "alone run", "alone read",
+)  # fmt: skip
+_ASKS, _NOBODY, _BY_NAME = "needs_make_change", "nobody_here", "needs_own_name"
+LEVEL_TABLE: dict[tuple[store.Level | None, store.ToolKind], dict[str, str]] = {
+    (level, kind): dict(zip(WAYS, codes, strict=True))
+    for (level, kind), codes in {
+        (None, "read"): ["tool_waiting"] * 10,
+        (None, "change"): ["tool_waiting"] * 10,
+        ("none", "read"): ["tool_off"] * 10,
+        ("none", "change"): ["tool_off"] * 10,
+        ("ask", "read"): [
+            "ran", "ran", "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
+        ],
+        ("ask", "change"): [
+            "ran", _ASKS, "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
+        ],
+        ("full", "read"): ["ran"] * 10,
+        ("full", "change"): [
+            "ran", _BY_NAME, "ran", "ran", "ran", "ran", "ran", "ran", "ran", _NOBODY,
+        ],
+    }.items()
+}  # fmt: skip
+
 
 def tool(name: str, *, reads: bool, **properties: str) -> dict[str, Any]:
     """A listed tool whose arguments are these names and JSON types."""
@@ -81,6 +110,7 @@ class SharedConnection:
     conn: store.ConnectionRow
     server: FakeServer
     admin: uuid.UUID
+    changes: store.Level
 
     @property
     def _ids(self) -> dict[str, uuid.UUID]:
@@ -97,9 +127,15 @@ class SharedConnection:
             await review.note_listing(session, self.conn, self.server.tools)
 
     async def approve(self) -> None:
-        """An admin approves the tools as the server lists them now."""
+        """An admin approves the tools as the server lists them now, each at its usual level."""
         async with self.sessions.begin() as session:
-            await _approve(session, self.conn, self.server, self.admin)
+            await _approve(session, self.conn, self.server, self.admin, self.changes)
+
+    async def set_level(self, name: str, level: store.Level) -> None:
+        async with self.sessions.begin() as session:
+            await store.set_tool(
+                session, **self._ids, name=name, level=level, by=self.admin, now=datetime.now(UTC)
+            )
 
     async def records(self) -> list[tuple[str, str]]:
         """Each recorded use: `connection/tool` and how it ended."""
@@ -109,15 +145,18 @@ class SharedConnection:
 
 
 async def _approve(
-    session: AsyncSession, conn: store.ConnectionRow, server: FakeServer, admin: uuid.UUID
+    session: AsyncSession,
+    conn: store.ConnectionRow,
+    server: FakeServer,
+    admin: uuid.UUID,
+    changes: store.Level,
 ) -> None:
     await review.note_listing(session, conn, server.tools)
     for listed in server.tools:
         reads = listed.get("annotations", {}).get("readOnlyHint")
-        kind: store.ToolKind = "read" if reads else "change"
         await store.set_tool(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, name=str(listed["name"]),
-            state="approved", kind=kind, by=admin, now=datetime.now(UTC), digest=None,
+            level="full" if reads else changes, by=admin, now=datetime.now(UTC),
         )  # fmt: skip
 
 
@@ -129,10 +168,11 @@ async def share_connection(
     server: FakeServer,
     name: str = "docs",
     url: str = "https://docs.example.com/mcp",
-    changes: store.Changes = "ask",
+    changes: store.Level = "ask",
     key: str | None = "shared-key",
 ) -> SharedConnection:
-    """A connection on `server`, with connections on, that everyone in the workspace has."""
+    """A connection on `server`, with connections on, that everyone in the workspace has:
+    its reads with full access, its changes at the level `changes`."""
     fernet = make_fernet()
     client = build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
@@ -153,12 +193,11 @@ async def share_connection(
         ids: dict[str, uuid.UUID] = {"tenant_id": tenant_id, "connection_id": conn.id}
         if key is not None:
             await store.set_key(session, **ids, ciphertext=encrypt_token(fernet, key))
-        await store.set_changes(session, **ids, changes=changes)
         await store.add_share(
             session, tenant_id=tenant_id, connection_id=conn.id, audience="everyone",
             state="approved", requested_by=admin,
         )  # fmt: skip
-        await _approve(session, conn, server, admin)
+        await _approve(session, conn, server, admin, changes)
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
-    return SharedConnection(sessions, deps, found, server, admin)
+    return SharedConnection(sessions, deps, found, server, admin, changes)

@@ -86,8 +86,8 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # (`connections.agent_use`). The tools that manage connections stay out.
         "what_can_i_use": "lists only the connections an admin allowed in such a room",
         "find_tools": "searches only the tools of the connections above",
-        "use_tool": "runs a tool that reads, on the connections above only",
-        "make_change": "runs a change the connections above allow without asking; else refused",
+        "use_tool": "runs only a tool with full access, on the connections above",
+        "make_change": "the same tools as use_tool; one that asks first is refused",
         "read_skill": "reads only an approved skill of the connections above",
         "read_knowledge": "reads only the knowledge of the connections above",
         # Pure utilities.

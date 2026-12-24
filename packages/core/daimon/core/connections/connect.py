@@ -330,7 +330,6 @@ async def _answer(
                 name=row.target,
                 url=row.mcp_server_url or "",
                 sign_in=shown.sign_in,
-                changes="ask",
             )
             if isinstance(made, Refused):
                 raise _Stop(made.text)

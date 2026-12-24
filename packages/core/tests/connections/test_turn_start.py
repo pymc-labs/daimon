@@ -53,7 +53,7 @@ from structlog.testing import capture_logs
 from .test_agent_use import DM
 
 AGENT = "ag_asker"
-LINE = "You have docs: use_tool to read, make_change to change."
+LINE = "You have docs: use_tool, or make_change for one that asks first."
 CONTEXT = tool("context", reads=True, prompt="string", session="string")
 
 
@@ -232,14 +232,14 @@ async def test_the_line_says_only_what_works_here(chat: Chat) -> None:
         return await connections_line(chat.sessions, chat.settings, chat.turn(place), **more)
 
     run = replace(DM, entry="routine", attended=False)
-    assert "You have docs: use_tool to read.\n" in await line(run), "nobody approves a change"
+    assert "You have docs: use_tool.\n" in await line(run), "nobody is there to say yes"
     assert await line(run, only={"other"}) == "", "a step's tool list leaves it out"
     assert await line(replace(DM, held="100")) == "", "people from outside read it"
     nobody = chat.turn(run, person=None)
     assert await connections_line(chat.sessions, chat.settings, nobody) == "", "for nobody"
 
 
-async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
+async def test_a_routines_run_is_told_what_it_may_use(chat: Chat) -> None:
     async with chat.sessions.begin() as session:
         row = await create_routine(
             session, tenant_id=chat.tenant.id, created_by_user_id="writer", agent_id=AGENT,
@@ -247,7 +247,7 @@ async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
             destination_kind="channel", destination_id="100",
         )  # fmt: skip
     where: dict[str, Any] = {"platform": "discord", "agent_id": AGENT}
-    assert "You have docs: use_tool to read.\n" in await routine_line(
+    assert "You have docs: use_tool.\n" in await routine_line(
         chat.sessions, chat.settings, row, **where
     )
     held = await routine_line(chat.sessions, chat.settings, row, **where, held="100")
@@ -255,9 +255,9 @@ async def test_a_routines_run_is_told_what_it_may_read(chat: Chat) -> None:
 
 
 @pytest.mark.parametrize("room", [None, "channel"])
-async def test_an_agent_chat_is_told_what_it_may_read(chat: Chat, room: str | None) -> None:
+async def test_an_agent_chat_is_told_what_it_may_use(chat: Chat, room: str | None) -> None:
     line = await agent_chat_line(
         chat.sessions, chat.settings, tenant_id=chat.tenant.id, person=chat.writer.id, agent_id=AGENT,
         platform="discord", room=room,
     )  # fmt: skip
-    assert "You have docs: use_tool to read.\n" in line, line
+    assert "You have docs: use_tool.\n" in line, line

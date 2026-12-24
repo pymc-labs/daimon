@@ -15,11 +15,12 @@ from typing import Any, Literal, cast
 
 import daimon.core.connections.calls as calls_module
 import pytest
-from daimon.core._models import Space
+from daimon.core._models import ConnectionTool, Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
 from daimon.core.connections import calls, model, upstream
+from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.given_context import GivenContext
@@ -44,8 +45,15 @@ from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from daimon.testing.shared_connections import FakeServer, share_connection, tool
+from daimon.testing.shared_connections import (
+    LEVEL_TABLE,
+    WAYS,
+    FakeServer,
+    share_connection,
+    tool,
+)
 from daimon.testing.shared_helpers import settings as make_settings
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD
@@ -143,6 +151,84 @@ def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() ->
         "core/connections/connect.py",
         "adapters/mcp/tools/connection_use.py",
     }
+
+
+#: Who uses a connection's tool, each naming how it calls. Every one of them ends in `calls`,
+#: whose answers are held against the table of levels below; the wording of the two servers'
+#: tools, and what a coding tool lists, is in the MCP adapter's own tests.
+USERS = {
+    "core/connections/given_context.py",
+    "core/workflows/tool_client.py",
+    "adapters/mcp/connection_tools.py",
+    "adapters/mcp/watch_polling.py",
+}
+
+
+def test_what_a_tool_s_level_lets_it_do_is_decided_in_one_place() -> None:
+    assert _calling("decide_level") == {"core/connections/decide.py"}
+    assert _calling("decide_call") - {"core/turn/approvals.py"} == {
+        "core/connections/calls.py",
+        "core/connections/review.py",
+        "core/workflows/connected.py",
+    }, "`turn/approvals.py` has a function of its own by that name"
+    company_data = {"adapters/mcp/tools/agent_company_data.py"}
+    assert _calling("calls.call") - company_data == USERS, "its `calls` is the usage record"
+
+
+async def _allow(*_: object) -> str:
+    return "allow"
+
+
+async def test_every_use_of_a_tool_goes_by_its_level(committing_sessionmaker: Sessions) -> None:
+    """The table, through each way a person's coding tool, an agent and Daimon itself use a tool,
+    and through the lists each of them gets."""
+    names = {f"{level}_{kind}": (level, kind) for level, kind in LEVEL_TABLE}
+    async with committing_sessionmaker.begin() as s:
+        tenant = await make_tenant(s)
+        asker = await _member(s, tenant, MEMBER)
+    held = await share_connection(
+        committing_sessionmaker, make_settings(), tenant_id=tenant.id,
+        server=FakeServer([tool(name, reads=kind == "read") for name, (_, kind) in names.items()]),
+    )  # fmt: skip
+    for name, (level, _) in names.items():
+        if level is not None:
+            await held.set_level(name, level)
+    async with committing_sessionmaker.begin() as s:
+        await s.execute(
+            update(ConnectionTool).where(ConnectionTool.name.like("None%")).values(level=None)
+        )
+    person = Person(tenant.id, asker, "discord", MEMBER)
+    place = CallPlace(
+        tenant.id, "turn", "discord", "dm", asker, MEMBER, None, attended=True
+    )  # fmt: skip
+    turn = AgentTurn(place, AGENT, person, "t", own=True, asked=True)
+    alone = replace(turn, place=replace(place, attended=False), own=False, asked=False)
+    allow = cast("calls.Verdict", _allow)
+    callers: dict[str, calls.Caller] = {
+        "app": person,
+        "agent": calls.ByAgent(turn, allow),
+        "alone": calls.ByAgent(alone, allow),
+        "approved": calls.ByAgent(alone, allow, approved=True),
+    }
+
+    for name, row in names.items():
+        found: dict[str, str] = {}
+        for way in WAYS:
+            who, via = way.split()
+            await calls.call(held.deps, callers[who], "docs", name, {}, via=cast("calls.Via", via))
+            found[way] = (await held.records())[-1][1]
+        assert found == LEVEL_TABLE[row], name
+        read = await calls.readable(held.deps, callers["alone"], "docs", name)
+        ran = LEVEL_TABLE[row]["alone read"] == "ran"
+        assert isinstance(read, model.Refused | upstream.Refused) is not ran, name
+
+    (reach,) = await reachable(held.sessions, person, now=datetime.now(UTC))
+    for who in ("app", "agent"):
+        listed = await calls.list_tools(held.deps, callers[who], reach)
+        assert isinstance(listed, list)
+        assert {t.name for t in listed} == {
+            name for name, row in names.items() if LEVEL_TABLE[row][f"{who} make_change"] == "ran"
+        }, who
 
 
 # ---- The two tables, against every caller -------------------------------------------------------

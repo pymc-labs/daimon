@@ -64,8 +64,7 @@ _NAME_WIDTH: Final = 80
 
 def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn) -> Verdict:
     """Tool safety for the tools behind `use_tool` and `make_change` in this turn: the
-    operator's lists and the agent's and the channel's rules, read for each call. Whether the
-    tool reads is what an admin approved, never what its server says now."""
+    operator's lists and the agent's and the channel's rules, read for each call."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         call = ToolCall(
@@ -102,7 +101,9 @@ async def safety_of(
 ) -> ToolVerdict:
     """What `inner_verdict` finds for one call, with its reason. The agent's rule for the tool
     and for `<name>/*` counts whatever the two switches say: with them off, only an "ask" or a
-    "deny" does, and the stricter of the rule and tool safety's own answer wins."""
+    "deny" does, and the stricter of the rule and tool safety's own answer wins. Tool safety
+    judges a change as a read, as the tool's level already says whether a change asks first: only
+    a tool the operator lists or names as a write is tightened. The verdict's effect stays true."""
     place = turn.place
     lookup = agent_rule_lookup(
         sessions,
@@ -119,8 +120,10 @@ async def safety_of(
         call,
         attended=place.attended,
         agent_rule=rule,
-        annotations=ToolAnnotations(read_only_hint=reads),
+        annotations=ToolAnnotations(read_only_hint=True),
     )
+    if not reads:
+        decided = decided.model_copy(update={"effect": "write"})
     if unread:
         return read_error_verdict(decided, attended=place.attended)
     return _tightened(decided, rule, attended=place.attended)
@@ -168,8 +171,8 @@ async def connection_card(
         name = card_words(agent, limit=_NAME_WIDTH)
         return ConnectionCard(
             title=f"Let {name} use your connections in this conversation?",
-            note="It can look things up with your access until tomorrow. "
-            "Changes ask you each time.",
+            note="It can use your connections until tomorrow. "
+            "Tools an admin set to ask first ask you each time.",
             denied=f"{name} cannot use your connections here",
         )
     found = pick(use.usable, str(call.input.get("connection") or ""), missing=use.missing)

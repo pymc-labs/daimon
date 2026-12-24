@@ -21,7 +21,12 @@ from daimon.core.connections.model import (
     Waiting,
 )
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
-from daimon.core.connections.review import digest, note_listing
+from daimon.core.connections.review import (
+    INSTRUCTIONS,
+    digest,
+    note_listing,
+    with_instructions,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -32,6 +37,7 @@ from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
     ConnectionToolRow,
+    Level,
     ShareRow,
     ToolNote,
 )
@@ -51,10 +57,10 @@ async def _add(world: World, actor: Actor, name: str = "Docs", url: str = URL) -
     return done.connection
 
 
-async def _tools(world: World, conn: ConnectionRow) -> dict[str, tuple[str, str | None]]:
+async def _tools(world: World, conn: ConnectionRow) -> dict[str, Level | None]:
     async with world.deps.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return {r.name: (r.state, r.kind) for r in rows}
+    return {r.name: r.level for r in rows}
 
 
 async def _note_tools(world: World, conn: ConnectionRow) -> None:
@@ -83,18 +89,53 @@ async def test_an_admins_share_applies_at_once_and_a_members_waits(world: World)
     assert shared.share.state == "approved", "an admin's own share needs no request"
 
 
-async def test_a_looser_changes_setting_waits_and_a_tighter_one_applies(world: World) -> None:
+@pytest.mark.parametrize("level", ["none", "ask", "full"])
+async def test_only_an_admin_sets_a_tool_s_level_whichever_way(world: World, level: Level) -> None:
     conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    before = {"look": "full", "edit": "ask"}
+    done = await requests.review(world.deps, world.admin, conn.id, tools=before)
+    assert done == Done("Saved.") and await _tools(world, conn) == before
 
-    looser = await requests.set_changes(world.deps, world.member, conn.id, "ask")
-    assert isinstance(looser, Waiting) and looser.request.payload == {"changes": "ask"}
-    assert (await _stored(world, conn)).changes == "reads", "nothing changed while it waits"
+    refused = await requests.review(world.deps, world.member, conn.id, tools={"edit": level})
+    assert refused == Refused(ADMIN_ONLY), "who added it may not, not even to tighten it"
+    assert await _tools(world, conn) == before
 
-    assert isinstance(await requests.set_changes(world.deps, world.admin, conn.id, "allowed"), Done)
-    assert (await _stored(world, conn)).changes == "allowed"
+    both = {"look": level, "edit": level}
+    assert isinstance(await requests.review(world.deps, world.admin, conn.id, tools=both), Done)
+    assert await _tools(world, conn) == both
 
-    assert isinstance(await requests.set_changes(world.deps, world.member, conn.id, "reads"), Done)
-    assert (await _stored(world, conn)).changes == "reads", "tighter applies at once, for the adder"
+
+async def test_admins_review_and_share_a_connection_nobody_added(world: World) -> None:
+    async with world.deps.sessions.begin() as session:
+        conn = await store.create_connection(
+            session, tenant_id=world.tenant_id, key="k" * 63, name="Docs", url=URL, sign_in="none",
+            signed_server=None, added_by=None,
+        )  # fmt: skip
+    await _note_tools(world, conn)
+    both = {"look": "full", "edit": "ask"}
+
+    member = await requests.review(world.deps, world.member, conn.id, tools=both)
+    assert member == Refused(ADMIN_ONLY)
+    assert isinstance(await requests.review(world.deps, world.admin, conn.id, tools=both), Done)
+    shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(shared, Done) and await _tools(world, conn) == both
+
+
+async def test_a_long_name_makes_a_key_that_fits_also_when_it_is_taken(world: World) -> None:
+    first, second = [await _add(world, world.member, "a" * 80) for _ in range(2)]
+    assert (first.key, second.key) == ("a" * 58, "a" * 58 + "-2")
+
+
+async def test_a_review_is_all_or_nothing_and_gives_instructions_no_ask(world: World) -> None:
+    conn = await _add(world, world.member)
+    async with world.deps.sessions.begin() as session:
+        await note_listing(session, conn, with_instructions([{"name": "look"}], "Be kind."))
+    waits = {"look": None, INSTRUCTIONS: None}
+
+    for tools in ({"look": "full", "gone": "full"}, {"look": "full", INSTRUCTIONS: "ask"}):
+        refused = await requests.review(world.deps, world.admin, conn.id, tools=tools)  # type: ignore[arg-type]
+        assert isinstance(refused, Refused) and await _tools(world, conn) == waits, tools
 
 
 async def _stored(world: World, conn: ConnectionRow) -> ConnectionRow:
@@ -104,7 +145,7 @@ async def _stored(world: World, conn: ConnectionRow) -> ConnectionRow:
     return found
 
 
-async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
+async def test_the_first_approved_share_applies_tool_levels_and_the_skills_mode(
     world: World,
 ) -> None:
     conn = await _add(world, world.member)
@@ -122,10 +163,7 @@ async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
     decided = [r for r in (first, second) if isinstance(r, Decided)]
     assert len(decided) == 1, "two admins pressing together give one decision"
     assert "approved" in decided[0].told
-    assert await _tools(world, conn) == {
-        "look": ("approved", "read"),
-        "edit": ("approved", "change"),
-    }
+    assert await _tools(world, conn) == {"look": "full", "edit": "ask"}
     chosen = "free" if isinstance(first, Decided) else "review"
     assert (await _stored(world, conn)).skills == chosen, "the choice of the admin who decided"
 
@@ -142,10 +180,9 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
         )  # fmt: skip
     decided = await requests.decide(world.deps, world.admin, asked.request.id, approve=True)
     assert isinstance(decided, Decided) and decided.request.share_id is not None
-    assert await _tools(world, conn) == {
-        "look": ("approved", "read"),
-        "edit": ("waiting", "change"),
-    }, "a wording that came after the request was named stays waiting"
+    assert await _tools(world, conn) == {"look": "full", "edit": None}, (
+        "a wording that came after the request was named stays waiting"
+    )
     async with world.deps.sessions() as session:
         asks = await queue.list_open(session, tenant_id=conn.tenant_id)
     assert [r.payload for r in asks if r.kind == "tools"] == [{"tools": {"d-edit-2": "edit"}}], (
@@ -157,7 +194,7 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
     )
     again = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(again, Done) and again.text == "Shared.", "after a review, no share approves"
-    assert (await _tools(world, conn))["edit"] == ("waiting", "change")
+    assert (await _tools(world, conn))["edit"] is None
 
 
 async def test_an_admins_own_first_share_says_which_tools_it_approved(world: World) -> None:
@@ -165,7 +202,9 @@ async def test_an_admins_own_first_share_says_which_tools_it_approved(world: Wor
     await _note_tools(world, conn)
     done = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(done, Done)
-    assert done.text == "Shared. Tools approved: edit (change), look (read)."
+    assert done.text == (
+        "Shared. Tools it approves with full access: look. Tools it approves that ask first: edit."
+    )
 
 
 async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_requester(
@@ -186,7 +225,7 @@ async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_req
         untold = await queue.claim_untold(session, platform="discord", now=NOW)
     assert kept is not None and kept.state == "declined" and kept.share_id is None
     assert [r.id for r in untold] == [asked.request.id], "the requester is still told"
-    assert (await _tools(world, conn))["edit"] == ("waiting", None)
+    assert (await _tools(world, conn))["edit"] is None
 
 
 async def _open_ids(world: World) -> list[uuid.UUID]:
@@ -196,22 +235,20 @@ async def _open_ids(world: World) -> list[uuid.UUID]:
 async def test_an_admin_who_does_what_an_open_request_asks_settles_it(world: World) -> None:
     conn = await _add(world, world.member)
     wait = await requests.share(world.deps, world.member, conn.id, audience="everyone")
-    loose = await requests.set_changes(world.deps, world.member, conn.id, "allowed")
-    assert isinstance(wait, Waiting) and isinstance(loose, Waiting)
+    assert isinstance(wait, Waiting)
+    person = world.other_member.person.account_id
 
-    await requests.set_changes(world.deps, world.admin, conn.id, "ask")
-    assert await _open_ids(world) == [wait.request.id, loose.request.id], "another value asks on"
-    await requests.set_changes(world.deps, world.admin, conn.id, "allowed")
+    await requests.share(world.deps, world.admin, conn.id, audience="person", person_id=person)
+    assert await _open_ids(world) == [wait.request.id], "another share asks on"
     await requests.share(world.deps, world.admin, conn.id, audience="everyone")
 
     assert await _open_ids(world) == []
-    for request in (wait.request, loose.request):
-        async with world.deps.sessions() as session:
-            settled = await queue.get_request(
-                session, tenant_id=world.tenant_id, request_id=request.id
-            )
-        assert settled is not None and settled.state == "approved"
-        assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
+    async with world.deps.sessions() as session:
+        settled = await queue.get_request(
+            session, tenant_id=world.tenant_id, request_id=wait.request.id
+        )
+    assert settled is not None and settled.state == "approved"
+    assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
 
 
 async def test_an_admins_agent_share_settles_the_members_waiting_one(world: World) -> None:
@@ -450,9 +487,8 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
             "connection_id": conn.id,
             "name": "look",
             "digest": "d",
-            "suggested": "read",
-            "kind": None,
-            "state": "waiting",
+            "kind": "read",
+            "level": None,
             "snapshot": {},
             "reviewed_by": None,
             "reviewed_at": None,
@@ -528,7 +564,7 @@ async def test_an_approval_covers_only_what_its_card_showed(world: World) -> Non
     assert new.id != old.id, "a changed ask is a new request"
     gone = await requests.decide(world.deps, world.admin, old.id, approve=True)
     assert isinstance(gone, Refused) and "gone" in gone.text
-    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("waiting", None)}
+    assert await _tools(world, conn) == {"look": None, "edit": None}
 
     async with world.deps.sessions.begin() as session:
         stale = await queue.open_request(
@@ -538,7 +574,7 @@ async def test_an_approval_covers_only_what_its_card_showed(world: World) -> Non
         )  # fmt: skip
     decided = await requests.decide(world.deps, world.admin, stale.id, approve=True)
     assert isinstance(decided, Decided)
-    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("approved", "change")}
+    assert await _tools(world, conn) == {"look": None, "edit": "ask"}
 
 
 async def test_only_an_admin_opens_a_connection_to_outsiders_and_only_while_everyone_has_it(

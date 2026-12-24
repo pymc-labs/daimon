@@ -8885,9 +8885,8 @@ class Connection(Base):
     __tablename__ = "connections"
     __table_args__ = (
         UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
-        CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
+        CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("sign_in", ("none", "key", "person", "signed"), "connections"),
-        _one_of("changes", ("reads", "ask", "allowed"), "connections"),
         _one_of("skills", ("review", "free"), "connections"),
         CheckConstraint(
             "sign_in != 'signed' OR signed_server IS NOT NULL",
@@ -8903,7 +8902,6 @@ class Connection(Base):
     sign_in: Mapped[str]
     signed_server: Mapped[str | None]
     key_ciphertext: Mapped[bytes | None]
-    changes: Mapped[str] = mapped_column(server_default="reads")
     skills: Mapped[str] = mapped_column(server_default="review")
     paused: Mapped[FalseFlag]
     reviewed: Mapped[FalseFlag]
@@ -8968,18 +8966,14 @@ class ConnectionShare(Base):
 class ConnectionTool(Base):
     """One wording of a tool a connection lists, as an admin reviews it. `digest` hashes its
     name, description and input schema: each wording is reviewed once, and a new one waits.
-    `suggested` is what the server's own hints say; `kind` is what the admin decided, the same
-    on every wording of the tool."""
+    `kind` is what the server's own mark says, else its name. `level` is what the admin decided:
+    no access, ask first or full access; empty while it waits for one."""
 
     __tablename__ = "connection_tools"
     __table_args__ = (
         PrimaryKeyConstraint("connection_id", "name", "digest", name="pk_connection_tools"),
-        _one_of("suggested", ("read", "change"), "connection_tools"),
-        _one_of("kind", ("read", "change"), "connection_tools", nullable=True),
-        _one_of("state", ("waiting", "approved", "off"), "connection_tools"),
-        CheckConstraint(
-            "state <> 'approved' OR kind IS NOT NULL", name="ck_connection_tools_approved_kind"
-        ),
+        _one_of("kind", ("read", "change"), "connection_tools"),
+        _one_of("level", ("none", "ask", "full"), "connection_tools", nullable=True),
     )
 
     tenant_id: Mapped[TenantFK]
@@ -8988,9 +8982,8 @@ class ConnectionTool(Base):
     )
     name: Mapped[str]
     digest: Mapped[str]
-    suggested: Mapped[str]
-    kind: Mapped[str | None]
-    state: Mapped[str] = mapped_column(server_default="waiting")
+    kind: Mapped[str]
+    level: Mapped[str | None]
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
     reviewed_by: Mapped[AccountSetNull]
     reviewed_at: Mapped[datetime | None]
@@ -9019,8 +9012,8 @@ class ConnectionSkill(Base):
 
 
 class ConnectionRequest(Base):
-    """A decision an admin is asked to make about a connection: a share, a looser `changes`
-    setting, new tools or new skills. `requested_by` is NULL when Daimon raised it (tools,
+    """A decision an admin is asked to make about a connection: a share, new tools or
+    new skills. `requested_by` is NULL when Daimon raised it (tools,
     skills). At most one is open per connection, kind and share. A declined share request keeps
     its row with `share_id` cleared, so the requester is still told. `retry_at` holds back a card
     or an answer that could not go out yet; `no_admin_at` is when the requester was told no admin
@@ -9039,7 +9032,7 @@ class ConnectionRequest(Base):
             postgresql_nulls_not_distinct=True,
         ),
         Index("ix_connection_requests_state", "tenant_id", "state"),
-        _one_of("kind", ("share", "changes", "tools", "skills"), "connection_requests"),
+        _one_of("kind", ("share", "tools", "skills"), "connection_requests"),
         _one_of("state", ("open", "approved", "declined"), "connection_requests"),
         CheckConstraint(
             "(kind = 'share' OR share_id IS NULL)"

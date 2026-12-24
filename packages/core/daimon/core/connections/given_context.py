@@ -2,7 +2,7 @@
 caller names, as every message would else go to each shared server that offers one.
 
 A named connection that Daimon reaches with its own key, or with none, is asked like a server
-in the agent's definition, when an admin approved its context tool as a read. The call goes
+in the agent's definition, when its context tool is a read an admin gave full access. The call goes
 through `connections.calls`, so a pause, a review and the call record hold for it. One that
 people sign in to themselves is not asked: the message would go out in a person's name.
 """
@@ -97,12 +97,12 @@ class GivenContext:
         )
 
     async def _offers(self, reach: Reach) -> bool:
-        """Whether an admin approved the context tool as a read, so nothing else is dialled."""
+        """Whether the context tool is a read with full access, so nothing else is dialled."""
         conn = reach.connection
         async with self.deps.upstream.sessions() as session:
             rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         return any(
-            row.name == self.settings.tool and row.state == "approved" and row.kind == "read"
+            row.name == self.settings.tool and row.level == "full" and row.kind == "read"
             for row in rows
         )
 

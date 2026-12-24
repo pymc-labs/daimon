@@ -56,18 +56,11 @@ CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
 
 _ASKS: Final[dict[str, str]] = {
     "share": "Share a connection",
-    "changes": "Let a connection make more changes",
     "tools": "Review new tools",
     "skills": "Review new skills",
 }
 #: A chat message holds about 4,000 characters; a longer card is never sent.
-_LIST_CHARS: Final = 2000
-_DETAIL: Final[dict[str, str]] = {
-    "share": "Share with",
-    "changes": "Setting",
-    "tools": "New tools",
-    "skills": "New skills",
-}
+_LIST_CHARS: Final = 1000
 
 
 def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, Action] | None:
@@ -111,11 +104,12 @@ def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | Non
                 f"Others would use {owner}'s key" if owner else "Others would use the saved key"
             )
     if entry.request.kind == "share":
-        facts.append(f"{_DETAIL['share']}: {inbox.audience(entry, who=who)}")
-        if entry.tools:
-            facts.append(f"{inbox.TOOLS_IT_APPROVES}: {_fit(inbox.tool_list(entry.tools))}")
+        facts.append(f"Share with: {inbox.audience(entry, who=who)}")
+        facts += map(_fit, inbox.tool_lines(inbox.TOOLS_IT_APPROVES, entry.tools))
+    elif entry.request.kind == "tools":
+        facts += map(_fit, inbox.tool_lines("New tools", entry.tools))
     elif what := inbox.detail(entry, who=who):
-        facts.append(f"{_DETAIL[entry.request.kind]}: {_fit(what)}")
+        facts.append(f"New skills: {_fit(what)}")
     return facts
 
 

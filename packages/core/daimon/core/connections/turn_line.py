@@ -35,7 +35,7 @@ _NAMES = 8
 def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = None) -> str:
     """The line, empty where nothing can be used now without a question. `only` is what a
     workflow step's tool list leaves. Past `_NAMES` it counts the rest. Where nobody is there to
-    approve a change, only reads are named."""
+    say yes, only what never asks first is named."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
@@ -47,7 +47,7 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
         names if len(names) <= _NAMES else [*names[:_NAMES], f"{len(names) - _NAMES} more"]
     )
     have = f"{', '.join(head)} and {last}" if head else last
-    how = "use_tool to read, make_change to change" if attended else "use_tool to read"
+    how = "use_tool, or make_change for one that asks first" if attended else "use_tool"
     return f"<connections>\nYou have {have}: {how}.\n</connections>\n\n"
 
 

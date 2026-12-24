@@ -7,7 +7,11 @@ from datetime import UTC, datetime
 
 from daimon.core._models import Space
 from daimon.core.connections.model import Reach
-from daimon.core.stores.connections import Audience, Changes, ConnectionRow, ShareRow
+from daimon.core.stores.connections import (
+    Audience,
+    ConnectionRow,
+    ShareRow,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -15,7 +19,6 @@ NOW = datetime(2030, 1, 1, tzinfo=UTC)
 
 def connection(
     *,
-    changes: Changes = "reads",
     paused: bool = False,
     skills: str = "review",
     added_by: uuid.UUID | None = None,
@@ -30,7 +33,6 @@ def connection(
             "sign_in": "none",
             "signed_server": None,
             "key_ciphertext": None,
-            "changes": changes,
             "skills": skills,
             "paused": paused,
             "added_by": added_by,

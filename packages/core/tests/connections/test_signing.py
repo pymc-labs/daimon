@@ -62,7 +62,6 @@ def _conn(signed_server: str | None = "records") -> ConnectionRow:
         sign_in="signed",
         signed_server=signed_server,
         key_ciphertext=None,
-        changes="reads",
         skills="review",
         paused=False,
         added_by=None,

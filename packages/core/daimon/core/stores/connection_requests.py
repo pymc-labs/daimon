@@ -1,7 +1,7 @@
 """Store for connection requests: a decision an admin is asked to make about a connection.
 
-A request is a share, a looser `changes` setting, tools that wait for review or skills that
-wait for approval. One is open per connection, kind and share (`open_request` refreshes it).
+A request is a share, tools that wait for review or skills that wait for approval. One is open per
+connection, kind and share (`open_request` refreshes it).
 Cards and the requester's notice follow the publish-request pattern: `claim_uncarded` and
 `claim_untold` hand each round's work to one worker, `unclaim` gives it back.
 
@@ -27,7 +27,7 @@ TABLES: Final[tuple[str, ...]] = ("connection_requests",)
 #: How long after its decision a requester who asked outside chat is still told it.
 TELL_FOR = timedelta(days=1)
 
-RequestKind = Literal["share", "changes", "tools", "skills"]
+RequestKind = Literal["share", "tools", "skills"]
 RequestState = Literal["open", "approved", "declined"]
 
 
@@ -173,12 +173,11 @@ async def approve_open(
     kind: RequestKind,
     connection_id: uuid.UUID | None,
     share_id: uuid.UUID | None = None,
-    payload: dict[str, Any] | None = None,
     by: uuid.UUID,
     now: datetime,
 ) -> ConnectionRequestRow | None:
     """Mark approved the open request that asks what an admin just did directly, so its
-    requester is told. `payload` None matches any. None when no such request is open."""
+    requester is told. None when no such request is open."""
     stmt = update(ConnectionRequest).where(
         ConnectionRequest.tenant_id == tenant_id,
         ConnectionRequest.state == "open",
@@ -186,8 +185,6 @@ async def approve_open(
         ConnectionRequest.connection_id.is_not_distinct_from(connection_id),
         ConnectionRequest.share_id.is_not_distinct_from(share_id),
     )
-    if payload is not None:
-        stmt = stmt.where(ConnectionRequest.payload == payload)
     orm = await session.scalar(
         stmt.values(state="approved", decided_by=by, decided_at=now).returning(ConnectionRequest)
     )

@@ -126,12 +126,12 @@ class Scene:
         async with self.deps.upstream.sessions() as session:
             return set(await connection_consents.held(session, key, now=datetime.now(UTC)))
 
-    async def tool_states(self) -> dict[str, str]:
+    async def tool_levels(self) -> dict[str, store.Level | None]:
         conn = await self.connection()
         assert conn is not None
         async with self.deps.upstream.sessions() as session:
             rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        return {row.name: row.state for row in rows}
+        return {row.name: row.level for row in rows}
 
     async def open(self) -> list[Any]:
         async with self.deps.upstream.sessions() as session:
@@ -190,11 +190,11 @@ async def test_one_card_connects_it_for_the_person_alone_and_the_work_goes_on(
 
     assert (step.kind, step.state) == ("done", "applied"), step
     conn = await scene.connection()
-    assert conn is not None and (conn.changes, conn.sign_in) == ("ask", wants)
+    assert conn is not None and conn.sign_in == wants
     assert conn.added_by == actor.person.account_id and not conn.reviewed
     async with scene.deps.upstream.sessions() as session:
         assert await store.list_shares(session, tenant_id=conn.tenant_id) == [], "theirs alone"
-    assert await scene.tool_states() == {"find_bug": "waiting", "file_bug": "waiting"}
+    assert await scene.tool_levels() == {"find_bug": None, "file_bug": None}
     assert await scene.open() == [], "no admin is asked: nobody else has it"
     assert await scene.goes_on() == [(actor.person.account_id, "t-1", WORK, True)]
     assert await scene.yeses(actor) == ({conn.id} if private else set()), "never for all"
@@ -348,7 +348,7 @@ async def test_five_hundred_tools_leave_the_card_short_and_none_approved(scene: 
     text = card_text(card_for_request(row, state="requested"))
     assert len(text) < 1000
     assert (await scene.press(admin, row)).kind == "done"
-    assert set((await scene.tool_states()).values()) == {"waiting"}
+    assert set((await scene.tool_levels()).values()) == {None}
 
 
 async def test_a_server_that_went_down_does_not_hold_the_press(scene: Scene) -> None:

@@ -31,7 +31,7 @@ from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores import connections as store
-from daimon.core.stores.connections import Changes, ConnectionRow, ConnectionToolRow, SkillsMode
+from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow, Level, SkillsMode
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.platform_names import KnownName, get_user_names
 from daimon.core.stores.spaces import space_ids
@@ -45,7 +45,7 @@ WHICH_AGENT: Final = (
     "Nothing was done."
 )
 NO_SPACE: Final = "No Space has that name. Check the name."
-NOTHING_NAMED: Final = "Say what to change: changes, skills, paused or outside."
+NOTHING_NAMED: Final = "Say what to change: skills, paused or outside."
 CHOOSE: Final = "Choose who to share with."
 _WAITS: Final = "An admin decides it before it applies."
 _FROM_A_CODING_TOOL: Final = "They can use it from their coding tool."
@@ -67,7 +67,6 @@ class _Input(BaseModel):
 
 class _Change(_Input):
     connection: str
-    changes: Changes | None = None
     skills: SkillsMode | None = None
     paused: bool | None = None
     outside: bool | None = None
@@ -89,9 +88,7 @@ class _Share(_Audience):
 
 class _Review(_Input):
     connection: str
-    reads: tuple[str, ...] = ()
-    changes: tuple[str, ...] = ()
-    off: tuple[str, ...] = ()
+    tools: dict[str, Level] = Field(default_factory=dict[str, Level])
     skills: tuple[str, ...] = ()
 
 
@@ -152,9 +149,9 @@ class _Reading:
             said.append(f"the Space {_words(sent.space)}")
         return said or Refused(CHOOSE)
 
-    async def tools(self, conn: ConnectionRow) -> list[ConnectionToolRow]:
+    async def waiting(self, conn: ConnectionRow) -> list[ConnectionToolRow]:
         async with self.sessions() as session:
-            return await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+            return await requests.waiting_tools(session, conn)
 
     async def holders(self, conn: ConnectionRow) -> str:
         """Who has the connection today: what a change to it changes for them."""
@@ -195,12 +192,8 @@ def _person(user_id: str, known: KnownName | None) -> str:
     return _words(known.label) + (f" ({_words(handle)})" if handle else "")
 
 
-def _can(conn: ConnectionRow, changes: Changes | None = None) -> str:
-    return f"{_name(conn.name)} can {inbox.CHANGES_WORDS[changes or conn.changes]}."
-
-
-def _approves(tools: Sequence[ConnectionToolRow]) -> list[str]:
-    return [f"{inbox.TOOLS_IT_APPROVES}: {_words(inbox.tool_list(tools))}."] if tools else []
+def _tools(label: str, tools: Sequence[ConnectionToolRow]) -> list[str]:
+    return [f"{_words(line)}." for line in inbox.tool_lines(label, tools)]
 
 
 def _named(label: str, names: Sequence[str]) -> list[str]:
@@ -217,13 +210,9 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
         return conn
     if (sent.skills is not None or sent.outside is not None) and not on.actor.admin:
         return Refused(ADMIN_ONLY)
-    if (sent.changes, sent.skills, sent.paused, sent.outside) == (None, None, None, None):
+    if (sent.skills, sent.paused, sent.outside) == (None, None, None):
         return Refused(NOTHING_NAMED)
     lines: list[str] = []
-    if sent.changes is not None:
-        lines.append(f"{_can(conn, sent.changes)} Today it can {_today(conn)}.")
-        if requests.loosens(conn, sent.changes) and not on.actor.admin:
-            lines.append(_WAITS)
     if sent.skills is not None:
         free = sent.skills == "free"
         lines.append(_FREE_SKILLS if free else "New skills wait for a review.")
@@ -235,10 +224,6 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
         lines.append(_OUTSIDE if sent.outside else _NOT_OUTSIDE)
     name = _name(conn.name)
     return _card(f"Change {name}?", f"{name} not changed", [*lines, await on.holders(conn)])
-
-
-def _today(conn: ConnectionRow) -> str:
-    return inbox.CHANGES_WORDS[conn.changes]
 
 
 async def _remove(on: _Reading, sent: _Remove) -> ConnectionCard | Refused:
@@ -257,15 +242,14 @@ async def _share(on: _Reading, sent: _Share) -> ConnectionCard | Refused:
     who = await on.audience(sent)
     if isinstance(who, Refused):
         return who
-    waiting = [] if conn.reviewed else [t for t in await on.tools(conn) if t.state == "waiting"]
+    waiting = [] if conn.reviewed else await on.waiting(conn)
     name = _name(conn.name)
     return _card(
         f"Share {name}?",
         f"{name} not shared",
         [
             f"With: {', '.join(who)}.",
-            _can(conn),
-            *_approves(waiting),
+            *_tools(inbox.TOOLS_IT_APPROVES, waiting),
             *(() if on.actor.admin else (_WAITS,)),
         ],
     )
@@ -278,9 +262,7 @@ async def _review(on: _Reading, sent: _Review) -> ConnectionCard | Refused:
     if isinstance(conn, Refused):
         return conn
     async with on.sessions() as session:
-        found = await requests.reviewed(
-            session, conn, reads=sent.reads, changes=sent.changes, off=sent.off, skills=sent.skills
-        )
+        found = await requests.reviewed(session, conn, tools=sent.tools, skills=sent.skills)
     if isinstance(found, Refused):
         return found
     name = _name(conn.name)
@@ -288,11 +270,8 @@ async def _review(on: _Reading, sent: _Review) -> ConnectionCard | Refused:
         f"Review {name}?",
         f"{name} not reviewed",
         [
-            *_named("Tools that read", found.named("read")),
-            *_named("Tools that change things", found.named("change")),
-            *_named("Tools turned off", found.named("off")),
+            *_tools("Tools", found.tools),
             *_named("Skills approved", [skill.name for skill in found.skills]),
-            _can(conn),
             await on.holders(conn),
         ],
     )
@@ -324,22 +303,16 @@ async def _decide(on: _Reading, sent: _Decide) -> ConnectionCard | Refused:
 async def _asks(on: _Reading, sent: _Decide, asked: inbox.Asked) -> list[str] | Refused:
     """What one request asks, and what its approval sets off."""
     name, conn = _name(asked.name), asked.connection
-    lines: list[str] = [] if conn is None else [_can(conn)]
+    lines: list[str] = []
     match asked.request.kind:
         case "share":
             who = await _shared_with(on, asked)
             what = name if conn else f"the agent {name}"
-            lines = [f"Share {what} with {who}.", *(lines or [_FROM_A_CODING_TOOL])]
-        case "changes":
-            wanted = asked.request.payload.get("changes")
-            if conn is None or wanted not in inbox.CHANGES_WORDS:
-                return Refused(UNREADABLE)
-            lines = [f"{_can(conn, wanted)} Today it can {_today(conn)}."]
+            lines = [f"Share {what} with {who}.", *([] if conn else [_FROM_A_CODING_TOOL])]
         case "tools" | "skills":
             pass
-    if asked.tools:
-        label = inbox.TOOLS_IT_APPROVES if sent.approve else "Tools asked about"
-        lines.append(f"{label}: {_words(inbox.tool_list(asked.tools))}.")
+    label = inbox.TOOLS_IT_APPROVES if sent.approve else "Tools asked about"
+    lines += _tools(label, asked.tools)
     label = "Skills approved" if sent.approve else "Skills asked about"
     lines += _named(label, [s.name for s in asked.skills])
     if sent.approve and asked.first_share and sent.skills == "free":

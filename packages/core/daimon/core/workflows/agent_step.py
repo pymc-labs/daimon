@@ -465,7 +465,7 @@ def made_in(
 #: Why a proposal waits, in the words its reviewers read.
 _WHY: Final = {
     "untrusted": "Outside data can steer this step.",
-    "agent_rule": "The agent's tool rules ask a person before this tool runs.",
+    "agent_rule": "This tool asks a person before it runs.",
 }
 
 
@@ -579,7 +579,7 @@ def step_decider(
 
                 async def check() -> ToolConfirmationResult:
                     allow = verdict.outcome == "allow"
-                    message = None if allow else refusal_message(inner, verdict)
+                    message = None if allow else found.asks or refusal_message(inner, verdict)
                     return ToolConfirmationResult(allow, message, verdict=verdict)
 
             if own:

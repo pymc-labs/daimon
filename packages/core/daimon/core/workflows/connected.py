@@ -16,10 +16,11 @@ from typing import Final, cast
 from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
+from daimon.core.connections import review
 from daimon.core.connections.agent_safety import safety_of
 from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn, pick
 from daimon.core.connections.decide import decide_call
-from daimon.core.connections.model import Held, Offered, Refused
+from daimon.core.connections.model import Level, Offered, Refused
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
 from daimon.core.stores import identity, tenants, workflows
@@ -107,11 +108,13 @@ async def turn_of_run(
 @dataclass(frozen=True, slots=True)
 class Behind:
     """The tool behind `use_tool` or `make_change`: the call as if its server were attached to
-    the agent, whether an admin approved it as a read, and what tool safety says of it."""
+    the agent, whether it is a read, what tool safety says of it, and `asks`: the refusal where
+    its level asks a person first, as nobody is there in a run."""
 
     call: ToolCall
     reads: bool
     verdict: ToolVerdict
+    asks: str | None = None
 
 
 BehindOf = Callable[[ToolCall], Awaitable[Behind | str]]
@@ -144,23 +147,29 @@ def behind_of(
             rows = await store.list_tools(
                 session, tenant_id=turn.place.tenant_id, connection_id=reach.connection.id
             )
-        mine = [row for row in rows if row.name == name]
-        kinds = {row.kind for row in mine if row.state == "approved" and row.kind is not None}
-        tool: Offered | Held | None = None
-        if kinds:
+        had = [row for row in review.usable(reach, rows) if row.name == name]
+        tool: Offered | None = None
+        if had or any(row.name == name for row in rows):
             # Worded differently for different people, it is a read only where every wording is.
-            tool = Offered(name, "", {}, "read" if kinds == {"read"} else "change")
-        elif mine:
-            tool = Held(name, "off" if all(row.state == "off" for row in mine) else "waiting")
-        decision = decide_call(reach, tool)
+            kind = "read" if had and all(row.kind == "read" for row in had) else "change"
+            off = any(row.name == name and row.level == "none" for row in rows)
+            level: Level | None = "none" if off else None
+            if had:
+                level = review.strictest(row.level for row in had if row.level)
+            tool = Offered(name, "", {}, kind, level)
+        decision = decide_call(reach, tool, "run", app=False)
         if decision.verdict == "refuse":
             return decision.text
-        assert isinstance(tool, Offered), "anything else was refused above"
+        assert tool is not None, "a missing tool was refused above"
         inner = call.model_copy(
             update={"server_name": reach.handle, "tool_name": name, "input": arguments}
         )
         verdict = await safety_of(sm, policy, turn, reach, inner, reads=tool.reads)
-        return Behind(inner, tool.reads, verdict)
+        alone = decide_call(reach, tool, "run", app=False, attended=False)
+        if verdict.outcome != "allow" or alone.verdict == "run":
+            return Behind(inner, tool.reads, verdict)
+        asks = verdict.model_copy(update={"outcome": "deny", "reason": "agent_rule_ask"})
+        return Behind(inner, tool.reads, asks, alone.text)
 
     return behind
 

@@ -35,10 +35,10 @@ TABLES: Final[tuple[str, ...]] = ("connection_shares",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
 SignIn = Literal["none", "key", "person", "signed"]
-Changes = Literal["reads", "ask", "allowed"]
 SkillsMode = Literal["review", "free"]
 ToolKind = Literal["read", "change"]
-ToolState = Literal["waiting", "approved", "off"]
+Level = Literal["none", "ask", "full"]
+"""What a tool may do: nothing, run after a person's yes, or run."""
 SkillState = Literal["waiting", "approved"]
 Audience = Literal["person", "everyone", "space"]
 ShareState = Literal["pending", "approved"]
@@ -63,7 +63,6 @@ class ConnectionRow(BaseModel):
     sign_in: SignIn
     signed_server: str | None
     key_ciphertext: bytes | None = Field(repr=False)
-    changes: Changes
     skills: SkillsMode
     paused: bool
     reviewed: bool = False
@@ -99,9 +98,8 @@ class ConnectionToolRow(BaseModel):
     connection_id: uuid.UUID
     name: str
     digest: str
-    suggested: ToolKind
-    kind: ToolKind | None
-    state: ToolState
+    kind: ToolKind
+    level: Level | None
     snapshot: dict[str, Any]
     reviewed_by: uuid.UUID | None
     reviewed_at: datetime | None
@@ -126,7 +124,7 @@ class ToolNote:
 
     name: str
     digest: str
-    suggested: ToolKind
+    kind: ToolKind
     snapshot: dict[str, Any]
 
 
@@ -152,7 +150,6 @@ async def create_connection(
     url: str,
     sign_in: SignIn,
     signed_server: str | None,
-    changes: Changes = "reads",
     skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
 ) -> ConnectionRow:
@@ -165,7 +162,6 @@ async def create_connection(
         url=url,
         sign_in=sign_in,
         signed_server=signed_server,
-        changes=changes,
         skills=skills,
         added_by=added_by,
     )
@@ -239,12 +235,6 @@ async def set_key(
 ) -> bool:
     """Store the connection's key, already encrypted (`encrypt_token`); None removes it."""
     return await _update_connection(session, tenant_id, connection_id, key_ciphertext=ciphertext)
-
-
-async def set_changes(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, changes: Changes
-) -> bool:
-    return await _update_connection(session, tenant_id, connection_id, changes=changes)
 
 
 async def set_skills_mode(
@@ -472,8 +462,8 @@ async def note_tools(
     listed: Sequence[ToolNote],
 ) -> list[str]:
     """Record what the server lists now. Each wording (digest) of a tool is kept apart and
-    reviewed once: a new one waits, or is off where an admin turned the tool off, and takes
-    the tool's kind; one already kept stays as it is, so another person's wording never takes
+    reviewed once: a new one waits, or has no access where an admin gave the tool none; one
+    already kept stays as it is, so another person's wording never takes
     an approved one away. Returns the names with a new waiting wording. A tool keeps at most
     `WORDINGS` wordings: past that the oldest go, waiting ones first. A tool the server no
     longer lists keeps its rows."""
@@ -486,8 +476,8 @@ async def note_tools(
     for row in rows:
         by_name.setdefault(row.name, []).append(row)
 
-    def state(name: str) -> ToolState:
-        return "off" if any(r.state == "off" for r in by_name.get(name, ())) else "waiting"
+    def level(name: str) -> Level | None:
+        return "none" if any(r.level == "none" for r in by_name.get(name, ())) else None
 
     stmt = (
         insert(ConnectionTool)
@@ -498,20 +488,19 @@ async def note_tools(
                     "connection_id": connection_id,
                     "name": tool.name,
                     "digest": tool.digest,
-                    "suggested": tool.suggested,
-                    "kind": next((r.kind for r in by_name.get(tool.name, ()) if r.kind), None),
-                    "state": state(tool.name),
+                    "kind": tool.kind,
+                    "level": level(tool.name),
                     "snapshot": tool.snapshot,
                 }
                 for tool in new
             ]
         )
         .on_conflict_do_nothing(index_elements=["connection_id", "name", "digest"])
-        .returning(ConnectionTool.name, ConnectionTool.state)
+        .returning(ConnectionTool.name, ConnectionTool.level)
     )
     added = list(await session.execute(stmt))
     for name, _ in added:
-        kept = sorted(by_name.get(name, ()), key=lambda r: (r.state == "approved", r.noted_at))
+        kept = sorted(by_name.get(name, ()), key=lambda r: (r.level is not None, r.noted_at))
         for row in kept[: max(0, len(kept) + 1 - WORDINGS)]:
             await session.execute(
                 delete(ConnectionTool).where(
@@ -520,7 +509,7 @@ async def note_tools(
                     ConnectionTool.digest == row.digest,
                 )
             )
-    return list(dict.fromkeys(name for name, state in added if state == "waiting"))
+    return list(dict.fromkeys(name for name, given in added if given is None))
 
 
 async def set_tool(
@@ -529,27 +518,22 @@ async def set_tool(
     tenant_id: uuid.UUID,
     connection_id: uuid.UUID,
     name: str,
-    state: ToolState,
-    kind: ToolKind | None,
+    level: Level,
     by: uuid.UUID,
     now: datetime,
     digest: str | None = None,
 ) -> bool:
-    """An admin's decision on a tool, for every wording of it, or only the wording `digest`
-    (its kind still goes to every wording: a tool has one kind). `approved` needs a kind;
-    `off` and `waiting` may keep or drop it. False when the tool is not listed."""
+    """An admin's decision on a tool, for every wording of it, or only the wording `digest`; no
+    access holds for every wording. False when the tool is not listed."""
     named = (
         ConnectionTool.tenant_id == tenant_id,
         ConnectionTool.connection_id == connection_id,
         ConnectionTool.name == name,
     )
-    if digest is not None:
-        await session.execute(update(ConnectionTool).where(*named).values(kind=kind))
+    if digest is not None and level != "none":
         named = (*named, ConnectionTool.digest == digest)
     result = await session.execute(
-        update(ConnectionTool)
-        .where(*named)
-        .values(state=state, kind=kind, reviewed_by=by, reviewed_at=now)
+        update(ConnectionTool).where(*named).values(level=level, reviewed_by=by, reviewed_at=now)
     )
     if not _changed(result):
         return False

@@ -1,9 +1,10 @@
 """Connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
-`connections` is one server (its sign-in kind, its stored key, the changes people may make
-through it); `connection_shares` says who reaches a connection or an agent, and waits for an
-admin's approval; `connection_tools` (one row per wording of a tool) and `connection_skills`
-hold what a server lists, each with a digest so a changed one goes back to waiting;
+`connections` is one server (its sign-in kind, its stored key); `connection_shares` says who
+reaches a connection or an agent, and waits for an admin's approval; `connection_tools` (one
+row per wording of a tool) and `connection_skills` hold what a server lists, each with a digest
+so a changed one goes back to waiting, a tool with what it may do (`level`, empty while an
+admin has not said);
 `connection_requests` holds the decisions admins are asked for; `connection_consents` records
 that a person let an agent use their connections in one place: a conversation, a routine, a
 watch, a workflow or a channel. `connections.outside` lets one be used where people from
@@ -91,7 +92,6 @@ def upgrade() -> None:
         sa.Column("sign_in", sa.Text(), nullable=False),
         sa.Column("signed_server", sa.Text(), nullable=True),
         sa.Column("key_ciphertext", sa.LargeBinary(), nullable=True),
-        sa.Column("changes", sa.Text(), server_default="reads", nullable=False),
         sa.Column("skills", sa.Text(), server_default="review", nullable=False),
         sa.Column("paused", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("reviewed", sa.Boolean(), server_default=sa.text("false"), nullable=False),
@@ -102,9 +102,8 @@ def upgrade() -> None:
         tenant_key,
         _account("connections", "added_by"),
         sa.UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
-        sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
+        sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed'"),
-        _one_of("connections", "changes", "'reads', 'ask', 'allowed'"),
         _one_of("connections", "skills", "'review', 'free'"),
         sa.CheckConstraint(
             "sign_in != 'signed' OR signed_server IS NOT NULL",
@@ -164,9 +163,8 @@ def upgrade() -> None:
         sa.Column("connection_id", _UUID, nullable=False),
         sa.Column("name", sa.Text(), nullable=False),
         sa.Column("digest", sa.Text(), nullable=False),
-        sa.Column("suggested", sa.Text(), nullable=False),
-        sa.Column("kind", sa.Text(), nullable=True),
-        sa.Column("state", sa.Text(), server_default="waiting", nullable=False),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("level", sa.Text(), nullable=True),
         sa.Column("snapshot", postgresql.JSONB(), nullable=False),
         sa.Column("reviewed_by", _UUID, nullable=True),
         sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=True),
@@ -175,12 +173,8 @@ def upgrade() -> None:
         tenant_key,
         _connection("connection_tools"),
         _account("connection_tools", "reviewed_by"),
-        _one_of("connection_tools", "suggested", "'read', 'change'"),
-        _one_of("connection_tools", "kind", "'read', 'change'", nullable=True),
-        _one_of("connection_tools", "state", "'waiting', 'approved', 'off'"),
-        sa.CheckConstraint(
-            "state <> 'approved' OR kind IS NOT NULL", name="ck_connection_tools_approved_kind"
-        ),
+        _one_of("connection_tools", "kind", "'read', 'change'"),
+        _one_of("connection_tools", "level", "'none', 'ask', 'full'", nullable=True),
     )
 
     tenant_column, tenant_key = _tenant("connection_skills")
@@ -232,7 +226,7 @@ def upgrade() -> None:
         ),
         _account("connection_requests", "requested_by"),
         _account("connection_requests", "decided_by"),
-        _one_of("connection_requests", "kind", "'share', 'changes', 'tools', 'skills'"),
+        _one_of("connection_requests", "kind", "'share', 'tools', 'skills'"),
         _one_of("connection_requests", "state", "'open', 'approved', 'declined'"),
         sa.CheckConstraint(
             "(kind = 'share' OR share_id IS NULL)"

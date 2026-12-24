@@ -88,7 +88,7 @@ async def test_an_action_calls_a_connection_of_its_person_and_it_is_recorded(
     db_session: AsyncSession,
 ) -> None:
     world, docs, tools = await _scene(
-        db_session, _action("docs/post", {"text": "hi"}), changes="allowed"
+        db_session, _action("docs/post", {"text": "hi"}), changes="full"
     )
 
     step = await _act(world, tools)
@@ -105,7 +105,7 @@ async def test_an_action_calls_a_connection_of_its_person_and_it_is_recorded(
     [
         ("pause", "paused", "is paused"),
         ("reword", "tool_waiting", "waiting for an admin"),
-        ("ask", "nobody_here", "needs a person's approval"),
+        ("ask", "nobody_here", "An admin can give this tool full access."),
     ],
 )
 async def test_an_action_is_refused_as_the_connection_refuses_and_nothing_goes_out(
@@ -114,7 +114,7 @@ async def test_an_action_is_refused_as_the_connection_refuses_and_nothing_goes_o
     world, docs, tools = await _scene(
         db_session,
         _action("docs/post", {"text": "hi"}),
-        changes="ask" if closed == "ask" else "allowed",
+        changes="ask" if closed == "ask" else "full",
     )
     if closed != "ask":
         await getattr(docs, closed)()
@@ -139,7 +139,7 @@ async def test_an_agent_s_rule_stops_an_action_with_the_switches_off(
     db_session: AsyncSession, key: str
 ) -> None:
     world, docs, tools = await _scene(
-        db_session, _action("docs/post", {"text": "hi"}), changes="allowed"
+        db_session, _action("docs/post", {"text": "hi"}), changes="full"
     )
     assert not world.settings.tool_safety.agent_rules, "the switch is off"
     await _rule(world, docs, key, "deny")
@@ -154,7 +154,7 @@ async def test_an_action_whose_change_got_no_answer_is_never_run_again(
     db_session: AsyncSession,
 ) -> None:
     world, docs, tools = await _scene(
-        db_session, _action("docs/post", {"text": "hi"}), changes="allowed"
+        db_session, _action("docs/post", {"text": "hi"}), changes="full"
     )
     docs.server.drops = True
 
@@ -264,7 +264,7 @@ async def test_a_steps_tool_list_is_checked_on_the_tool_behind_use_tool(
     db_session: AsyncSession,
 ) -> None:
     nodes = _step(tools=["docs/search"], writes="allow")
-    world, _, tools = await _scene(db_session, nodes, changes="allowed")
+    world, _, tools = await _scene(db_session, nodes, changes="full")
     skill = ToolCall(
         tool_use_id="t1",
         server_name=DAIMON_SERVER_NAME,
@@ -300,7 +300,7 @@ async def test_a_step_is_told_of_the_connections_its_tools_reach(
     await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
 
     [message] = lane.messages
-    assert message.startswith("<connections>\nYou have docs: use_tool to read.") is told, message
+    assert message.startswith("<connections>\nYou have docs: use_tool.") is told, message
 
 
 async def test_a_listed_tool_of_a_paused_connection_is_refused(db_session: AsyncSession) -> None:
