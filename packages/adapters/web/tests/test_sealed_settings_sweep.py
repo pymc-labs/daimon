@@ -109,9 +109,7 @@ SWEPT: dict[str, object] = {
     "POST /api/channels/{channel_id}/threads/clear": {"thread_id": "t1", "kind": "progress_plans"},
     # Archiving clears every channel's pick of the environment; `SHARED_ENV` is picked by SEAL and OPEN.
     "DELETE /api/agents/environments/{environment_id}": None,
-    # Giving and taking a connection, and sharing an agent, change the agent's settings.
-    "POST /api/integrations/connections/{connection_id}/agents": {"agent_id": AGENT},
-    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": None,
+    # Sharing an agent changes the agent's settings.
     "POST /api/agents/{agent_id}/shares": {"audience": "everyone"},
     "DELETE /api/agents/{agent_id}/shares/{share_id}": None,
 }

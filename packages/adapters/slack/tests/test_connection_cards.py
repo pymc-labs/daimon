@@ -25,7 +25,7 @@ from daimon.adapters.slack.credential_requests import handle_credential_request_
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings
-from daimon.core.connections import agents, connect
+from daimon.core.connections import connect, requests
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -157,7 +157,6 @@ class Scene:
         found = await connect.propose(
             self.deps,
             Actor(person, admin=user == ADMIN),
-            await self.runtime.anthropic.beta.agents.retrieve(_AGENT),
             url=URL,
             name=None,
             conversation=None,
@@ -326,17 +325,8 @@ async def test_one_card_ends_in_the_agent_going_on(scene: Scene, who: str, wants
         assert scene.private() == "" and scene.card_now(), "the card itself says it"
 
     words = [(scene.accounts[who], _THREAD, _WORK)]
-    assert await scene.goes_on() == ([] if who == MEMBER else words)
-    waits = await scene.open_requests()
-    sent = await scene.admin_cards()
-    if who == ADMIN:
-        assert sent == [] or all(post["channel"] != ADMIN for post in sent)
-    else:
-        assert [post["channel"] for post in sent] == [ADMIN] * len(waits)
-    for request in waits:
-        await scene.decide(ADMIN, request.id)
     assert await scene.goes_on() == words, "once, as the asker, in their thread"
-    assert await scene.open_requests() == []
+    assert await scene.open_requests() == [] == await scene.admin_cards(), "it is theirs alone"
 
 
 def self_links(scene: Scene) -> list[str]:
@@ -422,7 +412,7 @@ async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene
             session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL, sign_in="key",
             signed_server=None, added_by=scene.accounts[MEMBER],
         )  # fmt: skip
-    row = await scene.post(MEMBER, Proposed(conn.name, conn.url, conn.id, connect.key_card(conn)))
+    row = await scene.post(MEMBER, connect.key_card(conn))
     async with scene.runtime.sessionmaker.begin() as session:
         await session.execute(text("UPDATE connections SET added_by = NULL"))
     await scene.enter(MEMBER, row)
@@ -438,18 +428,21 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
             session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL,
             sign_in="person", signed_server=None, added_by=scene.accounts[ADMIN],
         )  # fmt: skip
-        await agents.add_to_agent(session, conn, _AGENT, by=None)
+        await store.add_share(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
+            state="approved", requested_by=scene.accounts[ADMIN],
+        )  # fmt: skip
     person = Person(scene.tenant_id, scene.accounts[MEMBER], "slack", MEMBER, _TEAM)
-    shown = await connect.sign_in_card(scene.deps, Actor(person, admin=False), conn, _AGENT)
-    assert isinstance(shown, connect.Shown)
-    row = await scene.post(
-        MEMBER, Proposed(conn.name, conn.url, conn.id, shown), "connection_sign_in"
+    card = await connect.sign_in_card(
+        scene.deps, Actor(person, admin=False), conn, conversation=None
     )
+    assert isinstance(card, Proposed)
+    row = await scene.post(MEMBER, card, card.kind)
     await scene.press(MEMBER, row)
     link = next(link for link in self_links(scene) if link.startswith(_ROOT))
     await finish_sign_in(scene.deps, link)
     assert await scene.goes_on() == [(scene.accounts[MEMBER], _THREAD, _WORK)]
-    assert await scene.admin_cards() == []
+    assert [card["text"] for card in await scene.admin_cards()] == ["🔐 Review new tools"]
 
 
 async def test_a_card_that_ran_out_is_marked_and_never_opens_the_form(scene: Scene) -> None:
@@ -466,15 +459,21 @@ async def test_a_card_that_ran_out_is_marked_and_never_opens_the_form(scene: Sce
 async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None:
     row = await scene.card(MEMBER)
     await scene.press(MEMBER, row)
+    conn = await scene.connection()
+    assert conn is not None
+    member = Person(scene.tenant_id, scene.accounts[MEMBER], "slack", MEMBER, _TEAM)
+    await requests.share(
+        scene.deps.changes, Actor(member, admin=False), conn.id, audience="everyone"
+    )
     [request] = await scene.open_requests()
     [card] = await scene.admin_cards()
     scene.clear()
-    assert card["channel"] == ADMIN and f"cnr:{request.id}:approve" in str(card)
+    assert card["channel"] == ADMIN and f"cnr:{request.id}:" in str(card)
     await scene.decide(MEMBER, request.id)
     assert "Only an admin" in scene.private() and not scene.card_now()
     scene.clear()
     await scene.decide(ADMIN, request.id, "decline")
-    assert scene.card_now() and await scene.goes_on() == []
+    assert scene.card_now()
     scene.clear()
     await scene.decide(ADMIN, request.id)
     assert "already decided" in scene.private() and not scene.card_now()
