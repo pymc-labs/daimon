@@ -637,9 +637,10 @@ def _edit_unconfirmed(meta: dict[str, JsonValue]) -> bool:
 
 
 def edit_outcome(
-    reply: BufferedDoorReply | None, *, sent: bool
+    reply: BufferedDoorReply | None, *, sent: bool, marked: bool = False
 ) -> Literal["confirmed", "failed", "uncertain"]:
-    """What became of one recorded edit."""
+    """What became of one recorded edit, or of a workflow step's change (`marked`), whose
+    error counts as failed only when the server marks that nothing changed."""
     if not sent:
         return "failed"
     if reply is None or reply.status != 200 or reply.answer is None:
@@ -655,6 +656,8 @@ def edit_outcome(
         return "confirmed"
     meta = result.get("_meta")
     unsure = isinstance(meta, dict) and _edit_unconfirmed(meta)
+    if marked and not (isinstance(meta, dict) and meta.get(EFFECT) in ("unchanged", "needs_input")):
+        unsure = True
     return "uncertain" if unsure else "failed"
 
 

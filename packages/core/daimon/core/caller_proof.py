@@ -32,6 +32,25 @@ REFUSE_UNVERIFIED_STEP_PLACE = (
     "I couldn’t verify where this workflow step works, so I couldn’t use company data."
 )
 REFUSE_STEP_WRITE = "This workflow step isn’t allowed to make this change. Nothing was changed."
+REFUSE_STEP_AUTHOR = (
+    "The person who published or last edited this workflow can’t use this room’s data, so its "
+    "steps can’t either. Someone who can should publish it."
+)
+REFUSE_STEP_TOOL = "This workflow step can’t use that tool here."
+REFUSE_STEP_ARGUMENTS = "I couldn’t read this change’s arguments. Nothing was changed."
+REFUSE_STEP_GUESTS = (
+    "Someone outside the team can read this room, so a workflow step can’t change company data "
+    "here. Nothing was changed."
+)
+REFUSE_STEP_RULES = "This agent’s or this room’s rules don’t let a workflow step use that tool."
+REFUSE_STEP_SPACE = (
+    "The person this workflow runs for has no Space in this room with this data server."
+)
+REFUSE_STEP_READERS = "I couldn’t confirm that everyone who reads this room may see company data."
+REFUSE_STEP_REPEAT = (
+    "This step already sent this exact change, and it may have been made, so it isn’t sent "
+    "again. Check whether it was made, or say that you couldn’t confirm it."
+)
 REFUSE_DISCORD_ACCESS_UNAVAILABLE = "I couldn’t check access just now. Please try again shortly."
 REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE = "I can’t use personal Google data in this run."
 

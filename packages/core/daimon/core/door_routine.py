@@ -119,6 +119,7 @@ from daimon.core.workflows.step_data import (
     at_live_place,
     running_step,
     step_may_write,
+from daimon.core.workflows.runs import StepChange
 )
 from daimon_door import (
     Document,
@@ -164,6 +165,8 @@ class PrivateReadDecision:
 async def gather_routine_evidence(
     session: AsyncSession,
     *,
+    change: StepChange | None = None
+    """A workflow step's change, which the relay saves before it sends it."""
     credential: SessionCredential,
     routine_execution: tuple[UUID, UUID],
     routine: RoutineRow,
@@ -937,3 +940,6 @@ async def _decide_unattended_room(
             deadline,
             signed_arguments=exact.ordered if exact is not None else None,
         )
+            change=step.change(f"{registration.name}/{tool_name}", exact.match_hash)
+            if step is not None and exact is not None
+            else None,

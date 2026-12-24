@@ -248,6 +248,8 @@ _DETAIL: dict[str, str] = {
     "step.cancelled": "Cancelled",
     "write.created": "Made",
     "write.waived": "Sent without review under the untrusted input waiver",
+    "write.sent": "Sent a change to company data",
+    "write.failed": "The change was not made",
     "step.unknown": "Outcome unknown",
     "step.resolved_by": "Settled by its owner",
     "step.retry_scheduled": "Will retry",

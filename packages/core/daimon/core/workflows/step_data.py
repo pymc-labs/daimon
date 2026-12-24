@@ -29,7 +29,13 @@ from daimon.core.workflows.agent_step import lane_writes, tools_of
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import bound_step
 from daimon.core.workflows.preflight import Cleared, check
-from daimon.core.workflows.runs import Sessions, StepWork, running_agent_work
+from daimon.core.workflows.runs import (
+    Sessions,
+    StepChange,
+    StepWork,
+    key_of,
+    running_agent_work,
+)
 from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.unattended import Call, decide_unattended_call
 from daimon_door import strict_json
@@ -56,6 +62,10 @@ class RunningStep:
         """What must not change between deciding a call and sending it."""
         run = self.work.run
         return self.attempt_id, self.session_id, run.mode, run.version, self.subject
+
+    def change(self, tool: str, digest: str) -> StepChange:
+        run, step = self.work.run, self.work.step
+        return StepChange(run.id, step.id, key_of(step), self.attempt_id, tool, digest)
 
     def lists(self, server: str, tool: str) -> bool:
         """Whether the step's own `tools` leave it this one, and it was published with it."""
