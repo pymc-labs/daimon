@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
+import httpx
 import pytest
+from anthropic import InternalServerError
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.watches import manage_watch_impl, rotate_watch_impl
 from daimon.adapters.mcp.watch_polling import authorize_source, run_poll
@@ -17,14 +19,22 @@ from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.membership import Membership
 from daimon.core.stores import watches
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.web_identity import place_of, thread_key
 from daimon.testing import ma_agent
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
 from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from sqlalchemy import text
 
@@ -590,21 +600,110 @@ async def test_current_agent_policy_denial_prevents_source_read(runtime_watch, r
         source.assert_not_called()
 
 
-async def test_archived_agent_pauses_watch_before_source_read(runtime_watch):
-    runtime, watch, _ = runtime_watch
-    from daimon.adapters.mcp import watch_polling
+@pytest.mark.parametrize("platform", ["discord", "web"])
+async def test_archived_agent_pauses_watch_before_source_read(
+    db_session_factory, monkeypatch, platform: str
+):
+    from daimon.adapters.mcp.watch_polling import PollAccessRevoked
 
-    current = watch_polling.retrieve_agent.return_value
-    watch_polling.retrieve_agent.return_value = current.model_copy(
-        update={"archived_at": datetime.now(UTC)}
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    now = datetime.now(UTC)
+    async with db_session_factory.begin() as db:
+        await install_poll_ports(db)
+        await watches.set_watch_control(db, scope="global", enabled=True)
+        tenant = await make_tenant(db)
+        if platform == "web":
+            account = await make_account(db, tenant=tenant)
+            person = await make_web_person(db, tenant=tenant, account=account)
+            await make_platform_principal(
+                db, platform="web", external_id=str(person.id), tenant=tenant, account=account
+            )
+            channel_id, thread_id = place_of(person.id), thread_key(uuid.uuid4())
+            owner_external_id = str(person.id)
+            tool, arguments = "artifact_db_query", {"slug": "votes", "collection": "ballots"}
+        else:
+            principal = await get_or_create_platform_principal(
+                db, tenant_id=tenant.id, platform="discord", external_id="123"
+            )
+            account = await get_account(db, principal.account_id)
+            assert account is not None
+            channel_id, thread_id = "4241", "4242"
+            owner_external_id = "123"
+            tool, arguments = "read_thread", {"thread_id": "4343"}
+        await create_thread_session(
+            db,
+            tenant_id=tenant.id,
+            platform=platform,
+            thread_id=thread_id,
+            channel_id=channel_id,
+            account_id=account.id,
+            ma_session_id="session-bound",
+            ma_agent_id="agent-bound",
+        )
+        binding = ContinuationRequest(
+            tenant_id=tenant.id,
+            platform=platform,
+            parent_channel_id=channel_id,
+            thread_id=thread_id,
+            requester_account_id=account.id,
+            requester_external_user_id=owner_external_id,
+            target_ma_agent_id="agent-bound",
+            target_name="analyst",
+            requested_work=None,
+            reason="watch_fired",
+            idempotency_key=uuid.uuid4(),
+        )
+        watch = await watches.register_poll_watch(
+            db,
+            binding,
+            instructions="Report changes.",
+            tool=tool,
+            arguments=arguments,
+            projection=".rows",
+            rule="change",
+            interval=60,
+            expires_at=now + timedelta(days=1),
+            now=now,
+        )
+    state = FakeMAState()
+    state.agents["agent-bound"] = ma_agent(
+        id="agent-bound",
+        name="analyst",
+        tenant_id=tenant.id,
+        archived_at=now,
+    ).model_dump(mode="json")
+    provider = make_fake_ma_handler(state)
+    requests: list[tuple[str, str]] = []
+
+    def observed_provider(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return provider(request)
+
+    runtime = SimpleNamespace(
+        session_factory=db_session_factory,
+        client=build_fake_anthropic(observed_provider),
+        membership_resolver=SimpleNamespace(
+            resolve=AsyncMock(return_value=Membership(is_member=True))
+        ),
+        settings=SimpleNamespace(mcp=SimpleNamespace(public_url="https://os.example/mcp")),
     )
-    with pytest.raises(watch_polling.PollAccessRevoked, match="Agent archived"):
+    with pytest.raises(PollAccessRevoked, match="Agent archived"):
         await authorize_source(runtime, watch)
-    with patch("daimon.adapters.mcp.watch_polling._read_thread_impl", AsyncMock()) as source:
-        assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
-        source.assert_not_called()
-    async with runtime.session_factory() as db:
+    assert ("GET", "/v1/agents/agent-bound") in requests
+    assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
+    async with db_session_factory() as db:
         assert (await watches.get_watch(db, watch.id)).status == "paused"
+    assert requests.count(("GET", "/v1/agents/agent-bound")) == 2
+
+    def unavailable_provider(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(
+            500, json={"type": "error", "error": {"type": "api_error", "message": "down"}}
+        )
+
+    runtime.client = build_fake_anthropic(unavailable_provider).with_options(max_retries=0)
+    with pytest.raises(InternalServerError):
+        await authorize_source(runtime, watch)
 
 
 @pytest.mark.parametrize("history_allowed", [True, False])
