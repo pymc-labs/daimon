@@ -933,12 +933,14 @@ class ConnectorRelay:
     async def _origin(
         self, turn: RelayTurn, *, include_hosted_receivers: bool
     ) -> TurnOriginRow | None:
+        """The turn's record. A web app turn's says `web`, the credential its person's chat
+        app (`_call_place.web_origin`)."""
         async with self._sessionmaker() as session:
             origin = await get_session_origin(
                 session,
                 tenant_id=turn.tenant_id,
                 account_id=turn.requester,
-                platform=turn.platform,
+                platform=None,
                 chat_session_id=turn.chat_session_id,
                 now=self._clock(),
                 include_hosted_receivers=include_hosted_receivers,
@@ -948,7 +950,8 @@ class ConnectorRelay:
             != turn.agent_id
         ):
             return None
-        return origin
+        on_web = origin.platform == "web" and not turn.held
+        return origin if on_web or origin.platform == turn.platform else None
 
     async def _turn_connectors(
         self, turn: RelayTurn, origin: TurnOriginRow
@@ -1068,7 +1071,10 @@ class ConnectorRelay:
         name: str,
         args: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if not deployment_on(self._settings, "host_call_gate", turn.platform):
+        if not all(
+            deployment_on(self._settings, "host_call_gate", platform)
+            for platform in (turn.platform, origin.platform)
+        ):
             return _tool_text(REFUSED_TEXT)
         async with self._sessionmaker() as session:
             # Only the person who asked presses: read who that is, never a claim.
