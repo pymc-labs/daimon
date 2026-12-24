@@ -1,0 +1,109 @@
+"""An agent's servers are its definition's and the connections it was given, read one way."""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from daimon.core.agent_servers import definition_may_hold, servers_of
+from daimon.core.config import SignedIdentityServer
+from daimon.core.stores import connections as store
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import settings as make_settings
+from pydantic import HttpUrl
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+AGENT = "agent_01Helper"
+
+
+@pytest.mark.parametrize(
+    ("url", "may"),
+    [
+        ("https://daimon.example.com/mcp", True),
+        (f"https://daimon.example.com/mcp?daimon_session={uuid.UUID(int=1)}", True),
+        ("https://daimon.example.com/github/mcp", True),
+        ("https://api.githubcopilot.com/mcp", True),
+        ("https://daimon.example.com/mcp-identity/orders", True),
+        ("https://daimon.example.com/mcp-identity/unknown", False),
+        ("https://orders.example.com/mcp", False),
+        ("https://docs.example.com/mcp", False),
+    ],
+)
+def test_definition_may_hold_when_built_in_or_the_operators(url: str, may: bool) -> None:
+    settings = make_settings()
+    settings.mcp.public_url = HttpUrl("https://daimon.example.com/mcp")
+    settings.mcp_identity.servers = [
+        SignedIdentityServer(
+            name="orders",
+            url="https://orders.example.com/mcp",
+            issuer="https://daimon.example.com",
+            audience="orders",
+        )
+    ]
+    assert definition_may_hold(url, settings) is may, url
+
+
+async def test_servers_of_when_an_agent_has_both_kinds_then_lists_both_with_their_tools(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        adder = await make_account(session, tenant=tenant)
+        conn = await store.create_connection(
+            session,
+            tenant_id=tenant.id,
+            key="docs",
+            name="Docs",
+            url="https://docs.example.com/mcp",
+            sign_in="none",
+            signed_server=None,
+            added_by=None,
+        )
+        ids = {"tenant_id": tenant.id, "connection_id": conn.id}
+        await store.give_agent(session, **ids, agent_id=AGENT, name="papers", given_by=None)
+        notes = [
+            store.ToolNote(name, f"d-{name}", kind, {})
+            for name, kind in (("search", "read"), ("save", "change"), ("old", "read"))
+        ]
+        await store.note_tools(session, **ids, listed=notes)
+        for name, state, kind in (("search", "approved", "read"), ("save", "approved", "change")):
+            await store.set_tool(
+                session, **ids, name=name, state=state, kind=kind, by=adder.id, now=conn.created_at
+            )
+    agent = ma_agent(
+        id=AGENT,
+        tenant_id=tenant.id,
+        mcp_servers=[
+            {"name": "tracker", "type": "url", "url": "https://tracker.example.com/mcp"},
+            {"name": "bare", "type": "url", "url": "https://bare.example.com/mcp"},
+        ],
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "tracker",
+                "default_config": {
+                    "enabled": True,
+                    "permission_policy": {"type": "always_allow"},
+                },
+                "configs": [
+                    {
+                        "name": "wipe",
+                        "enabled": False,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                ],
+            }
+        ],
+    )
+
+    async with committing_sessionmaker() as session:
+        tracker, bare, papers = await servers_of(session, tenant_id=tenant.id, agent=agent)
+
+    assert tracker.allows("find") and not tracker.allows("wipe"), "the toolset's own choices"
+    assert not bare.allows("find"), "a server with no toolset has no tool on"
+    assert papers.name == "papers" and papers.connection is not None, "by the agent's name for it"
+    assert papers.address == "https://docs.example.com/mcp", "where it is"
+    assert papers.allows("search"), "an approved read"
+    assert not papers.allows("save"), "the connection takes reads only"
+    assert not papers.allows("old") and not papers.allows("new"), "nothing unreviewed"
