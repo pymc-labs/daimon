@@ -33,9 +33,6 @@ import discord
 
 _log = structlog.get_logger()
 
-_UNAVAILABLE = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
-_FAILED = "Something went wrong. Nothing was saved. Try again."
-
 
 def build_invite_card(text: str, url: str) -> discord.ui.LayoutView:
     """The sign-in notice with its link button inside the card."""
@@ -132,7 +129,7 @@ async def _answer(
         await _say(interaction, NO_LONGER_VALID_MESSAGE)
         return
     if (deps := runtime.connections) is None:
-        await _say(interaction, _UNAVAILABLE)
+        await _say(interaction, connect.UNAVAILABLE)
         return
     try:
         actor = await _presser(interaction, runtime, row)
@@ -143,7 +140,7 @@ async def _answer(
     except Exception as err:
         # Class name only: the exception may carry the submitted key.
         _log.warning("connection_forms.press_failed", err_type=type(err).__name__)
-        await _say(interaction, _FAILED)
+        await _say(interaction, connect.FAILED)
         return
     if step.row is not None:
         await edit_posted_card(interaction.client, row=step.row, state=step.state)

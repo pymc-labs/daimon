@@ -44,10 +44,6 @@ log = structlog.get_logger(__name__)
 #: A card button of an admin's request card routes by its own id, `cnr:<request>:<action>`.
 REQUEST_CARD_PREFIX = "cnr:"
 
-_UNAVAILABLE = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
-_FAILED = "Something went wrong. Nothing was saved. Try again."
-_LINK_FOR = "Sign in to {server}. This link is yours alone and works for ten minutes."
-
 
 def is_request_card_action(action_id: str) -> bool:
     return action_id.startswith(REQUEST_CARD_PREFIX)
@@ -124,7 +120,7 @@ async def answer(
         await say(NO_LONGER_VALID_MESSAGE, error=True)
         return
     if (deps := runtime.connections) is None:
-        await say(_UNAVAILABLE, error=True)
+        await say(connect.UNAVAILABLE, error=True)
         return
     try:
         actor = await _presser(
@@ -134,7 +130,7 @@ async def answer(
     except Exception as err:
         # Boundary: class name only, as the exception may carry the submitted key.
         log.warning("connection_cards.press_failed", err_type=type(err).__name__)
-        await say(_FAILED, error=True)
+        await say(connect.FAILED, error=True)
         return
     if step.row is not None:
         await edit_posted_card(client, row=step.row, state=step.state)
@@ -143,7 +139,7 @@ async def answer(
             channel=channel_id,
             user=user_id,
             thread_ts=thread,
-            **_link_blocks(_LINK_FOR.format(server=row.target), step.link),
+            **_link_blocks(connect.LINK_FOR.format(server=row.target), step.link),
         )
     elif step.text:
         await say(step.text, error=step.kind == "refused")

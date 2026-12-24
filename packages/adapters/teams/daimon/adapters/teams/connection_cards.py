@@ -58,9 +58,6 @@ REQUEST_CARD_PREFIX: Final = "cnr:"
 ANSWER_S: Final = 3.0
 WORKING: Final = "Working on it. The card changes when it is done."
 BUSY: Final = "Your last press on this card is still being answered."
-_UNAVAILABLE: Final = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
-_LINK_FOR: Final = "Sign in to {server}. This link is yours alone and works for ten minutes."
-_FAILED: Final = Step("refused", "Something went wrong. Nothing was saved. Try again.")
 
 #: Draws a posted card again in a state: `(row, state, service_url)`.
 Edit = Callable[[CredentialRequestRow, CardState, str | None], Awaitable[None]]
@@ -68,7 +65,7 @@ Edit = Callable[[CredentialRequestRow, CardState, str | None], Awaitable[None]]
 
 def link_card(row: CredentialRequestRow, link: str) -> AdaptiveCard:
     """The presser's own sign-in link, for a place only they see."""
-    text = _LINK_FOR.format(server=row.target)
+    text = connect.LINK_FOR.format(server=row.target)
     return AdaptiveCard(
         body=[TextBlock(text=text, wrap=True)],
         actions=[OpenUrlAction(title=INVITE_BUTTON_LABEL, url=link)],
@@ -117,7 +114,7 @@ class TeamsConnectionCards:
         """Keep a press that needs no dialog and act on it after this answer. The word for the
         presser now; the card says the rest."""
         if (deps := self._runtime.connections) is None:
-            return _UNAVAILABLE
+            return connect.UNAVAILABLE
         if not await connect.hold(deps, row, choice):
             return BUSY
 
@@ -206,14 +203,14 @@ class TeamsConnectionCards:
         key: str | None,
     ) -> Step:
         if (deps := self._runtime.connections) is None:
-            return Step("refused", _UNAVAILABLE)
+            return Step("refused", connect.UNAVAILABLE)
         try:
             actor = await self._actor(tenant_id, user_id, admin)
             return await connect.press(deps, actor, row.token, choice=choice, key=key)
         except Exception as err:
             # Boundary: class name only, as the exception may carry the submitted key.
             log.warning("teams.connection.press_failed", err_type=type(err).__name__)
-            return _FAILED
+            return Step("refused", connect.FAILED)
 
     async def _actor(self, tenant_id: uuid.UUID, user_id: str, admin: bool) -> Actor:
         """Who presses, `admin` their standing on the admin team read now."""

@@ -77,6 +77,10 @@ HAVE_IT: Final = (
     "They have this server already. If what_can_i_use does not list it, call use_my_connections "
     "with its address."
 )
+#: What a chat app tells the presser of a connection's card.
+UNAVAILABLE: Final = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
+FAILED: Final = "Something went wrong. Nothing was saved. Try again."
+LINK_FOR: Final = "Sign in to {server}. This link is yours alone and works for ten minutes."
 _NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
@@ -641,9 +645,12 @@ async def signed_in(
 
 __all__ = [
     "ELSEWHERE",
+    "FAILED",
     "HAVE_IT",
+    "LINK_FOR",
     "Proposed",
     "Step",
+    "UNAVAILABLE",
     "add_alone",
     "held",
     "hold",
