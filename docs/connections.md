@@ -168,7 +168,7 @@ Some connections ask each person to sign in with their own account. The first us
 In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
 
 <!-- knowledge: web -->
-In the web app's chat there is no card. Daimon gives a link that opens the request on the Connections tab. The person finishes it there, and the chat goes on.
+The web app's chat and a private chat show no card. Daimon gives a link that opens the request on the Connections tab. The web app's chat goes on after it. In a private chat, write to the agent again.
 <!-- /knowledge -->
 
 ## See who used what
