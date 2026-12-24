@@ -3,6 +3,9 @@ export type Choice = { id: string; name: string }
 export type Destination = Choice & { kind?: "channel" | "thread" }
 export type CatchUp = "skip" | "run-once"
 
+/** A connection the routine uses with its owner's yes, and where that stands. */
+export type Use = { id: string; name: string; state: "allowed" | "waiting" | "declined" | "lost" }
+
 export type Routine = {
   id: string
   /** The name it was given, if any. */
@@ -30,6 +33,8 @@ export type Routine = {
   owner: string | null
   /** The workflow it runs as since an admin moved it; it changes there. */
   workflow: Choice | null
+  /** What it uses; only its owner sees it. */
+  uses: Use[]
 }
 
 /** What the editor may pick from. */
