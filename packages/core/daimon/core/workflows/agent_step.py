@@ -768,6 +768,15 @@ async def running_step_decider(
     return await work_decider(sm, settings, work, attempt_id, propose, agent_id)
 
 
+@dataclass(frozen=True)
+class StepLimits:
+    """A running agent step, with the tool policy and the tools it has."""
+
+    work: StepWork
+    policy: ToolSafetyPolicy
+    tools: StepTools
+
+
 async def running_step_limits(
     sm: Sessions,
     settings: Settings,
@@ -775,9 +784,9 @@ async def running_step_limits(
     tenant_id: uuid.UUID,
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
-) -> tuple[StepWork, ToolSafetyPolicy, StepTools] | None:
-    """The agent step running in the lane of `execution_id`, with the tool policy and the tools
-    it has, for a call that its decider has let through already. None when none runs."""
+) -> StepLimits | None:
+    """The agent step running in the lane of `execution_id`, for a call that its decider has let
+    through already. None when none runs."""
     async with sm() as s:
         found = await running_agent_work(
             s, settings, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
@@ -789,7 +798,8 @@ async def running_step_limits(
     assert isinstance(node, AgentNode)
     scopes = await step_scopes(sm, settings, work, node)
     test = work.run.mode == "test"
-    return work, step_policy(settings.tool_safety, node.writes, scopes, test=test), tools_of(node)
+    policy = step_policy(settings.tool_safety, node.writes, scopes, test=test)
+    return StepLimits(work, policy, tools_of(node))
 
 
 async def running_step_tools(

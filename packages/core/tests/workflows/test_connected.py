@@ -9,8 +9,12 @@ from typing import Any
 
 import pytest
 from daimon.core.stores import workflow_proposals
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.turn.approvals import unattended_decider
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.action_step import ActionStepExecutor, send_approved
+from daimon.core.workflows.agent_step import LISTED_ONLY, proposer, work_decider
 from daimon.core.workflows.polls import PollFailed
 from daimon.core.workflows.tool_client import McpPollClient, McpToolClient
 from daimon.testing.given_connections import (
@@ -175,3 +179,88 @@ async def test_a_poll_reads_through_a_given_connection_until_it_is_paused(
     with pytest.raises(PollFailed, match="paused"):
         await polls.read(world.tenant_id, "helper", "docs/search", {"q": "x"})
     assert held.server.calls == [("search", {"q": "x"})]
+
+
+def _use(tool_name: str, *, via: str = "use_tool", **arguments: str) -> ToolCall:
+    sent = {"connection": "Docs", "tool": tool_name, "arguments": arguments}
+    return ToolCall(tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name=via, input=sent)
+
+
+async def _decide(
+    world: World,
+    tools: McpToolClient,
+    *calls_: ToolCall,
+) -> tuple[list[ToolConfirmationResult], list[workflow_proposals.Proposal]]:
+    """What the running step's decider says of each call, as its Managed Agents session asks it."""
+    run = await world.run()
+    said: list[ToolConfirmationResult] = []
+
+    async def executor(work: runs.StepWork) -> engine.Outcome:
+        async def agent_id() -> str:
+            return AGENT
+
+        async def url_of(call: ToolCall) -> str | None:
+            return await tools.server_url(work, call.server_name or "")
+
+        propose = proposer(world.sm, work, url_of)
+        policy, wrap = await work_decider(
+            world.sm, world.settings, work, work.step.id, propose, agent_id
+        )
+        base = unattended_decider(policy, trusted_servers=frozenset({DAIMON_SERVER_NAME}))
+        decider = wrap(PolicyApproval(decide=base))
+        said.extend([await decider.decide(call) for call in calls_])
+        return engine.Succeeded()
+
+    claimed = await world.claim(run.id, "a")
+    executors: dict[str, runs.StepExecutor] = {"agent": executor}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    async with world.sm() as session:
+        return said, await workflow_proposals.proposals_of(session, claimed.step.id)
+
+
+def _step(**fields: Any) -> dict[str, Any]:
+    return {"a": {"kind": "agent", "agent": "helper", "instructions": "Go"} | fields}
+
+
+async def test_a_steps_tool_list_is_checked_on_the_tool_behind_use_tool(
+    db_session: AsyncSession,
+) -> None:
+    nodes = _step(tools=["docs/search"], writes="allow")
+    world, _, tools = await _scene(db_session, nodes, changes="allowed")
+    skill = ToolCall(
+        tool_use_id="t1",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="read_skill",
+        input={"connection": "Docs", "skill": "notes"},
+    )
+    overview = skill.model_copy(update={"tool_name": "what_can_i_use", "input": {}})
+
+    said, _ = await _decide(
+        world, tools, _use("search", q="x"), _use("post", text="hi"), skill,
+        skill.model_copy(update={"tool_name": "read_knowledge"}), overview,
+    )  # fmt: skip
+
+    assert [result.allow for result in said] == [True, False, False, False, True], said
+    assert all(LISTED_ONLY in str(result.deny_message) for result in said[1:4]), said
+
+
+async def test_a_listed_tool_of_a_paused_connection_is_refused(db_session: AsyncSession) -> None:
+    world, held, tools = await _scene(db_session, _step(tools=["docs/search"]))
+    await held.pause()
+
+    (said,), _ = await _decide(world, tools, _use("search", q="x"))
+
+    assert not said.allow and "is paused" in str(said.deny_message), said
+
+
+async def test_a_change_through_a_connection_is_proposed_as_that_tool(
+    db_session: AsyncSession,
+) -> None:
+    world, held, tools = await _scene(db_session, _step(writes="propose"))
+
+    (said,), proposals = await _decide(world, tools, _use("post", text="hi"))
+
+    assert not said.allow, "it waits for the step's reviewers"
+    assert [(p.tool, p.server_url, p.arguments) for p in proposals] == [
+        ("docs/post", f"connection:{held.conn.id}", {"text": "hi"})
+    ]

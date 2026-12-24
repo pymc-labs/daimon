@@ -25,6 +25,7 @@ from daimon.core.connections.model import Offered, Reach
 from daimon.core.connections.model import Refused as NotPicked
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import NeedsSignIn, Refused
+from daimon.core.workflows.agent_step import LISTED_ONLY
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.transforms.search.bm25 import _BM25Index  # pyright: ignore[reportPrivateUsage]
@@ -96,31 +97,47 @@ Look = Callable[[Context], Awaitable[Found]]
 
 @dataclass(frozen=True, slots=True)
 class Connection:
-    """One connection `caller` reaches."""
+    """One connection `caller` reaches. `only` is all a workflow step's tool list leaves of it: no
+    other tool, and no skill or knowledge."""
 
     deps: CallDeps
     caller: Caller
     reach: Reach
     handle: str
     workspace: str = ""
+    only: frozenset[str] | None = None
 
     @property
     def names(self) -> tuple[str, ...]:
         return self.reach.names
 
-    async def tools(self) -> list[Offered]:
+    async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
         listed = await calls.list_tools(self.deps, self.caller, self.reach)
-        return sorted(listed, key=lambda t: t.name) if isinstance(listed, list) else []
+        if not isinstance(listed, list):
+            return listed
+        mine = (t for t in listed if self.only is None or t.name in self.only)
+        return sorted(mine, key=lambda t: t.name)
+
+    def _require(self, tool: str | None) -> None:
+        if self.only is not None and tool not in self.only:
+            raise ToolError(f"Refused: {LISTED_ONLY}")
+
+    async def tools(self) -> list[Offered]:
+        listed = await self._listed()
+        return listed if isinstance(listed, list) else []
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
+        self._require(tool)
         key = self.reach.handle
         return _ran(await calls.call(self.deps, self.caller, key, tool, arguments, via=via))
 
     async def read_skill(self, skill: str, path: str | None) -> str:
+        self._require(None)
         key = self.reach.handle
         return _ran(await calls.read_skill(self.deps, self.caller, key, skill, path))
 
     async def read_knowledge(self, uri: str) -> str:
+        self._require(None)
         key = self.reach.handle
         return _ran(await calls.read_knowledge(self.deps, self.caller, key, uri))
 
@@ -130,15 +147,18 @@ class Connection:
         head = f"- {conn.name} ({self.handle})"
         if conn.paused:
             return f"{head}: paused, so nothing can be used for now."
-        tools, skills, knowledge = await asyncio.gather(
-            calls.list_tools(*use), calls.list_skills(*use), calls.list_knowledge(*use)
-        )
+        if self.only is None:
+            tools, skills, knowledge = await asyncio.gather(
+                self._listed(), calls.list_skills(*use), calls.list_knowledge(*use)
+            )
+        else:
+            tools, skills, knowledge = await self._listed(), None, None
         lines: list[str] = []
         if isinstance(tools, list):
             if tools:
-                shown = (f"{t.name} ({_kind(t)})" for t in sorted(tools, key=lambda t: t.name))
+                shown = (f"{t.name} ({_kind(t)})" for t in tools)
                 lines.append(f"  Tools: {', '.join(shown)}")
-            if said := await calls.instructions(*use):
+            if self.only is None and (said := await calls.instructions(*use)):
                 lines.append(f"  {INSTRUCTIONS}: {said}")
         if isinstance(skills, list) and skills:
             shown = (_skill_line(s.name, s.frontmatter) for s in skills)

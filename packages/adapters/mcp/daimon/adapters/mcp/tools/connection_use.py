@@ -80,13 +80,23 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
-    policy = runtime.settings.tool_safety
+    policy, listed = runtime.settings.tool_safety, None
+    if asking.step is not None:
+        policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    sources: list[_Approved] = []
+    for reach in use.usable:
+        only = None
+        if listed is not None:
+            only = frozenset(t.tool for t in listed if t.server == reach.handle)
+        if only is None or only:
+            using = _Approved(
+                deps, caller, reach, reach.handle,
+                only=only, runtime=runtime, auth=auth, asking=asking,
+            )  # fmt: skip
+            sources.append(using)
     return Found(
-        [
-            _Approved(deps, caller, reach, reach.handle, runtime=runtime, auth=auth, asking=asking)
-            for reach in use.usable
-        ],
+        sources,
         missing=use.missing,
         # In a room or before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.note else NONE,
