@@ -39,6 +39,7 @@ from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.platform_names import ChannelSighting, upsert_channel_names
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import (
@@ -441,6 +442,36 @@ async def test_a_room_never_names_what_only_the_person_has(any_world: World) -> 
     assert _says(use, "mine") == _says(use, "nothing") == rule.OUTSIDERS
     use = await world.ready(world.turn(DM))
     assert "named" in _keys(use), "a direct message is private"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("kind", [None, "standard", "private", "shared"])
+async def test_only_teams_reads_a_rooms_kind(
+    committing_sessionmaker: Sessions, platform: str, kind: str | None
+) -> None:
+    """Claim 7: a Teams channel is open once Teams says it is the team's own. The other chat
+    apps say who reads a room their own way, so its kind changes nothing there."""
+    world = await _world(committing_sessionmaker, platform)
+    async with world.sessions.begin() as session:
+        await upsert_channel_names(
+            session, tenant_id=world.tenant.id, platform=platform,
+            names={"100": ChannelSighting("research", kind=kind)},
+        )  # fmt: skip
+    use = await world.ready(world.turn(ROOM))
+    closed = {None: rule.TRY_AGAIN, "shared": rule.OUTSIDERS}.get(kind, rule.ASK_FIRST)
+    assert use.closed == (closed if platform == "teams" else rule.ASK_FIRST)
+    assert _keys(use) == (["all"] if use.closed == rule.ASK_FIRST else [])
+
+
+async def test_a_teams_group_chat_may_have_people_from_outside(
+    committing_sessionmaker: Sessions,
+) -> None:
+    world = await _world(committing_sessionmaker, "teams")
+    chat = replace(ROOM, kind="group", room_id="19:abc@thread.v2")
+    use = await world.ready(world.turn(chat))
+    assert (_keys(use), use.closed) == ([], rule.OUTSIDERS), "no one can say who is in it"
+    await world.outside("all")
+    assert _keys(await world.ready(world.turn(chat))) == ["all"], "an admin opened it to them"
 
 
 async def test_a_yes_is_asked_for_one_connection_the_person_has(world: World) -> None:

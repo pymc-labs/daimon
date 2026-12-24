@@ -44,13 +44,12 @@ from daimon.adapters.teams.attachments import (
     PreparedAttachments,
     prepare_attachments,
 )
-from daimon.adapters.teams.billing_panel import TeamChannels
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
 from daimon.adapters.teams.card import CANCELLED_NOTICE, notice_card
 from daimon.adapters.teams.card_actions import replace_card, toast
 from daimon.adapters.teams.channel_files import ChannelFiles
-from daimon.adapters.teams.channel_listing import list_all_once
+from daimon.adapters.teams.channel_listing import TeamListing, learn_channel, list_all_once
 from daimon.adapters.teams.channel_subscriptions import ChannelSubscriptions, SeenChannel
 from daimon.adapters.teams.commands import CommandHandler
 from daimon.adapters.teams.context import (
@@ -458,7 +457,7 @@ class TeamsApp:
         catch_up: RestartCatchUp | None = None,
         react: React | None = None,
         feed: ActivityFeed | None = None,
-        team_channels: TeamChannels | None = None,
+        team_listing: TeamListing | None = None,
         members: TeamMembers | None = None,
     ) -> None:
         teams = runtime.settings.teams
@@ -502,7 +501,7 @@ class TeamsApp:
         self._catch_up = catch_up
         self._renewals: asyncio.Task[None] | None = None
         # Lists each team's channels under it every few hours; None lists nothing.
-        self._team_channels = team_channels
+        self._team_listing = team_listing
         self._channel_listing: asyncio.Task[None] | None = None
         # Reads who is in each team, and who is a guest; None leaves it unrecorded.
         self._members = members
@@ -620,10 +619,10 @@ class TeamsApp:
                     self._budget_alert_poller = asyncio.create_task(
                         alerts, name="teams.budget-alerts"
                     )
-                if self._team_channels is not None:
+                if self._team_listing is not None:
                     listing = run_channel_listing(
                         functools.partial(
-                            list_all_once, self.runtime.sessionmaker, self._team_channels
+                            list_all_once, self.runtime.sessionmaker, self._team_listing
                         ),
                         platform="teams",
                         should_stop=lambda: self.draining,
@@ -1379,6 +1378,16 @@ class TeamsApp:
             return
         # For the billing card's names; in the background, never failing the turn.
         remember_inbound(self.runtime.sessionmaker, self._tenant_id, inbound)
+        if self._team_listing is not None:
+            self.spawn(
+                learn_channel(
+                    self.runtime.sessionmaker,
+                    self._team_listing,
+                    inbound,
+                    tenant_id=self._tenant_id,
+                ),
+                name="teams.learn-channel",
+            )
         try:
             await self._route(inbound)
         except _TURN_ERRORS as exc:

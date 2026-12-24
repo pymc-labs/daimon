@@ -25,6 +25,7 @@ from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TaskContinuationRow
+from daimon.core.stores.platform_names import ChannelSighting
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -493,7 +494,7 @@ async def test_start_runs_the_channel_listing_only_when_enabled_and_able_until_d
     enabled: bool,
     listed: bool,
 ) -> None:
-    async def team_channels(_team_id: str) -> dict[str, str]:
+    async def team_listing(_team_id: str) -> dict[str, ChannelSighting]:
         return {}
 
     teams = TeamsApp(
@@ -501,7 +502,7 @@ async def test_start_runs_the_channel_listing_only_when_enabled_and_able_until_d
         sender=FakeSender(),
         commands={},
         bot_token=bot_token,
-        team_channels=team_channels if listed else None,
+        team_listing=team_listing if listed else None,
     )
     await teams.start()
     if not (enabled and listed):

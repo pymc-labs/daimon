@@ -23,7 +23,7 @@ from cryptography.fernet import InvalidToken
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
-from daimon.core.channel_audience import ChannelAudience, settled_audience
+from daimon.core.channel_audience import ChannelAudience, settled_audience, teams_audience
 from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, on_the_team, reachable
 from daimon.core.connections.model import Person, Reach, Refused, own_account
@@ -101,7 +101,7 @@ ROOM_LIST: Final = (
     "This lists only connections everyone here has. Ask me in a private chat for the rest."
 )
 OUTSIDERS: Final = (
-    "People from outside read this room, so only what an admin allowed here works. "
+    "People from outside may read this room, so only what an admin allowed here works. "
     "Ask me in a private chat for the rest."
 )
 NOBODY: Final = "I can't tell whom this is for, so no connection works here. Ask an admin."
@@ -745,6 +745,10 @@ async def room_at(
                     thread_id=place.thread_id,
                     public_thread=place.public_thread,
                 )
+                if place.platform == "teams" and not audience.known:
+                    audience = await teams_audience(
+                        session, tenant_id=place.tenant_id, channel_id=place.room_id
+                    )
             ids = await space_ids(session, tenant_id=place.tenant_id)
         decision = await decide_operation(sessions, place, _ROOM, clock=lambda: now)
     except Exception:  # named boundary: a room that can't be read is never open

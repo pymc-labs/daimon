@@ -34,6 +34,7 @@ from daimon.adapters.teams.activity_feed import ActivityFeed, ChannelHomes
 from daimon.adapters.teams.app import DRAIN_GRACE_S, TeamsApp
 from daimon.adapters.teams.billing_panel import BillingPanel
 from daimon.adapters.teams.channel_files import ChannelFiles
+from daimon.adapters.teams.channel_listing import sdk_team_listing
 from daimon.adapters.teams.channel_settings import ChannelSettingsDialog
 from daimon.adapters.teams.channel_settings_card import CHANNEL_DIALOG
 from daimon.adapters.teams.channel_subscriptions import (
@@ -461,7 +462,7 @@ def create_teams_http_service(
         catch_up=catch_up,
         react=react,
         feed=feed,
-        team_channels=billing_panel.sdk_team_channels(teams_app),
+        team_listing=sdk_team_listing(teams_app),
         members=members,
         routine_poster=routine_poster(runtime.sessionmaker, results, platform="teams"),
         workflow_poster=lambda outputs: make_teams_workflow_poster(
