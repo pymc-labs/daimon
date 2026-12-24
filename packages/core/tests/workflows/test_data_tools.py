@@ -11,10 +11,12 @@ from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.stores import agent_tool_rules, workflows
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.validate import Validation
+from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import BackendConfig
@@ -168,6 +170,36 @@ async def test_publishing_refuses_a_data_tool_that_could_not_run(
     assert _codes(await _validated(env, world)) == [message], "one plain reason"
     with pytest.raises(service.Invalid):
         await service.publish(env, world.workflow_id, "")
+
+
+@pytest.mark.parametrize("each", [False, True], ids=["step", "for each"])
+@pytest.mark.parametrize(
+    ("seen_by", "tools", "warned"),
+    [
+        ("owner", ["records/get_item"], False),
+        ("shared", ["records/get_item"], True),
+        ("given access", ["records/get_item"], True),
+        ("shared", [], False),
+    ],
+)
+async def test_publishing_a_shared_workflow_warns_who_sees_company_data(
+    db_session: AsyncSession, seen_by: str, tools: list[str], warned: bool, each: bool
+) -> None:
+    step = _agent(tools=tools)
+    if each:
+        do = {k: v for k, v in step.items() if k != "next"}
+        step = {"kind": "for_each", "items": "${{ [1] }}", "do": do, "next": "f"}
+    world, env = await _world(db_session, step)
+    if seen_by == "shared":
+        await service.patch(env, world.workflow_id, service.Patch(visibility="shared"))
+    if seen_by == "given access":
+        tenant = await get_tenant(db_session, world.tenant_id)
+        assert tenant is not None, "the workflow's workspace exists"
+        editor = await make_account(db_session, tenant=tenant)
+        await db_session.commit()
+        await service.patch(env, world.workflow_id, service.Patch(editors=[str(editor.id)]))
+    found = (await _validated(env, world)).warnings
+    assert any(p.code == "data_shown" for p in found) is warned, f"{seen_by}: {found}"
 
 
 async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:

@@ -3,19 +3,29 @@ what its `writes_to` allows, through the lane turn, the relay and the receiver."
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import jwt
 import pytest
 from daimon.adapters.scheduler.workflows import HeadlessLaneTurn, WorkflowEngine, run_once
 from daimon.core.authz import Subject
-from daimon.core.caller_proof import REFUSE_STEP_WRITE
+from daimon.core.caller_proof import (
+    REFUSE_STEP_AUTHOR,
+    REFUSE_STEP_GUESTS,
+    REFUSE_STEP_REPEAT,
+    REFUSE_STEP_TOOL,
+    REFUSE_STEP_WRITE,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_STEP_PLACE,
+)
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import declared_policy
@@ -33,12 +43,20 @@ from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import grant_pins, validate_spec
-from daimon.testing.factories import make_ledger_entry, make_tenant_config
+from daimon.testing.factories import (
+    make_account,
+    make_ledger_entry,
+    make_platform_principal,
+    make_tenant_config,
+)
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import ObserverCaller, UnattendedCaller, read_document
 from pydantic import SecretStr
+from sqlalchemy import text as sql
 
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
+from packages.core.tests.test_signed_evidence import OTHER
+from packages.core.tests.turn.conftest import make_mcp_tool_result
 
 from .test_room_routine_reads import _credential, _finished, _routine, _tick
 from .test_signed_read import (
@@ -75,6 +93,13 @@ class Flow:
     id: UUID
     engine: WorkflowEngine
     run_id: UUID | None = None
+    #: How the step's own turn ends, whatever it did; None as it really ended.
+    ends: engine.Outcome | None = None
+
+    async def step_status(self, key: str = "a") -> str:
+        async with self.world.sessions() as db:
+            steps = await workflow_runs.list_steps(db, self.run_id)
+        return next(s.status for s in steps if s.node_id == key)
 
     async def start(self, **kw: Any) -> None:
         run = await runs.start_run(
@@ -115,7 +140,8 @@ class Flow:
             world.wire.replies.remove(reply)
         if status != 200:
             return len(self.sent) > before, str(status)
-        return len(self.sent) > before, json.loads(body)["result"]["content"][0]["text"]
+        content = json.loads(body)["result"]["content"]
+        return len(self.sent) > before, "\n".join(block["text"] for block in content)
 
     @property
     def sent(self) -> list[tuple[str, Any]]:
@@ -141,15 +167,22 @@ def _step(**fields: Any) -> dict[str, Any]:
 
 
 async def _flow(
-    world: World, *, agent_tools: bool = True, nodes: dict[str, Any] | None = None, **step: Any
+    world: World,
+    *,
+    known: Sequence[str] = ("read", "move_item", "other_item", "pay"),
+    nodes: dict[str, Any] | None = None,
+    author: str | None = None,
+    declared: dict[str, Any] | None = None,
+    **step: Any,
 ) -> Flow:
+    """`author` is who published it and last saved its draft, when not its owner: a member's id,
+    or "" for an account that is no member. `known` is what its version was published with."""
     world.monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
     await world.start(
         management=True,
         dm=True,
-        reads=("read",),
-        writes=("move_item", "other_item"),
-        needs_a_person=("pay",),
+        **{"reads": ("read",), "writes": ("move_item", "other_item"), "needs_a_person": ("pay",)}
+        | (declared or {}),
     )
     settings = world.deps.settings
     settings.anthropic.api_key = SecretStr("sk-test")
@@ -174,7 +207,6 @@ async def _flow(
         "start": "a",
         "nodes": nodes or {"a": _step(**step), "end": {"kind": "finish"}},
     }
-    known = ("read", "move_item", "other_item", "pay") if agent_tools else ()
     tools = {"reader": [f"tools/{name}" for name in known]}
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
@@ -187,10 +219,18 @@ async def _flow(
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
             memory_store_id="memstore_shared",
         )
+        by = owner
+        if author is not None:
+            account = await make_account(db, tenant=tenant)
+            by = account.id
+            if author:
+                await make_platform_principal(
+                    db, tenant=tenant, account=account, platform="discord", external_id=author
+                )
         flow = await workflows.create_workflow(
             db,
             tenant_id=tenant_id,
-            owner_account_id=owner,
+            owner_account_id=by,
             name="Weekly",
             spec=spec,
             home_channel_id=None,
@@ -202,7 +242,7 @@ async def _flow(
             spec=spec,
             spec_hash="h",
             source="web",
-            published_by=owner,
+            published_by=by,
             agent_tools=tools,
         )
         parsed = parse_spec(spec)
@@ -227,10 +267,16 @@ async def _flow(
         new_resolver_cache(),
         world.deps.membership_resolver,
     )
-    executor = AgentStepExecutor(world.sessions, settings, turn)
-    return Flow(
+    execute = AgentStepExecutor(world.sessions, settings, turn)
+
+    async def executor(work: runs.StepWork) -> Any:
+        outcome = await execute(work)
+        return made.ends or outcome
+
+    made = Flow(
         world, flow.id, WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1")
     )
+    return made
 
 
 def _script(
@@ -239,14 +285,17 @@ def _script(
     *,
     tool: str = "read",
     turns: int = 1,
+    first: Sequence[Any] = (),
     **arguments: Any,
 ) -> None:
-    """The step's agent asks for one tool; once its own rules allow it, `call` runs."""
+    """The step's agent asks for one tool, after the events `first`; once its own rules allow
+    it, `call` runs."""
 
     async def script(*args: Any, **kwargs: Any) -> Any:
         session = await create_session(*args, **kwargs)
         world.transport.state.stream_scripts[session.id] = [
             session_turn_sse(
+                *first,
                 make_mcp_tool_use(
                     event_id=f"ask{n}", name=tool, mcp_server_name="tools", input=arguments
                 ),
@@ -453,6 +502,124 @@ async def test_running_step_loses_the_data_server_at_once(
     assert not got[1][0] and not got[2][0], f"neither a read nor a write goes out after: {got}"
 
 
+async def _a_space_guest_reads_room(flow: Flow) -> None:
+    raw = flow.world.room.raw
+    space = {"member": _SPACE["member"] | {"guest_roles": ["91"]}}
+    await _set_spaces(flow.world.room, space, team_room_ids=(GENERAL,))
+    members = (replace(m, role_ids=("91",)) if m.id == OTHER else m for m in raw.members)
+    await _change_room(flow, replace(raw, roles={**raw.roles, "91": VR}, members=tuple(members)))
+
+
+async def _scoped_writes_off(flow: Flow) -> None:
+    flow.world.deps.settings.features["workflow_scoped_writes"] = "off"
+
+
+async def _grant_removed(flow: Flow) -> None:
+    async with flow.world.sessions.begin() as db:
+        await db.execute(sql("UPDATE workflow_grants SET revoked_at = now()"))
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (_a_space_guest_reads_room, REFUSE_STEP_GUESTS),
+        (_scoped_writes_off, REFUSE_STEP_WRITE),
+        (_grant_removed, REFUSE_STEP_WRITE),
+    ],
+)
+async def test_running_step_loses_only_its_changes(
+    world: World, change: Callable[[Flow], Awaitable[None]], says: str
+) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        await change(flow)
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got == [_OK, (False, says)], f"it still reads, and changes nothing: {got}"
+
+
+@pytest.mark.parametrize("held", ["version", "step"])
+async def test_a_step_uses_only_the_tools_it_was_published_with(world: World, held: str) -> None:
+    flow = (
+        await _flow(world, known=("move_item",), writes_to=[_SCOPE])
+        if held == "version"
+        else await _flow(world, tools=[_WRITE], writes_to=[_SCOPE])
+    )
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        for tool in ("move_item", "read", "other_item", "missing"):
+            got.append(await flow.call(tool, _ARGS))
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got == [_OK, *[(False, REFUSE_STEP_TOOL)] * 3], f"one answer for all others: {got}"
+
+
+async def test_a_step_never_uses_file_edits_or_a_persons_google_account(world: World) -> None:
+    # With file edits declared, `read` reads files as the person asking.
+    declared = {
+        "reads": ("read", "look"),
+        "writes": (),
+        "needs_a_person": (),
+        "file_edits": ("edit_file",),
+    }
+    flow = await _flow(world, declared=declared, known=("read", "look", "edit_file"))
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        for tool in ("edit_file", "read"):
+            got.append(await flow.call(tool, _ARGS))
+
+    _script(world, calls, tool="look")
+    await flow.start()
+
+    assert got == [(False, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)] * 2, f"{got}"
+
+
+async def test_a_step_may_change_what_it_just_created(world: World) -> None:
+    """The id is in the ledger by the time the step's own rules let the change out."""
+    where = {"item": {"created_by": {"tool": "tools/other_item", "id": ".id"}}}
+    flow = await _flow(world, writes_to=[{"tool": _WRITE, "where": where}])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.append(await flow.call("move_item", {"item": "i1"}))
+        got.append(await flow.call("move_item", {"item": "i2"}))
+
+    created = (
+        make_mcp_tool_use(event_id="make", name="other_item", mcp_server_name="tools", input={}),
+        make_mcp_tool_result(event_id="made", mcp_tool_use_id="make", text='{"id": "i1"}'),
+    )
+    _script(world, calls, tool="move_item", first=created, item="i1")
+    await flow.start()
+
+    assert got == [_OK, _NO_WRITE], f"what it created, and nothing else: {got}"
+
+
+@pytest.mark.parametrize("names", [True, False], ids=["names its tool", "names none"])
+async def test_a_step_that_names_company_data_does_not_start_without_it(
+    world: World, names: bool
+) -> None:
+    flow = await _flow(world, **({"tools": ["tools/read"]} if names else {}))
+    world.refuse_receivers = True
+    _script(world, AsyncMock())
+    await flow.start()
+
+    status = await flow.step_status()
+    if names:
+        assert status == "ready", "it is tried again later"
+    else:
+        assert status == "succeeded", "its other work doesn't need the data"
+    assert flow.sent == [], "nothing was read"
+
+
 async def test_steps_that_share_a_session_keep_their_own_scopes(world: World) -> None:
     shared = {"session": "main"}
     flow = await _flow(
@@ -478,25 +645,205 @@ async def test_steps_that_share_a_session_keep_their_own_scopes(world: World) ->
     assert got == [_NO_WRITE, _OK], f"each call is held to the step running then: {got}"
 
 
-async def test_a_lost_answer_says_the_change_may_be_made_and_is_not_sent_again(
-    world: World,
+async def _drop(request: Any) -> Any:
+    request.transport.abort()
+    return relay._json_reply(relay.RESULT)
+
+
+def _answer(text: str, *, error: bool = False, **meta: str) -> Any:
+    result = {
+        "content": [{"type": "text", "text": text}],
+        "isError": error,
+        "_meta": {f"daimon/{k}": v for k, v in meta.items()},
+    }
+    return relay._json_reply(json.dumps({"jsonrpc": "2.0", "id": 9, "result": result}).encode())
+
+
+_REFUSED_RPC = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"No such board"}}'
+_MAY_BE_MADE = "This change may already have been made. Check before trying again."
+
+
+@pytest.mark.parametrize(
+    ("reply", "says", "again"),
+    [
+        pytest.param(lambda: None, ["28"], False, id="done"),
+        pytest.param(lambda: _drop, [_MAY_BE_MADE], False, id="lost"),
+        pytest.param(
+            lambda: _answer("Timed out", error=True, outcome="unconfirmed"),
+            ["Timed out", _MAY_BE_MADE],
+            False,
+            id="unconfirmed",
+        ),
+        pytest.param(
+            lambda: _answer("It broke", error=True), ["It broke", _MAY_BE_MADE], False, id="no mark"
+        ),
+        pytest.param(
+            lambda: _answer("Half done", error=True, effect="partial"),
+            ["Half done", _MAY_BE_MADE],
+            False,
+            id="partial",
+        ),
+        *(
+            pytest.param(
+                lambda effect=effect: _answer("Not now", error=True, effect=effect),
+                ["Not now"],
+                True,
+                id=effect,
+            )
+            for effect in ("unchanged", "needs_input")
+        ),
+        pytest.param(lambda: relay._json_reply(_REFUSED_RPC), None, True, id="refused"),
+    ],
+)
+async def test_a_step_sends_the_same_change_again_only_after_a_certain_failure(
+    world: World, reply: Callable[[], Any], says: list[str] | None, again: bool
 ) -> None:
     flow = await _flow(world, writes_to=[_SCOPE])
     got: list[tuple[bool, str]] = []
 
-    async def drop(request: Any) -> Any:
-        request.transport.abort()
-        return relay._json_reply(relay.RESULT)
-
     async def calls() -> None:
-        got.append(await flow.call("move_item", _ARGS, reply=drop))
+        got.append(await flow.call("move_item", _ARGS, reply=reply()))
+        got.append(await flow.call("move_item", dict(reversed(_ARGS.items()))))
+        got.append(await flow.call("move_item", _ARGS | {"title": "Another"}))
 
     _script(world, calls, tool="move_item", **_ARGS)
     await flow.start()
 
-    text = "This change may already have been made. Check before trying again."
-    assert got == [(True, text)], f"the lost answer is told plainly: {got}"
-    assert flow.sent == [("move_item", _RUN)], "it was sent once"
+    assert got[0][0], f"the change left: {got}"
+    assert says is None or got[0][1] == "\n".join(says), f"it is told what came of it: {got}"
+    second = _OK if again else (False, REFUSE_STEP_REPEAT)
+    assert got[1] == second, f"the same change, its arguments in another order: {got}"
+    assert got[2] == _OK, f"another change is no repeat: {got}"
+
+
+async def test_of_two_same_changes_at_once_one_leaves(world: World) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.extend(await asyncio.gather(*(flow.call("move_item", _ARGS) for _ in range(2))))
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert flow.sent == [("move_item", _RUN)], "one left"
+    assert sorted(text for _, text in got) == sorted(["28", REFUSE_STEP_REPEAT]), f"{got}"
+
+
+async def test_a_change_decided_before_its_step_ended_does_not_leave(world: World) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    got: list[str | None] = []
+
+    async def calls() -> None:
+        async with world.sessions() as db:
+            (step,) = [
+                s for s in await workflow_runs.list_steps(db, flow.run_id) if s.status == "running"
+            ]
+            attempt = await workflow_runs.running_attempt(db, step.id)
+        assert attempt is not None, "the step runs"
+        change = runs.StepChange(step.run_id, step.id, step.node_id, attempt.id, _WRITE, "digest")
+        await _step_ends(flow)
+        got.append(await runs.send_change(world.sessions, change, now=datetime.now(UTC)))
+
+    _script(world, calls)
+    await flow.start()
+
+    assert got == ["ended"], "its attempt is over"
+
+
+async def test_a_step_that_ends_while_its_call_is_checked_sends_nothing(world: World) -> None:
+    """The call waits for its credential's row, which this holds, between its two checks."""
+    flow = await _flow(world, writes_to=[_SCOPE])
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        assert world.shared_auth is not None, "the step's session mounts the data server"
+        claims = jwt.decode(world.shared_auth["token"], options={"verify_signature": False})
+        async with asyncio.timeout(30), world.sessions.begin() as holder:
+            await holder.execute(
+                sql("SELECT 1 FROM mcp_tokens WHERE jti = :jti FOR UPDATE"), {"jti": claims["jti"]}
+            )
+            pid = await holder.scalar(sql("SELECT pg_backend_pid()"))
+            call = asyncio.create_task(flow.call("move_item", _ARGS))
+            waiting = sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
+            )
+            blocked = 0
+            while not blocked and not call.done():
+                async with world.sessions() as db:
+                    blocked = await db.scalar(waiting, {"pid": pid})
+            await _edited(flow)
+        got.append(await call)
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got == [(False, REFUSE_UNVERIFIED_STEP_PLACE)], "the second check catches it"
+
+
+def _each(**step: Any) -> dict[str, Any]:
+    """`a` runs the step once for its one item."""
+    do = {k: v for k, v in _step(**step).items() if k != "next"}
+    each = {"kind": "for_each", "items": "${{ [1] }}", "do": do, "next": "end"}
+    return {"a": each, "end": {"kind": "finish"}}
+
+
+@pytest.mark.parametrize("each", [False, True], ids=["step", "item"])
+@pytest.mark.parametrize(
+    "ends",
+    [
+        engine.Failed("retryable", "The connection dropped.", "transient"),
+        engine.Failed("gate", "The budget is spent.", "budget_exceeded"),
+    ],
+    ids=["retry", "spend gate"],
+)
+async def test_a_step_that_changed_data_never_starts_again_by_itself(
+    world: World, ends: engine.Failed, each: bool
+) -> None:
+    flow = await _flow(world, nodes=_each(writes_to=[_SCOPE]) if each else None, writes_to=[_SCOPE])
+    flow.ends = ends
+    _script(world, lambda: flow.call("move_item", _ARGS), tool="move_item", **_ARGS)
+    await flow.start()
+    await run_once(flow.engine)
+
+    async with world.sessions() as db:
+        steps = await workflow_runs.list_steps(db, flow.run_id)
+    assert flow.sent == [("move_item", _RUN)], "the change left once"
+    ended = "failed" if each else "unknown"
+    assert await flow.step_status() == ended, f"a person decides what is next: {steps}"
+
+
+@pytest.mark.parametrize("mode", ["live", "test"])
+@pytest.mark.parametrize("author", ["member", "outsider", "unknown", "since replaced"])
+async def test_a_step_reads_only_what_its_author_may_read_too(
+    world: World, author: str, mode: str
+) -> None:
+    flow = await _flow(world, author="" if author == "unknown" else OTHER)
+    if author in ("outsider", "since replaced"):
+        raw = world.room.raw
+        members = (replace(m, role_ids=()) if m.id == OTHER else m for m in raw.members)
+        await _change_room(flow, replace(raw, members=tuple(members)))
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        if author == "since replaced":  # A member's later draft doesn't vouch for this run's.
+            async with world.sessions.begin() as db:
+                saved = await workflows.save_draft(
+                    db,
+                    tenant_id=world.room.tenant_id,
+                    workflow_id=flow.id,
+                    base_revision=1,
+                    spec={"name": "Another"},
+                    account_id=world.admission.account_id,
+                )
+            assert saved is not None, "the draft is saved"
+        got.append(await flow.call())
+
+    _script(world, calls)
+    await flow.start(mode=mode)
+
+    wanted = _OK if author == "member" else (False, REFUSE_STEP_AUTHOR)
+    assert got == [wanted], f"the {author}'s own access decides: {got}"
 
 
 async def test_an_expired_session_credential_is_refused(world: World) -> None:
@@ -519,7 +866,7 @@ async def test_an_expired_session_credential_is_refused(world: World) -> None:
 
 
 async def test_a_version_published_without_the_data_server_never_gets_it(world: World) -> None:
-    flow = await _flow(world, agent_tools=False)
+    flow = await _flow(world, known=())
     await flow.start()
     assert world.creates, "the step still runs"
     assert world.shared_auth is None and not world.wire.calls, "with no data server"
