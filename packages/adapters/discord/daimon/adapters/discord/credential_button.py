@@ -175,15 +175,23 @@ class CredentialRequestButton(
     propagate.
     """
 
-    def __init__(self, *, token: str, label: str, request_row: CredentialRequestRow | None) -> None:
+    def __init__(
+        self,
+        *,
+        token: str,
+        label: str,
+        request_row: CredentialRequestRow | None,
+        choice: str | None = None,
+    ) -> None:
         button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
             style=discord.ButtonStyle.primary,
             label=label,
-            custom_id=build_custom_id(token),
+            custom_id=build_custom_id(token, choice),
         )
         super().__init__(button)
         self.token = token
         self.request_row = request_row
+        self.choice = choice
 
     @classmethod
     async def from_custom_id(  # type: ignore[override]  # discord.py's ClientT is a free TypeVar; this adapter only ever runs DaimonBot
@@ -200,7 +208,7 @@ class CredentialRequestButton(
         method, so a raised DB error here would leave the user with a
         permanently stuck interaction and nothing in our own logs.
         """
-        token = match["token"]
+        token, choice = match["token"], match["choice"]
         bot = cast(DaimonBot, interaction.client)
         try:
             async with bot.runtime.sessionmaker() as session:
@@ -209,14 +217,14 @@ class CredentialRequestButton(
             _log.exception("credential_button.lookup_failed")
             request_row = None
         if request_row is None:
-            return cls(token=token, label=_FALLBACK_LABEL, request_row=None)
+            return cls(token=token, label=_FALLBACK_LABEL, request_row=None, choice=choice)
         # `CredentialRequestRow.kind` is a bare `str` at the store boundary (ORM ->
         # Pydantic mapping); every row is inserted with a validated
         # `CredentialRequestKind` (daimon.core.credential_requests.create_*), so this
         # narrowing reflects a real invariant rather than papering over one.
         kind = cast(CredentialRequestKind, request_row.kind)
         label = build_button_label(kind, request_row.target)
-        return cls(token=token, label=label, request_row=request_row)
+        return cls(token=token, label=label, request_row=request_row, choice=choice)
 
     async def interaction_check(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot], /
@@ -324,7 +332,9 @@ class CredentialRequestButton(
                     WatchCredentialModal(runtime=bot.runtime, request_row=request_row)
                 )
             elif request_row.kind in CONNECT_KINDS:
-                await press_connection_card(interaction, runtime=bot.runtime, row=request_row)
+                await press_connection_card(
+                    interaction, runtime=bot.runtime, row=request_row, choice=self.choice
+                )
             else:
                 await interaction.response.send_modal(
                     McpCredentialModal(runtime=bot.runtime, request_row=request_row)

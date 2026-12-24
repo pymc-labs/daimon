@@ -54,10 +54,13 @@ async def _presser(
 class ConnectionKeyModal(discord.ui.Modal):
     """The shared key of one server, typed by the person who asked for the form."""
 
-    def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
+    def __init__(
+        self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow, choice: str | None
+    ) -> None:
         super().__init__(title=f"Shared key for {request_row.target}"[:45])
         self._runtime = runtime
         self._row = request_row
+        self._choice = choice
         self.add_item(
             discord.ui.TextDisplay(
                 f"-# Everyone who uses {request_row.target} through Daimon uses this key."
@@ -71,17 +74,23 @@ class ConnectionKeyModal(discord.ui.Modal):
         self.add_item(key_label)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await _answer(interaction, self._runtime, self._row, key=str(self.key_input.value or ""))
+        key = str(self.key_input.value or "")
+        await _answer(interaction, self._runtime, self._row, choice=self._choice, key=key)
 
 
 async def press_connection_card(
-    interaction: discord.Interaction, *, runtime: DiscordRuntime, row: CredentialRequestRow
+    interaction: discord.Interaction,
+    *,
+    runtime: DiscordRuntime,
+    row: CredentialRequestRow,
+    choice: str | None,
 ) -> None:
-    """The press on a connection's card."""
-    if connect.wants_key(row):
-        await interaction.response.send_modal(ConnectionKeyModal(runtime=runtime, request_row=row))
+    """The press on a connection's card: `choice` is the button's, which the key form keeps."""
+    if connect.wants_key(row, choice):
+        form = ConnectionKeyModal(runtime=runtime, request_row=row, choice=choice)
+        await interaction.response.send_modal(form)
         return
-    await _answer(interaction, runtime, row)
+    await _answer(interaction, runtime, row, choice=choice)
 
 
 async def _answer(
@@ -89,6 +98,7 @@ async def _answer(
     runtime: DiscordRuntime,
     row: CredentialRequestRow,
     *,
+    choice: str | None,
     key: str | None = None,
 ) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -100,7 +110,7 @@ async def _answer(
         return
     try:
         actor = await _presser(interaction, runtime, row)
-        step = await connect.press(deps, actor, row.token, key=key)
+        step = await connect.press(deps, actor, row.token, choice=choice, key=key)
     except Exception as err:
         # Class name only: the exception may carry the submitted key.
         _log.warning("connection_forms.press_failed", err_type=type(err).__name__)
