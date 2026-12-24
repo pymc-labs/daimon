@@ -41,7 +41,7 @@ A server that anyone may add needs a public `https` address. Daimon asks for a s
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
-An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names, at the next start of the MCP service. A company data server always is one. Admins review its tools and share it: until then nobody can use it. Without its entry nobody reaches it, and its shares and reviews stay for when the entry returns. Nobody can add another connection with such a server's name or address.
+An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names, at the next start of the MCP service. A company data server always is one. Admins review its tools and share it: until then nobody can use it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay for when the entry returns. Nobody can add another connection with such a server's name or address.
 
 A company data server is shared only with Spaces. It cannot be used as a connection yet: people reach company data through the agents it is set up for.
 
