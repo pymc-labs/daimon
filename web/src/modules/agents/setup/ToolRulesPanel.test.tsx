@@ -52,4 +52,19 @@ describe("ToolRulesPanel", () => {
     expect(await screen.findByRole("option", { name: "Ask" })).toBeInTheDocument()
     expect(screen.queryByRole("option", { name: "Allow" })).toBeNull()
   })
+
+  it("shows a stored allow on a connection's row while tool safety is off", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: ["https://notes.example.com/mcp"], rules: [{ tool: "notes/write", rule: "allow", scope: "chat", revision: 1, active: true }] } as never)
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
+    await userEvent.click((await screen.findAllByRole("combobox", { name: "Rule" }))[0]!)
+    expect(await screen.findByRole("option", { name: "Allow" })).toBeInTheDocument()
+  })
+
+  it("offers no allow on a row that has none while tool safety is off", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: false, connection_urls: ["https://notes.example.com/mcp"], rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1, active: true }] } as never)
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
+    await userEvent.click((await screen.findAllByRole("combobox", { name: "Rule" }))[0]!)
+    expect(await screen.findByRole("option", { name: "Ask" })).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: "Allow" })).toBeNull()
+  })
 })

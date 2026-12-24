@@ -12,6 +12,8 @@ type Rule = NonNullable<AgentToolRule["rule"]>
 const RULES: Record<Rule, string> = { allow: "Allow", ask: "Ask", deny: "Deny" }
 const SCOPES: Record<AgentToolRule["scope"], string> = { chat: "Chat", chat_and_routines: "Chat and routines" }
 const DAIMON = "daimon-mcp"
+/** Without tool safety an "allow" would not count, so only a row that already has one shows it. */
+const ruleOptions = (active: boolean, current?: Rule | null) => (Object.entries(RULES) as [Rule, string][]).filter(([r]) => active || r !== "allow" || current === "allow")
 
 function Pick<T extends string>({ value, options, label, onChange, disabled, className }: {
   value: T | ""; options: [T, string][]; label: string; onChange: (v: T) => void; disabled?: boolean; className?: string
@@ -45,7 +47,7 @@ export function ToolRulesPanel({ agent, config }: Props) {
           <div key={r.tool} className="space-y-1.5">
             <Mono className="block truncate text-xs">{r.tool}</Mono>
             <div className="flex flex-wrap items-center gap-1.5">
-              <Pick value={r.rule ?? ""} options={Object.entries(RULES) as [Rule, string][]} label="Rule" disabled={!r.active || set.isPending} className="w-24" onChange={(rule) => apply({ ...r, rule })} />
+              <Pick value={r.rule ?? ""} options={ruleOptions(data.data?.active === true, r.rule)} label="Rule" disabled={!r.active || set.isPending} className="w-24" onChange={(rule) => apply({ ...r, rule })} />
               <Pick value={r.scope} options={Object.entries(SCOPES) as [AgentToolRule["scope"], string][]} label="Applies to" disabled={!r.active || set.isPending} className="w-44" onChange={(scope) => apply({ ...r, scope })} />
               <Button size="xs" variant="outline" disabled={!r.active || set.isPending} onClick={() => apply({ ...r, rule: null })}>Clear</Button>
             </div>
@@ -57,7 +59,7 @@ export function ToolRulesPanel({ agent, config }: Props) {
           <div className="space-y-1.5">
             <Pick value={draft.tool} options={tools.filter(([k]) => !data.data?.rules.some((r) => r.tool === k && r.rule))} label="Tool" onChange={(tool) => setDraft({ ...draft, tool })} />
             <div className="flex flex-wrap items-center gap-1.5">
-              <Pick value={draft.rule} options={(Object.entries(RULES) as [Rule, string][]).filter(([r]) => active || r !== "allow")} label="Rule" className="w-24" onChange={(rule) => setDraft({ ...draft, rule })} />
+              <Pick value={draft.rule} options={ruleOptions(active)} label="Rule" className="w-24" onChange={(rule) => setDraft({ ...draft, rule })} />
               <Pick value={draft.scope} options={Object.entries(SCOPES) as [AgentToolRule["scope"], string][]} label="Applies to" className="w-44" onChange={(scope) => setDraft({ ...draft, scope })} />
               <Button size="sm" disabled={!draft.tool || !draft.rule || set.isPending}
                 onClick={() => apply({ tool: draft.tool, rule: draft.rule as Rule, scope: draft.scope, revision: data.data?.rules.find((r) => r.tool === draft.tool)?.revision ?? 0 })}>Add</Button>
