@@ -359,6 +359,7 @@ EXEMPT: dict[str, str] = {
     "get_credits_spend": _READS,
     "get_environment": _READS,
     "get_feedback_summary": _READS,
+    "get_tool_usage": _READS,
     "get_issue": _READS,
     "get_long_job": _READS,
     "get_message": _READS,
