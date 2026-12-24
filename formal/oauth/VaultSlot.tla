@@ -7,13 +7,12 @@
 (*   Ensure  - ensure_agent_mcp_vault get-or-create (advisory lock, SYNC-01)*)
 (*   Mirror  - mirror_credentials_into_vault: the agent's shared token for X*)
 (*             (create_session and RemirrorVaultCredentials; no lock)       *)
-(*   OAuth   - put_mcp_oauth_credential after the callback consumed the     *)
-(*             flow: list, delete whatever holds X, create mcp_oauth        *)
+(*   OAuth   - mirror_grants_into_vault, a person's own sign-in for X:      *)
+(*             list, delete whatever holds X, create mcp_oauth              *)
 (* Each MA call is one atomic step; list results are snapshots.             *)
 (*                                                                         *)
 (* Source: packages/core/daimon/core/mcp_vault.py,                          *)
-(* packages/core/daimon/core/agent_mcp_credentials.py,                      *)
-(* packages/core/daimon/core/mcp_oauth/vault.py, mcp_oauth/complete.py.     *)
+(* packages/core/daimon/core/agent_mcp_credentials.py.                      *)
 (***************************************************************************)
 EXTENDS Naturals, TLC
 
