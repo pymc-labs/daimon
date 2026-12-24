@@ -49,6 +49,7 @@ from daimon.core.agent_lifecycle import (
     archive_agent_and_cleanup,
 )
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
+from daimon.core.agent_servers import named
 from daimon.core.authz import Subject
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
@@ -139,9 +140,11 @@ async def _tool_rule_target(
         server, sep, tool = tool_key.partition("/")
         if not sep or not server or not tool or "/" in tool:
             raise StoreError("tool_key must be exactly server/tool")
-        url = next((s.url for s in agent.mcp_servers if s.name == server), None)
-        if url is None:
+        async with rt.sessionmaker() as session:
+            found = await named(session, tenant_id=tenant_id, agent=agent, word=server, person=None)
+        if found is None:
             raise StoreError(f"agent has no MCP server named {server!r}")
+        url = found.address
     return tenant_id, agent, url, str(principal.id)
 
 

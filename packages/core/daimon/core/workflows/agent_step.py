@@ -763,7 +763,7 @@ async def running_step_decider(
         agent = await agent_id()
         async with sm() as s:
             return await given_address(
-                s, tenant_id=tenant_id, agent_id=agent, server=call.server_name or ""
+                s, tenant_id=tenant_id, agent=agent, person=None, server=call.server_name or ""
             )
 
     propose = proposer(sm, work, url_of)

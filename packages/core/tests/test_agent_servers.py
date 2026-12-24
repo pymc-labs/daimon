@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.agent_servers import definition_may_hold, servers_of
+from daimon.core.agent_servers import definition_may_hold, usable_by
 from daimon.core.channel_settings import ChannelChangeRefused, tool_server_url
 from daimon.core.config import SignedIdentityServer
 from daimon.core.evals.agents import server_lookup
@@ -47,7 +47,7 @@ def test_definition_may_hold_when_built_in_or_the_operators(url: str, may: bool)
     assert definition_may_hold(url, settings) is may, url
 
 
-async def test_servers_of_when_an_agent_has_both_kinds_then_lists_both_with_their_tools(
+async def test_usable_by_when_an_agent_has_both_kinds_then_lists_both_with_their_tools(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     async with committing_sessionmaker.begin() as session:
@@ -101,7 +101,9 @@ async def test_servers_of_when_an_agent_has_both_kinds_then_lists_both_with_thei
     )
 
     async with committing_sessionmaker() as session:
-        tracker, bare, papers = await servers_of(session, tenant_id=tenant.id, agent=agent)
+        tracker, bare, papers = await usable_by(
+            session, tenant_id=tenant.id, agent=agent, person=None
+        )
 
     assert tracker.allows("find") and not tracker.allows("wipe"), "the toolset's own choices"
     assert not bare.allows("find"), "a server with no toolset has no tool on"

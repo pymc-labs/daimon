@@ -46,8 +46,9 @@ SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
 EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
 #: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
 RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
-#: The connections given to agents, by agent id (`agent_servers.given_by_agent`).
-Given = Mapping[str, Sequence[AgentServer]]
+#: What each agent has, by agent id (`agent_servers.usable_by`); an agent not in it has its
+#: definition's servers.
+Servers = Mapping[str, Sequence[AgentServer]]
 
 
 class AgentOption(BaseModel):
@@ -91,10 +92,10 @@ def agent_name(agent: BetaManagedAgentsAgent) -> str:
     return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
 
 
-def agent_tool_ids(agent: BetaManagedAgentsAgent, given: Sequence[AgentServer] = ()) -> list[str]:
-    """The `server/tool` ids of the agent's enabled MCP tools, those of the connections `given`
-    to it included. A toolset on by default enables tools it does not list, as run time reads it
-    (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
+def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer] = ()) -> list[str]:
+    """The `server/tool` ids of the agent's enabled MCP tools, those of the connections among
+    its `servers` included. A toolset on by default enables tools it does not list, as run time
+    reads it (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
     `server/*`."""
     ids: list[str] = []
     for t in agent.tools:
@@ -103,7 +104,18 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent, given: Sequence[AgentServer] =
         ids += [f"{t.mcp_server_name}/{c.name}" for c in t.configs if c.enabled is not False]
         if t.default_config.enabled is not False:
             ids.append(f"{t.mcp_server_name}/{ANY_TOOL}")
-    return ids + [f"{s.name}/{name}" for s in given for name, on in s.tools.items() if on]
+    return ids + [
+        f"{s.name}/{name}"
+        for s in servers
+        if s.connection is not None
+        for name, on in s.tools.items()
+        if on
+    ]
+
+
+def _held(agent: BetaManagedAgentsAgent, servers: Servers) -> Sequence[AgentServer]:
+    found = servers.get(agent.id)
+    return definition_servers(agent) if found is None else found
 
 
 def names_skills(spec: object) -> bool:
@@ -122,16 +134,16 @@ async def tool_catalog(
     spec: object,
     rules_of: RulesOf | None = None,
     default_agent: str | None = None,
-    given: Given | None = None,
+    servers: Servers | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
-    closed). `given` are the connections of its agents. The skills are listed only when the
+    closed). `servers` are what its agents have. The skills are listed only when the
     spec names some, so a skills outage never blocks a workflow that uses none."""
     listed: Sequence[BetaManagedAgentsAgent] = await agents() if agents is not None else ()
     wanted = skills is not None and names_skills(spec)
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
-    held_by = given or {}
+    held_by = servers or {}
     tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ())) for a in listed}
     rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
     return catalog_of(
@@ -142,14 +154,14 @@ async def tool_catalog(
         rules,
         default_agent=default_agent,
         duplicate_servers={
-            agent_key(a): d for a in listed if (d := _duplicates(a, held_by.get(a.id, ())))
+            agent_key(a): d for a in listed if (d := _duplicates(_held(a, held_by)))
         },
     )
 
 
-def _duplicates(agent: BetaManagedAgentsAgent, given: Sequence[AgentServer]) -> frozenset[str]:
+def _duplicates(servers: Sequence[AgentServer]) -> frozenset[str]:
     """The server names the agent has twice, which `ToolClient.server_url` cannot pick."""
-    names = [s.name for s in (*definition_servers(agent), *given)]
+    names = [s.name for s in servers]
     return frozenset(n for n in names if names.count(n) > 1)
 
 
@@ -272,7 +284,7 @@ async def live_listing(
     agents: Sequence[BetaManagedAgentsAgent],
     spec: Spec,
     default_agent: str | None,
-    given: Given,
+    servers: Servers,
 ) -> tuple[frozenset[str], dict[str, dict[str, JsonValue]], frozenset[str]]:
     """The live tools, their input schemas and the servers needing a sign-in, for the
     `Catalog`: each server an Action calls, listed with its agent's credential as the call
@@ -295,9 +307,9 @@ async def live_listing(
             continue
         server = step.tool.rpartition("/")[0]
         agent = by_key.get(agent_of(spec, step) or default_agent or "")
-        servers = [*definition_servers(agent), *given.get(agent.id, ())] if agent else []
-        urls = [s.address for s in servers if s.name == server]
-        conn = next((s.connection for s in servers if s.name == server), None)
+        held: Sequence[AgentServer] = _held(agent, servers) if agent else ()
+        urls = [s.address for s in held if s.name == server]
+        conn = next((s.connection for s in held if s.name == server), None)
         if agent is None or len(urls) != 1 or is_daimon_server(server):
             live.add(step.tool)  # the validator names a tool the agent lacks
             continue

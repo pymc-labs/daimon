@@ -70,7 +70,7 @@ from daimon.adapters.mcp.tools.slack._leak_policy import get_destination, is_dm_
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.agent_servers import given_servers
+from daimon.core.agent_servers import named
 from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
@@ -495,8 +495,10 @@ async def _load_mcp_skill(
     url = next((s.url for s in agent.mcp_servers if s.name == server), None)
     if url is None:
         async with runtime.session_factory() as session:
-            given = await given_servers(session, tenant_id=auth.tenant_id, agent_id=agent.id)
-        if server not in {held.name for held in given}:
+            held = await named(
+                session, tenant_id=auth.tenant_id, agent=agent, word=server, person=auth.account_id
+            )
+        if held is None:
             raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
         copied = await copy_given_skill(
             runtime, auth, agent_id=agent.id, connection=server, skill=skill

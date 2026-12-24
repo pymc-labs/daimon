@@ -1,7 +1,7 @@
 """Who may read the servers of an agent's definition.
 
 A server given to the agent as a connection is not in its definition, so a reader that means
-"what this agent can reach" calls `agent_servers.servers_of`. The rest are listed here with the
+"what this agent can reach" asks `agent_servers.usable_by`. The rest are listed here with the
 reason the definition alone is right for them.
 """
 
@@ -143,6 +143,6 @@ def test_a_definitions_servers_are_read_alone_only_where_that_is_meant() -> None
     assert len(listed) == len(set(listed)), "each reader has one reason"
     assert not (new := readers - set(listed)), (
         f"{sorted(new)} read an agent's definition servers. A connection given to the agent is "
-        "not there: use `agent_servers.servers_of`, or list the file with its reason."
+        "not there: use `agent_servers.usable_by`, or list the file with its reason."
     )
     assert not (gone := set(listed) - readers), f"no longer readers, drop them: {sorted(gone)}"

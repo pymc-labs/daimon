@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, cast
 
-from daimon.core.agent_servers import given_servers
+from daimon.core.agent_servers import Agent, named, usable_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.connections.agent_safety import safety_of
@@ -51,23 +51,32 @@ def address_of(conn: ConnectionRow) -> str:
 
 
 async def given_address(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str, server: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent: Agent,
+    person: uuid.UUID | None,
+    server: str,
 ) -> str | None:
     """The address of the connection the agent calls `server`."""
-    given = await given_servers(session, tenant_id=tenant_id, agent_id=agent_id)
-    return next(
-        (address_of(s.connection) for s in given if s.name == server and s.connection), None
-    )
+    found = await named(session, tenant_id=tenant_id, agent=agent, word=server, person=person)
+    return None if found is None or found.connection is None else address_of(found.connection)
 
 
 async def given_name(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str, address: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent: Agent,
+    person: uuid.UUID | None,
+    address: str,
 ) -> str | None:
     """The agent's name for the connection at `address`: its own (`address_of`), or, for a call
     approved while the server was still in the agent's definition, the server's URL."""
-    held = await store.agent_connections(session, tenant_id=tenant_id, agent_id=agent_id)
-    names = [h.name for conn, h in held if address_of(conn) == address] or [
-        h.name for conn, h in held if same_ascii_mcp_url(conn.url, address)
+    servers = await usable_by(session, tenant_id=tenant_id, agent=agent, person=person)
+    held = [(s.name, s.connection) for s in servers if s.connection is not None]
+    names = [name for name, conn in held if address_of(conn) == address] or [
+        name for name, conn in held if same_ascii_mcp_url(conn.url, address)
     ]
     return names[0] if len(names) == 1 else None
 
