@@ -87,6 +87,10 @@ A tool whose text changes waits again, with its old level proposed. So does one 
 
 An agent's or a channel's [tool rule](permissions.md) can only make a level stricter.
 
+<!-- knowledge: web -->
+In the web app, an admin sets levels in the connection's panel: waiting tools first, with one **Approve**, then Reads and Changes things, each with a level for the whole group.
+<!-- /knowledge -->
+
 ## Review instructions and skills
 
 A server's instructions, its notes on using its tools, wait like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
@@ -118,6 +122,10 @@ Who reads the room also counts:
 In a room the agent never says that you have a connection others there do not. Name it, or ask in a private chat, to use one.
 
 Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin asks an agent in chat to let a connection work in rooms that people from outside read. Anyone there can then use it. Such a room uses nobody's own account.
+
+<!-- knowledge: web -->
+In the web app, an admin uses **People from outside** in the connection's panel, once everyone here has it.
+<!-- /knowledge -->
 
 A routine, a watch or a workflow has nobody there to ask. It asks its owner once, privately, for each connection of theirs it needs. That yes lasts until the owner stops it, in chat or on the task's page, and a change to the task asks again. A watch is made on a connection only in its owner's own message, a workflow gets its yes when published, and a timer you set yourself keeps your answer. If the owner loses the connection or leaves, the task stops using it and the owner, or the admins, are told once.
 
