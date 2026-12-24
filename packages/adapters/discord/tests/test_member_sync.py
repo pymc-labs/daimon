@@ -141,8 +141,8 @@ async def test_leaving_ends_the_connection_shares_and_requests_of_a_person_there
                 person_id=principal.account_id, state="approved", requested_by=None,
             )  # fmt: skip
             await connection_requests.open_request(
-                db_session, tenant_id=tenant.id, kind="changes", connection_id=conn.id,
-                payload={"changes": "ask"}, requested_by=principal.account_id,
+                db_session, tenant_id=tenant.id, kind="tools", connection_id=conn.id,
+                payload={"tools": {}}, requested_by=principal.account_id,
             )  # fmt: skip
     await db_session.commit()
     sync = MemberSync(db_session_factory)

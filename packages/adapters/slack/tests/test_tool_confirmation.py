@@ -405,8 +405,8 @@ async def test_tool_words_are_literal_in_card_fallback_and_private_details(
             {},
             ConnectionCard(
                 title="Let Helper use your connections in this conversation?",
-                note="It can look things up with your access until tomorrow. "
-                "Changes ask you each time.",
+                note="It can use your connections until tomorrow. "
+                "Tools an admin set to ask first ask you each time.",
                 denied="Helper cannot use your connections here",
             ),
             False,
