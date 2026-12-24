@@ -28,7 +28,7 @@ from daimon.adapters.mcp.door_transport import (
 from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE, REFUSE_NO_ELIGIBLE_SPACE
 from daimon.core.company_data_calls import note, open_call, server_time
 from daimon.core.config import DoorServer, Settings
-from daimon.core.connections.agent_use import UNCHECKED
+from daimon.core.connections.agent_use import OFF, UNCHECKED
 from daimon.core.connections.model import Person
 from daimon.core.connections.people import person_of
 from daimon.core.discord_admission import DiscordAdmission
@@ -56,7 +56,8 @@ from daimon.core.door_teams import (
     teams_facts,
     teams_key,
 )
-from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
 from daimon.core.mcp_auth import (
     SessionCredential,
 )
@@ -259,29 +260,40 @@ def at_its_level(
     *,
     settings: Settings,
     sessions: Sessions,
+    agent_id: Callable[[SessionCredential | HostedCredential], Awaitable[str]],
     refused: Callable[[Person, str, str], Awaitable[str | None]],
 ) -> Callable[[SessionRequest], Awaitable[Response]]:
-    """`handler`, also for a session that had the server attached before connections were on: its
-    calls need the same share, Space and level as one through the connection (`refused`)."""
+    """`handler`, also for a session that still has the server attached
+    (`door_registration`): connections must be on for its agent (`agent_id`), and
+    its calls need the same share, Space and level as one through the connection (`refused`)."""
 
     async def why_not(
-        credential: SessionCredential | HostedCredential, server: str, tool: str
+        credential: SessionCredential | HostedCredential, server: str, tool: str | None
     ) -> str | None:
-        place = FeaturePlace(credential.tenant_id, "discord")
+        place = FeaturePlace(credential.tenant_id, "discord", agent_id=await agent_id(credential))
+        found = await resolve_features(sessions, settings, place, keys=CONNECTION_KEYS)
+        if not connections_open(found.features):
+            return OFF
+        if tool is None:
+            return None
         async with sessions() as db:
-            if not (await feature_in(db, settings, place, "connections")).on:
-                return None
             person = await person_of(db, credential.tenant_id, credential.account_id)
         return REFUSE_NO_ELIGIBLE_SPACE if person is None else await refused(person, server, tool)
 
     async def checked(request: SessionRequest) -> Response:
-        tool = _called(request.body) if request.body["method"] == "tools/call" else None
-        if isinstance(tool, str) and not request.credential.connection:
+        listing = request.body["method"] == "tools/list"
+        called = None if listing else _called(request.body)
+        tool = called if isinstance(called, str) else None
+        if (listing or tool is not None) and not request.credential.connection:
             try:
                 why = await why_not(request.credential, request.declaration.name, tool)
             except Exception as error:
                 log.warning("door.level_unchecked", error_type=type(error).__name__)
                 why = UNCHECKED
+            if why is not None and listing:
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": request.body["id"], "result": {"tools": []}}
+                )
             if why is not None:
                 note("refused", "tool")
                 return receiver_tool_error(request.body["id"], why)

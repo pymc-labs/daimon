@@ -9,7 +9,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from types import CodeType
 from typing import (
@@ -520,13 +520,8 @@ def relayed_connectors(
     provider: str,
     relay_on: bool,
     public_url: str,
-    receivers: tuple[str, ...] = (),
-    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
-    """The target's declared receivers and source connectors, in mount order.
-
-    The caller selects eligible receivers. They use the budget before the source's
-    connectors and yield their name to any connector the agent already has.
+    """The target's source connectors, in mount order.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
@@ -540,23 +535,6 @@ def relayed_connectors(
         return ()
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
-    if receivers:
-        receivers = tuple(dict.fromkeys(receivers))
-        # A server the agent declares keeps its name even while no toolset lists it.
-        declared = (server.name for server in source.mcp_servers or ())
-        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
-        if gemini:
-            natives = [native_server_name(name) for name in receivers]
-            taken = {native_server_name(name) for name in taken}
-            taken |= {native for native in natives if natives.count(native) > 1}
-        receiver_names: list[str] = []
-        for name in receivers:
-            if (native_server_name(name) if gemini else name) in taken:
-                if on_name_conflict is not None:
-                    on_name_conflict(name)
-            else:
-                receiver_names.append(name)
-        names = receiver_names + names
     if gemini:
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
@@ -602,82 +580,12 @@ def _serves_tenant(door: DoorServer, tenant_id: UUID) -> bool:
     )
 
 
-async def _hosted_receiver_names(
-    request: ProviderPreparationRequest,
-    source: BackendAgent,
-    *,
-    provider: str,
-    on_name_conflict: Callable[[str], None] | None,
-) -> tuple[str, ...]:
-    from daimon.core.door_selection import (
-        door_conflicts,
-        door_connections,
-        eligible_agent_doors,
-        saved_agent_matches,
-    )
-    from mux.drivers.gemini import native_server_name
-
-    settings, saved = request.deps.settings, request.admission.agent
-    if (
-        settings is None
-        or request.admission.uses_connections
-        or settings.mcp.public_url is None
-        or not settings.mcp_identity.doors
-        or not _hosted_receiver_place(request)
-        or source.source is None
-        or not saved_agent_matches(
-            saved,
-            tenant_id=request.tenant_id,
-            ma_agent_id=source.source.ref.id,
-            agent_name=source.source.spec.name,
-            provider=provider,
-        )
-    ):
-        return ()
-
-    candidates = [
-        pair
-        for pair in eligible_agent_doors(settings, saved, provider=provider)
-        if _serves_tenant(pair[1], request.tenant_id)
-    ]
-    if not candidates:
-        return ()
-    async with request.deps.sessionmaker() as db:
-        connections = await door_connections(
-            db,
-            tenant_id=request.tenant_id,
-            agent_id=source.agent_id,
-            account_id=request.admission.account_id,
-        )
-    return tuple(
-        sorted(
-            door.name
-            for registration, door in candidates
-            if not door_conflicts(
-                registration,
-                saved=saved,
-                servers=(),
-                tools=(),
-                connections=connections,
-                normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
-                other_receiver_urls=(
-                    registration.for_session(str(settings.mcp.public_url)).local_url,
-                ),
-                on_name_conflict=on_name_conflict,
-            )
-        )
-    )
-
-
 def hosted_receiver_names(
     settings: Settings | None, request: ProviderPreparationRequest
 ) -> tuple[str, ...]:
-    """The receiver names on the verified target after collisions and provider limits. Where
-    connections are on, none is on it: the names are of those the turn may read by connection,
-    which needs the same record of who asks."""
-    from daimon.core.connector_relay import relay_url
+    """The company servers a turn on another provider may read by connection, which needs a
+    record of who asks."""
     from daimon.core.door_selection import eligible_agent_doors
-    from mux.drivers.gemini import native_server_name
 
     target = (
         request.verified_counterpart.agent.spec
@@ -690,25 +598,11 @@ def hosted_receiver_names(
         or not settings.mcp_identity.doors
         or target is None
         or target.model.provider not in DAIMON_RECORD_PROVIDERS
+        or not _hosted_receiver_place(request)
     ):
         return ()
-    saved = request.admission.agent
-    if request.admission.uses_connections:
-        doors = eligible_agent_doors(
-            settings, saved, provider=target.model.provider, any_agent=True
-        )
-        usable = (door.name for _, door in doors if _serves_tenant(door, request.tenant_id))
-        return tuple(sorted(usable)) if _hosted_receiver_place(request) else ()
-    normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
-    own = {normalize(server.name) for server in saved.mcp_servers}
-    declared = {
-        (door.name, relay_url(str(settings.mcp.public_url), door.name))
-        for _, door in eligible_agent_doors(settings, saved, provider=target.model.provider)
-        if normalize(door.name) not in own
-    }
-    return tuple(
-        server.name for server in target.mcp_servers or () if (server.name, server.url) in declared
-    )
+    doors = eligible_agent_doors(settings, request.admission.agent, provider=target.model.provider)
+    return tuple(sorted(door.name for _, door in doors if _serves_tenant(door, request.tenant_id)))
 
 
 def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
@@ -1292,24 +1186,11 @@ async def _capture_source_capabilities(
                     },
                 }
             )
-            from daimon.core.door_selection import report_receiver_name_conflict
-
             relay_on = (
                 serves
                 and settings is not None
                 and deployment_on_everywhere(
                     settings, "mcp_connector_relay", request.answers_on or (request.platform,)
-                )
-            )
-            # A preview reads only: it must not record anything.
-            name_conflict = (
-                None
-                if capability_preview
-                else partial(
-                    report_receiver_name_conflict,
-                    request.deps.sessionmaker,
-                    source.tenant_id,
-                    request.admission.agent.id,
                 )
             )
             relayed = relayed_connectors(
@@ -1318,17 +1199,6 @@ async def _capture_source_capabilities(
                 provider=profile.provider,
                 relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
-                receivers=await _hosted_receiver_names(
-                    request, source, provider=profile.provider, on_name_conflict=name_conflict
-                )
-                if relay_on
-                and (
-                    profile.provider == INLINE_REUSE.provider
-                    or profile.provider == PERSISTENT_WORKSPACE.provider
-                    and template
-                )
-                else (),
-                on_name_conflict=name_conflict,
             )
             mounted = {f"mcp_server:{server.name}" for server in relayed}
             connector_losses = tuple(c for c in connector_losses if c not in mounted)

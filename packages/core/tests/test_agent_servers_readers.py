@@ -51,7 +51,6 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "connector_relay",
                 "continuity/watch_turn",
                 "evals/runner/tools",
-                "headless_runner",
                 "mcp_personal_servers",
                 "session_preparation_stages",
                 "session_snapshot",
@@ -59,10 +58,8 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "sessions",
                 "skill_loading",
                 "turn/admission",
-                "turn/approvals",
                 "turn/gemini_deployment",
                 "turn/openai_deployment",
-                "turn/prepare",
                 "turn/run",
                 "turn/runtime_manifest",
                 "turn/selfhosted_deployment",
@@ -79,11 +76,9 @@ ALLOWED: dict[str, tuple[str, ...]] = {
             CORE + f"{name}.py"
             for name in [
                 "door_comparison",
-                "door_creation",
                 "door_registration",
                 "door_routine",
                 "door_selection",
-                "receiver_offer_history",
                 "relay_scope",
                 "signed_evidence",
             ]

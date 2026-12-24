@@ -63,8 +63,8 @@ async def personal_tools_in(
     arguments: Mapping[str, object] | None,
     callers: frozenset[str] | None = None,
 ) -> PersonalTools | None:
-    """The person's rules for the tools, for the declared agents or only for `callers`; None
-    where they may use none of those agents."""
+    """The person's rules for the tools, with the workspace's agents or only with `callers`;
+    None where they may use none of those agents."""
     tenant = str(calculation.place.tenant_id)
     evidence: dict[str, tuple[BetaManagedAgentsAgent, tuple[str | None, ...]]] = {}
     for agent in agents:
@@ -94,8 +94,8 @@ async def personal_tools_in(
     qualifying = tuple(
         sorted(
             agent_id
-            for agent_id, (agent, names) in evidence.items()
-            if (agent.name in declaration.agents if callers is None else agent_id in callers)
+            for agent_id, (_, names) in evidence.items()
+            if (callers is None or agent_id in callers)
             and hub_sees(calculation.rules, is_admin=is_admin, names=names, responder=responder)
         )
     )

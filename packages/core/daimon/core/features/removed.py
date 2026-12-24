@@ -115,9 +115,9 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
 def without_removed_server_fields(servers: object) -> object:
     """A server list minus removed entry fields, logged once for the list by server name.
 
-    Their values are never read: true and false behave the same. `agents` beside `connection` is
-    logged and kept: `connections.move` reads it once, to share the server with who could ask
-    those agents, and nothing decides by it after that."""
+    Their values are never read: true and false behave the same. `agents` beside `connection` or
+    `door` is logged and kept: `connections.move` reads it once, to keep the server for who could
+    ask those agents, and nothing decides by it after that."""
     if not isinstance(servers, list):
         return servers
     kept: list[object] = []
@@ -128,6 +128,8 @@ def without_removed_server_fields(servers: object) -> object:
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
             if "door" in fields:
+                if fields.get("agents"):
+                    shared.append(str(fields.get("name")))
                 kept.append(entry)
                 continue
             if fields.get("connection") and fields.get("agents"):

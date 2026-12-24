@@ -17,6 +17,7 @@ from daimon.core import door_routine
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import declared, review
+from daimon.core.connections.agent_use import OFF
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import encode_seed
 from daimon.core.routine_approval import revision_now
@@ -89,9 +90,13 @@ class Both:
             settings=self.settings, sessionmaker=self.setup.sessions, anthropic=self.client
         )
 
-    async def address(self, tool: str = "read", reply: Any = None) -> dict[str, Any]:
+    async def address(
+        self, tool: str = "read", reply: Any = None, *, listing: bool = False
+    ) -> dict[str, Any]:
         self.wire.replies.extend([_list_or(reply)] * 2)
         call = CALL | {"params": CALL["params"] | {"name": tool}}
+        if listing:
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
         transport = httpx.ASGITransport(app=self.app)
         async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
             headers = {"authorization": f"Bearer {self.token}"}
@@ -316,7 +321,7 @@ PLACES = {
     "sealed": (_sealed, True, True),
     "held": (_held, False, False),
     "workspace-not-declared": (lambda b: _declared(b, workspaces=["discord:12345"]), False, False),
-    "agent-not-declared": (lambda both: _declared(both, agents=["another"]), False, True),
+    "agent-not-declared": (lambda both: _declared(both, agents=["another"]), True, True),
 }
 
 
@@ -337,9 +342,29 @@ async def test_the_address_follows_the_level_of_the_tool(both: Both, level: Any,
     assert answer["isError"] is bool(said), answer
     assert said in answer["content"][0]["text"] and both.sent() == ([] if said else ["read"])
 
+
+@pytest.mark.parametrize(
+    ("key", "target"),
+    [
+        ("connections", FeatureTarget("workspace")),
+        ("agent_connections", FeatureTarget("agent", agent_id=AGENT)),
+    ],
+    ids=["workspace", "agent"],
+)
+async def test_the_address_is_closed_where_connections_are_off(
+    both: Both, key: str, target: FeatureTarget
+) -> None:
+    """Off is no company data on either way, said in words, and no tool is listed."""
+    assert (await both.address(listing=True))["tools"], "on, its tools are listed"
+    both.sent()
     async with both.setup.sessions.begin() as db:
-        await _on(db, tenant, "connections", FeatureTarget("workspace"), value="off")
-    assert not (await both.address(reply=_reply(RESULT)))["isError"], "no level without the feature"
+        await _on(db, both.setup.room.tenant_id, key, target, value="off")
+    assert await both.address(reply=_reply(RESULT)) == {
+        "isError": True, "content": [{"type": "text", "text": OFF}],
+    }  # fmt: skip
+    assert (await both.address(listing=True))["tools"] == []
+    assert (await both.connection(reply=_reply(RESULT, connection=True)))["isError"]
+    assert both.sent() == []
 
 
 @pytest.mark.parametrize(("change", "old", "new"), PLACES.values(), ids=PLACES)

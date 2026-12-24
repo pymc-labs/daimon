@@ -57,7 +57,6 @@ from daimon.core.mcp_hold import hold_key
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.mux_compat import legacy_call
-from daimon.core.receiver_offer_history import record_receiver_offers
 from daimon.core.relay_scope import relay_memory_is_on
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
@@ -71,7 +70,6 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
     tightens_shared_memory,
 )
-from daimon.core.session_exit import ReleaseFailed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import lock_session_mutation
 from daimon.core.session_ports_compat import (
@@ -152,8 +150,6 @@ from daimon.core.turn.prepare import (
     ContinuityOutcome,
     FreshSession,
     PreparedTurn,
-    ReceiverOffer,
-    ReceiverOffers,
 )
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
@@ -488,7 +484,6 @@ async def _run_replacement(
     session_account_id: uuid.UUID,
     deadline: dt.datetime,
     now: dt.datetime,
-    receiver_replacement: bool = False,
     relay_replacement: bool = False,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
@@ -501,10 +496,6 @@ async def _run_replacement(
         # A failed replacement for B must not put a later C replacement on
         # B's retry schedule when the frozen agent configuration is unchanged.
         target_fingerprint = fingerprint_identity(desired)
-        if receiver_replacement:
-            target_fingerprint = hashlib.sha256(
-                f"{target_fingerprint}:receiver".encode()
-            ).hexdigest()
         # A combined replacement has its own backoff, separate from either cause alone.
         if relay_replacement:
             target_fingerprint = hashlib.sha256(f"{target_fingerprint}:relay".encode()).hexdigest()
@@ -574,8 +565,6 @@ async def _run_replacement(
             fresh_start=fresh_start,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
-        if isinstance(error.__cause__, ReleaseFailed):
-            raise
         async with deps.sessionmaker() as session, session.begin():
             await fail_preparation(
                 session,
@@ -624,8 +613,6 @@ async def _run_replacement(
     trigger = None
     if relay_replacement:
         trigger = "relay_vault_missing"
-    elif receiver_replacement:
-        trigger = "untried_receiver_offer"
     log.info(
         "session_preparation.replaced",
         reasons=list(reasons),
@@ -723,7 +710,6 @@ async def prepare_session_for_turn(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
-    receiver_offer: ReceiverOffer | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Queue before the advisory-lock transaction checks out a connection."""
 
@@ -743,7 +729,6 @@ async def prepare_session_for_turn(
         deadline=deadline,
         now=now,
         find_carry_over=find_carry_over,
-        receiver_offer=receiver_offer,
     )
     missing_sessions: set[str] = set()
     without_relay_vault: str | None = None
@@ -834,7 +819,6 @@ async def _prepare_session_for_turn_locked(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
-    receiver_offer: ReceiverOffer | None = None,
     without_relay_vault: str | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Find, refresh or replace this caller's session, then bind its recorder.
@@ -915,13 +899,6 @@ async def _prepare_session_for_turn_locked(
         )
         if pending or prior_sent:
             await _persist_refresh(deps.sessionmaker, id=fresh.mapping_id, snapshot=snapshot)
-        installed = {(slot.name, slot.digest) for slot in snapshot.receiver_bindings}
-        if {(name, digest) for name, digest, _ in fresh.receiver_offers} - installed:
-            log.info(
-                "session_preparation.receiver_install_refused",
-                session_id=fresh.ma_session_id,
-                reason="offered_receiver_not_mounted",
-            )
         return prepared(
             ma_session_id=fresh.ma_session_id,
             mapping_id=fresh.mapping_id,
@@ -1169,18 +1146,10 @@ async def _prepare_session_for_turn_locked(
                 forced_app_installation_ids=forced_installations,
             )
 
-        offers = (
-            await receiver_offer(admission, recorded, row.ma_session_id)
-            if receiver_offer is not None
-            and not isinstance(decision, ReplaceSession)
-            and recorded is not None
-            else ReceiverOffers()
-        )
-        receiver_replacement = bool(offers.pending)
         relay_replacement = without_relay_vault == row.ma_session_id and not isinstance(
             decision, ReplaceSession
         )
-        if receiver_replacement or relay_replacement:
+        if relay_replacement:
             reasons = () if isinstance(decision, ReuseAsIs) else decision.reasons
             decision = ReplaceSession(reasons=tuple(dict.fromkeys((*reasons, "mcp_servers"))))
 
@@ -1346,7 +1315,6 @@ async def _prepare_session_for_turn_locked(
                 desired=desired,
                 reasons=decision.reasons,
                 fresh_start=fresh_start,
-                receiver_replacement=receiver_replacement,
                 relay_replacement=relay_replacement,
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
@@ -1365,11 +1333,6 @@ async def _prepare_session_for_turn_locked(
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 
         assert recorded is not None, "an in-place path always has a recorded snapshot"
-        before = recorded
-        confirmed = offers.confirmed
-        if confirmed or isinstance(decision, ReuseAsIs):
-            recorded = record_receiver_offers(before, agent=admission.agent, markers=confirmed)
-        history_changed = recorded is not before
         applying: tuple[UpdateOp, ...] = decision.ops if isinstance(decision, UpdateInPlace) else ()
         if not any(isinstance(op, RemirrorVaultCredentials) for op in applying):
             # Every reused session has re-mirrored the caller's vault on every
@@ -1410,8 +1373,6 @@ async def _prepare_session_for_turn_locked(
                 ),
                 hold=admission.hold if admission.shared_owner is None else None,
                 slack_turn_context_id=admission.slack_turn_context_id,
-                settings=deps.settings,
-                attached=not admission.uses_connections,
             )
 
         if isinstance(decision, ReuseAsIs):
@@ -1420,13 +1381,6 @@ async def _prepare_session_for_turn_locked(
             # The mirror can await Anthropic and MCP. The advisory lock has
             # finished its decision; do not keep a pooled connection checked
             # out for that network round trip on every compatible turn.
-            if history_changed:
-                await update_mutable_fingerprint(
-                    db,
-                    id=row.id,
-                    snapshot=recorded,
-                    mutable_fingerprint=fingerprint_mutable(recorded),
-                )
             await db.commit()
             try:
                 await run_ops()
@@ -1497,7 +1451,7 @@ async def _prepare_session_for_turn_locked(
         pending: tuple[ChangeReason, ...] = tuple(
             reason for reason in decision.reasons if reason not in result.applied
         )
-        if applied or history_changed:
+        if applied:
             await _persist_refresh(
                 deps.sessionmaker,
                 id=row.id,

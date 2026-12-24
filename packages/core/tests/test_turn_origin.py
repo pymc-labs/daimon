@@ -767,25 +767,30 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
 
 
-@pytest.mark.parametrize(
-    ("values", "origin"),
-    [
-        ({"connections": "off"}, {}),
-        ({"agent_connections": "off"}, {"shared_channel": True}),
-    ],
-    ids=["connections_off", "agent_blocked"],
-)
 @pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
-def test_a_turn_that_cannot_use_connections_reads_nothing_about_them(
-    daimon_tools: bool, values: dict[str, str], origin: dict[str, object]
-) -> None:
+def test_a_blocked_agent_reads_nothing_about_connections(daimon_tools: bool) -> None:
     """Claim 10: a blocked agent is not told of connections, nor that it is blocked."""
-    features = _features(**({"connections": "on", "agent_connections": "on"} | values))
-    row = _origin(**({"attended": True} | origin))
     text = render_turn_origin(
-        row, effective_is_admin=False, features=features, daimon_tools=daimon_tools
+        _origin(attended=True, shared_channel=True),
+        effective_is_admin=False,
+        features=_features(connections="on", agent_connections="off"),
+        daimon_tools=daimon_tools,
     )
     assert "onnection" not in text, "no word of connections in the controls"
+
+
+@pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
+def test_a_turn_is_told_that_connections_are_off(daimon_tools: bool) -> None:
+    """Company data is gone with them, so the agent says so instead of answering without it."""
+    from daimon.core.self_knowledge import CONNECTIONS_OFF_HINT
+
+    text = render_turn_origin(
+        _origin(attended=True),
+        effective_is_admin=False,
+        features=_features(connections="off", agent_connections="on"),
+        daimon_tools=daimon_tools,
+    )
+    assert CONNECTIONS_OFF_HINT in text and "what_can_i_use" not in text
 
 
 def test_an_isolated_agent_reads_of_connections_by_the_tools_it_has() -> None:

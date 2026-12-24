@@ -618,9 +618,6 @@ def _plan_agent(
     if any(item.agent_id == saved.id for item in report.inventory.attachment_collisions):
         lines.append(f"{who} blocked. {door.name} is at another address")
         review = True
-    if source and saved.name not in door.agents:
-        lines.append(f"{who} blocked. {door.name} does not list this agent")
-        review = True
     if source and record is not None:
         if record.spec.model.provider in DAIMON_RECORD_PROVIDERS:
             lines.append(f"{who} blocked. This command can only move Claude agents")
@@ -758,11 +755,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
     if root is None or door is None:
         raise IncompleteSwapRead("Choose a configured signed receiver.")
     registration = DoorRegistration.from_declaration(door, root)
-    if (
-        registration is None
-        or not door.agents
-        or registration not in eligible_door_registrations(settings)
-    ):
+    if registration is None or registration not in eligible_door_registrations(settings):
         raise IncompleteSwapRead("Choose an eligible signed receiver.")
     workspaces = tuple(door.workspaces or ())
     if len(workspaces) != 1:
@@ -846,12 +839,7 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
         operator_lines, operator_review = _operator(
             settings.tool_safety, operator_sources, door, names
         )
-        counts = Counter(saved.name for saved in inventory.agents)
-        registration_issues = tuple(
-            f"Registered agent {name} has {counts[name]} active matches"
-            for name in sorted(set(door.agents))
-            if counts[name] != 1
-        )
+        registration_issues: tuple[str, ...] = ()
         if door.channel_scoped:
             registration_issues += (
                 f"{door.name} serves no one until its entry sets channel_scoped to false",

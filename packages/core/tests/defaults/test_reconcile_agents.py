@@ -1099,7 +1099,7 @@ async def test_reconcile_agent_retries_once_on_version_conflict(
     )
 
     if reserved_pair_disappears:
-        with pytest.raises(SpecError, match="isn’t ready yet"):
+        with pytest.raises(SpecError, match="People reach it as a connection"):
             await reconcile_agent(
                 no_retry_client,
                 spec,

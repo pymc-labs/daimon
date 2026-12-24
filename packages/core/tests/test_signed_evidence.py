@@ -1460,7 +1460,6 @@ async def _write_evidence(room: CertifiedRoom, installed, **changes):
         operation=operation,
         settings=settings,
         registration=registration,
-        agent_name="reader",
         policy=ToolSafetyPolicy(),
         live=room.live(),
     )
@@ -1523,7 +1522,6 @@ async def test_write_evidence_needs_the_declared_attended_operation(
         {"operation": replace(operation, server_url="https://other.example/mcp")},
         {"operation": replace(operation, server="other")},
         {"registration": replace(registration, digest="stale")},
-        {"agent_name": "other"},
         {"caller": replace(room.caller, held=GENERAL)},
         {"policy": ToolSafetyPolicy(denied=("tools/revise",))},
     ):

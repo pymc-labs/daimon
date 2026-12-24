@@ -1648,27 +1648,9 @@ async def test_live_discord_denial_requires_status_and_code(api, read_setup, sta
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("agents", [["reader", "another"], ["another"]], ids=["added", "removed"])
-async def test_an_open_session_follows_the_live_agent_list(api, read_setup, agents):
-    """Another agent changes nothing for this one; its own removal ends its reads at once."""
-    setup = read_setup
-    settings = setup.request["settings"]
-    (server,) = settings.mcp_identity.doors
-    settings = Settings.model_validate(
-        settings.model_dump()
-        | {"mcp_identity": {"servers": [server.model_dump() | {"agents": agents}]}}
-    )
-    (registration,) = eligible_door_registrations(settings)
-    if "reader" in agents:
-        dispatch = await _dispatch(setup, api, settings=settings, registration=registration)
-        assert dispatch.phase == "dispatch"
-    else:
-        await _refused(setup, api, "access", settings=settings, registration=registration)
-
-
 DECLARATION_SKEW = {
     "add-agent": "agents",
-    "remove-agent": "agents",
+    "remove-agent": "agents",  # ignored: this agent keeps its access
     "add-tool": "door.tools",
     "remove-tool": "door.tools",
     "card-words": "door.cards",
@@ -1866,10 +1848,7 @@ def skewed_read(setup, case):
 @pytest.mark.parametrize("case", DECLARATION_SKEW)
 async def test_room_read_follows_the_live_declaration(api, read_setup, case):
     options = skewed_read(read_setup, case)
-    if case == "remove-agent":
-        await _refused(read_setup, api, "access", **options)
-    else:
-        assert (await _dispatch(read_setup, api, **options)).phase == "dispatch"
+    assert (await _dispatch(read_setup, api, **options)).phase == "dispatch"
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
@@ -1879,11 +1858,8 @@ async def test_private_read_follows_the_live_declaration(api, read_setup, case, 
 
     monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
     options = skewed_read(read_setup, case)
-    if case == "remove-agent":
-        await _refused(read_setup, api, "access", **options)
-    else:
-        dispatch = await _dispatch(read_setup, api, **options)
-        assert dispatch.tool == "read" and dispatch.document.place.kind == "private"
+    dispatch = await _dispatch(read_setup, api, **options)
+    assert dispatch.tool == "read" and dispatch.document.place.kind == "private"
 
 
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
@@ -1920,11 +1896,8 @@ async def test_room_routine_read_follows_the_live_declaration(api, read_setup, c
     credential = replace(setup.issued.credential, routine_execution=(routine.id, execution))
     options = skewed_read(setup, case) | {"token": credential}
     setup.queue(agent_only=True)
-    if case == "remove-agent":
-        await _refused(setup, api, "access", **options)
-    else:
-        dispatch = await setup.read(api, **options)
-        assert dispatch.tool == "read" and dispatch.document.place.room == GENERAL
+    dispatch = await setup.read(api, **options)
+    assert dispatch.tool == "read" and dispatch.document.place.room == GENERAL
 
 
 @pytest.mark.parametrize("denied", [False, True], ids=["readiness-budget", "already-denied"])

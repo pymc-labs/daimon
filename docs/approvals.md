@@ -16,8 +16,8 @@ Daimon always asks for its own confirmed actions and permission changes.
 
 When you mention a Claude agent in an eligible public Discord thread, it can
 ask you to approve a change to connected data. The card shows the proposed
-change and updates with the result. In a thread, these changes always need a
-card. A private Discord chat with a Claude agent works the same way, without a
+change and updates with the result. Only a tool an admin gave
+[Full access](connections.md#say-what-each-tool-may-do) skips it. A private Discord chat with a Claude agent works the same way, without a
 mention. There, the agent can save a Gmail draft without a card. Slack and Teams
 have no cards for these changes.
 

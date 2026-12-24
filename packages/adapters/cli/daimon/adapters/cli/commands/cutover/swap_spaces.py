@@ -75,11 +75,7 @@ async def plan_spaces(
     agents = {agent.id: agent.name for agent in report.inventory.agents}
     names = Counter(agents.values())
     rows = {binding.id: binding for binding in bindings}
-    active = {
-        name: agent_id
-        for agent_id, name in agents.items()
-        if names[name] == 1 and name in door.agents
-    }
+    active = {name: agent_id for agent_id, name in agents.items() if names[name] == 1}
     served = set(active.values())
     default_caller = active.get(default_agent) if default_agent is not None else None
     pinned_callers = {room: active.get(agent) for room, agent in pins.items()}
@@ -112,13 +108,13 @@ async def plan_spaces(
         if binding.pinned_agent is not None:
             pin = binding.pinned_agent
             lines.append(f"{prefix} pinned agent {pin}")
-            if names[pin] != 1 or pin not in door.agents:
+            if names[pin] != 1:
                 lines.append(f"{prefix} pinned agent needs review")
                 review |= binding.id in affected_spaces
         if binding.agent_id is not None:
             owner = agents.get(binding.agent_id)
             lines.append(f"{prefix} claimed by {binding.agent_id}")
-            if owner is None or owner != binding.agent_name or owner not in door.agents:
+            if owner is None or owner != binding.agent_name:
                 lines.append(f"{prefix} agent claim needs review")
                 review |= binding.id in affected_spaces
 

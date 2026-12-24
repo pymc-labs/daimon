@@ -490,11 +490,7 @@ async def decide_read(
                     tool=tool_name,
                 )
             declaration = door_declaration(settings, registration)
-            if (
-                declaration is None
-                or declaration.channel_scoped is not False
-                or not (token.connection or execution.agent_name in declaration.agents)
-            ):
+            if declaration is None or declaration.channel_scoped is not False:
                 raise ReadRefused("access")
             choice = declared_door_choice(registration, declaration)
             if tool_name not in choice.reads:

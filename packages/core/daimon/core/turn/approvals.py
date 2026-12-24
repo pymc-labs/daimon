@@ -30,7 +30,6 @@ import structlog
 from anthropic import APIConnectionError, APIStatusError
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
-from daimon.core import door_approval
 from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
@@ -46,7 +45,6 @@ from daimon.core.confirmation import (
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import is_private_routine_stamp
 from daimon.core.door_approval import (
-    REFUSE_ROOM_MENTION,
     REFUSE_WRITE_NEEDS_PERSON,
     REFUSE_WRITE_RETRY,
     WRITE_ALREADY_DONE,
@@ -83,14 +81,12 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
-from daimon_door import may_run_under_sitting, needs_exact_card
-from mux.errors import ScopeViolation, UnsupportedCapability
+from daimon_door import needs_exact_card
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import (
-        BetaManagedAgentsMCPServerURLDefinition,
         BetaManagedAgentsSession,
     )
     from daimon.core.config import DoorServer, Settings
@@ -98,9 +94,7 @@ if TYPE_CHECKING:
     from daimon.core.door_execution import ExecutionPin
     from daimon.core.door_issue import IssuedApproval
     from daimon.core.door_registration import DoorRegistration
-    from daimon.core.door_selection import DoorChoice
-    from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
+    from daimon.core.session_snapshot import DeclaredReceiver, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
@@ -615,140 +609,41 @@ async def decide_room_write(
     return DOOR_WRITE_DENIED
 
 
-def installed_read_pause(
+def attached_pause(
     call: ToolCall,
-    slot: DeclaredReceiver,
-    registration: DoorRegistration | None,
-    declaration: DoorServer | None,
     *,
-    agent_name: str,
-    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
-    tools: Sequence[MaTool],
+    settings: Settings | None,
     policy: ToolSafetyPolicy,
     private_draft: bool = False,
-    private: bool = False,
-    file_edit: bool = False,
 ) -> ToolConfirmationResult:
-    """Filter the provider pause for a bound receiver. The relay authorizes the call.
-
-    `file_edit`: the caller asks the person about the file next, before the call goes on."""
+    """One release (`door_registration`): a session from before connections
+    still pauses at each call to its attached data server. The server's own address decides
+    who may read what and where, so only the declaration and the operator's rules count here."""
     from daimon.core.door_selection import (
         PRIVATE_DRAFT,
-        installed_door_choice,
         operator_permits_door_read,
         private_draft_permitted,
-        private_write_permitted,
     )
 
-    if (
-        registration is None
-        or declaration is None
-        or agent_name not in declaration.agents
-        or call.server_name != slot.name
-        or registration.name != slot.name
-        or registration.local_url != slot.local_url
-        or slot.channel_scoped is not False
-    ):
-        return _DOOR_ACCESS
-    choice = installed_door_choice(
-        registration,
-        declaration,
-        servers=servers,
-        tools=tools,
-        tool_name=call.tool_name,
-        private=private,
+    declared: ToolKind | None = next(
+        (
+            kind
+            for server in (settings.mcp_identity.doors if settings is not None else ())
+            if server.name == call.server_name
+            for name, kind in server.door.tools
+            if name == call.tool_name
+        ),
+        None,
     )
-    if choice is None:
+    if declared is None or call.server_name is None:
         return _DOOR_ACCESS
     if call.tool_name == PRIVATE_DRAFT:
-        if (
-            private_draft
-            and PRIVATE_DRAFT in choice.writes
-            and private_draft_permitted(policy, server=slot.name)
-        ):
-            return ToolConfirmationResult(allow=True)
-        return _DOOR_ACCESS
-    if may_run_under_sitting(dict(declaration.door.tools).get(call.tool_name)):
-        if (
-            file_edit
-            and private
-            and call.tool_name in choice.writes
-            and private_write_permitted(policy, server=slot.name, tool=call.tool_name)
-        ):
-            return ToolConfirmationResult(allow=True)
-        return _DOOR_ACCESS
-    if call.tool_name not in choice.reads or not operator_permits_door_read(
-        policy, server=slot.name, tool=call.tool_name, arguments=call.input
-    ):
-        return _DOOR_ACCESS
-    return ToolConfirmationResult(allow=True)
-
-
-def door_pause(
-    call: ToolCall,
-    *,
-    slot: DeclaredReceiver,
-    settings: Settings,
-    choice: DoorChoice | None,
-    policy: ToolSafetyPolicy,
-    restrictions: tuple[Restriction, ...],
-    direct_mention_message_id: str | None,
-) -> ToolConfirmationResult:
-    if _is_unseen(call):
-        return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
-    access = _DOOR_ACCESS
-    if call.server_name != slot.name:
-        return access
-    if direct_mention_message_id is None or not direct_mention_message_id.strip():
-        return ToolConfirmationResult(
-            allow=False,
-            deny_message=REFUSE_ROOM_MENTION,
+        allow = private_draft and private_draft_permitted(policy, server=call.server_name)
+    else:
+        allow = declared == "read" and operator_permits_door_read(
+            policy, server=call.server_name, tool=call.tool_name, arguments=call.input
         )
-    if choice is None:
-        return access
-
-    from daimon.core.door_selection import door_declaration, operator_permits_door_read
-    from daimon.core.place_decision import is_receiver_tool_restricted
-
-    registration = choice.registration
-    declaration = door_declaration(settings, registration)
-    if (
-        declaration is None
-        or registration.name != slot.name
-        or registration.local_url != slot.local_url
-        or declaration.channel_scoped != slot.channel_scoped
-        or declaration.channel_scoped is not False
-    ):
-        return access
-    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
-    if (
-        call.tool_name not in choice.reads
-        or not choice.reads
-        or choice.reads != tuple(name for name in reads if name in choice.reads)
-    ):
-        return access
-    declared_kind: ToolKind | None = next(
-        (kind for name, kind in declaration.door.tools if name == call.tool_name), None
-    )
-    operator_allowed = operator_permits_door_read(
-        policy, server=slot.name, tool=call.tool_name, arguments=call.input
-    )
-    decision = door_approval.decide(
-        reserved=True,
-        verified=True,
-        declared=declared_kind,
-        denied=not operator_allowed,
-        read_only=True,
-        explicit_ask=is_receiver_tool_restricted(
-            restrictions, server=slot.name, tool=call.tool_name
-        ),
-        operator_write=False,
-        attended_write=False,
-        automatic=False,
-    )
-    if decision is door_approval.Decision.READ:
-        return ToolConfirmationResult(allow=True)
-    return access
+    return ToolConfirmationResult(allow=True) if allow else _DOOR_ACCESS
 
 
 def door_posture(
@@ -814,145 +709,6 @@ async def read_pause_stamp(
     ):
         return None
     return stamp
-
-
-async def decide_door_pause(
-    call: ToolCall,
-    slot: DeclaredReceiver,
-    *,
-    sessions: async_sessionmaker[AsyncSession],
-    settings: Settings | None,
-    policy: ToolSafetyPolicy,
-    snapshot: SessionSnapshot,
-    pin: tuple[ExecutionPin, ReadStamp] | None,
-    read_session: Callable[[], Awaitable[BetaManagedAgentsSession]],
-    clock: Callable[[], datetime],
-) -> ToolConfirmationResult:
-    """Decide this generated call using the executing attempt's original invocation."""
-    from daimon.core.call_place import of_turn
-    from daimon.core.door_comparison import effective_session_matches, installed_door_registration
-    from daimon.core.door_execution import ExecutionRefused, stamped_execution_in
-    from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.door_selection import (
-        door_declaration,
-        door_space_allows,
-        installed_door_choice,
-    )
-    from daimon.core.place_decision import Operation, Unreadable, decide_operation
-
-    if _is_unseen(call):
-        return _unseen_refusal(call)
-    if settings is None or call.server_name != slot.name or slot not in snapshot.receiver_bindings:
-        return _DOOR_ACCESS
-    if pin is None:
-        return door_pause(
-            call,
-            slot=slot,
-            settings=settings,
-            choice=None,
-            policy=policy,
-            restrictions=(),
-            direct_mention_message_id=None,
-        )
-
-    execution, stamp = pin
-    try:
-        registrations = [
-            entry for entry in eligible_door_registrations(settings) if entry.name == slot.name
-        ]
-        if len(registrations) != 1:
-            return _DOOR_ACCESS
-        (registration,) = registrations
-        live_registration = installed_door_registration(settings, snapshot, registration)
-        declaration = door_declaration(settings, registration)
-        if (
-            declaration is None
-            or execution.agent_name not in declaration.agents
-            or live_registration is None
-            or live_registration.local_url != slot.local_url
-            or slot.channel_scoped is not False
-            or declaration.channel_scoped is not False
-            or snapshot.ma_agent_id != execution.ma_agent_id
-            or snapshot.agent_name != execution.agent_name
-            or snapshot.chat_session_id != execution.grant
-            or snapshot.mcp_hold is not None
-            or snapshot.memory_scope is not None
-        ):
-            return _DOOR_ACCESS
-
-        # Compare the execution after the provider request, which can outlast a relink.
-        live = await read_session()
-        async with sessions() as db:
-            facts = await stamped_execution_in(db, execution, stamp)
-        current = facts.mapping.effective_config
-        if (
-            current is None
-            or current.door_mount is not None
-            or current.receiver_bindings != snapshot.receiver_bindings
-            or current.receiver_vault_id != snapshot.receiver_vault_id
-            or current.receiver_only != snapshot.receiver_only
-            or current.agent_version != snapshot.agent_version
-            or current.vault_id != snapshot.vault_id
-            or current.mcp_hold is not None
-            or current.memory_scope is not None
-            or facts.origin.own_dm_reach
-        ):
-            return _DOOR_ACCESS
-
-        if (
-            live.archived_at is not None
-            or not effective_session_matches(live, facts)
-            or type(live.agent.mcp_servers) is not list
-            or type(live.agent.tools) is not list
-        ):
-            return _DOOR_ACCESS
-        choice = installed_door_choice(
-            live_registration,
-            declaration,
-            servers=live.agent.mcp_servers,
-            tools=live.agent.tools,
-            tool_name=call.tool_name,
-        )
-        if choice is None:
-            return _DOOR_ACCESS
-
-        caller = of_turn(
-            facts.origin,
-            person=execution.account_id,
-            asker_user_id=stamp.author_id,
-            held=None,
-        )
-        if (
-            caller.kind != "channel"
-            or caller.room_id != execution.parent_id
-            or caller.thread_id != execution.thread_id
-            or not caller.public_thread
-            or not caller.attended
-        ):
-            return _DOOR_ACCESS
-        operation = Operation(
-            execution.ma_agent_id, registration.name, registration.local_url, call.tool_name
-        )
-        decision = await decide_operation(sessions, caller, operation, clock=clock)
-        if isinstance(decision, Unreadable) and decision.retryable:
-            return DOOR_CHECK_UNAVAILABLE
-        if not door_space_allows(decision, registration.name):
-            return _DOOR_ACCESS
-        return door_pause(
-            call,
-            slot=slot,
-            settings=settings,
-            choice=choice,
-            policy=policy,
-            restrictions=decision.restrictions,
-            direct_mention_message_id=stamp.message_id,
-        )
-    except (ExecutionRefused, ScopeViolation, UnsupportedCapability):
-        return _DOOR_ACCESS
-    except Exception as error:
-        # A failed evidence read must never fall through to ordinary approval.
-        log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
-        return DOOR_CHECK_UNAVAILABLE
 
 
 def pending_confirmation_ids(

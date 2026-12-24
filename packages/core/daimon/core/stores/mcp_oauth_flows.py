@@ -15,11 +15,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Any, cast
 
 from daimon.core._models import McpOAuthFlow
 from daimon.core.stores.domain import McpOAuthFlowRow, McpOAuthGrantRow, McpSignInRow
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -186,31 +185,3 @@ async def list_account_sign_ins(
             McpSignInRow(agent_id=agent_id, server_name=name, mcp_server_url=url),
         )
     return tuple(seen.values())
-
-
-async def forget_account_sign_in(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    server_url: str,
-) -> int:
-    """Clear the completed mark of the person's flows for one agent and server.
-
-    The rows stay as the handshake's record; without the mark the person no longer counts
-    as signed in. Returns how many flows were cleared.
-    """
-    result = await session.execute(
-        update(McpOAuthFlow)
-        .where(
-            McpOAuthFlow.tenant_id == tenant_id,
-            McpOAuthFlow.account_id == account_id,
-            McpOAuthFlow.agent_id == agent_id,
-            func.rtrim(McpOAuthFlow.mcp_server_url, "/") == server_url.rstrip("/"),
-            McpOAuthFlow.completed_at.is_not(None),
-        )
-        .values(completed_at=None)
-    )
-    await session.flush()
-    return cast(CursorResult[Any], result).rowcount

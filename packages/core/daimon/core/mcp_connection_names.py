@@ -13,13 +13,16 @@ from daimon.core.mcp_server_url import (
     same_ascii_mcp_url,
 )
 
-DOOR_CONNECTION_REFUSAL: Final = "This connection isn’t ready yet. Nothing was changed."
+DOOR_CONNECTION_REFUSAL: Final = (
+    "This name is your company data server’s. People reach it as a connection, so no agent holds "
+    "it itself. Nothing was changed. Ask an admin to share the connection."
+)
 
 
 def definition_may_hold(url: str, settings: Settings | None) -> bool:
     """Whether an agent's definition may hold a server at `url`: Daimon's own, GitHub's, or one
     the operator declared and made no connection, at Daimon's relay address. Any other is added
-    as a connection."""
+    as a connection, and a data server always is one."""
     if same_ascii_mcp_url(url, GITHUB_COPILOT_MCP_URL):
         return True
     if settings is None or settings.mcp.public_url is None:
@@ -29,11 +32,7 @@ def definition_may_hold(url: str, settings: Settings | None) -> bool:
 
     public_url = str(settings.mcp.public_url)
     identity = settings.mcp_identity
-    operators = (
-        server.name
-        for server in (*identity.ordinary_servers, *identity.doors)
-        if not server.connection
-    )
+    operators = (server.name for server in identity.ordinary_servers if not server.connection)
     built_in = (public_url, github_router_url(public_url))
     return is_session_mcp_url(url, public_url) or any(
         same_ascii_mcp_url(url, held)
