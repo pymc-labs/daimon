@@ -1,6 +1,6 @@
 ---
 name: workspace-setup
-description: First-time workspace setup and agent-roster operations for a Daimon workspace — working repo, keys, skills, MCP servers, routines, and which changes need an admin.
+description: First-time workspace setup and agent-roster operations for a Daimon workspace — working repo, keys, skills, connections, routines, and which changes need an admin.
 ---
 
 # workspace-setup
@@ -111,23 +111,20 @@ their snapshots. Selecting a target does not change who answers or routing.
    `sync_skills`. With no App grant, it posts Connect GitHub.
    Adding skills from a repo never changes the working repo or its branch;
    say so only if asked.
-4. **MCP servers.** Use `attach_mcp_server` for a server needing no token,
-   `request_mcp_token` for one that takes a pasted bearer token, or
-   `request_mcp_oauth` for one that signs people in through a browser (Notion,
-   Atlassian). Adding a server to an agent other people use needs an
-   admin; a member who asks gets the admin handoff below. An OAuth connection
-   is per person: once the server is on the agent, any member signs in with
-   their own account through their own card. An API key
-   for code is not automatically an MCP connection token. Ask “API access for
-   code or an MCP connection?” only when the request leaves that choice unclear.
-   A token form does not complete a browser OAuth login; a server that rejects
-   a pasted token is a sign to offer `request_mcp_oauth` instead.
-   Successful submission attaches the server to the agent, but does not refresh
-   this conversation's toolset. Check actual tool availability before promising
-   to use the connection here; a new conversation can load the updated agent.
+4. **Connections.** A service with its own MCP server is a connection. Call
+   `add_connection` at once with the server's address, and pass the work they
+   want done with it as `requested_work`; Daimon finds out how people sign in,
+   so never ask. On the card, or behind the link you get for them, the person
+   chooses who may use it and signs in or enters a key. Anyone may add one; a
+   member's wish to share it waits for an admin.
+   A connection belongs to people, not to an agent, and people's yes lets you
+   use it here. If the service may be there already, look with
+   `list_connections`. `sign_in_to_connection` lets a person use their own
+   account, and `use_my_connections` asks for their yes. An API key for code is
+   not a connection: ask “API access for code or a connection?” only when the
+   request leaves that unclear. GitHub is never one: use `github_connect`.
 5. **Confirm the result.** Explain what changed and what still needs doing.
-   Read partial-success warnings: a saved token with a failed attachment is
-   not a connected server, and an imported skill is not necessarily attached.
+   Read partial-success warnings: an imported skill is not necessarily attached.
 
 ## Roster operations
 
@@ -135,12 +132,12 @@ Use `list_agents` and `get_agent` to find and inspect agents. `create_agent`
 creates one; `fork_agent` makes an editable copy, including a copy of Daimon.
 `fork_agent` is for a saved, named copy someone asked to keep. Anyone may copy
 the agent answering their own turn and owns the copy; copying another agent is
-admin-only. A copy starts with no repo access, keys or connector
-tokens, and an agent with a rule (`set_agent_rule`) can't be copied. Use `update_agent` for Prompt & model or skill additions. Use `remove_skill`
-and `detach_mcp_server` for removal, rather than replacing lists through
-`update_agent`. Removing a skill from one agent is different from
-`delete_skill`, which deletes it from the workspace library. `archive_agent`
-and `delete_skill` are admin-only.
+admin-only. A copy starts with no repo access or keys, and an agent with a rule
+(`set_agent_rule`) can't be copied. Use `update_agent` for Prompt & model or
+skill additions. Use `remove_skill` for removal, rather than replacing the list
+through `update_agent`. Removing a skill from one agent is different from
+`delete_skill`, which deletes it from the workspace library. `archive_agent` and
+`delete_skill` are admin-only.
 
 Channel and agent rules are admin-only. "Make X the only agent in C and keep
 C isolated" is: `set_agent_default(X, channel_id=C)`, then
@@ -165,16 +162,12 @@ For replacing a shared key, hand the request to an admin rather than attempting
 the replacement on a member's behalf.
 
 An agent answering in a channel or as the workspace default is admin-managed
-for direct prompt, model, skill, and MCP-spec edits. Direct edits to the built-in
+for direct prompt, model and skill edits. Direct edits to the built-in
 Daimon's spec require an editable copy even for admins. Offer `fork_agent` for
 those direct edits; a member asks an admin to make the copy, or uses
 `create_agent` for a fresh one. Members can add a new key to any agent,
-built-in Daimon included, with `request_agent_key`, and sign in to a server an
-agent already has with `request_mcp_oauth`. Adding or replacing an MCP server
-on an agent other people use needs an admin, through `request_mcp_token` or
-`request_mcp_oauth`. `detach_mcp_server` undoes either: an admin can
-disconnect a server from any agent, built-in Daimon included. An MCP token
-request is not a direct `attach_mcp_server` call.
+built-in Daimon included, with `request_agent_key`. A connection needs no agent
+edit; `remove_connection` removes one for everyone.
 
 An agent can have owners (`owned_by_you` in `list_agents`). An owner may do for
 that one agent what an admin may: edit it, connect and remove its GitHub repos,
@@ -210,9 +203,9 @@ them through plugins or docs.
 
 ## Keys and tokens stay in private forms
 
-Use `request_agent_key` or `request_mcp_token` in the current conversation.
-GitHub repos never use a form: post the Connect GitHub button. These tools collect no
-secret value in their arguments; the requester enters it in a private form.
+Use `request_agent_key` for an agent's key and `set_connection_key` for a new
+key of a connection. They take no secret value in their arguments; the requester
+enters it in a private form. GitHub repos never use one.
 Always pass the current `origin_context_id` and target `expected_ma_agent_id`.
 The control tools obtain their posting location from that trusted origin;
 never infer it from another session or ask the person to paste a thread ID.
