@@ -2297,7 +2297,6 @@ async def run(
                     await _sweep_selfhosted_catalogs(sm)
                     for loop in staged.LOOPS:
                         await staged.run_staged_loop(loop, sm, settings)
-                    await server_move.move_servers(servers)
                     await _archive_idle_relay_vaults(client, sm)
                     await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
                     await _refresh_github_app_sessions(
