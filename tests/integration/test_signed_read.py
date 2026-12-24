@@ -2054,6 +2054,17 @@ async def test_a_private_session_from_before_the_connection_reads_in_the_same_ch
     assert second.ma_session_id == old.ma_session_id and len(world.creates) == 1
 
 
+@pytest.mark.xfail(strict=True, reason="its credential does not say that it is a room")
+async def test_a_room_session_from_before_the_connection_may_ask_for_a_change(world):
+    """`door_issue.session_write_execution` offers no card to a credential with no place."""
+    await world.start(management=True)
+    old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
+    await world.connect()
+    assert (await world.bind()).ma_session_id == old.ma_session_id
+    carried = jwt.decode(world.ordinary[-1], options={"verify_signature": False})
+    assert carried.get("session_kind") == "room"
+
+
 async def test_a_private_read_is_refused_for_anyone_or_anywhere_else(world):
     chats = await _private_chats(world)
 
