@@ -53,7 +53,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
 from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resource import (
     BetaManagedAgentsGitHubRepositoryResource,
 )
-from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_CHAT_SESSION
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import (
@@ -807,7 +807,7 @@ def _with_connections_alone(
         "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
         "configs": [
             {"name": name, "enabled": True, "permission_policy": {"type": "always_allow"}}
-            for name in sorted(CONNECTION_USE_TOOLS - off)
+            for name in sorted(ISOLATED_AGENT_TOOLS - off)
         ],
     }
     server = BetaManagedAgentsMCPServerURLDefinition(

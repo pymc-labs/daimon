@@ -8,7 +8,7 @@ from typing import Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core.capability_tools import CAPABILITY_KEYS, CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import CAPABILITY_KEYS, ISOLATED_AGENT_TOOLS
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.features.tool_gate import (
@@ -149,7 +149,7 @@ class SessionToolset:
     daimon_tools: bool = True
     connections: bool = False
     """An isolated agent where connections are open: of Daimon's tools it has those that use
-    them (`CONNECTION_USE_TOOLS`). Every other agent has them among the rest."""
+    them (`ISOLATED_AGENT_TOOLS`). Every other agent has them among the rest."""
     builtins: Mapping[str, bool] = field(default_factory=dict[str, bool])
     repo_memory: bool = True
     memory_on: bool = True
@@ -222,7 +222,7 @@ class SessionToolset:
         memory, which Claude mounts instead, and connections where they are open."""
         from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
-        connections = CONNECTION_USE_TOOLS if self.connections else frozenset[str]()
+        connections = ISOLATED_AGENT_TOOLS if self.connections else frozenset[str]()
         return connections | {*HOST_MEMORY_TOOLS}
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:

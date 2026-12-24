@@ -27,7 +27,7 @@ from daimon.core import context_provider
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
-from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import channel_ref, current_backend, set_channel_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
@@ -669,7 +669,7 @@ async def test_a_persons_chat_with_an_isolated_agent_reaches_connections_where_t
     assert reply.outcome.state.error is None
     [start] = e2e.pi.records("start")
     tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-    kept = {*HOST_MEMORY_TOOLS} | (CONNECTION_USE_TOOLS if connections == "on" else set())
+    kept = {*HOST_MEMORY_TOOLS} | (ISOLATED_AGENT_TOOLS if connections == "on" else set())
     assert {name for name in tools if name.startswith("daimon")} == {
         f"daimon-mcp__{name}" for name in kept
     }

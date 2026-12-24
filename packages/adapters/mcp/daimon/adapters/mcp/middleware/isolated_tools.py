@@ -1,7 +1,7 @@
 """The tools an isolated agent may reach on Daimon's server, and nothing else.
 
 An isolated agent gets none of Daimon's own tools but those that use connections
-(`CONNECTION_USE_TOOLS`), and its own memory where Daimon runs its tools. Its credential
+(`ISOLATED_AGENT_TOOLS`), and its own memory where Daimon runs its tools. Its credential
 says so (`ISOLATED_CLAIM`). A credential without the claim is checked against the agent
 itself, so one minted before the claim existed, or before the agent was marked, reaches no
 more: a chat credential of any kind, on any provider, wherever its call comes from.
@@ -18,10 +18,11 @@ from cachetools import TTLCache
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.anthropic_guard import AnthropicDisabled
-from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.features.model_input import is_isolated
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
+from daimon.core.mcp_hold import held_catalogue
 
 __all__ = ["DENIAL_REASON", "REFUSAL", "IsolationCheck", "isolated_tools"]
 
@@ -39,9 +40,11 @@ _ORDINARY_TTL_S: Final = 60
 
 
 def isolated_tools(identity: AuthIdentity) -> frozenset[str]:
-    """The tools of Daimon's an isolated agent's credential lists and calls."""
+    """The tools of Daimon's an isolated agent's credential lists and calls. Of these a held
+    turn keeps what any held turn may use, so it never asks where outsiders read."""
     memory = HOST_MEMORY_TOOLS if identity.daimon_builtins else ()
-    return CONNECTION_USE_TOOLS | {*memory}
+    own = ISOLATED_AGENT_TOOLS | {*memory}
+    return own if identity.hold is None else held_catalogue(own)
 
 
 class IsolationCheck:

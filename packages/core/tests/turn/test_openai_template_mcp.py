@@ -1021,19 +1021,19 @@ async def test_a_tool_the_owner_turned_off_after_the_switch_keeps_it(template, s
 async def assert_an_isolated_turn_ran(request, app, allowed: set[str]) -> None:
     """The provider was given `allowed` alone, and the turn's own credential lists what an
     isolated agent may reach and calls nothing else of Daimon's."""
-    from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+    from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
     from daimon.testing.asgi import mcp_session
 
     features = request.admission.features.features
     expected = {*HOST_MEMORY_TOOLS}
-    if features["connections"].on:  # a change asks first, which no provider can: a named loss
+    if features["connections"].on:  # what waits for a card no provider can ask: a named loss
         expected |= CONNECTION_USE_TOOLS - {"make_change"}
     assert allowed == expected
     token = await live_token(request)
     listing = await mcp_session(app, token=token, method="tools/list")
     listed = {tool["name"] for tool in listing["result"]["tools"]}
-    assert listed == {*HOST_MEMORY_TOOLS} | CONNECTION_USE_TOOLS
+    assert listed == {*HOST_MEMORY_TOOLS} | ISOLATED_AGENT_TOOLS
     for name, refused in (("what_can_i_use", False), ("describe_agent", True)):
         params = {"name": name, "arguments": {}}
         answer = await mcp_session(app, token=token, method="tools/call", params=params)
