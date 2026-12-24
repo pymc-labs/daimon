@@ -224,7 +224,7 @@ class Scene:
         """Share Tracker with everyone, or with one person, its tools checked by an admin."""
         conn, now, by = await self.connection(), datetime.now(UTC), self.turns.ana.id
         ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
-        kinds: dict[str, store.ToolKind] = {"create_issue": "change", "list_issues": "read"}
+        levels: dict[str, store.Level] = {"create_issue": "ask", "list_issues": "full"}
         async with self.sessions.begin() as session:
             await store.add_share(
                 session, **ids, audience="person" if person else "everyone", state="approved",
@@ -236,9 +236,9 @@ class Scene:
         await self.call("what_can_i_use")
         await _ended(self, origin)
         async with self.sessions.begin() as session:
-            for name, kind in kinds.items():
+            for name, level in levels.items():
                 checked = await store.set_tool(
-                    session, **ids, name=name, state="approved", kind=kind, by=by, now=now
+                    session, **ids, name=name, level=level, by=by, now=now
                 )
                 assert checked, f"{name} was listed"
 
@@ -281,18 +281,16 @@ async def _scene(
 ) -> Scene:
     turns = await agent_turns(committing_sessionmaker, platform=platform)
     server = Server(["create_issue", "list_issues"])
-    server.unmarked = {"create_issue"}
+    server.hints = {"create_issue": {}}
     scene = Scene(turns, server)
     scene.configure(_settings())
     await turns.feature("connections", "on")
     async with committing_sessionmaker.begin() as session:
-        made = await store.create_connection(
+        await store.create_connection(
             session, tenant_id=turns.tenant.id, key="tracker", name="Tracker", sign_in="none",
             url="https://tracker.example.com/mcp", signed_server=None, added_by=turns.ana.id,
         )  # fmt: skip
-        await store.set_changes(
-            session, tenant_id=turns.tenant.id, connection_id=made.id, changes="ask"
-        )
+    await asyncio.sleep(0.05)  # the database keeps its own clock
 
     async def post(*_: object, card: object, **__: object) -> str:
         scene.posted.append(card)
@@ -442,7 +440,7 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
     await _session(scene, provider)
     shown = await _approved(scene, provider, "use_my_connections", first)
     assert "- Tracker (tracker)" in shown, f"after the yes it lists what she has: {shown}"
-    assert "create_issue (changes things)" in shown, "with what each tool does"
+    assert "create_issue (changes things, ask first)" in shown, "with what each tool does"
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -556,7 +554,10 @@ async def test_a_hosted_card_says_what_claude_s_card_says(scene: Scene) -> None:
     await scene.call("use_my_connections", {"origin_context_id": "x"}, identity=hosted)
     first = cast(Any, scene.posted[0])
     assert first.headline == "Let Analyst use your connections in this conversation?"
-    note = "It can look things up with your access until tomorrow. Changes ask you each time."
+    note = (
+        "It can use your connections until tomorrow. "
+        "Tools an admin set to ask first ask you each time."
+    )
     assert first.facts[0] == note, "the same words on every provider"
     await scene.allow()
     await scene.change(identity=hosted)
@@ -592,11 +593,11 @@ async def _managing(scene: Scene) -> dict[str, dict[str, Any]]:
         )  # fmt: skip
     agent = {"agent": "Analyst", "expected_ma_agent_id": AGENT}
     return {
-        "change_connection": {"connection": "Tracker", "changes": "allowed", "skills": "free"},
+        "change_connection": {"connection": "Tracker", "skills": "free"},
         "remove_connection": {"connection": "Tracker"},
         "share_connection": {"connection": "Tracker", "people": ["77"], "everyone": True},
         "review_connection": {
-            "connection": "Tracker", "reads": ["list_issues"], "changes": ["create_issue"],
+            "connection": "Tracker", "tools": {"list_issues": "ask", "create_issue": "full"},
         },
         "decide_connection_request": {"requests": [str(asked.id)], "approve": True},
         "share_agent": {"everyone": True} | agent,
@@ -661,10 +662,10 @@ async def test_one_press_runs_a_whole_review(scene: Scene, provider: Provider) -
     conn = await scene.connection()
     async with scene.sessions() as session:
         tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    assert {t.name: (t.kind, t.state) for t in tools} == {
-        "list_issues": ("read", "approved"),
-        "create_issue": ("change", "approved"),
-    }, "every tool on the card, and the change it set off, with one press"
+    assert {t.name: (t.kind, t.level) for t in tools} == {
+        "list_issues": ("read", "ask"),
+        "create_issue": ("change", "full"),
+    }, "every tool on the card, with one press"
 
 
 async def test_an_admin_opens_what_everyone_has_to_rooms_people_from_outside_read(
@@ -687,12 +688,10 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
     calls = await _managing(scene)
     await scene.turns.turn()
     said = {name: (await _card(scene, name, sent)).split("\n") for name, sent in calls.items()}
-    asks_first = "Tracker can change things after asking."
     nobody = "Who has it: only the person who added it."
     assert said == {
         "change_connection": [
             "Change Tracker?",
-            "Tracker can change things. Today it can change things after asking.",
             "New skills are used without a review.",
             nobody,
         ],
@@ -704,20 +703,18 @@ async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene)
         "share_connection": [
             "Share Tracker?",
             "With: the person with the user id 77, everyone here.",
-            asks_first,
-            r"Tools it approves: create\_issue \(change\), list\_issues \(read\).",
+            r"Tools it approves with full access: list\_issues.",
+            r"Tools it approves that ask first: create\_issue.",
         ],
         "review_connection": [
             "Review Tracker?",
-            r"Tools that read: list\_issues.",
-            r"Tools that change things: create\_issue.",
-            asks_first,
+            r"Tools with full access: create\_issue \(changes things\).",
+            r"Tools that ask first: list\_issues.",
             nobody,
         ],
         "decide_connection_request": [
             "Approve the request about Wiki?",
             "Share Wiki with everyone here.",
-            "Wiki can only read.",
             "Asked by: the person with the user id 77.",
             nobody,
         ],
@@ -827,11 +824,10 @@ async def test_a_press_is_for_the_connection_the_card_named(
         ids = {"tenant_id": old.tenant_id}
         async with scene.sessions.begin() as session:
             await store.delete_connection(session, **ids, connection_id=old.id)
-            made = await store.create_connection(
+            await store.create_connection(
                 session, **ids, key="tracker", name="Tracker", sign_in="none",
                 url="https://tracker.example.com/other", signed_server=None, added_by=old.added_by,
             )  # fmt: skip
-            await store.set_changes(session, **ids, connection_id=made.id, changes="ask")
         await asyncio.sleep(0.05)
 
     await again()
@@ -1070,8 +1066,8 @@ async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scen
             state="approved", requested_by=scene.turns.ana.id,
         )  # fmt: skip
         await open_request(
-            session, tenant_id=made.tenant_id, kind="changes", connection_id=made.id,
-            payload={"changes": "allowed"}, requested_by=scene.turns.ben.id,
+            session, tenant_id=made.tenant_id, kind="skills", connection_id=made.id,
+            payload={"skills": {}}, requested_by=scene.turns.ben.id,
         )  # fmt: skip
     origin = await scene.turns.turn(dm=False)
     listed = json.loads(await scene.call("list_connections", identity=admin))
@@ -1080,7 +1076,7 @@ async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scen
     shown = await scene.call("show_connection", {"connection": "Handbook"}, identity=admin)
     seen = json.loads(shown)
     assert "handbook.example.com/" not in shown and seen["address"] is None
-    assert (seen["shares"], seen["changes_asked_for"]) == ([], None)
+    assert seen["shares"] == []
     for name in ("Tracker", "nothing"):
         assert await _refusal(scene, "show_connection", {"connection": name}) == rule.PRIVATE_ONLY
     for name, sent in (("list_connection_calls", {}), ("list_agent_shares", {"agent": "Analyst"})):
@@ -1089,7 +1085,7 @@ async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scen
     await scene.turns.turn()
     listed = json.loads(await scene.call("list_connections", identity=admin))
     assert len(listed["connections"]) == 2, "in private, all"
-    assert {ask["kind"] for ask in listed["open_requests"]} == {"changes", "tools"}
+    assert {ask["kind"] for ask in listed["open_requests"]} == {"skills", "tools"}
 
 
 async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene: Scene) -> None:
@@ -1172,7 +1168,8 @@ def _lines(text: str) -> list[str]:
 
 
 async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: Scene) -> None:
-    """One set of tools on both servers: names, texts, schemas and results never drift."""
+    """One set of tools on both servers: names, schemas, results and all texts but one never
+    drift. An app is told to change things with `make_change`, an agent what asks first."""
     await scene.turns.turn()
     await scene.allow()
     mcp = FastMCP("test")
@@ -1200,11 +1197,24 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
         ("read_knowledge", {"connection": "Tracker", "uri": "docs://nothing"}),
         ("use_tool", READ | {"connection": "nothing"}),
     ]
+    differ = {
+        ("use_tool", "description"), ("use_tool", "annotations"), ("make_change", "description"),
+    }  # fmt: skip
+    words = (
+        ("Run a tool that reads with use_tool, and any other with make_change.",
+         "Run a tool with use_tool, and one that says ask first with make_change."),
+        ("This changes something. Call", "This asks the person first. Call"),
+        # Only a coding tool has nothing but this note to make it ask.
+        ("Ask the user before using this. It may change things outside this app. ", ""),
+    )  # fmt: skip
     async with hub.serving():
         theirs = await hub.tools("ana")
         for name in CONNECTION_TOOLS:
             for part in ("description", "inputSchema", "outputSchema", "annotations"):
-                assert ours[name].get(part) == theirs[name].get(part), f"{name}: {part}"
+                same = ours[name].get(part) == theirs[name].get(part)
+                assert same is ((name, part) not in differ), f"{name}: {part}"
+        assert "annotations" not in ours["use_tool"], "it runs changes with full access"
+        assert theirs["use_tool"]["annotations"]["readOnlyHint"] is True, "it never does there"
         for name, sent in calls:
             there, _ = await hub.call("ana", name, sent)
             try:
@@ -1213,6 +1223,8 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
                 here = str(refused)
             # A coding tool may reach several workspaces, so its list alone names them.
             there = there.removeprefix("Acme\n").removesuffix(HUB_NOTE)
+            for app, agent in words:
+                there = there.replace(app, agent)
             assert _lines(here) == _lines(there), f"{name} {sent}"
 
 

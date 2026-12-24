@@ -1,7 +1,6 @@
 {
   "description": [
-    "Run a tool of a connection that changes something, or may. It needs the person's",
-    "approval. One that only reads runs with use_tool."
+    "Run a tool of a connection that changes things. One that only reads runs with use_tool."
   ],
   "parameters": {
     "additionalProperties": false,

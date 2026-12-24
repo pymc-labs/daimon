@@ -8,7 +8,7 @@ admin) are the core's; the one thing decided here is whether the asker may chang
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -27,7 +27,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     resolve_setup_agent,
 )
 from daimon.core.agent_github import agent_name_of
-from daimon.core.connections import calls, inbox, requests, views, words
+from daimon.core.connections import calls, inbox, requests, review, views, words
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     UNKNOWN,
@@ -43,8 +43,8 @@ from daimon.core.connections.model import (
     NOT_YOURS,
     Actor,
     Audience,
-    Changes,
     Done,
+    Level,
     Outcome,
     Person,
     Refused,
@@ -102,7 +102,6 @@ class ConnectionLine(BaseModel):
     server: str
     status: str
     sign_in: str
-    changes: str
     added_by_you: bool
 
 
@@ -134,9 +133,9 @@ class ShareLine(BaseModel):
 class ToolLine(BaseModel):
     name: str
     description: str
-    suggested: str | None
-    kind: str | None
-    state: str
+    does: str
+    level: str
+    suggested: str | None = None
 
 
 class SkillLine(BaseModel):
@@ -151,11 +150,9 @@ class ConnectionDetail(BaseModel):
     address: str | None
     status: str
     sign_in: str
-    changes: str
     skills_mode: str
     signed_in: bool
     note: str | None
-    changes_asked_for: str | None
     shares: list[ShareLine]
     tools: list[ToolLine]
     skills: list[SkillLine]
@@ -277,7 +274,7 @@ async def _carded(
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         held = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     every = first_share and not conn.reviewed
-    noted = [t.noted_at for t in rows if t.name in tools or (every and t.state == "waiting")]
+    noted = [t.noted_at for t in rows if t.name in tools or (every and t.level is None)]
     noted += [s.noted_at for s in held if s.name in skills or s.uri in skills]
     await require_older_than_card(
         runtime,
@@ -437,7 +434,6 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
             server=shown_host(e.connection),
             status=words.STATUS[e.status],
             sign_in=words.SIGN_IN[e.connection.sign_in],
-            changes=words.CHANGES[e.connection.changes],
             added_by_you=e.mine,
         )
         for e in entries
@@ -509,21 +505,19 @@ async def show_connection_impl(
         address=None if in_room else shown_address(actor, conn),
         status=words.STATUS[entry.status],
         sign_in=words.SIGN_IN[conn.sign_in],
-        changes=words.CHANGES[conn.changes],
         skills_mode=words.SKILLS[conn.skills],
         signed_in=detail.signed_in,
         note=detail.note,
-        changes_asked_for=(
-            None if detail.requested_changes is None else words.CHANGES[detail.requested_changes]
-        ),
         shares=await _share_lines(runtime, conn.tenant_id, actor.person.platform, entry.shares),
         tools=[
             ToolLine(
                 name=t.name,
                 description=str(t.snapshot.get("description") or ""),
-                suggested=t.suggested,
-                kind=t.kind,
-                state=t.state,
+                does=words.KIND[t.kind],
+                level=words.WAITING if t.level is None else words.LEVEL[t.level],
+                suggested=(
+                    words.LEVEL[review.proposed(t, detail.tools)] if t.level is None else None
+                ),
             )
             for t in detail.tools
         ],
@@ -594,18 +588,15 @@ async def change_connection_impl(
     auth: AuthIdentity,
     *,
     connection: str,
-    changes: Changes | None,
     skills: SkillsMode | None,
     paused: bool | None,
     outside: bool | None = None,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
-    if (changes, skills, paused, outside) == (None, None, None, None):
+    if (skills, paused, outside) == (None, None, None):
         raise ToolError(NOTHING_NAMED)
     conn = await _carded(runtime, auth, asked, connection, card="change_connection")
     done: list[tuple[str, Outcome]] = []
-    if changes is not None:
-        done.append(("Changes", await requests.set_changes(deps.changes, actor, conn.id, changes)))
     if skills is not None:
         done.append(
             ("Skills", await requests.set_skills_mode(deps.changes, actor, conn.id, skills))
@@ -689,11 +680,10 @@ async def review_connection_impl(
     auth: AuthIdentity,
     *,
     connection: str,
-    reads: Sequence[str] = (),
-    changes: Sequence[str] = (),
-    off: Sequence[str] = (),
+    tools: Mapping[str, Level] | None = None,
     skills: Sequence[str] = (),
 ) -> str:
+    levels = tools or {}
     asked = deps, actor, _ = await _asker(runtime, auth, card="review_connection")
     conn = await _carded(
         runtime,
@@ -701,14 +691,10 @@ async def review_connection_impl(
         asked,
         connection,
         card="review_connection",
-        tools=(*reads, *changes, *off),
+        tools=tuple(levels),
         skills=skills,
     )
-    return _say(
-        await requests.review(
-            deps.changes, actor, conn.id, reads=reads, changes=changes, off=off, skills=skills
-        )
-    )
+    return _say(await requests.review(deps.changes, actor, conn.id, tools=levels, skills=skills))
 
 
 async def decide_connection_request_impl(
@@ -785,16 +771,15 @@ async def _agent_audience_impl(
 def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool()
     async def list_connections(ctx: Context) -> ConnectionList:  # pyright: ignore[reportUnusedFunction]
-        """List the connections you can use, each with its handle, status, how people sign in
-        and what it may change. An admin also gets the requests waiting for a decision. A
-        connection is an outside server people reach through Daimon; it carries tools,
-        skills and knowledge."""
+        """List the connections you can use, each with its handle, status and how people sign
+        in. An admin also gets the requests waiting for a decision. A connection is an outside
+        server people reach through Daimon; it carries tools, skills and knowledge."""
         return await list_connections_impl(runtime, await _auth(ctx))
 
     @mcp.tool()
     async def show_connection(ctx: Context, connection: Handle) -> ConnectionDetail:  # pyright: ignore[reportUnusedFunction]
-        """Show one connection: its settings, tools, skills and knowledge, and, to whoever
-        manages it, who it is shared with."""
+        """Show one connection: its settings, its tools with what each may do, its skills and
+        knowledge, and, to whoever manages it, who it is shared with."""
         return await show_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()
@@ -824,12 +809,6 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def change_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
-        changes: Annotated[
-            Changes | None,
-            Field(
-                description="reads, ask (changes ask first) or allowed. Looser waits for an admin."
-            ),
-        ] = None,
         skills: Annotated[
             SkillsMode | None,
             Field(description="review (new skills wait) or free. Admin only."),
@@ -845,14 +824,13 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             ),
         ] = None,
     ) -> str:
-        """Change what a connection may do, how its skills are handled or where it works, or
-        pause or resume it.
-        The person confirms on a card."""
+        """Change how a connection's skills are handled or where it works, or pause or resume
+        it. What its tools may do is set with review_connection. The person confirms on a
+        card."""
         return await change_connection_impl(
             runtime,
             await _auth(ctx),
             connection=connection,
-            changes=changes,
             skills=skills,
             paused=paused,
             outside=outside,
@@ -905,24 +883,24 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def review_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
-        reads: Annotated[
-            tuple[str, ...],
-            Field(description="Tools that only read, or the connection's Server instructions."),
-        ] = (),
-        changes: Annotated[tuple[str, ...], Field(description="Tools that change something.")] = (),
-        off: Annotated[tuple[str, ...], Field(description="Tools nobody may use.")] = (),
+        tools: Annotated[
+            dict[str, Level] | None,
+            Field(
+                description="Each tool's name with its level: none (no access), ask (a person is "
+                "asked before each use) or full (never asks). Server instructions take full or "
+                "none."
+            ),
+        ] = None,
         skills: Annotated[tuple[str, ...], Field(description="Skills that wait, to approve.")] = (),
     ) -> str:
-        """Admin only: approve a connection's tools as reads or as changes, turn tools off and
-        approve skills. The person confirms the whole review on one card, so put all of it in
-        one call."""
+        """Admin only: set what each tool of a connection may do, and approve its skills. A
+        tool that waits has a suggested level. The person confirms the whole review on one card,
+        so put all of it in one call."""
         return await review_connection_impl(
             runtime,
             await _auth(ctx),
             connection=connection,
-            reads=reads,
-            changes=changes,
-            off=off,
+            tools=tools,
             skills=skills,
         )
 
@@ -938,9 +916,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             Field(description="With a connection's first approved share: review or free."),
         ] = None,
     ) -> str:
-        """Admin only: approve or decline requests to share a connection, loosen what it may
-        change, approve its new tools or skills, or share an agent. The person confirms on one
-        card that lists each request."""
+        """Admin only: approve or decline requests to share a connection, approve its new tools
+        or skills, or share an agent. The person confirms on one card that lists each
+        request."""
         return await decide_connection_request_impl(
             runtime, await _auth(ctx), request_ids=requests, approve=approve, skills=skills
         )

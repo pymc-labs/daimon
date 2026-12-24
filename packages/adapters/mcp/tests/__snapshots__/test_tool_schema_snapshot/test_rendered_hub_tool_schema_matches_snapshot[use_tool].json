@@ -1,7 +1,6 @@
 {
   "description": [
-    "Run a tool of a connection that only reads. One that changes something, or may, runs",
-    "with make_change."
+    "Run a tool of a connection that only reads. One that changes things runs with make_change."
   ],
   "parameters": {
     "additionalProperties": false,

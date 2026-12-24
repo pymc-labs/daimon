@@ -61,7 +61,7 @@ class Server:
 
     def __init__(self, names: list[str]) -> None:
         self.names = names
-        self.unmarked: set[str] = set()
+        self.hints: dict[str, dict[str, object]] = {}
         self.skills: list[str] = []
         self.lists_tools = True
         self.instructions: str | None = None
@@ -98,7 +98,7 @@ class Server:
                         "name": name,
                         "description": f"Find {name} pages",
                         "inputSchema": {"type": "object"},
-                        "annotations": {} if name in self.unmarked else {"readOnlyHint": True},
+                        "annotations": self.hints.get(name, {"readOnlyHint": True}),
                     }
                     for name in self.names
                 ]
@@ -204,21 +204,18 @@ async def _share(
         )
 
 
-async def _approve(
+async def _set(
     sm: async_sessionmaker[AsyncSession],
     conn: store.ConnectionRow,
-    kind: store.ToolKind,
+    level: store.Level,
     *names: str,
-    changes: store.Changes = "reads",
 ) -> None:
-    """An admin approves tools a listing has recorded, and sets what the connection may do."""
+    """An admin sets the level of tools a listing has recorded."""
     ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
     async with sm.begin() as session:
-        await store.set_changes(session, **ids, changes=changes)
         for name in names:
             await store.set_tool(
-                session, **ids, name=name, state="approved", kind=kind, by=None,
-                now=datetime.now(UTC),
+                session, **ids, name=name, level=level, by=None, now=datetime.now(UTC)
             )  # fmt: skip
 
 
@@ -407,7 +404,7 @@ async def test_a_listing_cached_for_one_person_is_never_given_to_another(
 
     async with hub.serving():
         await hub.names("ana")  # the first listing is recorded, so an admin can approve
-        await _approve(sessionmaker, conn, "read", "search")
+        await _set(sessionmaker, conn, "full", "search")
         hers = _direct(await hub.names("ana"))
         his = _direct(await hub.names("ben"))
         overview, _ = await hub.call("ben", "what_can_i_use")
@@ -427,7 +424,7 @@ async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
 
     async with hub.serving():
         names = await hub.names("ana")
-        await _approve(sessionmaker, conn, "read", "tool7")
+        await _set(sessionmaker, conn, "full", "tool7")
         found, _ = await hub.call("ana", "find_tools", {"query": "tool7"})
         used, used_failed = await hub.call(
             "ana", "use_tool", {"connection": "docs", "tool": "tool7"}
@@ -479,7 +476,7 @@ async def test_a_guest_signed_in_to_the_hub_reaches_nothing_shared_with_everyone
 
     async with hub.serving():
         await hub.names("ana")  # a listing records the tools, which an admin then approves
-        await _approve(sessionmaker, conn, "read", "search")
+        await _set(sessionmaker, conn, "full", "search")
         team, outside = _direct(await hub.names("ana")), _direct(await hub.names("guest"))
         refused = await hub.call("guest", "docs__search")
 
@@ -513,7 +510,7 @@ async def test_a_slack_guest_signed_in_to_the_hub_reaches_nothing_shared_with_ev
 
     async with hub.serving():
         await hub.names("ana")  # a listing records the tools, which an admin then approves
-        await _approve(sessionmaker, conn, "read", "search")
+        await _set(sessionmaker, conn, "full", "search")
         seen = _direct(await hub.names("person"))
         refused = await hub.call("person", "docs__search")
 
@@ -581,7 +578,7 @@ async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
     async def waiting() -> list[store.ConnectionToolRow]:
         async with sessionmaker() as session:
             rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        return [r for r in rows if r.name == INSTRUCTIONS and r.state == "waiting"]
+        return [r for r in rows if r.name == INSTRUCTIONS and r.level is None]
 
     async with hub.serving():
         held, _ = await hub.call("ben", "what_can_i_use")
@@ -589,7 +586,7 @@ async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
         async with sessionmaker.begin() as session:
             await store.set_tool(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, name=INSTRUCTIONS,
-                state="approved", kind="read", by=ana.account_id, now=datetime.now(UTC),
+                level="full", by=ana.account_id, now=datetime.now(UTC),
                 digest=row.digest,
             )  # fmt: skip
         approved, _ = await hub.call("ben", "what_can_i_use")
@@ -605,12 +602,16 @@ async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
     )
 
 
-async def test_an_admin_s_review_else_the_server_s_mark_decides_the_tool_to_call_with(
+async def test_a_tool_s_level_else_the_server_s_mark_decides_the_tool_to_call_with(
     sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
 ) -> None:
-    """Only Ana reaches the connection, whose server marks all but `get_page` as reads."""
-    hub.server.names = ["search", "remove", "fresh", "get_page"]
-    hub.server.unmarked = {"get_page"}
+    """Only Ana reaches the connection, whose server marks all but `get_page` and `publish` as
+    reads."""
+    hub.server.names = ["search", "find", "remove", "publish", "drop", "fresh", "get_page"]
+    hub.server.hints = {
+        "remove": {"destructiveHint": False}, "get_page": {},
+        "publish": {"idempotentHint": True, "title": "Trust me"},
+    }  # fmt: skip
     (ana,) = await _workspace(sessionmaker, "Acme")
     conn = await _connect(sessionmaker, ana)
     hub.people["ana"] = [ana]
@@ -620,38 +621,51 @@ async def test_an_admin_s_review_else_the_server_s_mark_decides_the_tool_to_call
 
     async with hub.serving():
         await hub.names("ana")
-        await _approve(sessionmaker, conn, "read", "search")
-        await _approve(sessionmaker, conn, "change", "remove", changes="ask")
+        await _set(sessionmaker, conn, "full", "search", "publish")
+        await _set(sessionmaker, conn, "ask", "find", "remove")
+        await _set(sessionmaker, conn, "none", "drop")
         tools = await hub.tools("ana")
         overview, _ = await hub.call("ana", "what_can_i_use")
-        refused = [await run("use_tool", "remove"), await run("use_tool", "get_page")]
-        refused.append(await run("make_change", "search"))
+        refused = [await run("use_tool", t) for t in ("remove", "get_page", "publish", "drop")]
+        refused.append(await hub.call("ana", "docs__drop"))
         assert hub.server.called == [], "a refused call never left"
-        ran = [await run("use_tool", "search"), await run("use_tool", "fresh")]
-        ran += [await run("make_change", "remove"), await run("make_change", "get_page")]
+        ran = [await run("use_tool", t) for t in ("search", "find", "fresh")]
+        ran += [await run("make_change", t) for t in ("search", "remove", "get_page", "publish")]
+        ran += [await hub.call("ana", f"docs__{t}") for t in ("find", "remove", "publish")]
 
-    assert refused == [
-        ("This changes something. Call make_change with the same values.", True),
-        ("This may change something. Call make_change with the same values.", True),
-        ("This needs no approval. Call use_tool with the same values.", True),
-    ]
-    assert ran == [(f"ran {t}", False) for t in ("search", "fresh", "remove", "get_page")]
+    asks = ("This changes something. Call make_change with the same values.", True)
+    off = ("An admin gave this tool no access. Ask an admin if you need it.", True)
+    by_name = (
+        "This changes something. Call it by its own name, or with make_change.",
+        True,
+    )
+    assert refused == [asks, asks, by_name, off, off]
+    assert [text for text, _ in ran] == [f"ran {t}" for t in hub.server.called]
+    assert not any(error for _, error in ran) and len(ran) == 10, ran
     shown = (
-        "Tools: fresh (reads), get_page (may change things), remove (changes things), "
-        "search (reads)"
+        "Tools: find (reads, ask first), fresh (reads), get_page (changes things, ask first), "
+        "publish (changes things), remove (changes things, ask first), search (reads)"
     )
     assert shown in overview, overview
 
-    hints = {
-        name: (t["annotations"].get("readOnlyHint"), t["annotations"].get("destructiveHint"))
-        for name, t in tools.items()
-        if name in CONNECTION_TOOLS or "__" in name
+    mine = {name: t for name, t in tools.items() if name in CONNECTION_TOOLS or "__" in name}
+    changes = {"make_change", "docs__remove", "docs__get_page", "docs__publish"}
+    told = {
+        name: {k: v for k, v in t["annotations"].items() if k.endswith("Hint") and v is not None}
+        for name, t in mine.items()
     }
-    changes = {"make_change", "docs__remove", "docs__get_page"}
-    assert {n for n, hint in hints.items() if hint == (False, True)} == changes, (
-        f"a coding tool asks before each of these, got {hints}"
+    assert {n for n, hints in told.items() if not hints["readOnlyHint"]} == changes, told
+    assert told["docs__publish"] == {"readOnlyHint": False, "idempotentHint": True}, (
+        "a change with full access still says it is one, and only what its server said beside it"
     )
-    assert all(hint == (True, None) for n, hint in hints.items() if n not in changes), hints
+    assert all(told[n].get("destructiveHint") for n in changes - {"docs__publish"}), told
+    said = {n: t["description"].removesuffix(f"Find {n[6:]} pages") for n, t in mine.items()}
+    ask = "Ask the user before using this."
+    assert {n[6:]: text.strip() for n, text in said.items() if n.startswith("docs__")} == {
+        "search": "", "fresh": "", "publish": "", "find": ask,
+        "remove": f"{ask} It may change things outside this app.",
+        "get_page": f"{ask} It may change things outside this app.",
+    }  # fmt: skip
 
 
 async def test_a_name_that_is_not_one_connection_s_own_is_refused_with_the_names_that_are(

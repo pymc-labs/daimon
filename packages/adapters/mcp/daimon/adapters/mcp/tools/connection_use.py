@@ -2,9 +2,10 @@
 
 The tools are the hub's own (`connection_tools`). This side says who is asking, from
 `live_asker`, and adds the two things only a person can do here: say yes to their connections
-being used in this conversation, and approve each change. Both are a press on a card, and
-both are proven again here before anything runs, whatever the agent says. Everything else is
-read afresh for each call, so nothing outlives a share, a setting or a yes that ended.
+being used in this conversation, and approve each call that asks first. Both are a press on
+a card, and both are proven again here before anything runs, whatever the agent says.
+Everything else is read afresh for each call, so nothing outlives a share, a setting or a yes
+that ended.
 """
 
 from __future__ import annotations
@@ -50,15 +51,15 @@ NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Approved(Connection):
-    """A connection an agent uses. A change goes on only where the person who asks approved
-    this call on its card: `calls` takes that as proven."""
+    """A connection an agent uses. What comes with `make_change` goes on only where the person
+    who asks approved this call on its card: `calls` takes that as proven."""
 
     runtime: McpRuntime
     auth: AuthIdentity
     asking: Asking
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
-        # With nobody there to approve, `calls` refuses every change itself.
+        # With nobody there to approve, `calls` refuses what asks first itself.
         if via == "make_change" and self.asking.turn.asks:
             card = (self.runtime, self.auth, self.asking.origin)
             await require_card_in(*card, tool_name="make_change")
@@ -144,14 +145,14 @@ async def use_my_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> st
         assert consent is not None, "a turn nobody asks in is closed"
         async with runtime.session_factory.begin() as session:
             await connection_consents.allow(session, consent)
-    return await overview(await look(runtime, auth))
+    return await overview(await look(runtime, auth), app=False)
 
 
 def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def found(ctx: Context) -> Found:
         return await look(runtime, await _auth(ctx))
 
-    register_connection_tools(mcp, found)
+    register_connection_tools(mcp, found, app=False)
 
     @mcp.tool(annotations=CHANGES)
     async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
@@ -159,7 +160,8 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> str:
         """Ask the person to let you use their own connections in this conversation, then show
         them. They answer on a card, and their yes lasts a day at most. Call it when a tool
-        says to ask first and the request needs one; each change still asks them."""
+        says to ask first and the request needs one; a tool that asks first still asks each
+        time."""
         # Who asks is read from the running turn, never from the id the agent sends.
         del origin_context_id
         return await use_my_connections_impl(runtime, await _auth(ctx))

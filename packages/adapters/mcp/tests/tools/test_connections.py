@@ -192,10 +192,30 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
     handle = await _added_by(scene, scene.member)
     with pytest.raises(ToolError, match="Only an admin"):
         await tool.list_connection_calls_impl(scene.runtime, scene.member, None, None)
+    async with scene.runtime.session_factory.begin() as session:
+        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
+        await store.note_tools(
+            session, tenant_id=scene.tenant_id, connection_id=conn.id,
+            listed=[store.ToolNote("search", "d1", "read", {})],
+        )  # fmt: skip
+    asked = await tool.share_connection_impl(
+        scene.runtime, scene.member, connection=handle, people=(), everyone=True, space=None
+    )
+    assert asked.startswith("Waiting for an admin.")
+    (request,) = (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests
+    levels: tuple[store.Level, ...] = ("none", "ask", "full")
+    for level in levels:
+        with pytest.raises(ToolError, match="Only an admin"):
+            await tool.review_connection_impl(
+                scene.runtime, scene.member, connection=handle, tools={"search": level}
+            )
     with pytest.raises(ToolError, match="Only an admin"):
-        await tool.review_connection_impl(
-            scene.runtime, scene.member, connection=handle, reads=["search"]
+        await tool.decide_connection_request_impl(
+            scene.runtime, scene.member, request_ids=[request.id], approve=True, skills=None
         )
+    async with scene.runtime.session_factory() as session:
+        (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
+    assert row.level is None, "who added it did not set it by any of these"
 
 
 async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
@@ -273,7 +293,7 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
                 store.ToolNote(
                     name="search",
                     digest="d1",
-                    suggested="read",
+                    kind="read",
                     snapshot={"description": "Find a page."},
                 )
             ],
@@ -281,8 +301,8 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
 
     shown = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
 
-    assert [(t.name, t.description, t.suggested) for t in shown.tools] == [
-        ("search", "Find a page.", "read")
+    assert [(t.name, t.description, t.does, t.level, t.suggested) for t in shown.tools] == [
+        ("search", "Find a page.", "Reads", "Waiting for an admin", "Full access")
     ]
 
 

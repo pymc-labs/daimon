@@ -50,9 +50,22 @@ NONE: Final = (
     "No connections are available to you. Ask an admin to share one, "
     "or ask Daimon in chat to add one."
 )
-_HOW: Final = (
-    "Run a tool that reads with use_tool, and any other with make_change. "
-    "find_tools searches them by what they do."
+_FIND: Final = "find_tools searches them by what they do."
+_HOW_APP: Final = "Run a tool that reads with use_tool, and any other with make_change."
+_HOW_AGENT: Final = "Run a tool with use_tool, and one that says ask first with make_change."
+_USE_APP: Final = (
+    "Run a tool of a connection that only reads. One that changes things runs with make_change."
+)
+_USE_AGENT: Final = (
+    "Run a tool of a connection. It reads, or changes things where an admin gave the tool full "
+    "access. One that says ask first runs with make_change."
+)
+_CHANGE_APP: Final = (
+    "Run a tool of a connection that changes things. One that only reads runs with use_tool."
+)
+_CHANGE_AGENT: Final = (
+    "Run a tool of a connection that says ask first. The person approves this call on a card "
+    "before it runs. Any other tool runs with use_tool."
 )
 _FOUND_AT_MOST: Final = 10
 
@@ -183,9 +196,8 @@ def _ran[T](done: T | Refused) -> T:
 
 
 def _kind(tool: Offered) -> str:
-    if tool.kind == "change":
-        return "changes things"
-    return "reads" if tool.reads else "may change things"
+    does = "reads" if tool.reads else "changes things"
+    return f"{does}, ask first" if tool.level == "ask" else does
 
 
 def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
@@ -231,8 +243,8 @@ _Arguments = Annotated[
 ]
 
 
-async def overview(found: Found) -> str:
-    """Everything the caller may use here, for them to choose from."""
+async def overview(found: Found, *, app: bool) -> str:
+    """Everything the caller may use here, for them to choose from. `app` is a coding tool."""
     if not found.sources:
         return "\n\n".join(filter(None, [found.empty, *found.notes]))
     parts: list[str] = []
@@ -240,26 +252,30 @@ async def overview(found: Found) -> str:
         mine = [s for s in found.sources if s.workspace == workspace]
         blocks = await asyncio.gather(*(s.overview() for s in mine))
         parts.append("\n".join(filter(None, [workspace, *blocks])))
-    return "\n\n".join([*parts, _HOW, *found.notes])
+    return "\n\n".join([*parts, f"{_HOW_APP if app else _HOW_AGENT} {_FIND}", *found.notes])
 
 
-def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None = None) -> None:
+def register_connection_tools(
+    mcp: FastMCP, look: Look, *, app: bool, tags: set[str] | None = None
+) -> None:
     """The one set of tools, for whoever `look` finds. `tags` name the chat apps that have
-    them, where that matters."""
+    them, where that matters. A coding tool (`app`) asks its person by how a tool is marked, so
+    its `use_tool` is marked as a read and never runs a change; an agent's runs whatever has
+    full access, so it is not."""
 
     @mcp.tool(annotations=READS, tags=tags)
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
-        """Show the connections that can be used here: their tools (and which change things),
-        skills, knowledge and server instructions, and where a sign-in is needed first."""
-        return await overview(await look(ctx))
+        """Show the connections that can be used here: their tools (which change things, and
+        which ask first), skills, knowledge and server instructions, and where a sign-in is
+        needed first."""
+        return await overview(await look(ctx), app=app)
 
     @mcp.tool(annotations=READS, tags=tags)
     async def find_tools(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, query: Annotated[str, Field(description="What you want to do")]
     ) -> str:
         """Search the tools of your connections by what you want to do. Each match shows its
-        connection, its name and what it takes. Run one that reads with use_tool, and any other
-        with make_change."""
+        connection, its name, whether it changes things or asks first, and what it takes."""
         found = await look(ctx)
         listed = await asyncio.gather(*(s.tools() for s in found.sources))
         entries = [(s, t) for s, tools in zip(found.sources, listed, strict=True) for t in tools]
@@ -268,20 +284,20 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None
         hits = [_described(*entries[i]) for i in index.query(query, _FOUND_AT_MOST)]
         return "\n\n".join([*(hits or ["No tool matches. Try other words."]), *found.notes])
 
-    @mcp.tool(annotations=READS, tags=tags)
+    @mcp.tool(
+        annotations=READS if app else None,
+        description=_USE_APP if app else _USE_AGENT,
+        tags=tags,
+    )
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        """Run a tool of a connection that only reads. One that changes something, or may, runs
-        with make_change."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "use_tool")
 
-    @mcp.tool(annotations=CHANGES, tags=tags)
+    @mcp.tool(annotations=CHANGES, description=_CHANGE_APP if app else _CHANGE_AGENT, tags=tags)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        """Run a tool of a connection that changes something, or may. It needs the person's
-        approval. One that only reads runs with use_tool."""
         return await run(_pick(await look(ctx), connection), tool, arguments, "make_change")
 
     @mcp.tool(annotations=READS, tags=tags)

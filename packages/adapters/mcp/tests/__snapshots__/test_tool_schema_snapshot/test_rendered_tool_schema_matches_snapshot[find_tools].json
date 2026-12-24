@@ -1,8 +1,7 @@
 {
   "description": [
     "Search the tools of your connections by what you want to do. Each match shows its",
-    "connection, its name and what it takes. Run one that reads with use_tool, and any other",
-    "with make_change."
+    "connection, its name, whether it changes things or asks first, and what it takes."
   ],
   "parameters": {
     "additionalProperties": false,
