@@ -400,6 +400,7 @@ async def wire(tmp_path):
         calls=[],
         signatures=[],
         replies=deque(),
+        answers=None,
         receiver=None,
         failures=[],
         signing_key=signing_key,
@@ -428,7 +429,7 @@ async def wire(tmp_path):
                 assert identity.document_sha is None
                 assert "_meta" not in envelope.get("params", {})
             observed.calls.append((envelope, identity, call))
-            response = observed.replies.popleft()
+            response = observed.answers or observed.replies.popleft()
             if callable(response):
                 return await response(request)
             return response

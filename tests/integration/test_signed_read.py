@@ -343,9 +343,7 @@ class World:
             public_url=str(settings.mcp.public_url),
             membership_resolver=FixtureMembershipResolver(ASKER),
         )
-        self.app = create_mcp_app(
-            settings=settings, sessionmaker=self.sessions, anthropic=self.deps.anthropic
-        )
+        self.app = self.new_app(settings)
         self.wire.receiver = Door(
             "tools",
             [self.key.public_key()],
@@ -353,6 +351,13 @@ class World:
             issuer="example",
             spent=MemorySpentIds(),
             tools=tuple(declared_tools),
+        )
+
+    def new_app(self, settings=None):
+        return create_mcp_app(
+            settings=settings or self.settings,
+            sessionmaker=self.sessions,
+            anthropic=self.deps.anthropic,
         )
 
     def http(self, *, raise_app_exceptions=True):
@@ -430,12 +435,11 @@ class World:
             return
         if (request.method, request.url.path) != ("POST", "/v1/sessions"):
             return
-        overridden = isinstance(json.loads(request.content)["agent"], dict)
-        if (
-            (not self.credentials and self.shared_auth is None)
-            or not overridden
-            or self.refuse_receivers
-        ):
+        agent = json.loads(request.content)["agent"]
+        attached = isinstance(agent, dict) and any(
+            server["name"] == "tools" for server in agent.get("mcp_servers", ())
+        )
+        if not attached or self.refuse_receivers:
             return
         await asyncio.create_task(self._discover(), context=Context())
         if self.while_creating is not None:
@@ -494,43 +498,59 @@ class World:
             )
         return response.status_code, response.content
 
-    async def connect(self, tool=None, *, level="full", writes=()):
-        """Turn connections on, for the agent too, with `level` for `tool` of the server."""
-        names, tenant_id = ("read", *writes), self.room.tenant_id
+    async def connect(self, **levels):
+        """The settings' server as the connection it is now. An admin gave its reads full access,
+        let the rest ask first, but for `levels`, and let this agent use what people here have."""
         await declared.refresh(self.sessions, self.settings.mcp_identity)
+        tenant_id = self.room.tenant_id
+        tools = self.settings.mcp_identity.doors[0].door.tools
+        self.listed = [
+            {
+                "name": name,
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": kind == "read"},
+            }
+            for name, kind in tools
+        ]
         async with self.sessions.begin() as db:
-            for key, target in (
-                ("connections", FeatureTarget("workspace")),
-                ("agent_connections", FeatureTarget("agent", agent_id=AGENT)),
-            ):
-                await set_feature_value(
-                    db, tenant_id=tenant_id, target=target, key=key, value="on",
-                    set_by=None, surface="cli",
-                )  # fmt: skip
-            (conn,) = await connections.list_connections(db, tenant_id=tenant_id)
-            self.connected = conn
-            self.listed = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
-            await review.note_listing(db, conn, self.listed)
-            if tool is not None:
+            (self.connected,) = await connections.list_connections(db, tenant_id=tenant_id)
+            await set_feature_value(
+                db, tenant_id=tenant_id, target=FeatureTarget("agent", agent_id=AGENT),
+                key="agent_connections", value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+            await review.note_listing(db, self.connected, self.listed)
+            for name, kind in tools:
+                level = levels.get(name, "full" if kind == "read" else "ask")
                 await connections.set_tool(
-                    db, tenant_id=tenant_id, connection_id=conn.id, name=tool, level=level,
-                    by=None, now=datetime.now(UTC),
+                    db, tenant_id=tenant_id, connection_id=self.connected.id, name=name,
+                    level=level, by=None, now=datetime.now(UTC),
                 )  # fmt: skip
+        place = FeaturePlace(tenant_id, "discord", agent_id=AGENT, channel_id=GENERAL)
+        features = await resolve_features(self.sessions, self.settings, place)
+        self.admission = replace(self.admission, features=features)
+        self.wire.answers = self._connection_answers
 
-    async def through_connection(self, tool, called, arguments):
+    async def _connection_answers(self, request):
+        """The server's listing, or the next queued reply, with the id it was asked with."""
+        asked = await request.json()
+        if asked["method"] == "tools/list":
+            answer = {"jsonrpc": "2.0", "result": {"tools": self.listed}}
+            return relay._json_reply(json.dumps(answer | {"id": asked["id"]}))
+        reply = (
+            self.wire.replies.popleft() if self.wire.replies else relay._json_reply(relay.RESULT)
+        )
+        if callable(reply):
+            reply = await reply(request)
+        if reply.status == 200:
+            reply.body = json.dumps(json.loads(reply.body) | {"id": asked["id"]}).encode()
+        return reply
+
+    async def through_connection(self, tool, called, arguments, *, app=None):
         """The agent calls the server by its connection, with the session's own token."""
-
-        async def answer(request):
-            body = await request.json()
-            result = {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": self.listed}}
-            said = relay.RESULT.replace(b'"id":9', f'"id":{json.dumps(body["id"])}'.encode())
-            listing = json.dumps(result).encode()
-            return relay._json_reply(listing if body["method"] == "tools/list" else said)
-
-        self.wire.replies.extend([answer] * 5)
         change = {"connection": self.connected.key, "tool": called, "arguments": arguments}
-        reply = await call_mcp_tool(self.app, token=self.ordinary[-1], name=tool, arguments=change)
-        self.wire.replies.clear()
+        reply = await call_mcp_tool(
+            app or self.app, token=self.ordinary[-1], name=tool, arguments=change
+        )
         return reply["result"]
 
     async def mint(self, *, now=None, **changes):
@@ -2000,27 +2020,21 @@ async def _assert_approval_token(world, prepared):
 
 async def test_no_session_gets_the_server_where_it_is_a_connection(world):
     await world.start(management=True)
-
-    async def admission():
-        place = FeaturePlace(world.room.tenant_id, "discord", agent_id=AGENT, channel_id=GENERAL)
-        features = await resolve_features(world.sessions, world.settings, place)
-        return replace(world.admission, features=features)
-
-    attached = await world.bind(await admission())
+    # Before this release a session was made with no word on connections.
+    attached = await world.bind()
     assert attached.snapshot.receiver_bindings and len(world.creates) == 1
     kind = jwt.decode(world.ordinary[-1], options={"verify_signature": False})["session_kind"]
     await world.connect()
-    connected = await admission()
 
     # The switch gives the session Daimon's connection tools, and that update drops the server.
-    updated = await world.bind(connected)
+    updated = await world.bind()
     assert updated.reused and updated.ma_session_id == attached.ma_session_id
     sent = world.transport.updates[-1]["agent"]
     assert [server["name"] for server in sent["mcp_servers"]] == ["daimon-mcp"]
     assert {tool.get("mcp_server_name") for tool in sent["tools"]} <= {None, "daimon-mcp"}
     assert updated.snapshot.receiver_bindings == ()
 
-    fresh = await world.bind(connected, reuse_existing=False)
+    fresh = await world.bind(reuse_existing=False)
     body = world.creates[-1]
     servers = body["agent"]["mcp_servers"]
     assert [server["name"] for server in servers] == ["daimon-mcp"]
@@ -2659,11 +2673,12 @@ async def _verified_dm_credential(world):
     verifier = DaimonJWTVerifier(
         secret=relay.DISCOVERY_SECRET.encode(), sessionmaker=world.sessions
     )
-    verified = await verifier.verify_token(world.shared_auth["token"])
+    token = world.shared_auth["token"] if world.shared_auth else world.ordinary[-1]
+    verified = await verifier.verify_token(token)
     assert verified is not None
     credential = session_credential(verified.claims)
     assert credential is not None and credential.session_kind == "private"
-    return credential
+    return replace(credential, connection=not world.shared_auth)
 
 
 DRAFT_ARGUMENTS = {
