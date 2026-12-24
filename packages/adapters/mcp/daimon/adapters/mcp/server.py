@@ -641,7 +641,9 @@ def create_mcp_app(
         ),
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
+    from daimon.adapters.mcp.middleware.isolated_tools import IsolationCheck
 
+    identity_middleware.attach_isolation_check(IsolationCheck(runtime))
     identity_middleware.attach_host_call_gate(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )
