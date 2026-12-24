@@ -1009,7 +1009,7 @@ async def test_a_press_is_for_the_connection_the_card_named(
 ) -> None:
     """One made under the same name after the card gets nothing; one made before it does, though
     the turn was already running."""
-    await scene.turns.turn()
+    origin = await scene.turns.turn()
     await _session(scene, provider)
     await scene.allow()
     named: dict[str, Any] = {"connection": "Tracker"}
@@ -1018,7 +1018,8 @@ async def test_a_press_is_for_the_connection_the_card_named(
         "change_connection": named | {"paused": True},
         "remove_connection": named,
         "share_connection": named | {"everyone": True},
-        "use_my_connections": named | {"routine": "Weekly report"},
+        "use_my_connections": named
+        | {"routine": "Weekly report", "origin_context_id": str(origin.id)},
     }[name]
     await _routine(scene, "u-ana")
 

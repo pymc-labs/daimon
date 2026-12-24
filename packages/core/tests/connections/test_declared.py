@@ -392,6 +392,25 @@ async def test_a_spaces_file_read_before_a_share_does_not_undo_it(place: Place) 
     assert await place.entries() == {"north": ("ledger",), "south": ()}
 
 
+async def test_a_share_rewrites_only_its_own_entry(place: Place) -> None:
+    """Settings an older Daimon stored, in this Space's entry and another's, stay as they are."""
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    old = {"member_roles": [TEAM], "integrations": [], "drive": {"folders": []}}
+    spaces = {"north": {**old, "mcp_servers": {"notes": {"n": None}}}, "south": old}
+    async with place.deps.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=place.tenant_id,
+            policy=TenantAccessPolicy.model_validate({"spaces": spaces}),
+        )
+    notes = {"notes": {"n": None}}
+    for share, servers in ((True, {**notes, "ledger": {}}), (False, notes)):
+        assert isinstance(await _stop_or_share(place, share=share), Done)
+        async with place.deps.sessions() as session:
+            policy = await load_access_policy(session, tenant_id=place.tenant_id)
+        assert policy.spaces == {"north": {**old, "mcp_servers": servers}, "south": old}
+
+
 async def test_stop_says_when_settings_for_the_space_go_with_it(place: Place) -> None:
     await declared.refresh(place.deps.sessions, place.deps.identity)
     named = from_yaml_spaces(
