@@ -7,15 +7,15 @@ import { api } from "@/lib/api"
 import type { Capability } from "@/lib/types"
 import { renderAt } from "@/test/render"
 import { Integrations } from "./Integrations"
-import type { Connection, ConnectionCall, Connections, ConnectionRow, ConnectionTool } from "./types"
+import type { AudienceOptions, Connection, ConnectionCall, Connections, ConnectionRow, ConnectionTool } from "./types"
 
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }))
 
 const row = (id: string, name: string): ConnectionRow => ({
   id, name, host: `${id}.example.com`, sign_in: "none", paused: false, status: "ready",
-  shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
+  shares: [], spaces_only: false, added_by: { id: "p1", name: "Ada" }, mine: true,
 })
-const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], hub_address: "https://daimon.example.com/discord/mcp" }
+const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, hub_address: "https://daimon.example.com/discord/mcp" }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 const open: Connection = {
@@ -23,7 +23,7 @@ const open: Connection = {
   signed_in: true, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, review: true }, note: null,
 }
 
-const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
+const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
 
 function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open, calls: ConnectionCall[] = [], asked?: object) {
   Element.prototype.scrollIntoView = () => {}
@@ -179,6 +179,18 @@ describe("Connections", () => {
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
     expect(screen.queryByRole("option", { name: /Ada/ })).not.toBeInTheDocument()
+  })
+
+  it("offers only Spaces for a connection that is shared with Spaces alone", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    people.spaces = [{ id: "s1", name: "Finance" }]
+    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, spaces_only: true, can: { edit: true, resume: true, review: true } })
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
+    expect(await screen.findByText("Finance")).toBeInTheDocument()
+    expect(screen.queryByText("Everyone")).not.toBeInTheDocument()
+    expect(screen.queryByText("Bo")).not.toBeInTheDocument()
+    people.spaces = []
   })
 
   it("names the agent beside the person in the record, and the agent alone where nobody asked", async () => {

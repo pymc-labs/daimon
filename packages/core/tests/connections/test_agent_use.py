@@ -61,8 +61,8 @@ AGENT = "agent_01Helper"
 OPERATION = Operation("", "reports", "", listing=True)
 
 
-def _reach(*shares: ShareRow, sign_in: SignIn = "key") -> Reach:
-    conn = connection().model_copy(update={"sign_in": sign_in})
+def _reach(*shares: ShareRow, sign_in: SignIn = "key", **fields: object) -> Reach:
+    conn = connection(sign_in=sign_in, **fields)
     return Reach(conn, tester=not shares, shares=shares)
 
 
@@ -106,7 +106,8 @@ def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) 
         (_reach(share("person")), False, True),
         (_reach(), True, True),
         (_reach(EVERYONE, sign_in="person"), True, True),
-        (_reach(THIS_SPACE, sign_in="signed"), True, True),
+        (_reach(THIS_SPACE, sign_in="signed", answers_per_person=True), True, True),
+        (_reach(EVERYONE, sign_in="signed"), False, False),
     ],
 )
 def test_what_needs_the_person_s_yes(
@@ -183,6 +184,39 @@ def test_who_reads_the_room(
 def test_a_room_is_a_space_only_where_its_members_alone_read(decision: PlaceDecision) -> None:
     """Guests may read a room that fits a Space, and a share with it is for its members."""
     assert rule.room_of(ROOM, OPEN, decision, {"north": HERE}) == Room("open")
+
+
+GUESTS = _placed(all_readers_internal=False, fits=True, thread_confirmed=True)
+
+
+@pytest.mark.parametrize(
+    ("decision", "held", "named"),
+    [
+        (GUESTS, False, True),
+        (GUESTS, True, True),
+        (_placed(fits=True, thread_confirmed=True), False, False),
+        (replace(GUESTS, room_claim="contained"), True, False),
+        (replace(GUESTS, standing="guest"), False, False),
+        (replace(GUESTS, fits=False), False, False),
+        (replace(GUESTS, thread_confirmed=False), False, False),
+        (replace(GUESTS, spaces=(NORTH, NORTH)), False, False),
+        (replace(GUESTS, spaces=(OpenSpace("gone", ()),)), False, False),
+        (Unplaced(ROOM, OPERATION, "", False, ()), True, False),
+    ],
+    ids=[
+        "guests read it", "guests read it, held", "members alone", "contained", "a guest asks",
+        "does not fit", "thread not confirmed", "two Spaces", "Space gone", "no place",
+    ],
+)  # fmt: skip
+def test_a_room_guests_read_names_its_space_apart(
+    decision: PlaceDecision, held: bool, named: bool
+) -> None:
+    """The Space is in a field of its own, so what everyone else may do there stays the same."""
+    audience = _audience(contained=True, known=True) if held else OPEN
+    room = rule.room_of(ROOM, audience, decision, {"north": HERE})
+    assert room.guest_space_id == (HERE if named else None)
+    if named:
+        assert (room.kind, room.space_id) == ("outsiders" if held else "open", None)
 
 
 def test_a_turn_runs_only_for_the_person_of_its_place() -> None:

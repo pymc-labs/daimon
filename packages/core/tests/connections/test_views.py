@@ -4,10 +4,8 @@ sees its shares and every tool, and what the server is asked."""
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
 
 import pytest
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import views
 from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
@@ -159,36 +157,27 @@ async def test_a_missing_sign_in_is_noted_and_a_pause_is_shown(
     assert paused.can_resume and paused.entry.status == "paused"
 
 
-async def test_an_admin_is_offered_the_signed_servers_open_to_their_workspace(
+async def test_an_admin_sees_the_tools_of_a_connection_nobody_added_before_anyone_has_it(
     scene: Scene,
 ) -> None:
+    """Nobody tries it out, so the server is asked as the admin who opens it: its tools show, and
+    wait for an admin."""
     await scene.build()
-    servers = [
-        SignedIdentityServer(
-            name=name,
-            url="https://data.example.com/mcp",
-            issuer="i",
-            audience="a",
-            direct_calls=direct,
-            workspaces=frozenset({workspace}),
+    async with scene.sessions.begin() as session:
+        nobodys = await store.create_connection(
+            session, tenant_id=scene.conn.tenant_id, key="pack", name="Pack",
+            url="https://pack.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
         )  # fmt: skip
-        for name, direct, workspace in (
-            ("open", True, "discord:g-1"),
-            ("closed", False, "discord:g-1"),
-            ("elsewhere", True, "discord:g-2"),
-        )
-    ]
-    door = {
-        "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "i",
-        "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
-        "door": {"tools": [["summary", "read"]]},
-    }  # fmt: skip
-    identity = McpIdentitySettings(servers=[*servers, door])  # pyright: ignore[reportArgumentType]
-    deps = replace(scene.deps, upstream=replace(scene.deps.upstream, identity=identity))
-    person = replace(scene.adder, workspace_id="g-1")
 
-    assert views.signed_servers(deps, Actor(person, admin=True)) == ("open",), "no door is offered"
-    assert views.signed_servers(deps, Actor(person, admin=False)) == (), "members pick none"
+    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
+    assert member is None and scene.server.methods == [], "a member neither sees nor asks it"
+    admin = await detail(scene.deps, Actor(scene.adder, admin=True), nobodys.id)
+
+    assert admin is not None and admin.entry.status == "review"
+    assert [(t.name, t.level) for t in admin.tools] == [("delete", None), ("search", None)]
+    assert "tools/call" not in scene.server.methods
+    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
+    assert member is None, "looking opened nothing"
 
 
 async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_they_are_in(

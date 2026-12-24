@@ -27,7 +27,6 @@ from daimon.core.stores import mux_state
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
-from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon_door import digest
 from sqlalchemy import select, update
@@ -144,7 +143,6 @@ async def build_issuer(
             input={"name": "First"},
         ),
         "turn_ends_at": asyncio.get_running_loop().time() + 90,
-        "requester": KnownName("Garden"),
     }
 
 
@@ -477,7 +475,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
     (declaration,) = issuer["settings"].mcp_identity.doors
     result = await decide_room_write(
         issuer["call"],
-        host=RoomWriteHost(issuer["discord"], issuer["requester"], wait),
+        host=RoomWriteHost(issuer["discord"], wait),
         settings=issuer["settings"],
         registration=issuer["registration"],
         declaration=declaration,
@@ -547,7 +545,7 @@ async def test_room_write_pause_uses_the_changed_declaration(
     await _set_tool(read_setup.room, f"tools/{tool}", "ask")
     result = await decide_room_write(
         issuer["call"].model_copy(update={"tool_name": tool}),
-        host=RoomWriteHost(issuer["discord"], issuer["requester"], wait),
+        host=RoomWriteHost(issuer["discord"], wait),
         settings=settings,
         registration=registration,
         declaration=declaration,
@@ -614,14 +612,10 @@ async def test_deny_wins_over_ask(read_setup, issuer, denial):
     ]
 
 
-@pytest.mark.parametrize("case", ["missing-name", "unlabelled-argument"])
-async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer, case):
+async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer):
     from daimon.core.door_issue import issue_approval
 
-    if case == "missing-name":
-        issuer["requester"] = None
-    else:
-        issuer["call"] = issuer["call"].model_copy(update={"input": {"unlabelled": "example"}})
+    issuer["call"] = issuer["call"].model_copy(update={"input": {"unlabelled": "example"}})
     with capture_logs() as logs:
         result = await issue_approval(read_setup.sessions, **issuer)
     assert isinstance(result, Refusal)
@@ -629,36 +623,6 @@ async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer, case):
     assert [entry["reason"] for entry in logs if entry["event"] == "door.approval_refused"] == [
         "card_unshowable"
     ]
-
-
-@pytest.mark.parametrize(
-    ("requester", "cached", "expected"),
-    [
-        (KnownName("Fresh Name"), None, "Fresh Name"),
-        (KnownName("Fresh Name"), KnownName("Old Name"), "Fresh Name"),
-        (KnownName("\u200b", "Fresh Handle"), KnownName("Old Name"), "Fresh Handle"),
-        (None, KnownName("Stored Name"), "Stored Name"),
-    ],
-)
-async def test_issue_uses_current_requester_with_cache_fallback(
-    read_setup, issuer, requester, cached, expected
-):
-    from daimon.core.door_issue import IssuedApproval, issue_approval
-
-    if cached is not None:
-        async with read_setup.sessions.begin() as writer:
-            await upsert_user_names(
-                writer,
-                tenant_id=read_setup.room.tenant_id,
-                platform="discord",
-                names={ASKER: cached},
-            )
-    read_setup.queue()
-    result = await issue_approval(read_setup.sessions, **(issuer | {"requester": requester}))
-    assert isinstance(result, IssuedApproval)
-    assert isinstance(result.approval, ThreadApproval)
-    (line,) = [line for line in result.approval.card.lines if line.label == "Requester"]
-    assert line.value.rows == (f"┃ {expected}",)
 
 
 @pytest.mark.parametrize(("case", "reason"), [("connection", "changed"), ("read-only", "access")])

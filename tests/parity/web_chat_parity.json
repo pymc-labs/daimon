@@ -428,6 +428,9 @@
   "POST /api/routines/{routine_id}/run": {
    "tool": "run_routine"
   },
+  "POST /api/routines/{routine_id}/uses/{connection_id}/stop": {
+   "tool": "update_routine"
+  },
   "POST /api/support/requests/{request_id}/decline": {
    "tool": "support_requests_settle"
   },
@@ -495,6 +498,9 @@
   },
   "POST /api/workflows/{workflow_id}/triggers/{key}/rotate": {
    "gap": "rotating a trigger's webhook secret; no chat tool yet"
+  },
+  "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": {
+   "tool": "set_workflow_paused"
   },
   "POST /api/workflows/{workflow_id}/validate": {
    "tool": "validate_workflow"

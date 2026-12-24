@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import Final
 
 import structlog
+from daimon.core.connections.access import list_shares
 from daimon.core.connections.decide import decide_call, decide_read
 from daimon.core.connections.model import Level, Offered, Reach, ToolKind
 from daimon.core.mcp_skills.manifest import SkillEntry
@@ -277,7 +278,7 @@ async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
     approved share."""
     return any(
         share.connection_id == conn.id and share.state == "approved"
-        for share in await store.list_shares(session, tenant_id=conn.tenant_id)
+        for share in await list_shares(session, tenant_id=conn.tenant_id)
     )
 
 

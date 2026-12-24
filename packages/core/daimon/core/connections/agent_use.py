@@ -26,7 +26,7 @@ from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, on_the_team, reachable
-from daimon.core.connections.model import OWN_ACCOUNT, Person, Reach, Refused
+from daimon.core.connections.model import Person, Reach, Refused, own_account
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
@@ -40,6 +40,7 @@ from daimon.core.place_decision import (
     PlaceDecision,
     Unreadable,
     decide_operation,
+    one_guest_space,
     one_internal_space,
 )
 from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
@@ -375,10 +376,13 @@ async def turn_on_record(
 
 @dataclass(frozen=True, slots=True)
 class Room:
-    """Who reads the answer; `space_id` names the Space of a `space` room."""
+    """Who reads the answer; `space_id` names the Space of a `space` room. `guest_space_id`
+    names the one Space of a room that its guests read too: only a connection kept to its
+    Spaces asks for it, to read there."""
 
     kind: RoomKind
     space_id: uuid.UUID | None = None
+    guest_space_id: uuid.UUID | None = None
 
 
 def room_of(
@@ -395,8 +399,13 @@ def room_of(
         return Room("private")
     if audience is None or decision is None or isinstance(decision, Unreadable):
         return Room("unreadable")
-    if audience.contained:
-        return Room("outsiders" if audience.known else "unreadable")
+    if audience.contained and not audience.known:
+        return Room("unreadable")
+    guests = one_guest_space(decision)
+    guest_space_id = None if guests is None else named.get(guests.name)
+    if audience.contained or guest_space_id is not None:
+        kind: RoomKind = "outsiders" if audience.contained else "open"
+        return Room(kind, guest_space_id=guest_space_id)
     space = one_internal_space(decision)
     space_id = None if space is None else named.get(space.name)
     return Room("open") if space_id is None else Room("space", space_id)
@@ -414,8 +423,11 @@ def who_has(reach: Reach, room: Room) -> Who:
 
 def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = False) -> bool:
     """What the room allows for one connection: `yes` is one for it in this place, `channel` one
-    for it in this channel."""
-    match ROOM_RULE[who_has(reach, room)][room.kind]:
+    for it in this channel. Nothing but the room itself opens one that is kept to its Spaces."""
+    answer = ROOM_RULE[who_has(reach, room)][room.kind]
+    if reach.connection.kept_to_spaces:
+        return answer == "run" or _guests_read(reach, room)
+    match answer:
         case "run":
             return True
         case "press":
@@ -426,6 +438,15 @@ def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = F
             return channel and reach.connection.outside
         case "never":
             return False
+
+
+def _guests_read(reach: Reach, room: Room) -> bool:
+    """Whether this is the room of a Space it is kept to, which guests read: it only reads."""
+    return (
+        reach.connection.kept_to_spaces
+        and room.guest_space_id is not None
+        and any(share.space_id == room.guest_space_id for share in reach.shares)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,7 +546,7 @@ async def _read(
     reaches = await reachable(sessions, person, now=now)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
-        reach
+        replace(reach, reads_only=_guests_read(reach, room))
         for reach in reaches
         if _runs_here(
             reach,
@@ -660,7 +681,10 @@ async def _for_guests(sessions: Sessions, turn: AgentTurn, now: datetime) -> tup
         open_here = [
             conn
             for conn in await store.list_connections(session, tenant_id=tenant_id)
-            if conn.outside and conn.sign_in not in OWN_ACCOUNT
+            if conn.outside
+            and not own_account(conn)
+            and not conn.kept_to_spaces
+            and not conn.withdrawn
         ]
         if not open_here:
             return ()
@@ -693,7 +717,7 @@ async def shown_in(
     here = frozenset(
         reach.connection.id
         for reach in await reachable(sessions, person, now=now)
-        if _runs_here(reach, room)
+        if _runs_here(reach, replace(room, guest_space_id=None))
     )
     if room.kind == "outsiders":
         return here, OUTSIDERS

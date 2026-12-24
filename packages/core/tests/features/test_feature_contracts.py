@@ -747,7 +747,8 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "SignedIdentityServer.requester_meta": _SHAPE,
     "SignedIdentityServer.agent_chat_requester": _SHAPE,
     "SignedIdentityServer.channel_scoped": _OPS,  # how a server scopes its answers, a per-server trust setting
-    "SignedIdentityServer.direct_calls": _OPS,  # whether connections may call this server for a person, a per-server trust setting
+    "SignedIdentityServer.connection": _OPS,  # whether this server is a connection, a per-server trust setting
+    "SignedIdentityServer.answers_per_person": _SHAPE,
     "SelfHostedSettings.single_tenant": _OPS,
     "NotebookSettings.allow_editable": _OPS,
     "TurnSettings.channel_backends": _ROLLOUT,

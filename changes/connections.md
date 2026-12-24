@@ -13,7 +13,8 @@
   every connection they reach there. Each connection has a sign-in kind, and tools and skills that wait for an admin.
   Each tool has a level only an admin sets: no access, ask first or full access. An agent can be shared the same way. It is never given a
   connection: it reaches what the person it works for reaches, also in their workflows, watches
-  and routines and in the context asked for before each message. In a room it lists only what
+  and routines and in the context asked for before each message. A routine, watch or workflow
+  asks its owner once for each connection it uses, and they stop it on its page. In a room it lists only what
   everyone there has. Where people from outside read, only what an admin opened to them works. A
   setting per agent (`agent_connections`) says whether it uses people's connections: On, Ask
   first or Blocked. In a room it asks, one connection at a time, before it uses what others there do not
@@ -23,8 +24,9 @@
   reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
-  ([Connections](docs/connections.md)). An operator opens a signed server to
-  connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential
+  ([Connections](docs/connections.md)). An operator makes a signed server a
+  connection with `connection` in `DAIMON_MCP_IDENTITY__SERVERS`; a company data server
+  is one, and is shared only with Spaces. The credential
   form's check accepts the `connect` and `connection_sign_in` kinds.
   Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,

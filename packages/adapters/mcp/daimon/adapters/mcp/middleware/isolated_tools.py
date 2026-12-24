@@ -19,6 +19,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.features.model_input import is_isolated
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
@@ -66,10 +67,14 @@ class IsolationCheck:
                 agent_id=agent_id,
                 records=self._runtime.session_factory,
             )
-        except (AnthropicError, AnthropicDisabled):
+        except (AnthropicError, AnthropicDisabled) as error:
             # Every agent's calls pass here, so a provider that is down must not stop them
             # all. An isolated agent's own credentials carry the claim and need no read.
-            log.warning("isolated_tools.agent_read_failed", exc_info=True)
+            log.warning(
+                "isolated_tools.agent_read_failed",
+                causes=backend_refusal_causes(error),
+                exc_info=True,
+            )
             return False
         if agent is not None and is_isolated(agent):
             return True

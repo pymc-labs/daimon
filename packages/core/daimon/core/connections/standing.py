@@ -19,16 +19,16 @@ from typing import Final, Literal, cast
 
 import structlog
 from daimon.core._models import PlatformChannelName
+from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
-from daimon.core.connections.access import Sessions, reachable
+from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
-    UNKNOWN,
     YOUR_OWN,
     AgentTurn,
     agent_use,
-    pick,
-    shown_in,
+    named_for_yes,
+    turn_of,
 )
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.cron_words import routine_phrase
@@ -37,7 +37,7 @@ from daimon.core.stores import connection_consents, connection_run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_run_asks import AskState, RunAskRow, TaskKind
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import RoutineRow, TurnOriginRow
 from daimon.core.stores.routines import list_routines_for_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +48,17 @@ log = structlog.get_logger(__name__)
 #: not allowed, one they cannot use and one that does not exist, so it tells nothing.
 LOST: Final = "The person this runs for cannot use {name} any more."
 
+NOT_YOUR_OWN: Final = (
+    "A watch can use a connection only when its owner asks for it in their own message. "
+    "Ask for it yourself in this chat."
+)
+
+NOT_YOUR_YES: Final = (
+    "Only the person a task runs for can take back its yes. Ask them, or an admin to stop the task."
+)
+
+NO_SUCH_USE: Final = "{task} does not use a connection called {name} with your yes."
+
 NO_ROUTINE: Final = "You have no routine of that name with this agent. Check your routines."
 
 UseState = Literal["allowed", "waiting", "declined", "lost"]
@@ -57,6 +68,22 @@ _STATE: Final[dict[AskState, UseState]] = {
     "declined": "declined",
     "failed": "lost",
 }
+
+
+async def asked_by_owner(
+    session: AsyncSession,
+    origin: TurnOriginRow,
+    place: CallPlace,
+    *,
+    owner: uuid.UUID,
+    shared: bool,
+    now: datetime,
+) -> bool:
+    """Whether `owner`'s own message, or their press on a card of such a turn, began this turn:
+    not a task another agent handed over, a helper's turn or one on a hosted thread people share.
+    Only then does making a watch or workflow count as their yes."""
+    turn = await turn_of(session, origin, place, now=now, shared=shared)
+    return turn.own and turn.person is not None and turn.person.account_id == owner
 
 
 def key_of(
@@ -113,7 +140,7 @@ async def stop(
     """The person takes the yes back. They are not asked again by a run; they can allow it
     again from the agent."""
     await connection_consents.end_for_task_connection(
-        session, kind=kind, place_id=place_id, connection_id=connection_id
+        session, account_id=account_id, kind=kind, place_id=place_id, connection_id=connection_id
     )
     await connection_run_asks.settle(
         session,
@@ -124,6 +151,35 @@ async def stop(
         place_id=place_id,
         connection_id=connection_id,
         state="declined",
+    )
+
+
+async def stop_named(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    kind: TaskKind,
+    place_id: str,
+    name: str,
+) -> bool:
+    """The person takes back their own yes for the connection of the task that has this name.
+    False when they have none by it."""
+    wanted = name.strip().casefold()
+    found = [
+        use
+        for use in await uses(
+            session, tenant_id=tenant_id, kind=kind, place_id=place_id, account_id=account_id
+        )
+        if use.name.casefold() == wanted
+    ]
+    return len(found) == 1 and await stop_own(
+        session,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        kind=kind,
+        place_id=place_id,
+        connection_id=found[0].connection_id,
     )
 
 
@@ -266,21 +322,14 @@ async def routine_yes(
     now: datetime,
 ) -> RoutineYes | Refused:
     """The routine and the connection a person's yes is asked for, from what the agent named.
-    Only their own routine with this agent, and only a connection they may name where they
-    ask; each is refused in the words any name that is not theirs gets."""
+    Only in their own message, only their own routine with this agent, and only a connection
+    they could allow where they ask (`named_for_yes`); each is refused in the words any name
+    that is not theirs gets."""
     person = turn.person
-    if person is None or not turn.asks:
+    if person is None or not turn.own:
         return Refused(YOUR_OWN)
     use = await agent_use(sessions, settings, turn, now=now)
-    if isinstance(use, Refused):
-        return use
-    shown, _ = await shown_in(sessions, person, turn.place, now=now)
-    reaches = [
-        reach
-        for reach in await reachable(sessions, person, now=now)
-        if shown is None or reach.connection.id in shown
-    ]
-    found = pick(reaches, connection, missing=UNKNOWN)
+    found = use if isinstance(use, Refused) else named_for_yes(use, connection)
     if isinstance(found, Refused):
         return found
     async with sessions() as session:
@@ -318,17 +367,23 @@ async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str
 
 __all__ = [
     "LOST",
+    "NOT_YOUR_OWN",
+    "NOT_YOUR_YES",
     "NO_ROUTINE",
+    "NO_SUCH_USE",
     "RoutineYes",
     "Use",
     "UseState",
     "allow",
     "ask",
+    "asked_by_owner",
     "key_of",
     "owner_gone",
     "routine_name",
     "routine_yes",
     "where_of",
     "stop",
+    "stop_named",
+    "stop_own",
     "uses",
 ]

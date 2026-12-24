@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final
@@ -41,9 +42,6 @@ GONE: Final = "This connection is gone. Ask an admin."
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 #: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
-
-#: How a connection signs in that uses each person's own account.
-OWN_ACCOUNT: Final[frozenset[SignIn]] = frozenset({"person", "signed"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +134,21 @@ def may_resume(actor: Actor, conn: ConnectionRow, *, shared: bool) -> bool:
     return actor.admin or (conn.added_by == actor.person.account_id and not shared)
 
 
+def own_account(conn: ConnectionRow) -> bool:
+    """Whether a connection answers with what the person who asks may see: they sign in
+    themselves, or the operator's server is told who asks and answers by it."""
+    return conn.sign_in == "person" or conn.answers_per_person
+
+
+def free_key(name: str, taken: Collection[str]) -> str:
+    """The key for a connection called `name`, with a number where it is `taken`."""
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:58].strip("-") or "connection"
+    key, number = base, 2
+    while key in taken:
+        key, number = f"{base}-{number}", number + 1
+    return key
+
+
 def shown_host(conn: ConnectionRow) -> str:
     """Where a connection lives, as everyone who sees it reads it: the host of its address, or
     the name an operator gave their own server, whose address is the operator's to know."""
@@ -153,17 +166,18 @@ class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
     it was shared with can use it: they try it out, with the tools no admin has checked yet.
     `shares` are the approved shares that name the person. `called` is an agent's older name
-    for it, where it had one."""
+    for it, where it had one. `reads_only`: guests read the answer, so nothing is changed."""
 
     connection: ConnectionRow
     tester: bool
     shares: tuple[ShareRow, ...] = ()
     called: str | None = None
+    reads_only: bool = False
 
     @property
     def own_account(self) -> bool:
         """Whether using it uses the person's own account on the server."""
-        return self.connection.sign_in in OWN_ACCOUNT
+        return own_account(self.connection)
 
     @property
     def handle(self) -> str:
@@ -207,7 +221,6 @@ __all__ = [
     "KEYS_OFF",
     "Level",
     "NOT_YOURS",
-    "OWN_ACCOUNT",
     "Offered",
     "Outcome",
     "RETRY_AFTER",
@@ -220,9 +233,11 @@ __all__ = [
     "SkillsMode",
     "ToolKind",
     "Waiting",
+    "free_key",
     "keys_missing",
     "manages",
     "may_resume",
+    "own_account",
     "shown_address",
     "shown_host",
 ]

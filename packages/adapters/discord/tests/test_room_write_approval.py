@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
+import unicodedata
 from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -12,7 +14,13 @@ from uuid import UUID, uuid4
 
 import discord
 import pytest
-from daimon.adapters.discord.room_write_approval import RoomWriteApprovals, _stored_notice, _view
+from daimon.adapters.discord.room_write_approval import (
+    RoomWriteApprovals,
+    _pages,
+    _posted_request,
+    _stored_notice,
+    _view,
+)
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer
 from daimon.core.door_approval import (
@@ -24,17 +32,24 @@ from daimon.core.door_approval import (
     WRITE_CHECK_FIRST,
     run_id,
 )
+from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_execution import ExecutionRefused
 from daimon.core.door_issue import IssuedApproval, WriteAuthorityRefused
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_teams import TEAM_LEFT, TEAM_LEFT_NOTICE
 from daimon.core.door_write_face import (
+    NO_UNDO,
+    Card,
     Facts,
+    Line,
     Notice,
     PrivateApproval,
-    Requester,
+    Quote,
+    Refusal,
     ThreadApproval,
     render_stored_approval,
+    render_write_face,
+    write_notices,
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits, queue_card_edit
 from daimon.core.stores import mux_state, turn_origins
@@ -63,6 +78,24 @@ def _text(view):
     return "\n".join(
         item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)
     )
+
+
+def _texts(view):
+    return [
+        item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)
+    ]
+
+
+def _copy(text):
+    """Compare notice words when the same notice has different layout by place."""
+    return " ".join(text.replace("**", "").split())
+
+
+def _old_view(text, controls=()):
+    """A card as it was posted when one text held the request, the warning and the outcome."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(text), *controls))
+    return view
 
 
 def _buttons(view):
@@ -236,7 +269,7 @@ async def card_case(db_committing_engine, db_clean, request):
     approval = render_stored_approval(
         row,
         server=server,
-        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+        facts=Facts("55", "pending", int(row.expires_at.timestamp())),
     )
     assert isinstance(approval, PrivateApproval if private else ThreadApproval)
     return case, IssuedApproval(row, approval), server
@@ -385,7 +418,16 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         assert all(button.disabled for button in _buttons(card.transport.sent[0]))
         enabled = _buttons(card.transport.edits[0])
         assert [button.label for button in enabled] == ["Save change", "Cancel"]
-        assert '"item-a"' in _text(card.transport.edits[0])
+        opening = _texts(card.transport.edits[0])
+        assert opening[:3] == [
+            "### Save this change?",
+            "**Name**\n\u2068item-a\u2069",
+            "**Number**\n\u20681\u2069",
+        ]
+        assert (
+            opening[-1]
+            == f"-# Only <@55> can answer. Expires <t:{int(card.issued.row.expires_at.timestamp())}:R>"
+        )
 
         for route, expected in [
             ({"user": 56}, "Only the person who asked can answer this."),
@@ -411,7 +453,10 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
         proofs.EnableAck,
         proofs.Press,
     ]
-    assert notice in _text(card.transport.edits[-1])
+    ending = _texts(card.transport.edits[-1])
+    assert ending[:-2] == opening[:-1]
+    assert ending[-2] == "-# Asked by <@55>"
+    assert ending[-1].startswith(f"**{notice}**")
     assert not _buttons(card.transport.edits[-1])
     assert result.result().allow is (state == "approved")
     if state == "denied":
@@ -456,7 +501,7 @@ async def test_approved_change_survives_the_other_card(card_case, answer):
     approval = render_stored_approval(
         row,
         server=first.server,
-        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+        facts=Facts("55", "pending", int(row.expires_at.timestamp())),
     )
     assert isinstance(approval, ThreadApproval | PrivateApproval)
     second = RunningCard(
@@ -557,7 +602,7 @@ async def test_approved_change_survives_the_other_card(card_case, answer):
             event.get("deny_message") == APPROVAL_EXPIRED for event in _confirmations(provider)
         )
         assert (await first.stored()).status == "expired"
-        assert APPROVAL_EXPIRED in _text(first.transport.edits[-1])
+        assert APPROVAL_EXPIRED in _copy(_text(first.transport.edits[-1]))
         return
 
     if answer in {"permission", "lease", "stop", "turn_end"}:
@@ -605,7 +650,7 @@ async def test_approved_change_survives_the_other_card(card_case, answer):
         ).outcome is proofs.Outcome.CLAIMED
     if answer == "authority_refused":
         assert (await first.stored()).status == "retired"
-        assert APPROVAL_ACCESS_CHANGED in _text(first.transport.edits[-1])
+        assert APPROVAL_ACCESS_CHANGED in _copy(_text(first.transport.edits[-1]))
         assert any(
             event.get("deny_message") == APPROVAL_ACCESS_CHANGED
             for event in _confirmations(provider)
@@ -700,9 +745,7 @@ async def test_pages_from_same_thread_are_posted_together(card_case, interruptio
     case = first.case.another_run()
     event = replace(case.issue(), arguments={"person": {"name": "x" * 2500, "n": "y" * 2500}})
     row = (await case.commit(event)).row
-    face = render_stored_approval(
-        row, server=first.server, facts=Facts(Requester("55", "Garden"), "pending", 1)
-    )
+    face = render_stored_approval(row, server=first.server, facts=Facts("55", "pending", 1))
     second = RunningCard((case, IssuedApproval(row, face), first.server))
     second.cards = first.cards
     second.transport = first.transport
@@ -747,8 +790,10 @@ async def test_pages_from_same_thread_are_posted_together(card_case, interruptio
         )
         for approval, pages in ((first, sent[:first_pages]), (second, sent[first_pages:])):
             for number, page in enumerate(pages, start=1):
-                assert page.startswith(
-                    f"Request {approval.issued.row.id.hex[:8]}. Page {number} of 2"
+                assert page.startswith("### Save this change?\n")
+                assert f"-# Request {approval.issued.row.id.hex[:8]}. Page {number} of 2" in page
+                assert page.splitlines()[-1].startswith(
+                    "-# Request " if number == 1 else "-# Only <@55>"
                 )
         if interruption is None:
             await first.ack.wait()
@@ -866,7 +911,7 @@ async def test_retire_unsent_always_replaces_approved(
     text = _text(card.transport.edits[-1])
     assert "Approved." not in text
     if end == "database_unavailable":
-        assert APPROVAL_UNAVAILABLE in text
+        assert APPROVAL_UNAVAILABLE in _copy(text)
         assert (await card.stored()).status == "approved"
         card.cards.stop_refreshes()
         return
@@ -1006,7 +1051,7 @@ async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(
 
     result = running.result()
     assert not result.allow and result.deny_message == APPROVAL_UNAVAILABLE
-    assert APPROVAL_UNAVAILABLE in _text(card.transport.edits[-1])
+    assert APPROVAL_UNAVAILABLE in _copy(_text(card.transport.edits[-1]))
     assert not any("Approved." in _text(view) for view in card.transport.edits)
     assert (await card.stored()).status == "approved"
 
@@ -1062,7 +1107,7 @@ async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
     assert _buttons(card.transport.edits[0])
     if during in ("approved_outage", "approved_brief_outage"):
         assert (await card.stored()).status == "approved"
-        assert APPROVAL_UNAVAILABLE in _text(card.transport.edits[-1])
+        assert APPROVAL_UNAVAILABLE in _copy(_text(card.transport.edits[-1]))
         card.db_available = True
         database_recovered.set()
         async with asyncio.timeout(4):
@@ -1131,8 +1176,6 @@ async def test_second_send_failure_keeps_first_page(card_case):
 )
 @pytest.mark.parametrize("refusal", ["returned", "raised"])
 async def test_refused_page_removes_posted_details(card_case, position, cleanup, refusal):
-    from daimon.core.door_execution import ExecutionRefused
-
     card = RunningCard(card_case)
     card.transport.reject_delete = cleanup != "delete"
     live = card.apply_live
@@ -1267,7 +1310,7 @@ async def test_a_twin_outcome_reaches_the_card_and_the_agent(card_case, saved, w
     approval = render_stored_approval(
         row,
         server=first.server,
-        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+        facts=Facts("55", "pending", int(row.expires_at.timestamp())),
     )
     second = RunningCard((case, IssuedApproval(row, approval, hold_until=at(60)), first.server))
     first.now = second.now = at(3)
@@ -1341,7 +1384,7 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
     approval = render_stored_approval(
         row,
         server=first.server,
-        facts=Facts(Requester("55", "Garden"), "pending", int(row.expires_at.timestamp())),
+        facts=Facts("55", "pending", int(row.expires_at.timestamp())),
     )
     second = RunningCard((first.case, IssuedApproval(row, approval), first.server))
     second.transport = first.transport
@@ -1383,8 +1426,17 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
         wait_for_poll=poll, wait_for_edit_retry=lambda _: asyncio.sleep(0)
     )
     check = "Check whether it was saved before asking again."
-    unchanged = "Nothing changed.\n\nAsk again if you still want this."
-    handled = "Already handled.\n\nThis request was not sent again."
+    private = row.evidence.source.private
+    unchanged = (
+        "Nothing changed.\n\nAsk again if you still want this."
+        if private
+        else "**Nothing changed.**\nAsk again if you still want this."
+    )
+    handled = (
+        "Already handled.\n\nThis request was not sent again."
+        if private
+        else "**Already handled.**\nThis request was not sent again."
+    )
     try:
         async with asyncio.timeout(4):
             await approve(first)
@@ -1392,7 +1444,11 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
             if order == "restart_pending":
                 await first.transport.send(
                     view=_view(
-                        "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+                        "Request" if private else ("### Request",),
+                        asker=None if private else "55",
+                        notice=approval.card.decision,
+                        card=approval.card,
+                        proof=row.id,
                     ),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -1510,7 +1566,7 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
                 return
             assert displayed(44).endswith(check)
             if order == "deleted":
-                assert live_initial.endswith(APPROVAL_UNAVAILABLE)
+                assert _copy(live_initial).endswith(APPROVAL_UNAVAILABLE)
                 messages[45].edit.assert_not_awaited()
                 return
             if order == "lookup_failed":
@@ -1525,7 +1581,7 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
             expected = unchanged if order == "other_change" else check
             assert live_unresolved.endswith(expected) and displayed(45).endswith(expected)
             if order == "expired":
-                assert live_initial.endswith(unchanged.replace("\n\n", " "))
+                assert live_initial.endswith("Nothing changed. Ask again if you still want this.")
             elif order != "other_change":
                 assert live_initial.endswith(check)
             if outcome != "unknown":
@@ -1560,11 +1616,13 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
         }
     )
     notice = _stored_notice(row, server)
-    text = _text(_view("Request", notice=notice, proof=row.id))
+    texts = _texts(_view(("### Request",), asker="55", notice=notice, proof=row.id))
+    assert texts[:2] == ["### Request", "-# Asked by <@55>"]
+    text = texts[-1]
     if state == "done":
-        assert f"at <t:{int(at(2).timestamp())}:F>" in text
+        assert text == f"**Change saved in the data server** at <t:{int(at(2).timestamp())}:F>"
     else:
-        assert "I couldn't confirm whether the change was saved." in text
+        assert "**I couldn't confirm whether the change was saved.**" in text
         assert "Nothing changed." not in text
 
 
@@ -1749,10 +1807,11 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
     await _start_card_lease(card, ttl=120)
     row, approval = card.issued.row, card.issued.approval
     assert approval is not None
+    [request] = _pages(approval.card, row.id)
     if state == "pending":
         await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
         active_view = _view(
-            "Request", notice=approval.card.decision, card=approval.card, proof=row.id
+            request, asker="55", notice=approval.card.decision, card=approval.card, proof=row.id
         )
     else:
         card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
@@ -1778,7 +1837,10 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
         if state == "already_closed":
             await card.case.commit(settlement(claimed, proofs.Success("saved")), seconds=5)
             active_view = _view(
-                "Request", notice=_stored_notice(await card.stored(), card.server), proof=row.id
+                request,
+                asker="55",
+                notice=_stored_notice(await card.stored(), card.server),
+                proof=row.id,
             )
 
     message = SimpleNamespace(
@@ -1850,8 +1912,8 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
 
     def displayed():
         (container,) = message.components
-        (display,) = container.children
-        return display.content
+        assert all(isinstance(item, discord.TextDisplay) for item in container.children)
+        return "\n".join(item.content for item in container.children)
 
     await recover()
     fetch.assert_awaited_once_with(44)
@@ -1950,10 +2012,10 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
             else:
                 assert result is None
 
-    assert displayed().startswith(_text(active_view).partition("\n\n")[0])
-    assert notice in displayed()
+    assert displayed().startswith("\n".join(request) + "\n-# Asked by <@55>")
+    assert notice in _copy(displayed())
     if state in ("approved_expires", "expired_at_start"):
-        assert APPROVAL_EXPIRED in displayed()
+        assert APPROVAL_EXPIRED in _copy(displayed())
     assert "Only the person who asked" not in displayed()
     assert (await card.stored()).status == status
     edits = message.edit.await_count
@@ -2041,6 +2103,9 @@ async def test_private_card_is_answered_from_its_own_channel(card_case, answer_i
     async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
         await card.ack.wait()
+        [opening] = _texts(card.transport.edits[0])
+        assert opening.startswith('**Save this change?**\nName\n```\n\u2068┃ "item-a"\u2069')
+        assert opening.endswith(f"\n\nExpires <t:{int(card.issued.row.expires_at.timestamp())}:R>")
         enabled = _buttons(card.transport.edits[0])
         for route, expected in [
             ({"user": 56}, "Only the person who asked can answer this."),
@@ -2101,3 +2166,550 @@ async def test_startup_closes_an_open_private_card(card_case):
         click.response.send_message.await_args.kwargs["view"]
     )
     assert (await card.stored()).status == "pending"
+
+
+async def test_public_card_shows_a_heading_and_the_stored_requester_tag(card_case):
+    card = RunningCard(card_case)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(card.run())
+        await card.ack.wait()
+        view = card.transport.edits[-1]
+        texts = [
+            item.content
+            for item in view.walk_children()
+            if isinstance(item, discord.ui.TextDisplay)
+        ]
+        await card.press(_buttons(view)[1])
+    assert texts[0].startswith("### ")
+    assert any(text.startswith("-# Only <@55> can answer. Expires <t:") for text in texts)
+
+
+_LABELS = {"name": "Name", "before": "Before: now", "tags[]": "Tag {n}", "note": "Note"}
+_PROOF = UUID("12345678123456781234567812345678")
+_TITLE = "### Save this change?"
+#: What Discord can format or link: the rules in its published Android parser
+#: (discord/SimpleAST), simple-markdown's lists and links, and the message formats it documents.
+_FORMATTED = re.compile(
+    r"\*|_|~~|\|\||`|\\|<|>|\[|\]|@|#|:|/|=|^\s*(?:[-+]|\d+[.)])(?:\s|$)|\w\.\w|\n",
+)
+
+
+def _face(arguments, *, irreversible=True):
+    server = DoorServer.model_validate(
+        {
+            "name": "sample",
+            "url": "https://example.com/mcp",
+            "issuer": "https://example.org",
+            "audience": "sample",
+            "workspaces": ["discord:11"],
+            "door": {
+                "tools": [["change", "write"]],
+                "cannot_undo": ["change"] if irreversible else [],
+                "cards": {
+                    "change": {
+                        "question": "Save this change?",
+                        "button": "Save change",
+                        "done": "Saved",
+                        "fields": list(_LABELS.items()),
+                        "private": False,
+                    }
+                },
+            },
+        }
+    )
+    return render_write_face(
+        server=server,
+        tool="change",
+        arguments=prepare_arguments("sample", "change", arguments).ordered,
+        facts=Facts("55", "pending", 100),
+    )
+
+
+def _drawn(arguments, *, irreversible=True):
+    card = _face(arguments, irreversible=irreversible)
+    assert isinstance(card, Card)
+    return _pages(card, _PROOF)
+
+
+def _refuses(arguments, *, irreversible=True):
+    """Refused before it is recorded, by the card, or by the drawing."""
+    try:
+        card = _face(arguments, irreversible=irreversible)
+        return isinstance(card, Refusal) or not _pages(card, _PROOF)
+    except ValueError:
+        return True
+
+
+def _plain(shown):
+    return f"\u2068{shown}\u2069"
+
+
+def _box(shown):
+    return "```\n" + "\n".join(f"\u2068┃ {row}\u2069" for row in shown.split("\n")) + "\n```"
+
+
+def _size(texts):
+    return sum(len(text.encode("utf-16-le")) // 2 for text in texts)
+
+
+@pytest.mark.parametrize("irreversible", [False, True], ids=["can-undo", "cannot-undo"])
+@pytest.mark.parametrize(
+    ("value", "drawn"),
+    [
+        ("Garden study", "plain"),
+        ("José", "plain"),
+        ("Łódź", "plain"),
+        ("Müller", "plain"),
+        ("Leo", "plain"),
+        ("Léo", "plain"),
+        ("Lili", "plain"),
+        ("Oil", "plain"),
+        ("Öl", "plain"),
+        ("Oxide", "plain"),
+        ("Ill", "plain"),
+        ("Ill.", "plain"),
+        ("Ơ", "plain"),
+        ("ơ", "plain"),
+        ("Ư", "plain"),
+        ("ư", "plain"),
+        ("Hương", "plain"),
+        ("Cần Thơ", "plain"),
+        ("Ægir", "plain"),
+        ("Ĳssel", "plain"),
+        ("Załącznik", "plain"),
+        ("José O'Brien", "plain"),
+        ("Zoë’s plan, part 2", "plain"),
+        ("Garden 2 (north) – final", "plain"),
+        ("R&D plan", "plain"),
+        ("Dr. Lee", "plain"),
+        ("Read chapters 2 and 3.", "plain"),
+        ("item-a", "plain"),
+        ("2026-01-15", "plain"),
+        ("2024-02-29", "plain"),
+        ("5550-99-99", "box"),
+        ("Recorded 5550-99-99", "box"),
+        ("Recorded 2026-02-29", "box"),
+        ("Recorded 0000-01-01", "box"),
+        ("Recorded 2024-04-31", "box"),
+        ("Planting from 2026-01-15 to 2026-02-15", "plain"),
+        # Every kind of Discord formatting.
+        ("**bold**", "box"),
+        ("a *b* c", "box"),
+        ("_a_~~b~~||c||", "box"),
+        ("snake_case", "box"),
+        ("<@123>", "box"),
+        ("<@&123>", "box"),
+        ("<#123>", "box"),
+        ("@everyone", "box"),
+        ("[masked](https://example.com)", "box"),
+        ("<t:1700000000:R>", "box"),
+        ("<:wave:123>", "box"),
+        (":wave:", "box"),
+        ("</deploy:123>", "box"),
+        ("-# small", "box"),
+        ("# Heading", "box"),
+        ("a # b", "box"),
+        ("> quoted", "box"),
+        (">>> quoted", "box"),
+        ("- item", "box"),
+        ("* item", "box"),
+        ("+ item", "box"),
+        ("1. item", "box"),
+        ("1) item", "box"),
+        ("tail\\", "box"),
+        ("a`b", "box"),
+        ("``", "box"),
+        ("`", "box"),
+        # Anything Discord or a phone could link.
+        ("https://example.com/a_b_c", "box"),
+        ("<https://example.com>", "box"),
+        ("example.com", "box"),
+        ("see example.com now", "box"),
+        ("www.example.com", "box"),
+        ("discord.gg/abc", "box"),
+        ("me@example.org", "box"),
+        ("mailto:me", "box"),
+        ("Call 555 0100 22", "box"),
+        ("Call (555) 010-0022", "box"),
+        # Reads as another kind of value.
+        ("", "box"),
+        ("null", "box"),
+        ("None", "box"),
+        ("true", "box"),
+        ("FALSE", "box"),
+        ("5", "box"),
+        ("-5", "box"),
+        ("007", "box"),
+        ("12.5", "box"),
+        ("1,200", "box"),
+        ("1e5", "box"),
+        ("0x1F", "box"),
+        ("NaN", "box"),
+        ("[]", "box"),
+        ("{}", "box"),
+        # Other signs stay out of the safe set.
+        ('a "b', "box"),
+        ("a/b", "box"),
+        ("a+b", "box"),
+        ("a=b", "box"),
+        ("(a)", "box"),
+        ("2026-01-15 10:00", "box"),
+        # Spaces, rows, direction and other scripts.
+        (" ", "box"),
+        (" a", "box"),
+        ("a ", "box"),
+        ("a  b", "box"),
+        ("a\u00a0b", "box"),
+        ("a\tb", "box"),
+        ("a\nb", "box"),
+        ("a\n\n**b**", "box"),
+        ("a\n---", "box"),
+        ("\n", "box"),
+        ("שלום", "box"),
+        ("مرحبا", "box"),
+        ("Привет", "box"),
+        ("你好", "box"),
+        ("Thanks ❤️", "box"),
+        ("👩\u200d💻", "box"),
+        ("Requеster", "box"),
+        # Daimon's words, a label or a button, first or later.
+        ("Name", "box"),
+        ("approved", "box"),
+        ("Cancelled", "box"),
+        ("Requester", "box"),
+        ("a Requester Bob", "box"),
+        ("Asked by Bob", "box"),
+        ("Bob can answer", "box"),
+        ("x name", "box"),
+        ("You can't undo this change.", "box"),
+        ("x You can't undo this change.", "box"),
+        ("x You can’t undo this change", "box"),
+        ("a Save change", "box"),
+        ("press Cancel", "box"),
+        ("x-Cancel", "box"),
+        ("Save this change?", "box"),
+        ("ok Approved.", "box"),
+        ("it is cancelled", "box"),
+        ("x Making the change", "box"),
+        ("x Nothing changed", "box"),
+        ("x Only the person who asked can answer", "box"),
+        ("it Expires", "box"),
+        ("Only Alex", "box"),
+        ("Page 1 of 2", "box"),
+        ("Request abc12345.", "box"),
+        ("Request abc12345. Page 1 of 2", "box"),
+        ("please ask again", "box"),
+        # Latin letters that resemble card copy, typed values, or punctuation.
+        ("You can't undo thıs change.", "box"),
+        ("Nothıng changed.", "box"),
+        ("Expıred", "box"),
+        ("Requẹster", "box"),
+        ("Apprọved", "box"),
+        ("Appr0ved", "box"),
+        ("nụll", "box"),
+        ("trụe", "box"),
+        ("nuII", "box"),
+        ("1ẹ5", "box"),
+        ("0xḟ5", "box"),
+        ("l2", "box"),
+        ("lO", "box"),
+        ("Il", "box"),
+        ("ſalse", "box"),
+        ("ẛalse", "box"),
+        ("ẜalse", "box"),
+        ("ẝalse", "box"),
+        ("0x1ẜ", "box"),
+        ("Ask again iẜ you still want this.", "box"),
+        ("1e–5", "box"),
+        ("1e—5", "box"),
+        ("null.", "box"),
+        ("true.", "box"),
+        ("1e5.", "box"),
+        ("null,", "box"),
+        ("ᴀpproved", "box"),
+        ("Requeſter", "box"),
+        ("Maȷa", "box"),
+        ("aʰb", "box"),
+        ("aǃb", "box"),
+        ("aǀb", "box"),
+        ("aŀb", "box"),
+        ("aŉb", "box"),
+        ("aẚb", "box"),
+        ("aẟb", "box"),
+        ("Keep working in that channel.", "box"),
+        ("Mention me there.", "box"),
+        # A row the card does not have.
+        ("x Approver: Bob", "box"),
+        ("Approver: Bob", "box"),
+        ("x Approver :Bob", "box"),
+        # Refused whole, as before.
+        ("```", "refused"),
+        ("a ``` b", "refused"),
+        ("```\nCancel", "refused"),
+        ("a\u202eb", "refused"),
+        ("a\u2066b", "refused"),
+        ("a\u2069b", "refused"),
+        ("a\u200fb", "refused"),
+        ("a\u200bb", "refused"),
+        ("a\u200db", "refused"),
+        ("a\ufeffb", "refused"),
+        ("a\rb\x00", "refused"),
+        ("aא", "refused"),
+        ("e\u0301", "refused"),
+        ("a\u2003b", "refused"),
+        ("a\u2028b", "refused"),
+    ],
+)
+def test_a_value_is_plain_only_when_discord_cannot_change_it(irreversible, value, drawn):
+    # Text of mixed direction is refused, so right-to-left text grows in its own script.
+    more = value[-1:] if value and unicodedata.bidirectional(value[-1]) in ("R", "AL") else "x"
+    for recorded, form in (
+        (value, drawn),
+        (value + more * 61, "box"),
+        (value + more * 2000, "box"),
+    ):
+        if drawn == "refused":
+            assert _refuses({"name": recorded}, irreversible=irreversible)
+            continue
+        shown = _plain(recorded) if form == "plain" else _box(f'"{recorded}"')
+        assert _drawn({"name": recorded}, irreversible=irreversible) == [
+            (_TITLE, f"**Name**\n{shown}")
+        ]
+        if form == "plain":
+            assert not _FORMATTED.search(recorded)
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        (None, _plain("null")),
+        (True, _plain("true")),
+        (False, _plain("false")),
+        (0, _plain("0")),
+        (-5, _plain("-5")),
+        (5400, _plain("5400")),
+        (12.5, _plain("12.5")),
+        (12345678, _box("12345678")),
+    ],
+)
+def test_a_value_that_is_not_text_never_looks_like_text(value, shown):
+    assert _drawn({"name": value}) == [(_TITLE, f"**Name**\n{shown}")]
+    [[_, as_text]] = _drawn({"name": str(value) if not isinstance(value, bool) else shown[1:-1]})
+    assert as_text.startswith('**Name**\n```\n\u2068┃ "')
+
+
+def test_outcome_words_and_other_scripts_keep_their_boxes():
+    for value in (
+        "Saved",
+        "Change saved",
+        "Already handled",
+        "Ask again",
+        "Your access or a rule changed after you approved",
+        "The approval ran out before it could be sent",
+        "This request ended before the change could be sent",
+        "Please try again shortly",
+        "ἀγορά",
+    ):
+        assert _drawn({"name": value}) == [(_TITLE, "**Name**\n" + _box(f'"{value}"'))]
+
+
+def test_a_label_is_bold_and_alone_on_its_line():
+    [page] = _drawn({"before": 1, "tags": ["1", 1, None, "null", "soil"]})
+    assert page == (
+        _TITLE,
+        f"**Before: now**\n{_plain('1')}",
+        "**Tag 1**\n" + _box('"1"'),
+        f"**Tag 2**\n{_plain('1')}",
+        f"**Tag 3**\n{_plain('null')}",
+        "**Tag 4**\n" + _box('"null"'),
+        f"**Tag 5**\n{_plain('soil')}",
+    )
+    # Registration refuses most of these labels. The drawing does not depend on it.
+    card = _face({})
+    assert isinstance(card, Card)
+    for label, escaped in (
+        ("a`", "a\\`"),
+        ("a ``", "a \\`\\`"),
+        ("**a", "\\*\\*a"),
+        ("1. Name", "1\\. Name"),
+        ("a||", "a\\|\\|"),
+    ):
+        hostile = replace(card, lines=(Line(Quote((f"│ {label}",)), Quote(('┃ "b"',))),))
+        assert _pages(hostile, _PROOF) == [(_TITLE, f"**{escaped}**\n{_plain('b')}")]
+
+    accented_label = replace(card, lines=(Line(Quote(("│ Skrót",)), Quote(('┃ "Skrot"',))),))
+    assert _pages(accented_label, _PROOF) == [(_TITLE, "**Skrót**\n" + _box('"Skrot"'))]
+
+
+def test_different_short_values_never_share_a_page():
+    values = [None, "null", "", "{}", [], ["[]"], 0, 0.0, "0", "0.0", False, "false", True, "true"]
+    values += [" ", "  ", "a", "a ", "a.", "a\nb", "a b", "`", "a`", '"', '""', '"a"', "\u00a0"]
+    values += [1, "1", 12345678, "12345678", "2026-01-15"]
+    pages = [_drawn({"tags" if isinstance(value, list) else "name": value})[0] for value in values]
+    assert len(set(pages)) == len(values)
+
+
+def _shown(view):
+    """A card as Discord returns it."""
+    return discord.Container(view.to_components()[0], None)
+
+
+def _count(component):
+    return 1 + sum(map(_count, component.get("components", ())))
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["", "after_a_full_page"])
+@pytest.mark.parametrize("fields", [0, 1, *range(30, 40), 63, 120, 300])
+def test_every_page_fits_discord_with_any_number_of_fields(fields, first):
+    """40 components and 4,000 characters. No field is split or lost."""
+    tags = [f"tag{number}" for number in range(fields)]
+    # A full first page leaves the buttons on a page that also has a page line.
+    long = {"name": "n" * 3250} if first else {"note": "n" * 1500}
+    card = _face({"tags": tags, **long})
+    assert isinstance(card, Card) and card.warning
+    pages = _pages(card, _PROOF)
+    assert len(pages) <= 6
+    outcome = write_notices("x" * 254, 100, 90)["done"]
+    for number, page in enumerate(pages, 1):
+        assert page[0] == _TITLE
+        if len(pages) > 1:
+            assert page[-1] == f"-# Request 12345678. Page {number} of {len(pages)}"
+        for view in (
+            _view(page, asker="5" * 20, notice=card.decision, card=card, proof=_PROOF),
+            _view(page, asker="5" * 20, warning=NO_UNDO, notice=outcome, proof=_PROOF),
+        ):
+            assert _count(view.to_components()[0]) <= 40
+            assert _size(_texts(view)) <= 4000
+            texts = [item.content for item in _shown(view).children if hasattr(item, "content")]
+            assert _posted_request(texts) == (page, True)
+    drawn = [
+        field
+        for page in pages
+        for text in page[1:]
+        for field in text.split("\n\n")
+        if field[0] == "*"
+    ]
+    expected = [f"**Tag {number}**\n{_plain(tag)}" for number, tag in enumerate(tags, 1)]
+    expected = expected or ["**Tag**\n" + _box("[]")]
+    name, value = next(iter(long.items()))
+    boxed = f"**{_LABELS[name]}**\n" + _box(f'"{value}"')
+    assert drawn == ([boxed, *expected] if first else [*expected, boxed])
+    if fields <= 30 and not first:
+        assert len(pages) == 1 and len(pages[0]) == 2 + max(fields, 1), "one block for each field"
+
+
+def test_the_longest_question_still_pages():
+    card = _face({"name": "a" * 7900, "note": "b" * 3400})
+    assert isinstance(card, Card)
+    pages = _pages(replace(card, title=Quote(("│ " + "Q" * 253 + "?",))), _PROOF)
+    assert len(pages) <= 6
+    assert all(page[0] == "### " + "Q" * 253 + "?" for page in pages)
+    assert all(_size(page) <= 3400 for page in pages)
+
+
+@pytest.mark.parametrize(
+    ("status", "done", "text"),
+    [
+        ("done", "Change saved", "**Change saved** at <t:90:F>"),
+        ("done", "It was saved. Look there.", "**It was saved. Look there.** <t:90:F>"),
+        ("approved", "", "**Approved.**\nThe change will start in a moment."),
+        ("claimed", "", "**Making the change…**"),
+        ("failed", "", "**Couldn't save the change.**\nAsk again to retry."),
+        (
+            "unconfirmed",
+            "",
+            "**I couldn't confirm whether the change was saved.**\n"
+            "Check whether it was saved before asking again.",
+        ),
+        ("denied", "", "**Cancelled**"),
+        ("expired", "", "**Expired**\nNothing changed. Ask again if you still want this."),
+    ],
+)
+def test_an_outcome_comes_last_in_bold(status, done, text):
+    notice = write_notices(done, 100, 90)[status]
+    view = _view(("Request",), asker="55", warning=NO_UNDO, notice=notice, proof=_PROOF)
+    assert _texts(view) == ["Request", NO_UNDO, "-# Asked by <@55>", text]
+
+
+def test_a_pending_card_names_the_asker_and_has_the_warning_above_its_buttons():
+    card = _face({})
+    assert isinstance(card, Card)
+
+    def pending(asker):
+        return _view(("Request",), asker=asker, notice=card.decision, card=card, proof=_PROOF)
+
+    # 10 is text, 14 a separator and 1 a row of buttons.
+    children = pending("55").to_components()[0]["components"]
+    assert [child["type"] for child in children] == [10, 10, 10, 14, 1]
+    assert _texts(pending("55")) == [
+        "Request",
+        "-# Only <@55> can answer. Expires <t:100:R>",
+        NO_UNDO,
+    ]
+    # Only an id makes a tag. A name, a role or a whole mention does not.
+    for asker in ("Garden", "&55", "55> <@56", "@everyone", "", "５５"):
+        with pytest.raises(ValueError):
+            pending(asker)
+
+
+_OLD_REQUEST = (
+    '**Save this change?**\nName\n```\n\u2068┃ "item-a"\u2069\n```\n'
+    "Requester\n```\n\u2068┃ Garden\u2069\n```\nYou can't undo this change."
+)
+
+
+@pytest.mark.parametrize("form", ["new", "grouped", "misleading_label", "old", "old_page"])
+async def test_a_restart_reads_back_the_same_request(card_case, form):
+    card = RunningCard(card_case)
+    row, approval = card.issued.row, card.issued.approval
+    assert approval is not None
+    await card.case.commit(proofs.Post(row.id, 0, "44", True, compare=compare), seconds=1)
+    face = replace(approval.card, warning=NO_UNDO)
+    if form == "grouped":
+        face = replace(
+            face, lines=tuple(Line(Quote((f"│ Tag {n}",)), Quote(("┃ 1",))) for n in range(90))
+        )
+    elif form == "misleading_label":
+        face = replace(face, lines=(Line(Quote(("│ Expired",)), Quote(('┃ "a\n\nb"',))),) * 2)
+    [request] = _pages(face, row.id)
+    view = _view(request, asker="55", notice=face.decision, card=face, proof=row.id, enabled=True)
+    expected = [*request, NO_UNDO, "-# Asked by <@55>"]
+    if form.startswith("old"):
+        old = _OLD_REQUEST
+        if form == "old_page":
+            old = f"Request {row.id.hex[:8]}. Page 2 of 2\n{old}"
+        rows = [item for item in view.walk_children() if isinstance(item, discord.ui.ActionRow)]
+        view = _old_view(f"{old}\n\nOnly the person who asked can answer. Expires <t:100:R>", rows)
+        expected = [old]  # It names the asker already, and holds its own warning.
+    message = SimpleNamespace(id=44, author=SimpleNamespace(id=12), components=[_shown(view)])
+
+    async def edit(*, view, allowed_mentions):
+        assert allowed_mentions.to_dict()["parse"] == []
+        DiscordTransport.check_payload(view)
+        message.components = [_shown(view)]
+
+    message.edit = AsyncMock(side_effect=edit)
+    channel = SimpleNamespace(fetch_message=AsyncMock(return_value=message))
+    client = SimpleNamespace(user=message.author, get_partial_messageable=lambda *_, **__: channel)
+    restarted = RoomWriteApprovals()
+    card.now = at(2)
+    for _ in range(2):  # The second restart reads the card that the first one wrote.
+        await restarted.reconcile_startup(
+            [await card.stored()],
+            client=client,
+            servers=(card.server,),
+            sessions=card.case.factory,
+            db_clock=card.db_clock,
+        )
+        actual = [item.content for item in message.components[0].children]
+        if form.startswith("old"):
+            assert actual == [expected[0] + "\n\nThis request has ended. Ask again."]
+        else:
+            assert actual == [*expected, "**This request has ended.**\nAsk again."]
+    message.edit.assert_awaited_once()
+
+    # A press on the buttons as they were posted is still taken, and answered in private.
+    press = card.transport.click(_buttons(view)[0], message=44)
+    assert await restarted.handle_press(press)
+    reply = press.response.send_message.await_args.kwargs
+    assert reply["ephemeral"] is True and "This request has ended." in _text(reply["view"])

@@ -23,6 +23,7 @@ from daimon.core.door_approval import (
     NO_COMPANY_EMAIL,
     REFUSE_WRITE_RETRY,
     approval_refusal_message,
+    approval_refusal_notices,
 )
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_decision import ReadRefusalReason
@@ -38,7 +39,6 @@ from daimon.core.door_write_face import (
     PrivateApproval,
     Quote,
     Refusal,
-    Requester,
     ThreadApproval,
     render_stored_approval,
     render_write_face,
@@ -76,8 +76,7 @@ _SERVER = {
     "workspaces": ["discord:400"],
 }
 _TOOLS = [["find", "read"], ["change", "write"], ["remove", "needs_a_person"]]
-_FACTS = Facts(Requester("requester", "Sample Person"), "pending", 100)
-_REQUESTER = Line("Requester", Quote(("┃ Sample Person",)))
+_FACTS = Facts("requester", "pending", 100)
 
 
 def _server(**changes: object) -> DoorServer:
@@ -103,7 +102,6 @@ _UNLABELLED = _refused("The receiver declares no label for one of the arguments.
 _UNSAFE = _refused("The request has text that can’t be shown safely.")
 _NO_CARD = _refused("It has no approval card for a shared thread.")
 _DAMAGED = _refused("The recorded arguments can’t be read back exactly.")
-_NO_NAME = _refused("The requester’s name can’t be shown safely.")
 _NO_TIME = _refused("The approval has no valid time.")
 _NOT_NEW = _refused("This approval was already posted or answered.")
 _STALE = _refused("The request doesn’t match its requester or the current registration.")
@@ -285,25 +283,23 @@ def test_every_value_is_shown_with_each_list_item_together() -> None:
     )
     assert _render(data, cannot_undo=["change"]) == Card(
         _q("Revise this record?"),
-        (
-            *_lines(
-                ("Name", '"001"'),
-                ("Before", "-0.0000"),
-                ("Value of item 1, in a list", '"a"'),
-                ("Value of item 1, in a list", '"b"'),
-                ("Active 1", "false"),
-                ("Value of item 2", "null"),
-                ("Active 2", "true"),
-                ("Value of item 3, in a list", '"c"'),
-                ("Item 4", "{}"),
-                ("Tag 1", '"x"'),
-                ("Tag 2", '"y"'),
-            ),
-            _REQUESTER,
+        _lines(
+            ("Name", '"001"'),
+            ("Before", "-0.0000"),
+            ("Value of item 1, in a list", '"a"'),
+            ("Value of item 1, in a list", '"b"'),
+            ("Active 1", "false"),
+            ("Value of item 2", "null"),
+            ("Active 2", "true"),
+            ("Value of item 3, in a list", '"c"'),
+            ("Item 4", "{}"),
+            ("Tag 1", '"x"'),
+            ("Tag 2", '"y"'),
         ),
         "You can't undo this change.",
-        Notice("", "Only the person who asked can answer. Expires", 100),
+        Notice("", "Expires", 100),
         (Button(_q("Revise"), "danger"), Button("Cancel", "secondary")),
+        "Record updated.",
     )
 
 
@@ -346,7 +342,6 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
     assert card.lines == (
         Line(_q("Name"), Quote(literal)),
         *_lines(("Account", '"me@example.org"'), ("Tag", "[]")),
-        _REQUESTER,
     )
     assert card.warning == "" and card.buttons[0] == Button(_q("Revise"), "primary")
     for value in (
@@ -361,7 +356,7 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
     ):
         face = _render({"name": value})
         assert isinstance(face, Card)
-        assert face.lines == (Line(_q("Name"), _v(f'"{value}"')), _REQUESTER)
+        assert face.lines == (Line(_q("Name"), _v(f'"{value}"')),)
 
 
 _REFUSED_ARGUMENTS: list[tuple[Refusal, list[dict[str, object]]]] = [
@@ -415,7 +410,7 @@ def test_a_long_path_or_label_is_shown() -> None:
     fields = [["x" * 257, "y" * 300], ["name", "Name"]]
     card = _render({"x" * 257: 1}, cards={"change": _WORDS | {"fields": fields}})
     assert isinstance(card, Card)
-    assert card.lines == (*_lines(("y" * 300, "1")), _REQUESTER)
+    assert card.lines == _lines(("y" * 300, "1"))
 
 
 def test_a_write_without_a_public_card_has_no_face() -> None:
@@ -429,23 +424,19 @@ def test_a_write_without_a_public_card_has_no_face() -> None:
     assert private == _refused("It has no approval card.")
 
 
-def test_record_and_requester_must_be_displayable() -> None:
+def test_a_record_must_read_back_exactly() -> None:
     server = _server()
     for bad in ('{"name": "x"}', '{"name":"x","name":"y"}', "{", "[]", '"x"', '{"name":"\ud800"}'):
         result = render_write_face(server=server, tool="change", arguments=bad, facts=_FACTS)
         assert result == _DAMAGED
-    for name in ("שלום Sample", "نمونه\u200cها", "@sample", "Sample 👩\u200d💻"):
-        face = _render({}, replace(_FACTS, requester=Requester("requester", name)))
-        assert isinstance(face, Card)
-        assert face.lines == (Line("Requester", _v(name)),)
-    for name in ("", " ", "\u200b\u3164", "A\u202e", "A\nB", "A (me@example.org)"):
-        assert _render({}, replace(_FACTS, requester=Requester("requester", name))) == _NO_NAME
 
+
+def test_private_card_has_only_the_expiry() -> None:
     private = render_write_face(
         server=_server(cards={"change": _WORDS | {"private": True}}),
         tool="change",
         arguments="{}",
-        facts=replace(_FACTS, requester=Requester("requester", "")),
+        facts=_FACTS,
         private=True,
     )
     assert isinstance(private, Card)
@@ -470,7 +461,7 @@ def test_status_is_distinct_from_success() -> None:
     for status, notice in states.items():
         face = _render({}, replace(_FACTS, status=status, finished_at=90))
         assert isinstance(face, Card) and face.decision == notice and not face.buttons
-        assert face.lines == (_REQUESTER,)
+        assert face.lines == ()
     assert _render({}, replace(_FACTS, status="done")) == _NO_TIME
     assert _render({}, replace(_FACTS, expires_at=0)) == _NO_TIME
 
@@ -528,9 +519,11 @@ def test_every_approval_refusal_has_words() -> None:
     # These outcomes have their own route in claim_write.
     reasons.update(claim_outcomes - {"already_done", "claimed", "unconfirmed", "wait"})
 
+    notices = approval_refusal_notices()
     with capture_logs() as logs:
         for reason in sorted(reasons):
-            assert approval_refusal_message(reason)
+            assert (message := approval_refusal_message(reason))
+            assert message in notices, reason
     assert logs == []
 
     expected = {
@@ -558,7 +551,7 @@ def test_every_approval_refusal_has_words() -> None:
 def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:
     cards = {"change": _WORDS | {"done": "x" * 88}}
     statuses = get_args(WriteProofStatus.__value__)
-    for size, fits in ((5904, True), (5906, True), (5907, False), (5920, False)):
+    for size, fits in ((5917, True), (5919, True), (5920, False), (5933, False)):
         data = {"name": "x" * size, "change": {"before": "y" * size}}
         faces = [
             _render(data, replace(_FACTS, status=status, finished_at=90), cards=cards)
@@ -788,7 +781,7 @@ def test_realistic_requests_show_every_argument(
 ) -> None:
     card = _render(data, cards={"change": _WORDS | {"fields": fields}})
     assert isinstance(card, Card)
-    assert card.lines == (*_lines(*expected), _REQUESTER)
+    assert card.lines == _lines(*expected)
 
 
 def test_a_private_row_shows_a_private_card_for_its_real_channel() -> None:

@@ -17,12 +17,14 @@ import daimon.core.connections.calls as calls_module
 import pytest
 from daimon.core._models import ConnectionTool, Space
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
 from daimon.core.connections import calls, model, upstream
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
+from daimon.core.connections.decide import decide_call
 from daimon.core.connections.given_context import GivenContext
 from daimon.core.connections.model import Person
 from daimon.core.connections.turn_line import connections_line
@@ -39,6 +41,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
@@ -56,7 +59,7 @@ from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD
+from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD, VR
 
 Sessions = async_sessionmaker[AsyncSession]
 PACKAGES = Path(__file__).resolve().parents[3]
@@ -244,7 +247,9 @@ async def test_every_use_of_a_tool_goes_by_its_level(committing_sessionmaker: Se
 
 # ---- The two tables, against every caller -------------------------------------------------------
 
-Where = Literal["private", "space", "open", "outsiders", "unreadable"]
+Where = Literal[
+    "private", "space", "open", "outsiders", "unreadable", "guests", "guests, held", "contained"
+]
 Yes = Literal["none", "one", "channel"]
 Changers = Literal["admins", "a member who reaches it", "a member who does not"]
 HAS: dict[str, tuple[str, bool, bool]] = {
@@ -286,6 +291,25 @@ def _expected(key: str, where: Where, yes: Yes, switch: bool, changers: Changers
 
 
 MEMBER = "730000000000000001"  # in `north`, by its role in FACTS
+GUEST = "710000000000000009"  # a role whose one member reads the room of `north`
+HELD: tuple[Where, ...] = ("guests, held", "contained")
+WITH_GUEST = replace(
+    FACTS,
+    roles=FACTS.roles | {GUEST: 0},
+    members=(*FACTS.members, discord_raw_facts.Member("730000000000000008", (GUEST,))),
+    channels=tuple(
+        replace(
+            c,
+            overwrites=(
+                *c.overwrites,
+                discord_raw_facts.Overwrite(discord_raw_facts.ROLE, GUEST, VR, 0),
+            ),
+        )
+        if c.id == SMALL
+        else c
+        for c in FACTS.channels
+    ),
+)
 AGENT = "agent_01Helper"
 TOOL = tool("context", reads=True, prompt="string", session="string")
 
@@ -301,10 +325,11 @@ class World:
     ids: dict[str, uuid.UUID]
 
     def turn(self, where: Where) -> AgentTurn:
-        room = {"space": SMALL, "private": None}.get(where, "100")
+        of_north = where in ("space", "guests", "guests, held", "contained")
+        room = SMALL if of_north else None if where == "private" else "100"
         kind = "dm" if room is None else "channel"
         # Only a public thread is known to be read by one Space's members alone.
-        thread = THREAD if where == "space" else None
+        thread = THREAD if of_north else None
         place = CallPlace(
             self.tenant.id, "turn", "discord", kind, self.person.account_id, MEMBER, room,
             thread_id=thread, public_thread=thread is not None, attended=True,
@@ -350,20 +375,25 @@ async def _world(sessions: Sessions, where: Where) -> World:
         ids: dict[str, Any] = {"tenant_id": tenant.id}
         s.add(Space(id=workspace_space_id(tenant.id), kind="workspace", label="workspace", **ids))
         asker, writer = await _member(s, tenant, MEMBER), await _member(s, tenant, "u2")
-        north = {"member_roles": [TEAM], "rooms": [SMALL]}
+        north = {"member_roles": [TEAM], "rooms": [SMALL], "mcp_servers": ["ledger"]}
+        north |= {"guest_roles": [GUEST]} if where in ("guests", "guests, held") else {}
         policy = {**from_yaml_spaces({"north": north}), "internal_role_ids": [TEAM]}
         await set_access_policy(s, policy=TenantAccessPolicy.model_validate(policy), **ids)
         await put_named_spaces(s, rooms={"north": (SMALL,)}, **ids)
+        outside = RoomFacts(contained=True, narrow=False)
+        rooms = {SMALL: StoredRoom(outside), THREAD: StoredRoom(outside, SMALL, public_thread=True)}
         generation = await audience_facts.publish_facts(
-            s, rooms={}, now=now, fresh_until=now + timedelta(minutes=3), **ids
-        )
+            s, rooms=rooms if where in HELD else {}, now=now,
+            fresh_until=now + timedelta(minutes=3), **ids,
+        )  # fmt: skip
         await discord_raw_facts.replace_raw_facts(
-            s, facts=FACTS, generation=generation, now=now, **ids
-        )
+            s, facts=WITH_GUEST if where in ("guests", *HELD) else FACTS, generation=generation,
+            now=now, **ids,
+        )  # fmt: skip
         await workspace_members.upsert_member(
             s, platform_user_id=MEMBER, is_admin=False, now=now, role_ids=[TEAM], **ids
         )
-        for key in ("spaces", *(["audience_hold"] if where == "unreadable" else [])):
+        for key in ("spaces", *(["audience_hold"] if where in ("unreadable", *HELD) else [])):
             await set_feature_value(
                 s, target=FeatureTarget("workspace"), key=key, value="on", set_by=None,
                 surface="cli", **ids,
@@ -421,6 +451,65 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
         assert isinstance(use, AgentUse) and use.room.kind == where, use
         runs = {key for key in HAS if _expected(key, where, yes, switch, changers)}
         assert {r.connection.key for r in use.usable} == runs, (where, yes, switch, changers)
+
+
+#: A signed connection that answers by the person, which `north` has: what each room does with
+#: it, as any connection and kept to its Spaces. `reads`: no change runs there.
+SPACE_ROOMS: dict[Where, tuple[str, str]] = {
+    "private": ("run", "run"),
+    "space": ("run", "run"),
+    "guests": ("press", "reads"),
+    "guests, held": ("channel", "reads"),
+    "contained": ("channel", "never"),
+    "open": ("press", "never"),
+    "outsiders": ("channel", "never"),
+    "unreadable": ("never", "never"),
+}
+
+
+@pytest.mark.parametrize("where", SPACE_ROOMS)
+async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
+    committing_sessionmaker: Sessions, where: Where
+) -> None:
+    """In a room guests read, the Space's reads work and changes do not; in a contained one
+    nothing does; and no yes and no switch opens it anywhere else."""
+    world = await _world(committing_sessionmaker, where)
+    ids = {"tenant_id": world.tenant.id}
+    for kept, runs in zip((False, True), SPACE_ROOMS[where], strict=True):
+        async with world.sessions.begin() as s:
+            await store.upsert_signed(
+                s, server="ledger", url="https://ledger.example.com/mcp", answers_per_person=True,
+                kept_to_spaces=kept, **ids,
+            )  # fmt: skip
+            found = await store.list_connections(s, **ids)
+            conn = next(c for c in found if c.key == "ledger")
+            if not kept:  # its policy entry is the share of one that is kept
+                await store.add_share(
+                    s, connection_id=conn.id, audience="space", state="approved",
+                    space_id=named_space_id(world.tenant.id, "north"), requested_by=None, **ids,
+                )  # fmt: skip
+        world.ids["ledger"] = conn.id
+        yeses: tuple[Yes, ...] = ("none", "one", "channel")
+        for yes, switch in product(yeses, (False, True)):
+            await world.set(where, yes, switch, "admins")
+            use = await agent_use(
+                world.sessions, make_settings(), world.turn(where), now=datetime.now(UTC)
+            )
+            assert isinstance(use, AgentUse), use
+            answered = yes != "none" and not (where == "private" and yes == "channel")
+            opened = answered and {
+                "run": True, "reads": True, "never": False, "press": True,
+                "channel": switch and yes == "channel",
+            }[runs]  # fmt: skip
+            found = use.find("ledger")
+            assert isinstance(found, model.Reach) is opened, (kept, yes, switch, use.room)
+            if isinstance(found, model.Reach):
+                read, change = [
+                    decide_call(found, model.Offered("t", "", {}, kind, "ask"), "make_change",
+                                app=False).code
+                    for kind in ("read", "change")
+                ]  # fmt: skip
+                assert (read, change) == ("ran", "not_here" if runs == "reads" else "ran")
 
 
 @pytest.mark.parametrize("where", ["private", "space", "open", "outsiders", "unreadable"])

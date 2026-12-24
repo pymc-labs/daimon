@@ -9,6 +9,7 @@ from typing import Any, get_args
 
 import pytest
 from daimon.core._models import CONSENT_PLACES, Account, ConnectionConsent
+from daimon.core.connections import standing
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
 from daimon.core.stores import (
@@ -506,6 +507,27 @@ async def test_a_routine_edit_ends_its_yes_unless_its_owner_made_it_on_the_web(
     assert await stands(), "their own edit on the web goes on with it"
     await edit(agent_id="agent_3", agent_name="Third", web=True)
     assert await stands("agent_3") and not await stands(), "to the agent they gave it"
+
+
+async def test_taking_back_a_task_s_yes_ends_the_person_s_own_and_no_other(
+    db_session: AsyncSession,
+) -> None:
+    """A workflow keeps a yes for each person who published or accepted it: one person's Stop
+    is not another's."""
+    tenant = await make_tenant(db_session)
+    ana, ben = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    docs = await _connection(db_session, tenant)
+    now = datetime.now(UTC)
+    keys = [_task("workflow", tenant, who, "w-1", connection_id=docs.id) for who in (ana, ben)]
+    for key in keys:
+        await allow(db_session, key)
+
+    await standing.stop(
+        db_session, tenant_id=tenant.id, account_id=ana.id, agent_id="agent_1", kind="workflow",
+        place_id="w-1", connection_id=docs.id,
+    )  # fmt: skip
+
+    assert [await is_allowed(db_session, key, now=now) for key in keys] == [False, True]
 
 
 async def test_the_person_less_yes_is_not_the_persons_to_see_or_erase(

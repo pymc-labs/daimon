@@ -178,8 +178,10 @@ async def test_a_routine_card_is_only_for_their_own_routine_and_a_connection_the
     await _routine(asking)
     nothing = _call(FIRST, connection="Nothing", routine="Weekly report")
     assert await _card(asking, nothing) == Refused(agent_use.UNKNOWN)
-    room = await _card(asking, _call(FIRST, routine="Weekly report", **ask), room=True)
-    assert room == Refused(agent_use.UNKNOWN), "a room is never told of one that is theirs alone"
+    room = await _card(asking, nothing, room=True)
+    assert room == Refused(agent_use.PRIVATE_ONLY), "the answer any name gets in a room"
+    named = await _card(asking, _call(FIRST, routine="Weekly report", **ask), room=True)
+    assert isinstance(named, ConnectionCard), "they named it there themselves"
 
 
 @pytest.mark.parametrize(

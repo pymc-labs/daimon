@@ -67,6 +67,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize, build_subject
 from daimon.core.channel_changes import ChannelChangeRefused
+from daimon.core.connections import standing
 from daimon.core.discord_membership import verify_discord_source
 from daimon.core.errors import RoutineMoved, StoreError
 from daimon.core.features.service import FeatureActor
@@ -655,6 +656,23 @@ async def _update_routine_impl(
         )
 
 
+async def _stop_connection_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, routine_id: UUID, name: str
+) -> RoutineRow:
+    """The routine's owner takes back their own yes for one connection of it: no card."""
+    row = await _get_routine_impl(runtime, auth, routine_id=routine_id)
+    if row.created_by_user_id is None or row.created_by_user_id != auth.platform_user_id:
+        raise ToolError(standing.NOT_YOUR_YES)
+    async with runtime.session_factory.begin() as db:
+        stopped = await standing.stop_named(
+            db, tenant_id=row.tenant_id, account_id=auth.account_id, kind="routine",
+            place_id=str(row.id), name=name,
+        )  # fmt: skip
+    if not stopped:
+        raise ToolError(standing.NO_SUCH_USE.format(task=standing.routine_name(row), name=name))
+    return row
+
+
 async def _delete_routine_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -934,6 +952,7 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         destination_kind: RoutineDestinationKind | None = None,
         destination_id: str | None = None,
         clear_destination: bool = False,
+        stop_connection: str | None = None,
     ) -> RoutineView:
         """PATCH-update a routine, including owner-only DM delivery where supported.
 
@@ -952,8 +971,27 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         ``agent_name`` reassigns the routine to a different daimon-tagged agent;
         the tool resolves it to a live MA agent id at the call boundary.
+
+        ``stop_connection`` is a connection's name: its owner takes back their yes for the
+        routine to use it, with no card. Send it alone.
         """
         auth = await _auth(ctx)
+        if stop_connection:
+            if any(
+                value not in (None, False)
+                for value in (
+                    agent_name, cron_expr, timezone, trigger_message, enabled, catch_up_policy,
+                    destination_kind, destination_id, clear_destination,
+                )
+            ):  # fmt: skip
+                raise ToolError("Stopping a connection is a change of its own. Send it alone.")
+            return await _viewed(
+                runtime,
+                auth,
+                await _stop_connection_impl(
+                    runtime, auth, routine_id=routine_id, name=stop_connection
+                ),
+            )
         row = await _update_routine_impl(
             runtime,
             auth,

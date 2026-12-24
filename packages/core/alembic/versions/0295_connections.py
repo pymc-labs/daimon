@@ -10,8 +10,10 @@ that a routine, watch or workflow was refused a connection for want of its owner
 owner is asked once and told if they cannot use it any more; `connection_consents` records
 that a person let an agent use their connections in one place: a conversation, a routine, a
 watch, a workflow or a channel. `connections.outside` lets one be used where people from
-outside read. `workspace_members.is_guest` records whether Slack lists a member as a guest
-(empty: not recorded), so "everyone here" can leave out a guest of the same workspace.
+outside read; a signed connection copies what the operator's settings say of its server
+(`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest` records
+whether Slack lists a member as a guest (empty: not recorded), so "everyone here" can leave out
+a guest of the same workspace.
 `agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
 without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
@@ -58,6 +60,10 @@ def _tenant(table: str) -> tuple[sa.Column[uuid.UUID], sa.ForeignKeyConstraint]:
     )
 
 
+def _flag(name: str) -> sa.Column[bool]:
+    return sa.Column(name, sa.Boolean(), server_default=sa.text("false"), nullable=False)
+
+
 def _account(table: str, column: str, ondelete: str = "SET NULL") -> sa.ForeignKeyConstraint:
     return sa.ForeignKeyConstraint(
         [column], ["accounts.id"], ondelete=ondelete, name=f"fk_{table}_{column}"
@@ -98,12 +104,16 @@ def upgrade() -> None:
         sa.Column("paused", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("reviewed", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("outside", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        _flag("answers_per_person"),
+        _flag("kept_to_spaces"),
+        _flag("withdrawn"),
         sa.Column("added_by", _UUID, nullable=True),
         _now("created_at"),
         sa.PrimaryKeyConstraint("id", name="pk_connections"),
         tenant_key,
         _account("connections", "added_by"),
         sa.UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
+        sa.UniqueConstraint("tenant_id", "signed_server", name="uq_connections_signed_server"),
         sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed'"),
         _one_of("connections", "skills", "'review', 'free'"),

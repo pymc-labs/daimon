@@ -7,7 +7,7 @@ import dataclasses
 import uuid
 
 import pytest
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox, keys, requests, views
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -342,61 +342,61 @@ async def test_an_admin_is_not_offered_a_share_of_an_agent(world: World) -> None
         assert await store.list_shares(session, tenant_id=world.tenant_id) == []
 
 
-async def test_a_member_cannot_add_a_signed_connection(world: World) -> None:
-    entry = SignedIdentityServer(
-        name="records",
-        url="https://records.example.com/mcp",
-        issuer="daimon",
-        audience="https://records.example.com",
-        direct_calls=True,
-    )
-    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[entry]))
-    outcome = await requests.add(
-        deps, world.member, name="Records", url="", sign_in="signed", signed_server="records"
-    )
-    assert isinstance(outcome, Refused) and "Ask an admin" in outcome.text
+async def test_nobody_adds_a_signed_connection_by_hand(world: World) -> None:
+    for actor in (world.member, world.admin):
+        refused = await requests.add(world.deps, actor, name="Records", url=URL, sign_in="signed")
+        assert isinstance(refused, Refused) and "whoever runs Daimon" in refused.text
     plain = await requests.add(
-        deps, world.member, name="Plain", url="http://docs.example.com", sign_in="none"
+        world.deps, world.member, name="Plain", url="http://docs.example.com", sign_in="none"
     )
     assert isinstance(plain, Refused), "an address must be public https"
-    bad_entry = await requests.add(
-        deps, world.admin, name="Records", url="", sign_in="signed", signed_server="nope"
-    )
-    assert isinstance(bad_entry, Refused), "a signed connection names an operator entry"
-
-    person = dataclasses.replace(world.admin.person, workspace_id="g-1")
-    added = await requests.add(
-        deps, Actor(person, admin=True), name="Records", url="", sign_in="signed",
-        signed_server="records",
-    )  # fmt: skip
-    assert isinstance(added, Done) and added.connection is not None
-    assert added.connection.url == entry.url, "the address is the operator entry's"
+    async with world.deps.sessions() as session:
+        assert await store.list_connections(session, tenant_id=world.tenant_id) == []
 
 
-DOOR = {
-    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
-    "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
+ROOT = "https://daimon.example.com"
+SIGNED = {"issuer": "daimon", "workspaces": ["discord:g-1"]}
+LEDGER = SIGNED | {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "audience": "ledger",
     "door": {"tools": [["summary", "read"]]},
 }  # fmt: skip
+PACK = SIGNED | {
+    "name": "team-pack", "url": "https://pack.example.com/mcp", "audience": "pack",
+    "connection": True, "answers_per_person": False,
+}  # fmt: skip
+PLAIN = SIGNED | {"name": "records", "url": "https://records.example.com/mcp", "audience": "r"}
 
 
-async def test_no_connection_is_added_under_a_doors_name_or_at_its_address(world: World) -> None:
-    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[DOOR]))  # pyright: ignore[reportArgumentType]
-    admin = Actor(dataclasses.replace(world.admin.person, workspace_id="g-1"), admin=True)
-    for name, url in (
-        ("Ledger", URL),
-        ("Books", "https://ledger.example.com/mcp"),
-        ("Books", "https://daimon.example.com/mcp-identity/ledger"),
-        ("Books", "https://daimon.example.com/mcp/connectors/ledger"),
-    ):
-        refused = await requests.add(deps, admin, name=name, url=url, sign_in="none")
-        assert refused == Refused("This connection isn’t ready yet. Nothing was changed."), url
-    signed = await requests.add(
-        deps, admin, name="Books", url="", sign_in="signed", signed_server="ledger"
-    )
-    assert isinstance(signed, Refused), "a door is never taken as a signed server"
+@pytest.mark.parametrize("declared", [LEDGER, PACK, PLAIN])
+async def test_nobody_adds_a_look_alike_of_a_server_the_operator_declared(
+    world: World, declared: dict[str, JsonValue]
+) -> None:
+    """By the name people read, by its address, or by either address Daimon relays it at; a data
+    server, a pack, and one that is no connection. The workspace here is none of theirs."""
+    identity = McpIdentitySettings.model_validate({"servers": [declared]})
+    deps = dataclasses.replace(world.deps, identity=identity)
+    name, url = str(declared["name"]), str(declared["url"])
+    alike = [
+        (name, URL),
+        (name.upper(), URL),
+        (name.replace("-", " ").title(), URL),
+        (" ".join(name), URL),
+        (f"{name}\u0301!", URL),
+        ("Books", url),
+        ("Books", f"{url}/"),
+        ("Books", f"{ROOT}/mcp-identity/{name}"),
+        ("Books", f"{ROOT}/mcp/connectors/{name}"),
+    ]
+    for shown, address in alike:
+        refused = await requests.add(deps, world.admin, name=shown, url=address, sign_in="none")
+        assert refused == Refused(
+            "This name or address is kept for Daimon itself. Choose another."
+        ), (shown, address)
     async with deps.sessions() as session:
         assert await store.list_connections(session, tenant_id=world.tenant_id) == []
+    assert isinstance(
+        await requests.add(deps, world.admin, name=f"{name} notes", url=URL, sign_in="none"), Done
+    ), "another name at another address is a person's to add"
 
 
 async def test_a_name_that_is_taken_gets_a_number(world: World) -> None:
@@ -463,7 +463,7 @@ async def test_remove_deletes_the_connection_and_the_sign_ins_to_it(world: World
 
 
 def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
-    conn = connection()
+    conn = connection(added_by=uuid.uuid4())
 
     def share(state: str) -> ShareRow:
         return ShareRow.model_validate(
@@ -503,6 +503,14 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
     assert requests.status(conn, [approved, pending], [waiting_tool], []) == "waiting"
     paused = conn.model_copy(update={"paused": True})
     assert requests.status(paused, [pending], [waiting_tool], []) == "paused"
+
+    nobodys = connection()
+    assert requests.status(nobodys, [], [waiting_tool], []) == "review", (
+        "nobody tries out what nobody added, so its tools wait for an admin"
+    )
+    assert requests.status(nobodys, [], [], []) == "ready"
+    withdrawn = paused.model_copy(update={"withdrawn": True})
+    assert requests.status(withdrawn, [pending], [waiting_tool], []) == "withdrawn"
 
 
 async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_member(

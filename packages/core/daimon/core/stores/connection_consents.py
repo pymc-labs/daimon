@@ -146,12 +146,17 @@ async def move_task_agent(
 
 
 async def end_for_task_connection(
-    session: AsyncSession, *, kind: PlaceKind, place_id: str, connection_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    kind: PlaceKind,
+    place_id: str,
+    connection_id: uuid.UUID,
 ) -> None:
-    """The person took back a task's yes for one connection."""
+    """The person took back their own yes of a task for one connection, and no one else's."""
     await session.execute(
         delete(ConnectionConsent).filter_by(
-            kind=kind, place_id=place_id, connection_id=connection_id
+            account_id=account_id, kind=kind, place_id=place_id, connection_id=connection_id
         )
     )
 
@@ -243,8 +248,12 @@ async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> 
 async def delete_for_account(
     session: AsyncSession, *, account_id: uuid.UUID, tenant_id: uuid.UUID | None = None
 ) -> int:
-    """A privacy purge, or only `tenant_id`'s when the person left that workspace."""
+    """A privacy purge, or only `tenant_id`'s when the person left that workspace. A task of
+    theirs that held one cannot use its connection any more."""
     stmt = delete(ConnectionConsent).where(ConnectionConsent.account_id == account_id)
+    lost = [ConnectionRunAsk.account_id == account_id]
     if tenant_id is not None:
         stmt = stmt.where(ConnectionConsent.tenant_id == tenant_id)
+        lost.append(ConnectionRunAsk.tenant_id == tenant_id)
+    await asks.fail_allowed(session, *lost)
     return cast(CursorResult[Any], await session.execute(stmt)).rowcount
