@@ -15,8 +15,9 @@ report hosts), `defaults/` (seeded agents, environments, skills), `docs/`,
 `scripts/`. `CONTRIBUTING.md` has the full tour, the dependency rules and the
 dev setup.
 
-Commits follow Conventional Commits (`feat|fix|docs|test|refactor|perf|chore|ci`,
-optional scope, lowercase subject); a commit-msg hook rejects anything else.
+Commits and PR titles follow Conventional Commits
+(`feat|fix|docs|test|refactor|perf|chore|ci`, optional scope, lowercase subject); a
+commit-msg hook and the `pr-title` check reject anything else.
 Keep one logical change per PR, fill in the `## Summary`, `## Proof` and
 `## Checklist` sections of the PR template, and make `pytest`, `pyright`, `ruff` and
 `lint-imports` pass locally before asking for review.
