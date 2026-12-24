@@ -56,7 +56,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import agent_rule_lookup, rule_for
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
-from daimon.core.workflows.connected import given_address, given_name, run_turn
+from daimon.core.workflows.connected import given_address, given_name, turn_of_run
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
 from daimon.core.workflows.runs import Sessions, StepWork, Targets
 from daimon.core.workflows.unattended import Call, decide_unattended_call
@@ -284,7 +284,7 @@ class McpToolClient:
                 raise NotClaimed
 
         async with self.sm() as s:
-            turn = await run_turn(s, work, agent_id)
+            turn = await turn_of_run(s, work, agent_id)
         result = await calls.call(
             deps,
             ByAgent(turn, verdict, approved=asked),

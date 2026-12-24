@@ -99,25 +99,34 @@ def _on(conn: ConnectionRow, rows: Sequence[ConnectionToolRow]) -> dict[str, boo
     }
 
 
+async def _given(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: str | None
+) -> dict[str, list[AgentServer]]:
+    found: dict[str, list[AgentServer]] = {}
+    tools: dict[uuid.UUID, dict[str, bool]] = {}
+    for conn, held in await store.agent_connections(
+        session, tenant_id=tenant_id, agent_id=agent_id
+    ):
+        if conn.id not in tools:
+            rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+            tools[conn.id] = _on(conn, rows)
+        server = AgentServer(held.name, conn.url, conn, tools[conn.id], False)
+        found.setdefault(held.agent_id, []).append(server)
+    return found
+
+
 async def given_servers(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
 ) -> list[AgentServer]:
     """The connections given to an agent, paused ones too: the gate refuses those, in words."""
-    return [
-        AgentServer(
-            held.name,
-            conn.url,
-            conn,
-            _on(
-                conn,
-                await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id),
-            ),
-            False,
-        )
-        for conn, held in await store.agent_connections(
-            session, tenant_id=tenant_id, agent_id=agent_id
-        )
-    ]
+    return (await _given(session, tenant_id, agent_id)).get(agent_id, [])
+
+
+async def given_by_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> dict[str, list[AgentServer]]:
+    """`given_servers` of every agent of the workspace that was given any, by its id."""
+    return await _given(session, tenant_id, None)
 
 
 async def servers_of(
@@ -132,6 +141,7 @@ __all__ = [
     "AgentServer",
     "definition_may_hold",
     "definition_servers",
+    "given_by_agent",
     "given_servers",
     "servers_of",
 ]

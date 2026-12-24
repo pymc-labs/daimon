@@ -717,15 +717,19 @@ async def list_agents(
 
 
 async def agent_connections(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str | None
 ) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
-    """The connections given to a Managed Agents agent, by the agent's name for each."""
-    rows = await session.execute(
+    """The connections given to a Managed Agents agent, by the agent's name for each; those of
+    every agent of the workspace where `agent_id` is None."""
+    query = (
         select(Connection, ConnectionAgent)
         .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
-        .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
+        .where(ConnectionAgent.tenant_id == tenant_id)
         .order_by(ConnectionAgent.name)
     )
+    if agent_id is not None:
+        query = query.where(ConnectionAgent.agent_id == agent_id)
+    rows = await session.execute(query)
     return [
         (ConnectionRow.model_validate(conn), ConnectionAgentRow.model_validate(held))
         for conn, held in rows

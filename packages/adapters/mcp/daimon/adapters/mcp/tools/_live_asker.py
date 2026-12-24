@@ -27,7 +27,7 @@ from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.workflows.agent_step import StepLimits, running_step_limits
-from daimon.core.workflows.connected import run_turn
+from daimon.core.workflows.connected import turn_of_run
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -89,7 +89,7 @@ async def _step(
         return None
     held = None if auth.hold is None else auth.hold.channel_id
     async with runtime.session_factory() as session:
-        return Asking(await run_turn(session, step.work, agent.id, held=held), None, step)
+        return Asking(await turn_of_run(session, step.work, agent.id, held=held), None, step)
 
 
 async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:

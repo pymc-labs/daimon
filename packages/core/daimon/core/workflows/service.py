@@ -17,6 +17,7 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_servers import definition_servers, given_by_agent
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -240,9 +241,12 @@ def _rule_channels(spec: object) -> list[str | None]:
 
 async def _catalog(env: Env, spec: object) -> Catalog:
     channels = _rule_channels(spec)
+    async with env.sm() as session:
+        given = await given_by_agent(session, tenant_id=env.who.tenant_id)
 
     def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
-        servers = {s.name: s.url for s in agent.mcp_servers}
+        held = (*definition_servers(agent), *given.get(agent.id, ()))
+        servers = {s.name: s.address for s in held}
         lookups = [
             agent_rule_lookup(
                 env.sm,
@@ -267,6 +271,7 @@ async def _catalog(env: Env, spec: object) -> Catalog:
         spec=spec,
         rules_of=rules_of,
         default_agent=slug(default_agent_name(env.settings)),
+        given=given,
     )
 
 
@@ -380,8 +385,10 @@ async def publish_checks(
     listed = await env.agents() if env.agents is not None else ()
     if probe and spec is not None:
         default = slug(default_agent_name(env.settings))
+        async with env.sm() as session:
+            given = await given_by_agent(session, tenant_id=env.who.tenant_id)
         live, inputs, sign_in = await tool_catalogs.live_listing(
-            env.sm, env.settings, env.who.tenant_id, listed, spec, default
+            env.sm, env.settings, env.who.tenant_id, listed, spec, default, given
         )
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}

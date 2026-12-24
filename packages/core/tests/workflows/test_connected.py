@@ -8,11 +8,12 @@ import uuid
 from typing import Any
 
 import pytest
-from daimon.core.stores import workflow_proposals
+from daimon.core.stores import workflow_proposals, workflows
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
-from daimon.core.workflows import engine, runs
+from daimon.core.workflows import engine, runs, service
+from daimon.core.workflows.access import Who
 from daimon.core.workflows.action_step import ActionStepExecutor, send_approved
 from daimon.core.workflows.agent_step import LISTED_ONLY, proposer, work_decider
 from daimon.core.workflows.polls import PollFailed
@@ -264,3 +265,38 @@ async def test_a_change_through_a_connection_is_proposed_as_that_tool(
     assert [(p.tool, p.server_url, p.arguments) for p in proposals] == [
         ("docs/post", f"connection:{held.conn.id}", {"text": "hi"})
     ]
+
+
+@pytest.mark.parametrize(
+    ("tool_id", "args", "codes"),
+    [
+        ("docs/search", {"q": "x"}, []),
+        ("docs/search", {"q": 1}, ["bad_args"]),
+        ("docs/missing", {}, ["unknown_tool"]),
+    ],
+)
+async def test_publishing_checks_an_action_against_the_tools_an_admin_approved(
+    db_session: AsyncSession, tool_id: str, args: dict[str, Any], codes: list[str]
+) -> None:
+    nodes = _action(tool_id, args)
+    nodes["a"]["next"] = "f"
+    world, held, _ = await _scene(db_session, nodes | {"f": {"kind": "finish"}})
+
+    async def agents() -> list[Any]:
+        return [ma_agent(id=AGENT, name="helper", tenant_id=world.tenant_id)]
+
+    env = service.Env(
+        world.sm, world.settings, Who(world.tenant_id, world.owner), NOW, agents=agents
+    )
+    async with world.sm() as session:
+        flow = await workflows.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert flow is not None
+
+    document = dict(flow.draft_spec) | {"defaults": {"agent": "helper"}}
+    checked = await service.publish_checks(env, flow, document, probe=True)
+
+    found = [p.code for p in checked.errors if p.node == "a"]
+    assert found == codes, checked.errors
+    assert held.server.calls == [], "nothing is sent to check it"

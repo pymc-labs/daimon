@@ -12,6 +12,7 @@ from typing import Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_servers import AgentServer, definition_servers
 from daimon.core.config import Settings
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
@@ -20,7 +21,7 @@ from daimon.core.defaults.ma_index import (
     list_skills_strict,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
-from daimon.core.stores import web_people
+from daimon.core.stores import connections, web_people
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
 from daimon.core.turn.approvals import RuleLookup, rule_for
@@ -45,6 +46,8 @@ SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
 EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
 #: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
 RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
+#: The connections given to agents, by agent id (`agent_servers.given_by_agent`).
+Given = Mapping[str, Sequence[AgentServer]]
 
 
 class AgentOption(BaseModel):
@@ -88,10 +91,11 @@ def agent_name(agent: BetaManagedAgentsAgent) -> str:
     return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
 
 
-def agent_tool_ids(agent: BetaManagedAgentsAgent) -> list[str]:
-    """The `server/tool` ids of the agent's enabled MCP tools. A toolset on by default
-    enables tools it does not list, as run time reads it (`tool_client._enabled`), and
-    Managed Agents lists only the configured ones, so it adds `server/*`."""
+def agent_tool_ids(agent: BetaManagedAgentsAgent, given: Sequence[AgentServer] = ()) -> list[str]:
+    """The `server/tool` ids of the agent's enabled MCP tools, those of the connections `given`
+    to it included. A toolset on by default enables tools it does not list, as run time reads it
+    (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
+    `server/*`."""
     ids: list[str] = []
     for t in agent.tools:
         if t.type != "mcp_toolset":
@@ -99,7 +103,7 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent) -> list[str]:
         ids += [f"{t.mcp_server_name}/{c.name}" for c in t.configs if c.enabled is not False]
         if t.default_config.enabled is not False:
             ids.append(f"{t.mcp_server_name}/{ANY_TOOL}")
-    return ids
+    return ids + [f"{s.name}/{name}" for s in given for name, on in s.tools.items() if on]
 
 
 def names_skills(spec: object) -> bool:
@@ -118,15 +122,17 @@ async def tool_catalog(
     spec: object,
     rules_of: RulesOf | None = None,
     default_agent: str | None = None,
+    given: Given | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
-    closed). The skills are listed only when the spec names some, so a skills outage never
-    blocks a workflow that uses none."""
+    closed). `given` are the connections of its agents. The skills are listed only when the
+    spec names some, so a skills outage never blocks a workflow that uses none."""
     listed: Sequence[BetaManagedAgentsAgent] = await agents() if agents is not None else ()
     wanted = skills is not None and names_skills(spec)
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
-    tools = {agent_key(a): agent_tool_ids(a) for a in listed}
+    held_by = given or {}
+    tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ())) for a in listed}
     rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
     return catalog_of(
         policy,
@@ -135,13 +141,15 @@ async def tool_catalog(
         held,
         rules,
         default_agent=default_agent,
-        duplicate_servers={agent_key(a): d for a in listed if (d := _duplicates(a))},
+        duplicate_servers={
+            agent_key(a): d for a in listed if (d := _duplicates(a, held_by.get(a.id, ())))
+        },
     )
 
 
-def _duplicates(agent: BetaManagedAgentsAgent) -> frozenset[str]:
-    """The server names the agent attaches twice, which `ToolClient.server_url` cannot pick."""
-    names = [s.name for s in agent.mcp_servers]
+def _duplicates(agent: BetaManagedAgentsAgent, given: Sequence[AgentServer]) -> frozenset[str]:
+    """The server names the agent has twice, which `ToolClient.server_url` cannot pick."""
+    names = [s.name for s in (*definition_servers(agent), *given)]
     return frozenset(n for n in names if names.count(n) > 1)
 
 
@@ -264,11 +272,13 @@ async def live_listing(
     agents: Sequence[BetaManagedAgentsAgent],
     spec: Spec,
     default_agent: str | None,
+    given: Given,
 ) -> tuple[frozenset[str], dict[str, dict[str, JsonValue]], frozenset[str]]:
     """The live tools, their input schemas and the servers needing a sign-in, for the
     `Catalog`: each server an Action calls, listed with its agent's credential as the call
     sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
-    Actions unchecked; one that refuses the credential needs a sign-in."""
+    Actions unchecked; one that refuses the credential needs a sign-in. A connection answers
+    with the tools an admin approved, as they were then: the call itself checks for a change."""
     from daimon.core.mcp_server_url import ascii_mcp_url
     from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
     from daimon.core.workflows.action_step import ToolFailed
@@ -285,16 +295,25 @@ async def live_listing(
             continue
         server = step.tool.rpartition("/")[0]
         agent = by_key.get(agent_of(spec, step) or default_agent or "")
-        urls = [str(s.url) for s in agent.mcp_servers if s.name == server] if agent else []
+        servers = [*definition_servers(agent), *given.get(agent.id, ())] if agent else []
+        urls = [s.address for s in servers if s.name == server]
+        conn = next((s.connection for s in servers if s.name == server), None)
         if agent is None or len(urls) != 1 or is_daimon_server(server):
             live.add(step.tool)  # the validator names a tool the agent lacks
             continue
         if (agent.id, server) not in listings:
             listing: tuple[dict[str, JsonValue], ...] | None = None
             try:
-                token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
-                async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
-                    listing = await session.list_tools()
+                if conn is not None:
+                    async with sm() as db:
+                        rows = await connections.list_tools(
+                            db, tenant_id=tenant_id, connection_id=conn.id
+                        )
+                    listing = tuple(row.snapshot for row in rows if row.state == "approved")
+                else:
+                    token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
+                    async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
+                        listing = await session.list_tools()
             except McpCallError as err:
                 if err.kind == "refused" and err.status in (401, 403):
                     sign_in.add(server)

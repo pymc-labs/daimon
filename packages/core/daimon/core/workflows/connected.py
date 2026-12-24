@@ -72,7 +72,7 @@ async def given_name(
     return names[0] if len(names) == 1 else None
 
 
-async def run_turn(
+async def turn_of_run(
     session: AsyncSession, work: StepWork, agent_id: str, *, held: str | None = None
 ) -> AgentTurn:
     """The run as an agent's turn that nobody attends, for the account it runs as, where the
@@ -135,7 +135,7 @@ def behind_of(
     async def behind(call: ToolCall) -> Behind | str:
         agent_id = await agent_of()
         async with sm() as session:
-            turn = await run_turn(session, work, agent_id)
+            turn = await turn_of_run(session, work, agent_id)
         use = await agent_use(sm, settings, turn, now=datetime.now(UTC))
         if isinstance(use, Refused):
             return use.text
@@ -179,5 +179,5 @@ __all__ = [
     "behind_of",
     "given_address",
     "given_name",
-    "run_turn",
+    "turn_of_run",
 ]
