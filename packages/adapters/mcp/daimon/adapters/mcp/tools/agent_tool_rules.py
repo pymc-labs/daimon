@@ -16,6 +16,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_servers import servers_of
 from daimon.core.authz import Action, Place, authorize
+from daimon.core.channel_settings import rule_counts
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
 from daimon.core.stores import agent_tool_rules as store
@@ -83,8 +84,20 @@ async def _server_url(
     raise ToolError(f"Agent has no connection named {server!r}.")
 
 
-def _active(runtime: McpRuntime) -> bool:
+def _switched_on(runtime: McpRuntime) -> bool:
     return runtime.settings.tool_safety.enabled and runtime.settings.tool_safety.agent_rules
+
+
+async def _active(
+    runtime: McpRuntime, session: AsyncSession, tenant_id: uuid.UUID, rule: store.AgentToolRule
+) -> bool:
+    """Whether the rule counts: the two switches are on, or it is for a connection's tool."""
+    return await rule_counts(
+        session,
+        tenant_id=tenant_id,
+        server_url=rule.server_url,
+        tool_safety=_switched_on(runtime),
+    )
 
 
 async def _list(
@@ -101,7 +114,10 @@ async def _list(
         rows = await store.list_rules(
             session, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
         )
-    return {"rules": rows, "active": _active(runtime)}
+        counting = [
+            row.tool_key for row in rows if await _active(runtime, session, auth.tenant_id, row)
+        ]
+    return {"rules": rows, "active": _switched_on(runtime), "counting": counting}
 
 
 async def _set(
@@ -134,9 +150,10 @@ async def _set(
                 set_by=str(auth.account_id),
                 actor=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.TOOL_RULES)),
             )
+            active = await _active(runtime, session, auth.tenant_id, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": active}
 
 
 async def _clear(
@@ -176,9 +193,10 @@ async def _clear(
                 set_by=str(auth.account_id),
                 actor=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.TOOL_RULES)),
             )
+            active = await _active(runtime, session, auth.tenant_id, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": active}
 
 
 def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
