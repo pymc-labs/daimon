@@ -221,9 +221,9 @@ async def owner_turn(
 
 async def _set_in_own_turn(
     session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
-) -> bool:
-    """Whether the turn is a timer's that its person set in a turn of their own, which keeps the
-    yes they gave there."""
+) -> str:
+    """The thread a timer was set in, when its person set it in a turn of their own, whose yes it
+    keeps; empty for any other turn."""
     row = await get_running_wake_row(
         session,
         tenant_id=origin.tenant_id,
@@ -232,13 +232,14 @@ async def _set_in_own_turn(
         owner=origin.id.hex,
         now=now,
     )
-    return (
+    mine = (
         row is not None
         and set_by_person(row)
         and row.own_turn
         and row.requester_account_id == place.person
         and row.target_ma_agent_id == origin.responder_ma_agent_id
     )
+    return row.thread_id if row is not None and mine else ""
 
 
 async def _page_room(session: AsyncSession, origin: TurnOriginRow) -> RoomKind | None:
@@ -285,15 +286,16 @@ async def turn_of(
         )
     )
     keeps = person is not None and not common and not helps and place.held is None
-    conversation = keeps and (
-        began or (not place.attended and await _set_in_own_turn(session, origin, place, now=now))
+    timer = (
+        "" if began or place.attended else await _set_in_own_turn(session, origin, place, now=now)
     )
+    conversation = (origin.session_thread_id if began else timer) if keeps else ""
     return AgentTurn(
         place,
         agent_id,
         person,
-        origin.session_thread_id if conversation else "",
-        own=conversation and began and await own_turn(session, origin, now=now),
+        conversation,
+        own=bool(conversation) and began and await own_turn(session, origin, now=now),
         asked=began or page is not None or (helps and place.attended),
         common=common,
         page=page,

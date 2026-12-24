@@ -9,8 +9,8 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import agent_ownership
-from daimon.core._models import WebPerson
-from daimon.core.call_place import CallPlace
+from daimon.core._models import TaskContinuation, WebPerson
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
@@ -40,8 +40,10 @@ from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
+from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import (
     make_account,
+    make_task_continuation,
     make_platform_principal,
     make_tenant,
     make_web_person,
@@ -733,3 +735,51 @@ async def test_an_owner_with_two_logins_on_the_platform_still_ends_on(world: Wor
     async with world.sessions.begin() as s:
         await rule.end_on_for_owner(s, account_id=who)
     assert not _open(await world.ready()), "On was cleared, so the agent asks first"
+
+
+SETTING = "dm:setting"
+
+
+async def _timer_turn(world: World, *, own_turn: bool, running_in: str = "dm:fresh") -> AgentTurn:
+    """The turn of a timer that was set in the thread `SETTING` and runs in a new scope."""
+    now = datetime.now(UTC)
+    async with world.sessions.begin() as s:
+        made = await create_origin(
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, platform=world.platform,
+            parent_channel_id=running_in, thread_id=running_in, responder_ma_agent_id=AGENT,
+            responder_name="Analyst", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER, expires_at=now + timedelta(days=1),
+            now=now, sender_foreign=False, shared_channel=False, attended=False,
+        )  # fmt: skip
+        row = await make_task_continuation(
+            s, tenant_id=world.tenant.id, platform=world.platform, parent_channel_id=SETTING,
+            thread_id=SETTING, requester_account_id=world.asker.id,
+            requester_external_user_id="u1", target_ma_agent_id=AGENT, target_name="Analyst",
+            reason="timer", idempotency_key=uuid.uuid4(),
+        )  # fmt: skip
+        await s.execute(
+            update(TaskContinuation)
+            .where(TaskContinuation.id == row.id)
+            .values(
+                status="claimed",
+                lease_owner=made.id.hex,
+                started_at=now,
+                lease_expires_at=now + timedelta(minutes=5),
+                own_turn=own_turn,
+            )
+        )
+        place = of_turn(made, person=world.asker.id, asker_user_id=None, held=None)
+        return await rule.turn_of(s, made, place, now=now)
+
+
+async def test_a_timer_keeps_the_yes_of_the_turn_that_set_it(world: World) -> None:
+    """Claim 3: a timer runs in a new scope, and still has the yes of the conversation that set
+    it, but only if its person set it in a turn of their own."""
+    await world.set("agent_connections", "on")
+    setting = world.turn(conversation=SETTING).consent
+    assert setting is not None
+    await world.allow("mine", place=setting)
+    kept = await _timer_turn(world, own_turn=True)
+    assert _open(await world.ready(kept)), "the yes of the turn that set it"
+    handed_over = await _timer_turn(world, own_turn=False)
+    assert not _open(await world.ready(handed_over)), "a task another agent handed over"
