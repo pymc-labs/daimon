@@ -796,7 +796,7 @@ async def test_an_approved_card_does_not_run_after_the_operator_denied_the_tool(
     runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
     identity = await _credential(rig, card_id)
-    refusal = "an admin does not allow daimon-mcp/delete_allowance"
+    refusal = 'an admin does not allow "Remove a spending allowance"'
 
     with pytest.raises(ToolError, match=refusal):
         await _call(rig, identity, "delete_allowance", _ARGS)
