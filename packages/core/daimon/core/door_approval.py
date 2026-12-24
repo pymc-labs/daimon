@@ -116,6 +116,27 @@ def approval_refusal_message(reason: str) -> str:
     return APPROVAL_UNAVAILABLE
 
 
+def approval_refusal_notices() -> frozenset[str]:
+    """The copy an approval card may show after execution or admission is refused."""
+    special = (
+        "source_sealed",
+        "dm_source_shared",
+        "delivery_access_revoked",
+        "delivery_dm_grant",
+        "delivery_outsider",
+        "client_requester",
+        NO_COMPANY_EMAIL,
+        "team_left",
+    )
+    return frozenset(
+        (
+            APPROVAL_UNAVAILABLE,
+            *_APPROVAL_REFUSALS.values(),
+            *map(approval_refusal_message, special),
+        )
+    )
+
+
 _RUN = uuid.UUID("4124b746-bdf5-4cfd-a310-394a28b73487")
 _PROOF = uuid.UUID("ca9ad029-f598-4d55-95ca-7ca2b92dbbf0")
 

@@ -2500,7 +2500,6 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
-    from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn import persistence, run
     from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
@@ -2828,7 +2827,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
                     user_message="@Daimon Save this change",
                     direct_mention_message_id=MESSAGE,
                     mention_check=lambda: True,
-                    room_write=RoomWriteHost(setup.discord.reader, KnownName("Garden"), show),
+                    room_write=RoomWriteHost(setup.discord.reader, show),
                     cancel=cancel,
                     now=setup.clock.now,
                     lifecycle=Lifecycle(),
@@ -2883,7 +2882,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     notice = _text(transport.edits[-1])
     if action in {"approve", "repeat"}:
         assert results[0].get("isError") is not True
-        assert "Approved." not in notice and "at" in notice
+        assert "Approved." not in notice and ":F>" in notice
     if action == "repeat":
         assert results[1]["isError"] and results[1]["content"][0]["text"] == WRITE_ALREADY_DONE
         assert decisions[1]["result"] == "deny"

@@ -221,7 +221,6 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
-from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
@@ -1975,10 +1974,8 @@ class DaimonBot(commands.Bot):
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
 
-    def write_host(
-        self, place: discord.Thread | discord.DMChannel, author: discord.User | discord.Member
-    ) -> RoomWriteHost:
-        """Ask `author` about a data-server write with a card in the place they wrote in."""
+    def write_host(self, place: discord.Thread | discord.DMChannel) -> RoomWriteHost:
+        """Ask about a data-server write in the place the requester wrote in."""
         from daimon.core.config import DoorServer
         from daimon.core.door_issue import IssuedApproval
         from daimon.core.turn.posture import ToolConfirmationResult
@@ -1998,7 +1995,6 @@ class DaimonBot(commands.Bot):
 
         return RoomWriteHost(
             self._room_write_admission,
-            KnownName(author.display_name, author.name),
             wait,
             file_edits=self._file_edit_cards if isinstance(place, discord.DMChannel) else None,
         )
@@ -7311,9 +7307,7 @@ class DaimonBot(commands.Bot):
                     ),
                     active_turn_message_id=marked_message_id,
                     room_write=(
-                        self.write_host(thread, message.author)
-                        if direct_mention_message_id is not None
-                        else None
+                        self.write_host(thread) if direct_mention_message_id is not None else None
                     ),
                     direct_mention_message_id=origin.direct_mention_message_id,
                     mention_check=still_original,

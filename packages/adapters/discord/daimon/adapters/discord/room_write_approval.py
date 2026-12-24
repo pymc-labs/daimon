@@ -7,28 +7,32 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from weakref import WeakValueDictionary
 
 import aiohttp
 import structlog
 from daimon.adapters.discord.card import CardView, card_rows, notice_card
+from daimon.adapters.discord.embed import escape_markdown
 from daimon.adapters.discord.post_transport import discord_retry_after
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
-from daimon.core.config import DoorServer
+from daimon.core.config import DoorServer, card_reading
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_approval import (
     APPROVAL_UNAVAILABLE,
     WRITE_ALREADY_DONE,
     WRITE_CHECK_FIRST,
     approval_refusal_message,
+    approval_refusal_notices,
 )
 from daimon.core.door_execution import ExecutionRefused, Sessions
 from daimon.core.door_issue import WRITE_EXECUTION_REFUSALS, ApplyCardEvent, IssuedApproval
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_teams import TEAM_LEFT, TEAM_LEFT_NOTICE
 from daimon.core.door_write_face import (
+    CANCEL,
+    NO_UNDO,
     WAITING_APPROVAL_NOTICE,
     Card,
     Notice,
@@ -61,6 +65,14 @@ log = structlog.get_logger(__name__)
 
 _NOT_YOURS = "Only the person who asked can answer this."
 _ENDED = "This request has ended. Ask again."
+_ONLY = "Only"
+_CAN_ANSWER = "can answer"
+_ASKED_BY = "Asked by"
+_REQUEST = "Request"
+_PAGE = "Page"
+_ALREADY_HANDLED = Notice("Already handled.", "This request was not sent again.")
+_UNSENT = Notice("Nothing changed.", "Ask again if you still want this.")
+_DONE_FALLBACK = "Change saved"
 _CONTROL = re.compile(r"room-write:([0-9a-f]{32}):(approve|deny)")
 _DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
 _EDIT_BUDGET_S = 2.0
@@ -69,6 +81,36 @@ _SETTLEMENT_WATCH_S = 90
 _PAGE_UNITS = 3400
 _MAX_PAGES = 6
 _EDIT_RETRY_DELAYS_S = (0.25, 0.5, 1.0)
+
+# A plain value is Latin words and digits, one space apart, with only the marks that labels
+# may hold too, less the colon and slash. Discord formats none of them. A full stop only ends
+# a word, so nothing reads as a web address, and the start cannot open a list.
+_LETTER = "A-Za-z0-9À-ÖØ-öø-ſƠơƯưȘ-țḀ-ỿ"
+_WORD = rf"[{_LETTER},'’()&–—-]+\.?"
+_PLAIN = re.compile(rf"(?!\d+[.)](?: |$))(?=[{_LETTER}]){_WORD}(?: {_WORD})*")
+_DATE = re.compile(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)")
+# Text keeps its quotes when its reading looks like a typed value.
+_NOT_TEXT = frozenset(
+    map(
+        card_reading,
+        ("true", "false", "null", "none", "nil", "undefined", "empty", "nan", "inf", "infinity"),
+    )
+)
+_DIGIT_READING = card_reading("0123456789")
+assert _DIGIT_READING is not None
+_NOT_TEXT_NUMBER = re.compile(
+    rf"-?[{_DIGIT_READING}.,]+(?:e[–—-]?[{_DIGIT_READING}]+)?"
+    rf"|{card_reading('0x')}[{_DIGIT_READING}a-f]+"
+)
+_NUMBER_GLYPHS = re.compile(r"[IlO0-9.,-]+")
+_SCALAR = re.compile(r"true|false|null|-?\d+(?:\.\d+)?")
+# A phone may turn this many digits into a link to call.
+_PHONE = re.compile(r"(?:\d\D{0,2}){7}")
+# About two lines on a phone.
+_PLAIN_UNITS = 60
+# Discord allows 40 components. Nine are not fields: the container, the question, the page
+# line, who can answer, the warning, the separator, the button row and its two buttons.
+_FIELD_BLOCKS = 40 - 9
 
 
 class _Unshowable(ValueError):
@@ -151,6 +193,105 @@ def _words(text: str | Quote) -> str:
     return text
 
 
+def _escaped(text: str | Quote) -> str:
+    """Declared words as plain text. A label such as "1. Name" would start a numbered list."""
+    return re.sub(r"^(\d+)\.", r"\1\\.", escape_markdown(_words(text)))
+
+
+def _own_words(card: Card) -> re.Pattern[str]:
+    """Words of the card in any state. No plain value may hold them."""
+    texts = [
+        card.title,
+        card.done,
+        NO_UNDO,
+        CANCEL,
+        _ENDED,
+        _NOT_YOURS,
+        "Requester",
+        _ONLY,
+        _CAN_ANSWER,
+        _ASKED_BY,
+        _REQUEST,
+        _PAGE,
+        _DONE_FALLBACK,
+        WRITE_CHECK_FIRST,
+        WRITE_ALREADY_DONE,
+        TEAM_LEFT_NOTICE,
+        *approval_refusal_notices(),
+    ]
+    texts += [part.label for part in (*card.lines, *card.buttons)]
+    notices = write_notices("", 0, 0)
+    # The receipt's declared wording is in card.done. Its only fixed detail joins the time.
+    del notices["done"]
+    for notice in (*notices.values(), WAITING_APPROVAL_NOTICE, _ALREADY_HANDLED, _UNSENT):
+        texts += [notice.lead, notice.detail]
+    sentences = (part for text in texts for part in re.split(r"(?<=[.?!…])\s+", _words(text)))
+    words = {
+        reading
+        for sentence in sentences
+        if (reading := card_reading(sentence.rstrip(".?!…"), allow_unnamed=True))
+    }
+    return re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, words))})(?!\w)")
+
+
+def _is_calendar_date(text: str) -> bool:
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _without_dates(text: str) -> str:
+    """Keep false dates in the text so the phone number check still sees their digits."""
+    return _DATE.sub(lambda match: "" if _is_calendar_date(match[0]) else match[0], text)
+
+
+def _looks_typed(text: str, reading: str) -> bool:
+    reading = reading.rstrip(".,")
+    if reading in _NOT_TEXT:
+        return True
+    text = text.rstrip(".,")
+    # Require a written digit or only digit glyphs, except title-case words over two letters.
+    word_case = len(text) > 2 and text.isalpha() and text.istitle()
+    has_digit_glyphs = re.search(r"[0-9]", text) or (
+        _NUMBER_GLYPHS.fullmatch(text) and not word_case
+    )
+    return bool(has_digit_glyphs and _NOT_TEXT_NUMBER.fullmatch(reading))
+
+
+def _plain(value: Quote, own_words: re.Pattern[str]) -> str | None:
+    """A simple value as plain text, or None when it needs its box.
+
+    A recorded string has quotation marks in the box. Plain text drops them, so a string that
+    reads as a number, a truth value or nothing keeps its box.
+    """
+    if len(value.rows) != 1:
+        return None
+    shown = value.rows[0].removeprefix("┃ ")
+    is_text = shown.startswith('"')
+    if is_text:
+        text = shown[1:-1]
+        worded = re.search(r"[^\W\d]", text) or (_DATE.fullmatch(text) and _is_calendar_date(text))
+        if not worded or not _PLAIN.fullmatch(text):
+            return None
+    elif _SCALAR.fullmatch(shown):
+        text = shown
+    else:
+        return None
+    if _units(text) > _PLAIN_UNITS:
+        return None
+    reading = card_reading(text)
+    if (
+        reading is None
+        or (is_text and _looks_typed(text, reading))
+        or _PHONE.search(_without_dates(text))
+        or own_words.search(reading)
+    ):
+        return None
+    return f"\u2068{text}\u2069"
+
+
 def _units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
@@ -194,7 +335,7 @@ def _field_parts(label: str, value: Quote, first_budget: int, page_budget: int) 
     return parts
 
 
-def _split_pages(card: Card, page_budget: int) -> list[str]:
+def _split_private_pages(card: Card, page_budget: int) -> list[str]:
     title = f"**{discord.utils.escape_markdown(_words(card.title))}**"
     pages = [title]
 
@@ -223,21 +364,112 @@ def _split_pages(card: Card, page_budget: int) -> list[str]:
     return pages
 
 
-def _pages(card: Card, proof: UUID) -> list[str]:
-    pages = _split_pages(card, _PAGE_UNITS)
+def _private_pages(card: Card, proof: UUID) -> list[str]:
+    pages = _split_private_pages(card, _PAGE_UNITS)
     if len(pages) == 1:
         return pages
 
     def heading(number: int, total: int) -> str:
-        return f"Request {proof.hex[:8]}. Page {number} of {total}\n"
+        return f"{_REQUEST} {proof.hex[:8]}. {_PAGE} {number} of {total}\n"
 
-    pages = _split_pages(card, _PAGE_UNITS - _units(heading(_MAX_PAGES, _MAX_PAGES)))
+    pages = _split_private_pages(card, _PAGE_UNITS - _units(heading(_MAX_PAGES, _MAX_PAGES)))
     return [heading(number, len(pages)) + page for number, page in enumerate(pages, 1)]
 
 
+def _split_pages(card: Card, page_budget: int) -> list[list[str]]:
+    # The question leads every page, as a small heading like other Daimon cards.
+    title = f"### {_escaped(card.title)}"
+    room = page_budget - _units(title) - 2
+    pages = [[title]]
+
+    def used() -> int:
+        # Two more for a blank line, which separates fields that share a block.
+        return sum(_units(part) + 2 for part in pages[-1])
+
+    def append(part: str) -> None:
+        if _units(part) > room:
+            raise _Unshowable
+        if used() + _units(part) <= page_budget:
+            pages[-1].append(part)
+        else:
+            pages.append([title, part])
+
+    own_words = _own_words(card)
+    for line in card.lines:
+        # A plain value can hold no star, so only a label is bold.
+        label = f"**{_escaped(line.label)}**"
+        plain = _plain(line.value, own_words)
+        if plain is not None and _units(f"{label}\n{plain}") <= room:
+            append(f"{label}\n{plain}")
+            continue
+        field = f"{label}\n{_literal(line.value)}"
+        if _units(field) > room:
+            for part in _field_parts(label, line.value, page_budget - used(), room):
+                append(part)
+        else:
+            append(field)
+    if len(pages) > _MAX_PAGES:
+        raise _Unshowable
+    return pages
+
+
+def _pages(card: Card, proof: UUID) -> list[tuple[str, ...]]:
+    """The text blocks of each page: the question, the fields, and a page line if it needs one."""
+
+    def footer(number: int, total: int) -> str:
+        return f"-# {_REQUEST} {proof.hex[:8]}. {_PAGE} {number} of {total}"
+
+    pages = _split_pages(card, _PAGE_UNITS)
+    if len(pages) > 1:
+        pages = _split_pages(card, _PAGE_UNITS - _units(footer(_MAX_PAGES, _MAX_PAGES)) - 2)
+    blocks: list[tuple[str, ...]] = []
+    for number, (title, *fields) in enumerate(pages, 1):
+        size = max(1, -(-len(fields) // _FIELD_BLOCKS))
+        groups = ["\n\n".join(fields[at : at + size]) for at in range(0, len(fields), size)]
+        last = [footer(number, len(pages))] if len(pages) > 1 else []
+        blocks.append((title, *groups, *last))
+    return blocks
+
+
+def _posted_request(texts: Sequence[str]) -> tuple[tuple[str, ...], bool]:
+    """The request on a posted card, and whether the card is in the form that tags the asker.
+
+    A field starts with its bold label, so no value can start one of these later blocks.
+    Older cards held everything in one text, with the outcome after a blank line.
+    """
+    if not texts[0].startswith("### "):
+        return (texts[0].partition("\n\n")[0],), False
+    later = (
+        index
+        for index, text in enumerate(texts)
+        if text == NO_UNDO or text.startswith((f"-# {_ONLY} <@", f"-# {_ASKED_BY} <@"))
+    )
+    return tuple(texts[: next(later, len(texts))]), True
+
+
+def _tag(asker: str) -> str:
+    # From the recorded id, never a name. Every send and edit allows no mentions.
+    if not re.fullmatch(r"[0-9]{1,20}", asker):
+        raise _Unshowable
+    return f"<@{asker}>"
+
+
+def _outcome(notice: Notice) -> str:
+    if isinstance(notice.lead, Quote):
+        # The receiver's words are constrained like its labels. "at" would join a finished
+        # sentence to the time.
+        words = _escaped(notice.lead)
+        joined = "" if words.endswith((".", "!", "?")) else " at"
+        return f"**{words}**{joined} <t:{notice.when}:F>"
+    lead, *more = re.split(r"(?<=[.?!…]) ", notice.lead, maxsplit=1)
+    return "\n".join(filter(None, (f"**{lead}**" if lead else "", *more, notice.detail)))
+
+
 def _view(
-    page: str,
+    page: str | Sequence[str],
     *,
+    asker: str | None = None,
+    warning: str = "",
     notice: Notice | None = None,
     card: Card | None = None,
     proof: UUID,
@@ -245,6 +477,7 @@ def _view(
 ) -> discord.ui.LayoutView:
     controls: list[discord.ui.Button[discord.ui.LayoutView]] = []
     if card is not None:
+        warning = card.warning
         styles = {
             "primary": discord.ButtonStyle.success,
             "danger": discord.ButtonStyle.danger,
@@ -260,17 +493,32 @@ def _view(
                     label=label, style=styles[button.style], custom_id=control, disabled=not enabled
                 )
             )
-    if notice is not None:
-        lead = _literal(notice.lead) if isinstance(notice.lead, Quote) else notice.lead
-        detail = notice.detail
-        if notice.when is not None:
-            time_format = "F" if notice.detail == "at" else "R"
-            detail += f" <t:{notice.when}:{time_format}>"
-        page = "\n\n".join(filter(None, (page, lead, detail)))
+    if isinstance(page, str):
+        if notice is not None:
+            lead = _literal(notice.lead) if isinstance(notice.lead, Quote) else notice.lead
+            detail = notice.detail
+            if notice.when is not None:
+                time_format = "F" if notice.detail == "at" else "R"
+                detail += f" <t:{notice.when}:{time_format}>"
+            page = "\n\n".join(filter(None, (page, lead, detail)))
+        texts = [page]
+    else:
+        texts = list(page)
+        if notice is not None and card is not None and asker is not None:
+            texts.extend(
+                (
+                    f"-# {_ONLY} {_tag(asker)} {_CAN_ANSWER}. {notice.detail} <t:{notice.when}:R>",
+                    warning,
+                )
+            )
+        elif notice is not None:
+            texts.extend(
+                (warning, f"-# {_ASKED_BY} {_tag(asker)}" if asker else "", _outcome(notice))
+            )
     # Use the same unaccented container, separator and action row as the turn card.
     view = CardView(timeout=None)
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        discord.ui.TextDisplay(page)
+        *map(discord.ui.TextDisplay[discord.ui.LayoutView], filter(None, texts))
     )
     if controls:
         container.add_item(discord.ui.Separator())
@@ -294,11 +542,11 @@ def _stored_notice(
         if observation is not None and observation.check_before_retry:
             status = "unconfirmed"
         elif observation is not None and observation.already_handled:
-            return Notice("Already handled.", "This request was not sent again.")
+            return _ALREADY_HANDLED
         elif status == "pending":
             return Notice(_ENDED)
         elif status != "expired":
-            return Notice("Nothing changed.", "Ask again if you still want this.")
+            return _UNSENT
     elif status == "retired" or (after_restart and status == "claimed"):
         status = "unconfirmed"
     words = (
@@ -307,10 +555,9 @@ def _stored_notice(
         else None
     )
     notices = write_notices(
-        words.done if words is not None else "Change saved",
+        words.done if words is not None else _DONE_FALLBACK,
         int(row.expires_at.timestamp()),
         int(row.finished_at.timestamp()) if row.finished_at is not None else 0,
-        private=row.evidence.source.private,
     )
     if status == "expired" and row.answered_at is not None:
         return Notice("Expired", approval_refusal_message("expired"))
@@ -531,11 +778,13 @@ class RoomWriteApprovals:
     async def _show_notice(
         self,
         message: discord.Message,
-        page: str,
+        page: str | Sequence[str],
         proof: UUID,
         result: WriteProofRow | proofs.CardObservation | None,
         server: DoorServer,
         *,
+        asker: str | None,
+        warning: str,
         watching: bool = False,
         waiting: bool = False,
         refusal: str | None = None,
@@ -558,7 +807,7 @@ class RoomWriteApprovals:
             notice = _stored_notice(row, server, observation=observation)
         else:
             notice = Notice(_ENDED)
-        view = _view(page, notice=notice, proof=proof)
+        view = _view(page, asker=asker, warning=warning, notice=notice, proof=proof)
 
         async def edit() -> None:
             if self._may_edit():
@@ -748,7 +997,7 @@ class RoomWriteApprovals:
                 or len(message.components) != 1
                 or not isinstance(container := message.components[0], discord.Container)
                 or not container.children
-                or not isinstance(display := container.children[0], discord.TextDisplay)
+                or not isinstance(container.children[0], discord.TextDisplay)
             ):
                 return
 
@@ -756,16 +1005,19 @@ class RoomWriteApprovals:
             if observed is None or not self._may_edit():
                 return
             row, now = observed.row, observed.now
-            # Request pages use single newlines. The displayed outcome follows a
-            # blank line, including on cards posted before pagination labels.
-            page = display.content.partition("\n\n")[0]
-            current_text = display.content
-            has_controls = len(container.children) > 1
+            current_texts = [
+                item.content for item in container.children if isinstance(item, discord.TextDisplay)
+            ]
+            blocks, tagged = _posted_request(current_texts)
+            page = blocks if tagged else blocks[0]
+            warning = NO_UNDO if tagged and NO_UNDO in current_texts else ""
+            asker = row.platform_user_id if tagged else None
+            has_controls = any(isinstance(item, discord.ActionRow) for item in container.children)
 
             async def show(
                 observation: proofs.CardObservation, *, after_restart: bool = True
             ) -> None:
-                nonlocal current_text, has_controls
+                nonlocal current_texts, has_controls
                 latest = observation.row
                 server, digest = registered.get(latest.server, (None, None))
                 if digest != latest.evidence.attachment.registration_digest:
@@ -775,29 +1027,36 @@ class RoomWriteApprovals:
                     and server is None
                     and not has_controls
                     and latest.finished_at is not None
-                    and current_text.endswith(f"\n\nat <t:{int(latest.finished_at.timestamp())}:F>")
+                    and current_texts[-1].endswith(
+                        f" <t:{int(latest.finished_at.timestamp())}:F>"
+                        if tagged
+                        else f"\n\nat <t:{int(latest.finished_at.timestamp())}:F>"
+                    )
                 ):
                     # The original registration may be gone, but its receipt is still on the card.
                     return
                 notice = _stored_notice(
                     latest, server, after_restart=after_restart, observation=observation
                 )
-                view = _view(page, notice=notice, proof=latest.id)
-                text = next(
+                try:
+                    view = _view(page, asker=asker, warning=warning, notice=notice, proof=latest.id)
+                except _Unshowable:
+                    return
+                texts = [
                     item.content
                     for item in view.walk_children()
                     if isinstance(item, discord.ui.TextDisplay)
-                )
-                if text == current_text and not has_controls:
+                ]
+                if texts == current_texts and not has_controls:
                     return
 
                 async def edit() -> None:
-                    nonlocal current_text, has_controls
+                    nonlocal current_texts, has_controls
                     if self._may_edit():
                         await message.edit(
                             view=view, allowed_mentions=discord.AllowedMentions.none()
                         )
-                        current_text = text
+                        current_texts = texts
                         has_controls = False
 
                 await self._retry_edit(edit)
@@ -882,7 +1141,8 @@ class RoomWriteApprovals:
         receive = asyncio.get_running_loop().create_future()
         stop_task = asyncio.create_task(stopped.wait())
         message: discord.Message | None = None
-        posted_page = ""
+        posted_page: str | Sequence[str] = ""
+        asker = row.platform_user_id if isinstance(approval, ThreadApproval) else None
         posted_messages: list[discord.Message] = []
         posting_refused = False
         current = row
@@ -912,6 +1172,8 @@ class RoomWriteApprovals:
                     row.id,
                     observed,
                     server,
+                    asker=asker,
+                    warning=card.warning,
                     watching=True,
                     refusal=refusal,
                 )
@@ -955,6 +1217,8 @@ class RoomWriteApprovals:
                 row.id,
                 None if uncertain else observation or current_row,
                 server,
+                asker=asker,
+                warning=card.warning,
                 waiting=waiting,
                 refusal=shown_refusal,
             )
@@ -1010,7 +1274,15 @@ class RoomWriteApprovals:
             else:
                 if checked.row is not None and checked.row.status == "approved":
                     if message is not None:
-                        await self._show_notice(message, posted_page, row.id, checked.row, server)
+                        await self._show_notice(
+                            message,
+                            posted_page,
+                            row.id,
+                            checked.row,
+                            server,
+                            asker=asker,
+                            warning=card.warning,
+                        )
                     return None
                 if checked.row is not None and checked.row.status == "expired":
                     reason = "expired"
@@ -1022,10 +1294,17 @@ class RoomWriteApprovals:
             try:
                 # An unshowable card, or an uncertain first send, retires the committed
                 # row below, so it does not block this person's next request.
-                pages = _pages(card, row.id)
-                disabled = _view(pages[-1], notice=card.decision, card=card, proof=row.id)
+                pages = _private_pages(card, row.id) if asker is None else _pages(card, row.id)
+                disabled = _view(
+                    pages[-1],
+                    asker=asker,
+                    notice=card.decision,
+                    card=card,
+                    proof=row.id,
+                )
                 enabled = _view(
                     pages[-1],
+                    asker=asker,
                     notice=card.decision,
                     card=card,
                     proof=row.id,

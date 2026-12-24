@@ -79,7 +79,6 @@ from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
 from daimon.core.stores.mux_state import fixed_clock
-from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id
@@ -471,7 +470,6 @@ async def _issue(world: World, tool, arguments=ARGUMENTS, *, tool_use_id="ask"):
             tool_use_id=tool_use_id, server_name="tools", tool_name=tool, input=arguments
         ),
         turn_ends_at=asyncio.get_running_loop().time() + 30,
-        requester=KnownName("Garden"),
     )
 
 
@@ -1110,7 +1108,7 @@ async def test_a_private_card_is_refused_in_a_room(world):
                 cancel=asyncio.Event(),
                 recovery_lifecycle=lambda _: RecordingLifecycle(),
                 attended=True,
-                room_write=RoomWriteHost(world.discord.reader, KnownName("Garden"), wait),
+                room_write=RoomWriteHost(world.discord.reader, wait),
                 **mention,
             )
         return _decisions(world)[-1]
