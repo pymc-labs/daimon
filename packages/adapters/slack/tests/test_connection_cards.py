@@ -50,6 +50,7 @@ from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.testing.connection_server import (
     KEY,
     URL,
@@ -424,6 +425,10 @@ async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene
 async def test_a_later_person_signs_in_once(scene: Scene) -> None:
     scene.server.wants = "person"
     async with scene.runtime.sessionmaker.begin() as session:
+        await upsert_member(
+            session, tenant_id=scene.tenant_id, platform_user_id=MEMBER, is_admin=False,
+            is_guest=False, now=datetime.now(UTC),
+        )  # fmt: skip
         conn = await store.create_connection(
             session, tenant_id=scene.tenant_id, key="docs", name="Docs", url=URL,
             sign_in="person", signed_server=None, added_by=scene.accounts[ADMIN],
