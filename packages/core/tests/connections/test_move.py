@@ -61,6 +61,7 @@ from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, 
 from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .conftest import AGENT_ID, NOW
 
@@ -536,6 +537,18 @@ async def test_a_move_stopped_halfway_is_finished(install: Install) -> None:
     assert await install.sweep()
     assert install.servers() == []
     assert await install.held() == halfway, "one connection"
+
+
+async def test_without_a_public_address_the_agent_keeps_its_server(install: Install) -> None:
+    """Nothing could reach a connection there, so the move leaves the agent and says why."""
+    install.agent()
+    nowhere = install.deps.settings.model_copy(update={"mcp": McpSettings()})
+    install.deps = dataclasses.replace(install.deps, settings=nowhere)
+    with capture_logs() as logs:
+        assert await install.sweep(), "there is nothing to try again"
+    [skipped] = [each for each in logs if each["event"] == "connections.move_skipped"]
+    assert skipped["reason"] == "DAIMON_MCP__PUBLIC_URL is not set"
+    assert install.servers() and not await install.held()
 
 
 async def test_an_edit_at_that_moment_is_kept(install: Install) -> None:

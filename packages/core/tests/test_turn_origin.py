@@ -798,10 +798,10 @@ def test_an_isolated_agent_reads_of_connections_by_the_tools_it_has() -> None:
     assert "self_knowledge" not in controls, "it has no docs tools"
 
 
-def test_connections_are_unmentioned_by_default() -> None:
+def test_connections_are_on_by_default() -> None:
     row = _origin(attended=True)
     text = render_turn_origin(row, effective_is_admin=False, features=_features())
-    assert "onnection" not in text, "the workspace never turned connections on"
+    assert "connections" in _controls(text), "a workspace that chose nothing has them"
 
 
 def test_self_knowledge_on_points_the_agent_at_its_docs_tools() -> None:

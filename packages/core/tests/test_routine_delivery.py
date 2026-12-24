@@ -169,7 +169,13 @@ def test_routine_controls_say_only_that_some_connections_may_work() -> None:
 
 @pytest.mark.parametrize(
     ("connections", "agent", "expected"),
-    [("on", None, True), ("on", "on", True), ("on", "off", False), (None, "on", False)],
+    [
+        ("on", None, True),
+        ("on", "on", True),
+        ("on", "off", False),
+        (None, "on", True),
+        ("off", "on", False),
+    ],
 )
 async def test_a_routine_mentions_connections_only_where_its_agent_may_use_them(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
