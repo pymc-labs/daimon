@@ -1212,3 +1212,15 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
         )  # fmt: skip
     origin = await scene.turns.turn(dm=False)
     assert await sign_in("tickets") == NO_OWN_SIGN_IN, "the agent's own is, in a room too"
+
+
+async def test_a_skill_is_copied_only_from_a_connection_given_to_the_agent(scene: Scene) -> None:
+    """What an agent keeps, everyone who talks to it reads: never a person's own connection's."""
+    await scene.turns.turn()
+    await scene.allow()
+    runtime, auth = scene.turns.runtime, scene.identity()
+    ask = {"connection": "tracker", "skill": "notes"}
+    with pytest.raises(ToolError, match="given to this agent"):
+        await connection_use.copy_given_skill(runtime, auth, agent_id=AGENT, **ask)
+    with pytest.raises(ToolError, match="Ask that agent"):
+        await connection_use.copy_given_skill(runtime, auth, agent_id="agent_other", **ask)

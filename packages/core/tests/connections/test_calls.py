@@ -25,6 +25,7 @@ from daimon.core.connections.calls import (
     CallDeps,
     CallReason,
     call,
+    copy_skill,
     end_sign_in,
     list_knowledge,
     list_tools,
@@ -41,6 +42,7 @@ from daimon.core.connections.upstream import Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_agent_people, connector_tokens
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
@@ -611,26 +613,30 @@ async def test_skills_and_knowledge_follow_review_and_never_open_a_held_skill(
     await scene.share_with_everyone()
 
     held = await read_skill(scene.deps, scene.colleague, "docs", "notes")
+    held_copy = await copy_skill(scene.deps, scene.colleague, "docs", "notes")
     async with scene.sessions.begin() as session:
         await store.set_skill(
             session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
             uri=SKILL_URI, state="approved",
         )  # fmt: skip
     approved = await read_skill(scene.deps, scene.colleague, "docs", "notes")
+    copied = await copy_skill(scene.deps, scene.colleague, "docs", "notes")
     via_knowledge = await read_knowledge(scene.deps, scene.colleague, "docs", SKILL_URI)
     faq = await read_knowledge(scene.deps, scene.colleague, "docs", "docs://faq")
     listed = await list_knowledge(scene.deps, scene.colleague, await scene.reach(scene.colleague))
 
     assert isinstance(held, Refused) and "waiting for an admin" in held.text
     assert approved == SKILL_MD.decode(), "an approved skill is read"
+    assert held_copy == held, "a copy waits for review as a read does"
+    assert isinstance(copied, ServerSkill) and copied.files["SKILL.md"] == SKILL_MD, "all of it"
     assert isinstance(via_knowledge, Refused), "a skill's file is no knowledge"
     assert faq == "Ask us anything."
     assert listed == [("FAQ", "docs://faq")], f"knowledge lists no skill files, got {listed!r}"
     assert await scene.records() == [
         ("docs/read_knowledge", "ran"),
         ("docs/read_knowledge", "skill_waiting"),
-        ("docs/read_skill", "ran"),
-        ("docs/read_skill", "skill_waiting"),
+        *[("docs/read_skill", "ran")] * 2,
+        *[("docs/read_skill", "skill_waiting")] * 2,
     ], "a read is recorded under its own label, never without a tool"
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -12,12 +14,14 @@ from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools._words import admin_noun
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.agent_servers import servers_of
 from daimon.core.authz import Action, Place, authorize
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
 from daimon.core.stores import agent_tool_rules as store
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _PERSON_ONLY = (
     "Tool rules can only be changed by a person, from the CLI or the hub, "
@@ -67,13 +71,15 @@ async def _agent(runtime: McpRuntime, auth: AuthIdentity, name: str) -> BetaMana
     return agent
 
 
-def _server_url(agent: BetaManagedAgentsAgent, tool_key: str) -> str:
+async def _server_url(
+    session: AsyncSession, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, tool_key: str
+) -> str:
     server, sep, tool = tool_key.partition("/")
     if not sep or not server or not tool or "/" in tool:
         raise ToolError("tool_key must be exactly server/tool")
-    for entry in agent.mcp_servers:
+    for entry in await servers_of(session, tenant_id=tenant_id, agent=agent):
         if entry.name == server:
-            return entry.url
+            return entry.address
     raise ToolError(f"Agent has no connection named {server!r}.")
 
 
@@ -112,9 +118,9 @@ async def _set(
     channel = await _channel(runtime, auth, channel_id)
     _require_rule_access(auth, channel)
     agent = await _agent(runtime, auth, agent_name)
-    url = _server_url(agent, tool_key)
     try:
         async with runtime.session_factory.begin() as session:
+            url = await _server_url(session, auth.tenant_id, agent, tool_key)
             row = await store.set_rule(
                 session,
                 tenant_id=auth.tenant_id,
@@ -154,7 +160,11 @@ async def _clear(
                 tool_key=tool_key,
                 channel_id=channel,
             )
-            url = existing.server_url if existing is not None else _server_url(agent, tool_key)
+            url = (
+                existing.server_url
+                if existing is not None
+                else await _server_url(session, auth.tenant_id, agent, tool_key)
+            )
             row = await store.clear_rule(
                 session,
                 tenant_id=auth.tenant_id,

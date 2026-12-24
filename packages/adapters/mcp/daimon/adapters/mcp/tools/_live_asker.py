@@ -11,6 +11,7 @@ person's own message, from their coding tool, so their own sign-in may be used i
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -25,16 +26,19 @@ from daimon.core.connections.agent_use import AgentTurn, agent_chat_turn, routin
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.workflows.agent_step import StepLimits, running_step_limits
+from daimon.core.workflows.connected import turn_of_run
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True, slots=True)
 class Asking:
     """The agent's running turn. `turn.person` asks, None when nobody does; `origin` is the
-    turn's record, None outside a chat turn."""
+    turn's record, None outside a chat turn; `step` is the workflow step it runs, if one."""
 
     turn: AgentTurn
     origin: TurnOriginRow | None
+    step: StepLimits | None = None
 
 
 async def _agent_chat(
@@ -69,11 +73,32 @@ async def _agent_chat(
     return of_bound_key(auth.tenant_id, platform=app, person=person, room=room, held=None), True
 
 
+async def _step(
+    runtime: McpRuntime, auth: AuthIdentity, agent_id: uuid.UUID, run_id: uuid.UUID
+) -> Asking | None:
+    """The workflow step the credential is for, while it runs."""
+    step = await running_step_limits(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=auth.tenant_id,
+        run_id=run_id,
+        execution_id=auth.execution_id,
+    )
+    agent = await find_executing_agent(runtime, auth, agent_id)
+    if step is None or agent is None:
+        return None
+    held = None if auth.hold is None else auth.hold.channel_id
+    async with runtime.session_factory() as session:
+        return Asking(await turn_of_run(session, step.work, agent.id, held=held), None, step)
+
+
 async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
     """The agent's own turn; None for a caller that is no agent at work, such as an agent key
     held by a person or an operator."""
     if auth.chat_agent_id is None or auth.agent_id is not None or auth.is_operator:
         return None
+    if auth.workflow_run_id is not None:
+        return await _step(runtime, auth, auth.chat_agent_id, auth.workflow_run_id)
     async with runtime.session_factory() as session:
         place, origin = await placed_turn(runtime, auth, session=session)
         alone = auth.fire_bound or auth.eval_item_id is not None

@@ -375,6 +375,11 @@ async def step_refusal(
         return None if own else "This workflow step calls only its own tool."
     if auth.workflow_run_id is None or not auth.server_decides_step:
         return None
+
+    async def agent_id() -> str:
+        found = auth.chat_agent_id and await _derived_agent_id(runtime, auth, auth.chat_agent_id)
+        return found or ""  # no agent, so nothing is given to it
+
     step = await running_step_decider(
         runtime.session_factory,
         runtime.settings,
@@ -382,6 +387,7 @@ async def step_refusal(
         run_id=auth.workflow_run_id,
         execution_id=auth.execution_id,
         url=None,
+        agent_id=agent_id,
     )
     if step is None:
         return _NO_STEP

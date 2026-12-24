@@ -143,6 +143,21 @@ def test_mcp_and_custom_tools_get_humanized_names_and_verb_icons() -> None:
     ), "a custom tool named like a built-in is still humanized, not narrated"
 
 
+@pytest.mark.parametrize("through_search", [False, True])
+def test_a_connections_tool_is_shown_by_its_own_name_and_connection(through_search: bool) -> None:
+    """Never as Daimon's `use_tool`, and never with what the tool was sent."""
+    sent: dict[str, object] = {"connection": "Tracker", "tool": "search_issues"}
+    sent["arguments"] = {"query": "secret"}
+    name = "use_tool"
+    if through_search:
+        name, sent = "call_tool", {"name": name, "arguments": sent}
+    call = _call(name, type="agent.mcp_tool_use", server=DAIMON_SERVER_NAME, input=sent)
+    odd = _call("use_tool", type="agent.mcp_tool_use", server=DAIMON_SERVER_NAME)
+    assert format_tool_lines([call]) == ("🔍 Search issues (Tracker)",)
+    assert tool_label(call) == ("Search issues", "Tracker"), "the web app's words"
+    assert tool_label(odd) == ("Use tool", DAIMON_SERVER_NAME), "a call that names nothing"
+
+
 def test_tool_lines_never_show_arguments() -> None:
     """A tool line names the tool and never shows its arguments."""
     lines = format_tool_lines(

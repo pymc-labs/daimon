@@ -29,14 +29,22 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
-from daimon.core.connections.calls import ByAgent, CallDeps, Result
+from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
 from daimon.core.connections.decide import Via
+from daimon.core.connections.model import Reach
+from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_consents
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
 
 NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
+ANOTHER_AGENT = (
+    "A skill from a connection is added by the agent that was given it. Ask that agent in chat."
+)
+NOT_GIVEN = (
+    "Only a skill of a connection given to this agent can be added. An admin can give it one."
+)
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
 
 
@@ -80,18 +88,48 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
-    policy = runtime.settings.tool_safety
+    policy, listed = runtime.settings.tool_safety, None
+    if asking.step is not None:
+        policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    sources: list[_Approved] = []
+    for reach in use.usable:
+        only = None
+        if listed is not None:
+            only = frozenset(t.tool for t in listed if t.server == reach.handle)
+        if only is None or only:
+            using = _Approved(
+                deps, caller, reach, reach.handle,
+                only=only, runtime=runtime, auth=auth, asking=asking,
+            )  # fmt: skip
+            sources.append(using)
     return Found(
-        [
-            _Approved(deps, caller, reach, reach.handle, runtime=runtime, auth=auth, asking=asking)
-            for reach in use.usable
-        ],
+        sources,
         missing=use.missing,
         # In a room or before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.note else NONE,
         notes=tuple(filter(None, [use.note, await agent_note(runtime, auth)])),
     )
+
+
+async def copy_given_skill(
+    runtime: McpRuntime, auth: AuthIdentity, *, agent_id: str, connection: str, skill: str
+) -> ServerSkill:
+    """A skill of a connection given to the calling agent, for it to keep. Never one of a
+    person's own connection: what an agent keeps, everyone who talks to it reads."""
+    deps, asking = await _asks(runtime, auth)
+    if asking.turn.agent_id != agent_id:
+        raise ToolError(ANOTHER_AGENT)
+    reach = (await _use(deps, asking)).find(connection)
+    if not isinstance(reach, Reach):
+        raise ToolError(reach.text)
+    if not reach.given:
+        raise ToolError(NOT_GIVEN)
+    verdict = inner_verdict(deps.upstream.sessions, runtime.settings.tool_safety, asking.turn)
+    copied = await copy_skill(deps, ByAgent(asking.turn, verdict), connection, skill)
+    if not isinstance(copied, ServerSkill):
+        raise ToolError(copied.text)
+    return copied
 
 
 async def use_my_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> str:
@@ -130,6 +168,7 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 __all__ = [
     "NOT_AN_AGENT",
     "NOT_SET_UP",
+    "copy_given_skill",
     "look",
     "register_connection_use_tools",
     "use_my_connections_impl",

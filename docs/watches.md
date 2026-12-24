@@ -125,7 +125,9 @@ is the only thing that allows a poll. Each entry names a `server`, a `tool`, a
   server URL. URLs are compared in canonical form, never by server name.
 - Native entries must be `read_thread` or `read_channel` with credential
   `none`.
-- `agent` polls with the agent's stored key for that URL. `owner` polls with
+- `agent` polls with the agent's stored key for that URL. Where the agent was given a
+  [connection](connections.md#give-a-connection-to-an-agent) at that URL, the poll goes
+  through the connection instead, with its key and its reviewed tools. `owner` polls with
   the owner's own read-only key, sent once through the private
   `request_watch_credential` form.
 - `relay` polls a server attached through this Daimon's

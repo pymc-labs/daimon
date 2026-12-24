@@ -40,6 +40,7 @@ from daimon.core.config import (
     env_admits,
     load_settings,
 )
+from daimon.core.connections.deps import build as build_connections
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -2185,7 +2186,10 @@ async def run(
             else None,
             workflows.ProviderLaneTurn(dm_turn_deps),
         )
-        tool_client = McpToolClient(client, sm, settings, lane_turn.targets)
+        given = build_connections(
+            sessions=sm, client=client, fernet=push_resync_fernet, settings=settings
+        )
+        tool_client = McpToolClient(client, sm, settings, lane_turn.targets, given)
         workflow_engine = workflows.WorkflowEngine(
             sm,
             settings,
@@ -2197,6 +2201,7 @@ async def run(
                     tool_client,
                     collect_files=functools.partial(session_files, client),
                     skill_text=functools.partial(skill_text, client),
+                    targets=lane_turn.targets,
                 ),
                 "action": ActionStepExecutor(
                     sm,
@@ -2220,7 +2225,7 @@ async def run(
                 ),
                 **workflow_waits.executors(sm),
             },
-            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id),
+            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id, given),
             max_age=timedelta(seconds=scheduler_settings.max_age_s),
         )
 

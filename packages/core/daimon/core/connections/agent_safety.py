@@ -18,7 +18,6 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.call_place import of_turn
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions
@@ -29,19 +28,19 @@ from daimon.core.connections.agent_use import (
     AgentTurn,
     agent_use,
     pick,
-    turn_of,
+    turn_on_record,
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.words import USES
-from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
     decide_tool_call,
 )
 from daimon.core.turn.approvals import (
@@ -66,38 +65,49 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     tool reads is what an admin approved, never what its server says now."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
-        place = turn.place
         call = ToolCall(
             tool_use_id="connection",
             server_name=reach.handle,
             tool_name=tool.name,
             input=dict(arguments),
         )
-        rule, unread = await rule_for(
-            policy,
-            call,
-            agent_rule_lookup(
-                sessions,
-                tenant_id=place.tenant_id,
-                agent_id=turn.agent_id,
-                server_urls={reach.handle: reach.connection.url},
-                channel_id=channel_for_tool_rules(
-                    platform=place.platform, channel_id=place.room_id, private_dm_id=None
-                ),
-            ),
-        )
-        decided = decide_tool_call(
-            policy,
-            call,
-            attended=place.attended,
-            agent_rule=rule,
-            annotations=ToolAnnotations(read_only_hint=tool.reads),
-        )
-        if unread:
-            decided = read_error_verdict(decided, attended=place.attended)
-        return decided.outcome
+        return (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
 
     return verdict
+
+
+async def safety_of(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    reach: Reach,
+    call: ToolCall,
+    *,
+    reads: bool,
+) -> ToolVerdict:
+    """What `inner_verdict` finds for one call, with its reason."""
+    place = turn.place
+    rule, unread = await rule_for(
+        policy,
+        call,
+        agent_rule_lookup(
+            sessions,
+            tenant_id=place.tenant_id,
+            agent_id=turn.agent_id,
+            server_urls={reach.handle: reach.connection.url},
+            channel_id=channel_for_tool_rules(
+                platform=place.platform, channel_id=place.room_id, private_dm_id=None
+            ),
+        ),
+    )
+    decided = decide_tool_call(
+        policy,
+        call,
+        attended=place.attended,
+        agent_rule=rule,
+        annotations=ToolAnnotations(read_only_hint=reads),
+    )
+    return read_error_verdict(decided, attended=place.attended) if unread else decided
 
 
 async def connection_card(
@@ -167,13 +177,17 @@ def connection_card_lookup(
             return UNCHECKED
         now = datetime.now(UTC)
         async with sessions() as session:
-            origin = await get_live_origin(
-                session, origin_id=origin_id, tenant_id=tenant_id, platform=platform, now=now
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=held,
+                now=now,
             )
-            if origin is None:
-                return UNCHECKED
-            place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
-            turn = await turn_of(session, origin, place, now=now)
+        if found is None:
+            return UNCHECKED
+        origin, turn = found
         card = await connection_card(
             sessions, settings, turn, origin.responder_name, call, client=client, admin=admin
         )
@@ -188,4 +202,5 @@ __all__ = [
     "connection_card",
     "connection_card_lookup",
     "inner_verdict",
+    "safety_of",
 ]

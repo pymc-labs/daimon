@@ -323,7 +323,11 @@ class Rig:
 
 
 async def _make_rig(
-    sessions: async_sessionmaker[AsyncSession], *, attended: bool, private: bool = False
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    attended: bool,
+    private: bool = False,
+    record_platform: str = "discord",
 ) -> Rig:
     now = dt.datetime.now(dt.UTC)
     grant = f"grant-{uuid.uuid4()}"
@@ -337,7 +341,7 @@ async def _make_rig(
             session,
             tenant_id=tenant.id,
             account_id=account.id,
-            platform="discord",
+            platform=record_platform,
             parent_channel_id="channel-1",
             thread_id="dm:private" if private else "thread-1",
             responder_ma_agent_id=_MA_AGENT,
@@ -543,6 +547,23 @@ async def test_tools_list_is_cached_until_the_token_changes(rig: Rig) -> None:
     assert len(rig.upstream.raw_requests) == len(_UPSTREAM_WIRE)
     for sent, recorded in zip(rig.upstream.raw_requests, _UPSTREAM_WIRE, strict=True):
         compare_wire(sent, recorded)
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_web_chat_turn_reaches_its_connectors_and_asks_there(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], held: bool
+) -> None:
+    """The record says `web`, the credential the person's chat app. A held turn has no web chat."""
+    rig = await _make_rig(committing_sessionmaker, attended=True, record_platform="web")
+    claims = rig.claims(**({HOLD_CLAIM: {"channel_id": "channel-1"}} if held else {}))
+    listed = await rig.send("tools/list", claims=claims)
+    if held:
+        assert _result(listed)["tools"] == [], "a hold is for a chat channel, never the web"
+        return
+    assert [t["name"] for t in _result(listed)["tools"]] == ["read", "write"]
+    asked = _result(await rig.send("tools/call", {"name": "write", "arguments": {"text": "hi"}}))
+    assert rig.upstream.calls == [], "nothing runs before the press"
+    assert [card.platform for card in await _cards(rig)] == ["web"], f"asked in the chat: {asked}"
 
 
 async def test_an_unknown_tool_lists_once_more_then_refuses(rig: Rig) -> None:

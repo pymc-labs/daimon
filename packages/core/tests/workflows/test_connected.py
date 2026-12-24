@@ -1,0 +1,325 @@
+"""A run uses a connection given to its agent as it uses a server in the agent's definition, and
+only as the connection itself allows: a pause, a review and the call record hold there too."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+import pytest
+from daimon.core.stores import workflow_proposals, workflows
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.turn.approvals import unattended_decider
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.workflows import engine, runs, service
+from daimon.core.workflows.access import Who
+from daimon.core.workflows.action_step import ActionStepExecutor, send_approved
+from daimon.core.workflows.agent_step import LISTED_ONLY, AgentStepExecutor, proposer, work_decider
+from daimon.core.workflows.polls import PollFailed
+from daimon.core.workflows.tool_client import McpPollClient, McpToolClient
+from daimon.testing.given_connections import (
+    FakeServer,
+    GivenConnection,
+    give_connection,
+    tool,
+)
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.workflows import NOW, World, make_world
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .test_agent_step import Lane, completes
+
+AGENT = "agent_01Helper"
+TOOLS = [tool("search", reads=True, q="string"), tool("post", reads=False, text="string")]
+
+
+def _action(tool_id: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {"a": {"kind": "action", "tool": tool_id, "args": args}}
+
+
+async def _scene(
+    db_session: AsyncSession, nodes: dict[str, Any], **given: Any
+) -> tuple[World, GivenConnection, McpToolClient]:
+    """A flow whose agent has nothing in its definition and Docs as a given connection."""
+    world = await make_world(db_session, nodes, next(iter(nodes)))
+    await world.grant_all()
+    held = await give_connection(
+        world.sm,
+        world.settings,
+        tenant_id=world.tenant_id,
+        agent_id=AGENT,
+        server=FakeServer(TOOLS),
+        **given,
+    )
+    state = FakeMAState()
+    agent = ma_agent(id=AGENT, name="helper", tenant_id=world.tenant_id)
+    state.agents[AGENT] = agent.model_dump(mode="json")
+
+    async def targets(_: runs.StepWork) -> tuple[str, str]:
+        return AGENT, "env"
+
+    client = build_fake_anthropic(make_fake_ma_handler(state))
+    return world, held, McpToolClient(client, world.sm, world.settings, targets, held.deps)
+
+
+async def _act(world: World, tools: McpToolClient) -> dict[str, Any]:
+    """Run the flow's Action with the real executor; the step as it ended."""
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    action = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+    executors: dict[str, runs.StepExecutor] = {"action": action}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    return (await world.steps(run.id))["a"].model_dump()
+
+
+async def test_an_action_calls_a_given_connection_as_the_agent_and_it_is_recorded(
+    db_session: AsyncSession,
+) -> None:
+    world, held, tools = await _scene(
+        db_session, _action("docs/post", {"text": "hi"}), changes="allowed"
+    )
+
+    step = await _act(world, tools)
+
+    assert step["status"] == "succeeded", step
+    assert step["output"]["result"] == "found it", "the answer reads as an attached server's does"
+    assert held.server.calls == [("post", {"text": "hi"})]
+    assert held.server.keys == {"Bearer shared-key"}, "with the connection's own key"
+    assert await held.records() == [("docs/post", "ran")]
+
+
+@pytest.mark.parametrize(
+    ("closed", "reason", "says"),
+    [
+        ("pause", "paused", "is paused"),
+        ("reword", "tool_waiting", "waiting for an admin"),
+        ("ask", "nobody_here", "needs a person's approval"),
+    ],
+)
+async def test_an_action_is_refused_as_the_connection_refuses_and_nothing_goes_out(
+    db_session: AsyncSession, closed: str, reason: str, says: str
+) -> None:
+    world, held, tools = await _scene(
+        db_session,
+        _action("docs/post", {"text": "hi"}),
+        changes="ask" if closed == "ask" else "allowed",
+    )
+    if closed != "ask":
+        await getattr(held, closed)()
+
+    step = await _act(world, tools)
+
+    assert step["status"] == "failed" and says in step["error_message"], step
+    assert held.server.calls == []
+    assert await held.records() == [("docs/post", reason)]
+
+
+async def test_an_action_whose_change_got_no_answer_is_never_run_again(
+    db_session: AsyncSession,
+) -> None:
+    world, held, tools = await _scene(
+        db_session, _action("docs/post", {"text": "hi"}), changes="allowed"
+    )
+    held.server.drops = True
+
+    step = await _act(world, tools)
+
+    assert step["status"] == "unknown" and "may have happened" in step["error_message"], step
+
+
+@pytest.mark.parametrize("url", ["address", "definition"])
+async def test_an_approved_proposal_goes_to_the_given_connection(
+    db_session: AsyncSession, url: str
+) -> None:
+    """Also one approved while the server was still in the agent's definition."""
+    nodes = {"a": {"kind": "agent", "agent": "helper", "instructions": "Go", "writes": "propose"}}
+    world, held, tools = await _scene(db_session, nodes)
+    run = await world.run()
+
+    async def propose_and_send(work: runs.StepWork) -> engine.Outcome:
+        address = held.conn.url if url == "definition" else await tools.server_url(work, "docs")
+        assert address is not None, "the agent has it"
+        async with world.sm.begin() as session:
+            added = await workflow_proposals.add_proposal(
+                session, tenant_id=world.tenant_id, step_id=work.step.id, server_url=address,
+                tool="docs/post", arguments={"text": "hi"}, reason=None,
+            )  # fmt: skip
+            assert added is not None
+            await workflow_proposals.decide_proposals(
+                session, work.step.id, approved=[added[1].id], by=world.owner, now=NOW
+            )
+        sent = await send_approved(world.sm, world.settings, tools, work, NOW)
+        assert sent == (1, 0, 0), "a person's approval is the one the connection asks for"
+        return engine.Succeeded()
+
+    executors: dict[str, runs.StepExecutor] = {"agent": propose_and_send}
+    claimed = await world.claim(run.id, "a")
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+
+    assert held.server.calls == [("post", {"text": "hi"})]
+    assert await held.records() == [("docs/post", "ran")]
+
+
+async def test_a_poll_reads_through_a_given_connection_until_it_is_paused(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = {"tool": "search", "credential": "agent", "returns_chat": False}
+    listed = [entry | {"server": "https://docs.example.com/mcp"}]
+    monkeypatch.setenv("DAIMON_WATCHES__POLLABLE_TOOLS", json.dumps(listed))
+    world, held, tools = await _scene(db_session, _action("docs/search", {"q": "x"}))
+
+    async def agent_id(_: uuid.UUID, __: str) -> str:
+        return AGENT
+
+    polls = McpPollClient(tools.client, world.sm, world.settings, agent_id, held.deps)
+
+    polled = await polls.read(world.tenant_id, "helper", "docs/search", {"q": "x"})
+
+    assert polled.result == "found it" and polled.digest, "with the digest of what it read"
+    await held.pause()
+    with pytest.raises(PollFailed, match="paused"):
+        await polls.read(world.tenant_id, "helper", "docs/search", {"q": "x"})
+    assert held.server.calls == [("search", {"q": "x"})]
+
+
+def _use(tool_name: str, *, via: str = "use_tool", **arguments: str) -> ToolCall:
+    sent = {"connection": "Docs", "tool": tool_name, "arguments": arguments}
+    return ToolCall(tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name=via, input=sent)
+
+
+async def _decide(
+    world: World,
+    tools: McpToolClient,
+    *calls_: ToolCall,
+) -> tuple[list[ToolConfirmationResult], list[workflow_proposals.Proposal]]:
+    """What the running step's decider says of each call, as its Managed Agents session asks it."""
+    run = await world.run()
+    said: list[ToolConfirmationResult] = []
+
+    async def executor(work: runs.StepWork) -> engine.Outcome:
+        async def agent_id() -> str:
+            return AGENT
+
+        async def url_of(call: ToolCall) -> str | None:
+            return await tools.server_url(work, call.server_name or "")
+
+        propose = proposer(world.sm, work, url_of)
+        policy, wrap = await work_decider(
+            world.sm, world.settings, work, work.step.id, propose, agent_id
+        )
+        base = unattended_decider(policy, trusted_servers=frozenset({DAIMON_SERVER_NAME}))
+        decider = wrap(PolicyApproval(decide=base))
+        said.extend([await decider.decide(call) for call in calls_])
+        return engine.Succeeded()
+
+    claimed = await world.claim(run.id, "a")
+    executors: dict[str, runs.StepExecutor] = {"agent": executor}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    async with world.sm() as session:
+        return said, await workflow_proposals.proposals_of(session, claimed.step.id)
+
+
+def _step(**fields: Any) -> dict[str, Any]:
+    return {"a": {"kind": "agent", "agent": "helper", "instructions": "Go"} | fields}
+
+
+async def test_a_steps_tool_list_is_checked_on_the_tool_behind_use_tool(
+    db_session: AsyncSession,
+) -> None:
+    nodes = _step(tools=["docs/search"], writes="allow")
+    world, _, tools = await _scene(db_session, nodes, changes="allowed")
+    skill = ToolCall(
+        tool_use_id="t1",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="read_skill",
+        input={"connection": "Docs", "skill": "notes"},
+    )
+    overview = skill.model_copy(update={"tool_name": "what_can_i_use", "input": {}})
+
+    said, _ = await _decide(
+        world, tools, _use("search", q="x"), _use("post", text="hi"), skill,
+        skill.model_copy(update={"tool_name": "read_knowledge"}), overview,
+    )  # fmt: skip
+
+    assert [result.allow for result in said] == [True, False, False, False, True], said
+    assert all(LISTED_ONLY in str(result.deny_message) for result in said[1:4]), said
+
+
+@pytest.mark.parametrize(
+    ("listed", "told"), [("inherit", True), (["docs/search"], True), (["other/search"], False)]
+)
+async def test_a_step_is_told_of_the_connections_its_tools_reach(
+    db_session: AsyncSession, listed: Any, told: bool
+) -> None:
+    nodes = {"a": {"kind": "agent", "agent": "helper", "instructions": "Go", "tools": listed}}
+    world, _, tools = await _scene(db_session, nodes)
+    lane = Lane(world, [completes(None)])
+    claimed = await world.claim((await world.run()).id, "a")
+    agent = AgentStepExecutor(
+        world.sm, world.settings, lane, targets=tools.targets, clock=lambda: NOW
+    )
+    executors: dict[str, runs.StepExecutor] = {"agent": agent}
+
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+
+    [message] = lane.messages
+    assert message.startswith("<connections>\nYou have docs: use_tool to read.") is told, message
+
+
+async def test_a_listed_tool_of_a_paused_connection_is_refused(db_session: AsyncSession) -> None:
+    world, held, tools = await _scene(db_session, _step(tools=["docs/search"]))
+    await held.pause()
+
+    (said,), _ = await _decide(world, tools, _use("search", q="x"))
+
+    assert not said.allow and "is paused" in str(said.deny_message), said
+
+
+async def test_a_change_through_a_connection_is_proposed_as_that_tool(
+    db_session: AsyncSession,
+) -> None:
+    world, held, tools = await _scene(db_session, _step(writes="propose"))
+
+    (said,), proposals = await _decide(world, tools, _use("post", text="hi"))
+
+    assert not said.allow, "it waits for the step's reviewers"
+    assert [(p.tool, p.server_url, p.arguments) for p in proposals] == [
+        ("docs/post", f"connection:{held.conn.id}", {"text": "hi"})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool_id", "args", "codes"),
+    [
+        ("docs/search", {"q": "x"}, []),
+        ("docs/search", {"q": 1}, ["bad_args"]),
+        ("docs/missing", {}, ["unknown_tool"]),
+    ],
+)
+async def test_publishing_checks_an_action_against_the_tools_an_admin_approved(
+    db_session: AsyncSession, tool_id: str, args: dict[str, Any], codes: list[str]
+) -> None:
+    nodes = _action(tool_id, args)
+    nodes["a"]["next"] = "f"
+    world, held, _ = await _scene(db_session, nodes | {"f": {"kind": "finish"}})
+
+    async def agents() -> list[Any]:
+        return [ma_agent(id=AGENT, name="helper", tenant_id=world.tenant_id)]
+
+    env = service.Env(
+        world.sm, world.settings, Who(world.tenant_id, world.owner), NOW, agents=agents
+    )
+    async with world.sm() as session:
+        flow = await workflows.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert flow is not None
+
+    document = dict(flow.draft_spec) | {"defaults": {"agent": "helper"}}
+    checked = await service.publish_checks(env, flow, document, probe=True)
+
+    found = [p.code for p in checked.errors if p.node == "a"]
+    assert found == codes, checked.errors
+    assert held.server.calls == [], "nothing is sent to check it"
