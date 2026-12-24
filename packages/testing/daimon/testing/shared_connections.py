@@ -40,25 +40,23 @@ WAYS = (
     "approved run", "alone run", "alone read",
 )  # fmt: skip
 _ASKS, _NOBODY, _BY_NAME = "needs_make_change", "nobody_here", "needs_own_name"
-LEVEL_TABLE: dict[tuple[store.Level | None, store.ToolKind], dict[str, str]] = {
-    (level, kind): dict(zip(WAYS, codes, strict=True))
-    for (level, kind), codes in {
-        (None, "read"): ["tool_waiting"] * 10,
-        (None, "change"): ["tool_waiting"] * 10,
-        ("none", "read"): ["tool_off"] * 10,
-        ("none", "change"): ["tool_off"] * 10,
-        ("ask", "read"): [
-            "ran", "ran", "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
-        ],
-        ("ask", "change"): [
-            "ran", _ASKS, "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
-        ],
-        ("full", "read"): ["ran"] * 10,
-        ("full", "change"): [
-            "ran", _BY_NAME, "ran", "ran", "ran", "ran", "ran", "ran", "ran", _NOBODY,
-        ],
-    }.items()
+_CODES: dict[tuple[store.Level | None, store.ToolKind], list[str]] = {
+    (None, "read"): ["tool_waiting"] * 10,
+    (None, "change"): ["tool_waiting"] * 10,
+    ("none", "read"): ["tool_off"] * 10,
+    ("none", "change"): ["tool_off"] * 10,
+    ("ask", "read"): [
+        "ran", "ran", "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
+    ],
+    ("ask", "change"): [
+        "ran", _ASKS, "ran", _ASKS, "ran", _NOBODY, _NOBODY, "ran", _NOBODY, _NOBODY,
+    ],
+    ("full", "read"): ["ran"] * 10,
+    ("full", "change"): [
+        "ran", _BY_NAME, "ran", "ran", "ran", "ran", "ran", "ran", "ran", _NOBODY,
+    ],
 }  # fmt: skip
+LEVEL_TABLE = {tool: dict(zip(WAYS, codes, strict=True)) for tool, codes in _CODES.items()}
 
 
 def tool(name: str, *, reads: bool, **properties: str) -> dict[str, Any]:
@@ -134,8 +132,9 @@ class SharedConnection:
     async def set_level(self, name: str, level: store.Level) -> None:
         async with self.sessions.begin() as session:
             await store.set_tool(
-                session, **self._ids, name=name, level=level, by=self.admin, now=datetime.now(UTC)
-            )
+                session, tenant_id=self.conn.tenant_id, connection_id=self.conn.id, name=name,
+                level=level, by=self.admin, now=datetime.now(UTC),
+            )  # fmt: skip
 
     async def records(self) -> list[tuple[str, str]]:
         """Each recorded use: `connection/tool` and how it ended."""
