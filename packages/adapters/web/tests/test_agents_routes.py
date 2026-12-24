@@ -10,11 +10,8 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_changes, agent_editing, agent_skill_files
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.config import DoorServer, McpIdentitySettings, Settings
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_mcp_credentials as credentials_store
 from daimon.core.stores import platform_names
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
@@ -583,103 +580,19 @@ async def test_templates_are_blank_plus_the_marked_default_agents(
     assert missing.status_code == 404, "an unknown template is refused"
 
 
-async def test_the_owner_stores_and_removes_a_servers_token(
+async def test_an_agents_server_takes_no_token_from_the_web(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
+    """A key for a server is a connection's, never stored on the agent from this app."""
     server = {"type": "url", "name": "notes", "url": "https://notes.example.com/mcp"}
     agents, owner, _other = await _people(db_session, mcp_servers=[server])
     token = await _token(db_session_factory, owner)
-    owner_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
-
-    async def stored() -> list[str]:
-        async with db_session_factory() as db:
-            rows = await credentials_store.list_credentials(
-                db, tenant_id=owner.tenant_id, agent_id=owner_id
-            )
-        return [row.mcp_server_url for row in rows]
-
     async with _client(agents, owner.tenant_id, db_session_factory, token) as client:
-        saved = await client.put(
-            "/api/agents/ag_w/mcp/notes/token", json={"token": " secret "}, headers=_OWN
+        put = await client.put(
+            "/api/agents/ag_w/mcp/notes/token", json={"token": "secret"}, headers=_OWN
         )
-        after_save = await stored()
-        unknown = await client.put(
-            "/api/agents/ag_w/mcp/nope/token", json={"token": "x"}, headers=_OWN
-        )
-        removed = await client.delete("/api/agents/ag_w/mcp/notes/token", headers=_OWN)
-        after_remove = await stored()
-
-    assert saved.json() == {"ok": True} and after_save == ["https://notes.example.com/mcp"]
-    assert unknown.status_code == 404, "only a server the agent has can take a token"
-    assert removed.json() == {"ok": True} and after_remove == [], "removing it signs the agent out"
-
-
-async def test_reserved_server_token_put_refuses_after_resolution_but_delete_works(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    server = {"type": "url", "name": "orchard-ledger", "url": "https://elsewhere.example/mcp"}
-    agents, owner, other = await _people(db_session, mcp_servers=[server])
-    settings = Settings.model_validate(
-        {
-            "database": {"url": "postgresql+asyncpg://example:example@localhost/example"},
-            "mcp_identity": McpIdentitySettings(
-                servers=[
-                    DoorServer(
-                        name="orchard-ledger",
-                        url="https://orchard.example/mcp",
-                        issuer="daimon",
-                        audience="orchard-ledger",
-                        workspaces=["discord:1"],
-                        door={"tools": []},
-                    )
-                ]
-            ),
-        }
-    )
-    owner_token = await _token(db_session_factory, owner)
-    other_token = await _token(db_session_factory, other)
-    async with _client(
-        agents, owner.tenant_id, db_session_factory, owner_token, settings=settings
-    ) as client:
-        refused = await client.put(
-            "/api/agents/ag_w/mcp/orchard-ledger/token", json={"token": "synthetic"}, headers=_OWN
-        )
-        unknown = await client.put(
-            "/api/agents/ag_w/mcp/nope/token", json={"token": "synthetic"}, headers=_OWN
-        )
-        removed = await client.delete("/api/agents/ag_w/mcp/orchard-ledger/token", headers=_OWN)
-    async with _client(
-        agents, owner.tenant_id, db_session_factory, other_token, settings=settings
-    ) as client:
-        no_access = await client.put(
-            "/api/agents/ag_w/mcp/orchard-ledger/token", json={"token": "synthetic"}, headers=_OWN
-        )
-    async with db_session_factory() as db:
-        stored = await credentials_store.list_credentials(
-            db,
-            tenant_id=owner.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"),
-        )
-    assert refused.status_code == 422 and refused.json()["detail"] == (
-        "This connection isn’t ready yet. Nothing was changed."
-    )
-    assert unknown.status_code == 404
-    assert removed.status_code == 200
-    assert no_access.status_code in (403, 404)
-    assert stored == ()
-
-
-async def test_a_member_who_cannot_edit_cannot_store_a_token(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    server = {"type": "url", "name": "notes", "url": "https://notes.example.com/mcp"}
-    agents, owner, other = await _people(db_session, mcp_servers=[server])
-    token = await _token(db_session_factory, other)
-    async with _client(agents, owner.tenant_id, db_session_factory, token) as client:
-        refused = await client.put(
-            "/api/agents/ag_w/mcp/notes/token", json={"token": "x"}, headers=_OWN
-        )
-    assert refused.status_code in (403, 404), refused.text
+        gone = await client.delete("/api/agents/ag_w/mcp/notes/token", headers=_OWN)
+    assert (put.status_code, gone.status_code) == (404, 404), "no route stores or removes a key"
 
 
 _SKILL_MD = "---\nname: notes\ndescription: Take notes.\n---\nWrite them down.\n"
