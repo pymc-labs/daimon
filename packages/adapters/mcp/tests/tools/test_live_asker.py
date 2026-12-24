@@ -106,7 +106,7 @@ async def test_a_page_s_question_runs_for_its_viewer_in_the_page_s_own_room(
         ids = {"tenant_id": turns.tenant.id, "agent_id": AGENT}
         artifact = await artifact_pages.publish(
             session, account_id=turns.ben.id, is_admin=False, slug="report", title="Report",
-            html="<p>r</p>", change=PageChange(access="public" if page == "public" else None),
+            html="<p>r</p>", change=PageChange(access="public" if page == "public" else "workspace"),
             origin=None, new_link=False, now=datetime.now(UTC), limits=ArtifactPagesSettings(),
             **ids,
         )  # fmt: skip

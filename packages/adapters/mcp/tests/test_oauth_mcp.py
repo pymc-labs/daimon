@@ -44,11 +44,13 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import (
     ConnectorTokenRow,
     CredentialRequestRow,
@@ -931,7 +933,8 @@ async def test_a_connection_removed_while_signing_in_stores_no_grant(
 async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], answer: str
 ) -> None:
-    """Given to the agent, and the work started, when they come back; neither when they decline."""
+    """The agent may use it there, and the work starts, when they come back; neither when they
+    decline."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -950,7 +953,7 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
     )  # fmt: skip
     asker = Actor(Person(tenant.id, account.id, "discord", "requester-1", "g-1"), admin=True)
     agent = await anthropic.beta.agents.retrieve("ag_oauth")
-    card = await connect.propose(deps, asker, agent, url=_MCP_URL, name=None, conversation=None)
+    card = await connect.propose(deps, asker, url=_MCP_URL, name=None, conversation="dm:1")
     assert isinstance(card, connect.Proposed), card
     async with db_session_factory.begin() as session:
         row = await requests_store.create_credential_request(
@@ -975,14 +978,13 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
         page = await client.get(f"/oauth/mcp/callback?{answer}&state={state}")
 
     async with db_session_factory() as session:
-        given = await connections_store.agent_connections(
-            session, tenant_id=tenant.id, agent_id=agent.id
-        )
+        yes = ConsentKey(tenant.id, account.id, agent.id, "discord", "dm:1")
+        allowed = await connection_consents.held(session, yes, now=datetime.now(UTC))
         works = [work for _, _, work in await ready_turns(session)]
         after = await requests_store.peek_credential_request(session, token=row.token)
     assert after is not None
     if answer.startswith("code"):
         assert "Signed in to" in page.text and "go back to your chat" in page.text, page.text
-        assert len(given) == 1 and works == ["file this bug"] and after.outcome == "applied"
+        assert len(allowed) == 1 and works == ["file this bug"] and after.outcome == "applied"
     else:
-        assert "cancelled" in page.text and (given, works, after.outcome) == ([], [], "declined")
+        assert "cancelled" in page.text and (allowed, works, after.outcome) == ({}, [], "declined")
