@@ -126,6 +126,7 @@ CALLERS = {
     "core/connections/agent_safety.py",
     "core/connections/turn_line.py",
     "core/connections/given_context.py",
+    "core/connections/standing.py",
     "core/workflows/connected.py",
     "adapters/mcp/tools/connection_use.py",
     "adapters/mcp/tools/connections.py",
@@ -141,6 +142,7 @@ def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() ->
     assert _calling("connection_consents.held") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.allow") == {
         "core/connections/connect.py",
+        "core/connections/standing.py",
         "adapters/mcp/tools/connection_use.py",
     }
 
