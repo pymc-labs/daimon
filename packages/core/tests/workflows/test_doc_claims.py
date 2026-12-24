@@ -763,11 +763,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Everyone who can open the workflow can see it": _DATA_SEEN,
     "The room must also be one that only the team can read.": _DATA
     + "test_running_step_loses_only_its_changes",
-    "A step cannot send the same change twice": _DATA_AGAIN,
+    "In one try, a step cannot send the same change twice": _DATA_AGAIN,
     "If the answer is lost or unclear, the step is told": _DATA_AGAIN,
     "If a step fails after a change that may have been made": _DATA_RETRY,
-    "The run stops at that step until a person decides": _DATA_RETRY,
+    "Where it would have, the run stops at that step": _DATA_RETRY,
     "The same holds when a spending limit stops the step.": _DATA_RETRY,
+    "A loop that returns to the step can send the change again.": _DATA
+    + "test_a_loop_that_returns_to_a_step_sends_its_change_again",
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",

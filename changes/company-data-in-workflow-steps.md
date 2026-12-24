@@ -3,4 +3,5 @@
   that chats and routines follow. The person it runs for and the workflow's author
   must both have access. In a room only the team can read, a step can also change
   data with nobody confirming, but only what its scoped writes allow. An admin
-  approves each scope before it runs, and Daimon never repeats a change by itself.
+  approves each scope before it runs, and Daimon never retries a step by itself
+  after a change that may have been made.

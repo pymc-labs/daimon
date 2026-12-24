@@ -165,11 +165,14 @@ again to let a step use tools added to the server since.
 Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
 with no place, off Discord or off Claude.
 
-A step cannot send the same change twice, unless the first one certainly changed nothing.
-If the answer is lost or unclear, the step is told the change may have been made. If a step
-fails after a change that may have been made, Daimon does not run it again by itself. The run
-stops at that step until a person decides, and a For each item fails. The same holds when a
-spending limit stops the step.
+In one try, a step cannot send the same change twice, unless the first one certainly
+changed nothing. If the answer is lost or unclear, the step is told the change may have
+been made.
+
+If a step fails after a change that may have been made, Daimon does not retry it by itself.
+Where it would have, the run stops at that step until a person decides, and a For each item
+fails. The same holds when a spending limit stops the step. A loop that returns to the step
+can send the change again.
 
 ## Trust outside input
 
