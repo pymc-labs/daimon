@@ -31,6 +31,7 @@ from daimon.core.defaults import reconcile_agents
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
@@ -848,7 +849,7 @@ async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
             await agent_editing.update_agent(
                 deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
             )
-        assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
+        assert str(raised.value) == DOOR_CONNECTION_REFUSAL
         assert raised.value.kind == "invalid"
         assert updates == []
     else:
@@ -900,7 +901,7 @@ async def test_conflict_retry_rechecks_a_reserved_pair_against_the_fresh_agent(
         client=build_no_retry_anthropic(router.dispatch),
         settings=door_settings("orchard-ledger"),
     )
-    with pytest.raises(AgentEditError, match="This connection isn’t ready yet"):
+    with pytest.raises(AgentEditError, match="People reach it as a connection"):
         await agent_editing.update_agent(
             deps,
             actor=actor,
@@ -957,4 +958,4 @@ async def test_creation_refuses_a_reserved_connection_before_provider_write(
     )
     with pytest.raises(AgentEditError) as caught:
         await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=False)
-    assert str(caught.value) == "This connection isn’t ready yet. Nothing was changed."
+    assert str(caught.value) == DOOR_CONNECTION_REFUSAL

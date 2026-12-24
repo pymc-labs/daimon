@@ -5946,7 +5946,7 @@ async def test_a_refused_update_moves_to_no_other_provider(
     runtime = _runtime(client, session_factory=db_session_factory)
     if door:
         runtime.settings.mcp_identity = _door_identity()
-    with pytest.raises(ToolError, match="This connection isn’t ready yet" if door else "reserved"):
+    with pytest.raises(ToolError, match="People reach it as a connection" if door else "reserved"):
         await _update_agent_impl(
             runtime,
             auth_identity(account_id, tenant_id),

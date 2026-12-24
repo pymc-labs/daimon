@@ -527,7 +527,7 @@ async def test_agents_spec_refuses_a_reserved_connection_before_writing(
         "tools:\n  - {type: mcp_toolset, mcp_server_name: orchard-ledger}\n"
     )
 
-    with pytest.raises(SpecError, match="This connection isn’t ready yet. Nothing was changed."):
+    with pytest.raises(SpecError, match="People reach it as a connection"):
         if action == "create":
             await agents_create(rt=runtime, console=console, path=spec_path)
         else:
