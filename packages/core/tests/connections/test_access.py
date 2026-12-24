@@ -262,22 +262,23 @@ async def test_everyone_here_is_the_team_and_not_a_guest(
     assert await agents_shared(s, w.member, now=NOW) == {shared_agent}
 
 
-SLACK_GUESTS = [("member", False), ("guest", True), ("not listed", None), ("row from before", None)]
+GUESTS = [("member", False), ("guest", True), ("not listed", None), ("row from before", None)]
 
 
-@pytest.mark.parametrize(("who", "recorded"), SLACK_GUESTS)
-async def test_on_slack_everyone_here_is_what_the_member_list_says_is_not_a_guest(
-    committing_sessionmaker: Sessions, who: str, recorded: bool | None
+@pytest.mark.parametrize("platform", ["slack", "teams"])
+@pytest.mark.parametrize(("who", "recorded"), GUESTS)
+async def test_everyone_here_is_what_the_member_list_says_is_not_a_guest(
+    committing_sessionmaker: Sessions, who: str, recorded: bool | None, platform: str
 ) -> None:
     """A guest of the workspace, in one channel or several, and a person the list does not
     know or does not say about, reach nothing through an everyone share; one named still does."""
     s = committing_sessionmaker
     async with s.begin() as session:
-        tenant = await make_tenant(session, platform="slack", workspace_id="T_ACCESS")
+        tenant = await make_tenant(session, platform=platform, workspace_id="T_ACCESS")
         adder = await _person(session, tenant.id, tenant, None)
         account = await make_account(session, tenant=tenant)
         await make_platform_principal(
-            session, platform="slack", external_id="U_PERSON", tenant=tenant, account=account
+            session, platform=platform, external_id="U_PERSON", tenant=tenant, account=account
         )
         if who != "not listed":
             await workspace_members.upsert_member(
@@ -297,7 +298,7 @@ async def test_on_slack_everyone_here_is_what_the_member_list_says_is_not_a_gues
             session, tenant_id=tenant.id, agent_id=shared_agent, audience="everyone",
             state="approved", requested_by=adder.account_id,
         )  # fmt: skip
-    person = Person(tenant.id, account.id, "slack", "U_PERSON", None)
+    person = Person(tenant.id, account.id, platform, "U_PERSON", None)
     team = who == "member"
 
     reached = [r.connection.key for r in await reachable(s, person, now=NOW)]

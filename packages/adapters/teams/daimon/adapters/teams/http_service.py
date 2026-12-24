@@ -50,6 +50,7 @@ from daimon.adapters.teams.here import show_here
 from daimon.adapters.teams.identity import GraphSource
 from daimon.adapters.teams.installations import TeamInstalls
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TimedSender
+from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
 from daimon.adapters.teams.memory import show_memory
 from daimon.adapters.teams.model_search import AGENT_DATASET, THREAD_DATASET
 from daimon.adapters.teams.model_search import results as search_results
@@ -308,6 +309,12 @@ def create_teams_http_service(
 
     teams_tenant = derive_tenant_uuid(platform="teams", workspace_id=settings.tenant_id)
 
+    members = TeamMembers(
+        runtime.sessionmaker,
+        sdk_roster(teams_app),
+        tenant_id=teams_tenant,
+        entra_tenant_id=settings.tenant_id,
+    )
     installs = TeamInstalls(
         runtime.sessionmaker,
         groups,
@@ -315,6 +322,7 @@ def create_teams_http_service(
         entra_tenant_id=settings.tenant_id,
         alert_url=runtime.settings.ops.alert_webhook_url,
         reprovision=lambda: turns.reprovision(),  # Built below.
+        teams_changed=members.wake,
     )
 
     files = ChannelFiles(SharePoint(graph), groups)
@@ -446,6 +454,7 @@ def create_teams_http_service(
         react=react,
         feed=feed,
         team_channels=billing_panel.sdk_team_channels(teams_app),
+        members=members,
         routine_poster=routine_poster(runtime.sessionmaker, results, platform="teams"),
         workflow_poster=lambda outputs: make_teams_workflow_poster(
             runtime.sessionmaker,
@@ -479,6 +488,7 @@ def create_teams_http_service(
     feedback = TeamsFeedback(runtime, direct, spawn=spawn)
     teams_app.on_message(turns.handle_message)
     teams_app.on_install_add(installs.on_install)
+    teams_app.on_conversation_update(members.on_conversation_update)
     if subscriptions is not None:
         watched = subscriptions
 

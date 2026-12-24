@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from time import monotonic
 from typing import Any, cast
+from urllib.parse import unquote
 
 import httpx
 from daimon.testing.sim._rate_limit import RollingWindow
@@ -15,6 +16,15 @@ from daimon.testing.sim.network import Handler, StrictFake
 HOST = "smba.trafficmanager.net"
 _CARD = "application/vnd.microsoft.card.adaptive"
 _CONVERSATION = r"/[^/]+/v3/conversations/([^/]+)"
+
+
+def roster_member(
+    user_id: str, *, name: str = "", role: str | None = "user", tenant: str | None = None
+) -> dict[str, Any]:
+    """One person of a roster, by Entra id. `role` is Teams' `userRole`: documented as the
+    person's role in the conversation, "user" or "guest" as Teams answers."""
+    member = {"id": f"29:{user_id}", "aadObjectId": user_id, "name": name}
+    return member | ({"userRole": role} if role else {}) | ({"tenantId": tenant} if tenant else {})
 
 
 def _card_words(card: Any) -> list[str]:  # noqa: ANN401  # Adaptive Card JSON
@@ -54,6 +64,10 @@ class BotFrameworkAPI(StrictFake):
         for verb in ("PUT", "DELETE"):
             self.route(verb, f"{_CONVERSATION}/activities/([^/]+)/reactions/([^/]+)", self._react)
         self.route("GET", f"{_CONVERSATION}/members/([^/]+)", self._member)
+        #: Each team's roster, by team id; a team not here refuses the read, as Teams does
+        #: once the bot is out of it.
+        self.rosters: dict[str, list[dict[str, Any]]] = {}
+        self.route("GET", f"{_CONVERSATION}/pagedMembers", self._roster)
         # A team without its Entra group: Graph reads (history, files) are skipped.
         self.route("GET", r"/[^/]+/v3/teams/([^/]+)", self._team)
 
@@ -83,6 +97,19 @@ class BotFrameworkAPI(StrictFake):
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         member = {"id": "29:member", "aadObjectId": match[2], "tenantId": self.tenant}
         return httpx.Response(200, json=member | {"userRole": "user"})
+
+    def _roster(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        """Documented: 50 to 500 people a page and a token while there are more:
+        https://learn.microsoft.com/microsoftteams/platform/bots/how-to/get-teams-context"""
+        roster = self.rosters.get(unquote(match[1]))
+        if roster is None:
+            return self.refuse(403, "The bot is not part of the conversation roster.")
+        size = max(50, min(500, int(request.url.params.get("pageSize", "200"))))
+        start = int(request.url.params.get("continuationToken", "0"))
+        page: dict[str, Any] = {"members": roster[start : start + size]}
+        if start + size < len(roster):
+            page["continuationToken"] = str(start + size)
+        return httpx.Response(200, json=page)
 
     def texts(self, start: int = 0) -> list[str]:
         """What the person sees, activity by activity: the text, else the cards' words."""

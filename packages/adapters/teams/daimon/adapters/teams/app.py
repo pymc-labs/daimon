@@ -91,6 +91,7 @@ from daimon.adapters.teams.lifecycle import (
     retry_hint,
     send_error_details,
 )
+from daimon.adapters.teams.member_sync import TeamMembers
 from daimon.adapters.teams.names import remember_inbound
 from daimon.adapters.teams.output_delivery import TeamsOutputDelivery
 from daimon.adapters.teams.participation import TeamsParticipation
@@ -458,6 +459,7 @@ class TeamsApp:
         react: React | None = None,
         feed: ActivityFeed | None = None,
         team_channels: TeamChannels | None = None,
+        members: TeamMembers | None = None,
     ) -> None:
         teams = runtime.settings.teams
         if teams is None:
@@ -502,6 +504,9 @@ class TeamsApp:
         # Lists each team's channels under it every few hours; None lists nothing.
         self._team_channels = team_channels
         self._channel_listing: asyncio.Task[None] | None = None
+        # Reads who is in each team, and who is a guest; None leaves it unrecorded.
+        self._members = members
+        self._member_rounds: asyncio.Task[None] | None = None
         self.outputs = TeamsOutputDelivery(
             runtime=runtime, sender=self._sender, spawn=self.spawn, files=channel_files
         )
@@ -625,6 +630,10 @@ class TeamsApp:
                     )
                     self._channel_listing = asyncio.create_task(
                         listing, name="teams.channel-listing"
+                    )
+                if self._members is not None:
+                    self._member_rounds = asyncio.create_task(
+                        self._members.run(should_stop=lambda: self.draining), name="teams.members"
                     )
                 if self._subscriptions is not None:
                     self._renewals = asyncio.create_task(
@@ -939,6 +948,7 @@ class TeamsApp:
             self._reclaimer,
             self._renewals,
             self._channel_listing,
+            self._member_rounds,
         )
         for poller in pollers:
             if poller is not None:

@@ -215,6 +215,14 @@ async def member_role_ids(
     return None if row is None or row[0] is None else tuple(row[0])
 
 
+async def list_member_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> frozenset[str]:
+    """Everyone the mirror lists in the workspace."""
+    rows = await session.scalars(
+        select(WorkspaceMember.platform_user_id).where(WorkspaceMember.tenant_id == tenant_id)
+    )
+    return frozenset(rows)
+
+
 async def member_is_guest(
     session: AsyncSession, *, tenant_id: uuid.UUID, user_id: str
 ) -> bool | None:

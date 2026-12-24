@@ -17,7 +17,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class MemberState:
     """A listed member: their admin flag and, where the platform has them, role ids (Discord)
-    and whether they are a guest of the workspace (Slack).
+    and whether they are a guest of the workspace (Slack, Teams).
 
     None for either means the platform does not say, so a change leaves the stored value alone.
     """
