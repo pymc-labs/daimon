@@ -553,14 +553,19 @@ async def test_without_a_public_address_the_agent_keeps_its_server(install: Inst
     assert install.servers() and not await install.held()
 
 
-@pytest.mark.parametrize("why", ["failed", "isolated"])
-async def test_a_turn_of_an_agent_not_moved_keeps_its_server_and_key(
-    install: Install, why: str
-) -> None:
+async def test_an_isolated_agent_s_server_moves_too(install: Install) -> None:
+    """It has the tools for connections, so nothing keeps a server on it."""
     install.agent()
     await install.key("k")
-    if why == "isolated":
-        install.state.agents[AGENT_ID]["metadata"][MA_METADATA_KEY_ISOLATED] = "true"  # type: ignore[index]
+    install.state.agents[AGENT_ID]["metadata"][MA_METADATA_KEY_ISOLATED] = "true"  # type: ignore[index]
+    assert await install.sweep()
+    [conn] = await install.held()
+    assert install.servers() == [] and conn.url == URL
+
+
+async def test_a_turn_of_an_agent_not_moved_keeps_its_server_and_key(install: Install) -> None:
+    install.agent()
+    await install.key("k")
     install.on_update = lambda: httpx.Response(400, json={"error": {"type": "x", "message": "no"}})
     agent = await move.before_turn(
         BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),

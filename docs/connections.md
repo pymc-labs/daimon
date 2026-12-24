@@ -151,7 +151,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-A tool set to Ask first always shows a card before each use, with the tool, the connection and what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
+A tool set to Ask first shows a card before each use, with the tool, the connection and what is sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
 
 An admin or the agent's owner chooses Ask first or Blocked, an operator with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
@@ -179,7 +179,7 @@ The coding tool then calls `what_can_i_use` to see the connections it reaches, w
 
 Some connections ask each person to sign in with their own account. The first use from a coding tool answers with a sign-in link, for that person alone, for ten minutes.
 
-In chat, a person asks Daimon to sign them in or out, and gets a button only they can use.
+In chat, a person asks Daimon to sign them in or out, on a button only they can use.
 
 <!-- knowledge: web -->
 The web app's chat shows no card. Daimon gives a link that opens the request on the Connections tab, and the chat goes on after it.

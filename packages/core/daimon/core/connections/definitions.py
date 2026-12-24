@@ -21,7 +21,6 @@ from daimon.core.connector_relay import Connector, connectors_of, harness_connec
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
 from daimon.core.defaults.rename_agents import agent_scope
-from daimon.core.features.model_input import is_isolated
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED
 from daimon.core.mcp_connection_names import definition_may_hold
@@ -66,10 +65,9 @@ def outside_servers(
     agent: BetaManagedAgentsAgent, settings: Settings, record: AgentSpec | None = None
 ) -> list[Server]:
     """The servers that move out of the agent's definition; `record` is its record where Daimon
-    keeps it. None where Daimon has no public address, as nothing could reach a connection there,
-    nor for an isolated agent, which has none of Daimon's tools."""
+    keeps it. None where Daimon has no public address, as nothing could reach a connection there."""
     public = settings.mcp.public_url
-    if public is None or is_isolated(agent):
+    if public is None:
         return []
     found: list[Server] = []
     for server in agent.mcp_servers:
