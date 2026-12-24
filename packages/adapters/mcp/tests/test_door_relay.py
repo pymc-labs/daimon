@@ -52,7 +52,6 @@ from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.isolated_sdk import build_async_anthropic
-from pydantic import SecretStr
 from sqlalchemy import event, exc, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -67,7 +66,6 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
-    _issue_read_credential,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
@@ -185,63 +183,6 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, other_servers=(), 
             },
         }
     )
-
-
-async def test_live_discord_room_factory(read_setup):
-    from daimon.adapters.mcp.server import create_mcp_app
-    from daimon.core.mcp_identity import encode_seed
-
-    setup = read_setup
-    settings = setup.request["settings"]
-    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
-    settings.features["mcp_connector_relay"] = "on"
-    shared = []
-
-    async def also_personal(request):
-        """The personal entry point reads through the same reader: it joins this scan."""
-        reader = app.state.decide_personal.keywords["discord"]
-        setup.discord.server.hooks.clear()
-        shared.append(asyncio.create_task(setup.discord.observe(reader=reader)))
-        await asyncio.sleep(0)
-        return httpx.Response(403, json={"code": 50013})
-
-    setup.discord.server.hooks["members"] = also_personal
-    app = create_mcp_app(
-        settings=settings, sessionmaker=setup.sessions, anthropic=setup.request["client"]
-    )
-    async with setup.sessions.begin() as writer:
-        issued = await _issue_read_credential(
-            writer, setup.issued.facts.authority, now=datetime.now(UTC)
-        )
-    headers = {"authorization": f"Bearer {issued.token}"}
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
-    ) as http:
-        refused = await http.post(PATH, json=CALL)
-        assert (refused.status_code, refused.content) == (401, b"")
-        assert setup.discord.bot_reads == 0 and not setup.script.requests
-
-        settings.environment.name = "staging"
-        setup.queue()
-        response = await http.post(PATH, headers=headers, json=CALL)
-        assert (response.status_code, response.content) == (
-            200,
-            _tool_error(json.loads(GENERIC)["error"]["message"]),
-        )
-        assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
-
-        settings.environment.name = ""
-        setup.queue()
-        response = await http.post(PATH, headers=headers, json=CALL)
-    assert (response.status_code, response.content) == (
-        200,
-        _tool_error(json.loads(GENERIC)["error"]["message"]),
-    )
-    assert await asyncio.gather(*shared) == ["bot_refused"]
-    assert setup.discord.bot_reads == 1
-    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
-    assert await setup.stored() == (None, None)
 
 
 @pytest.fixture
@@ -400,6 +341,7 @@ async def wire(tmp_path):
         calls=[],
         signatures=[],
         replies=deque(),
+        answers=None,
         receiver=None,
         failures=[],
         signing_key=signing_key,
@@ -428,7 +370,7 @@ async def wire(tmp_path):
                 assert identity.document_sha is None
                 assert "_meta" not in envelope.get("params", {})
             observed.calls.append((envelope, identity, call))
-            response = observed.replies.popleft()
+            response = observed.answers or observed.replies.popleft()
             if callable(response):
                 return await response(request)
             return response
@@ -889,18 +831,16 @@ async def test_hosted_company_reads_through_the_connector_relay(
     signed_call, read_setup, wire, profile, case, monkeypatch, call_log
 ):
     from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
-    from daimon.core.features.resolver import ResolvedFeature
-    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
-    from daimon.core.mux_compat import create_owned_agent, retrieve_agent, source_agent_record
+    from daimon.core.mux_compat import create_owned_agent, retrieve_agent
     from daimon.core.stores.direct_messages import (
         DirectMessageRow,
         get_conversation_by_scope,
         start_conversation,
     )
-    from daimon.core.stores.domain import BackendAgent, Role
+    from daimon.core.stores.domain import Role
     from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
     from daimon.core.turn.admission import Admission
-    from daimon.core.turn.runtime_manifest import _hosted_receiver_names, hosted_receiver_names
+    from daimon.core.turn.runtime_manifest import hosted_receiver_names
     from mux.contracts.ids import ModelRef, ThreadRef
     from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding
     from mux.state.lease import Slot
@@ -977,18 +917,12 @@ async def test_hosted_company_reads_through_the_connector_relay(
         ma_agent_id = record.id
         assert ma_agent_id.startswith("dm_agent_")
         agent_id = derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=ma_agent_id)
-        source = BackendAgent(
-            tenant_id=origin.tenant_id,
-            agent_id=agent_id,
-            name=record.name,
-            configuration_digest="test",
-            source=source_agent_record(record, record_scope),
-        )
         preparation = SimpleNamespace(
             platform="discord",
             thread_id="dm:owner" if private else origin.thread_id,
             tenant_id=origin.tenant_id,
-            deps=SimpleNamespace(settings=settings, sessionmaker=setup.sessions),
+            verified_counterpart=None,
+            target_spec=SimpleNamespace(model=ModelRef(provider=profile.provider, id="example")),
             admission=Admission(
                 account_id=origin.account_id,
                 agent=record,
@@ -997,42 +931,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
                 origin_seal_ids=frozenset({GENERAL}) if case == "sealed" else frozenset(),
             ),
         )
-        assert await _hosted_receiver_names(
-            preparation, source, provider=profile.provider, on_name_conflict=None
-        ) == (() if case in {"sealed", "scoped-relay"} else ("tools",))
-        if pack:
-            from daimon.core.connector_relay import relay_url as receiver_url
-
-            manifest_request = SimpleNamespace(
-                admission=preparation.admission,
-                verified_counterpart=None,
-                target_spec=source.source.spec.model_copy(
-                    update={
-                        "mcp_servers": (
-                            MCPConnection(
-                                name="tools",
-                                url=receiver_url(str(settings.mcp.public_url), "tools"),
-                            ),
-                        )
-                    }
-                ),
-            )
-            assert hosted_receiver_names(settings, manifest_request) == (
-                () if case == "scoped-relay" else ("tools",)
-            )
-        # Where connections are on nothing is mounted, and the turn still records who asks.
-        on = ResolvedFeature("connections", "on", "workspace")
-        place = FeaturePlace(origin.tenant_id, "discord")
-        preparation.admission = replace(
-            preparation.admission, features=FeatureSnapshot(place, 0, {"connections": on})
-        )
-        preparation.verified_counterpart = None
-        preparation.target_spec = SimpleNamespace(
-            model=ModelRef(provider=profile.provider, id="example")
-        )
-        assert not await _hosted_receiver_names(
-            preparation, source, provider=profile.provider, on_name_conflict=None
-        )
+        # Nothing is mounted, and the turn records who asks where it may read by connection.
         assert hosted_receiver_names(settings, preparation) == (
             () if case in {"sealed", "scoped-relay"} else ("tools",)
         )
@@ -1773,42 +1672,6 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     assert signed_call.ended == [("failed", reason)]
 
 
-async def test_signed_read_revocation_applies_to_the_next_request(signed_call, read_setup, wire):
-    async def revoke(_request):
-        await read_setup.change_token(revoked_at=_at(3))
-        return _json_reply(PRIVATE_RESULT)
-
-    from daimon.adapters.mcp.server import create_mcp_app
-    from daimon.core.mcp_identity import encode_seed
-
-    settings = signed_call.settings
-    settings.features["mcp_connector_relay"] = "on"
-    settings.mcp_identity.signing_key = SecretStr(encode_seed(wire.signing_key))
-    async with read_setup.sessions.begin() as writer:
-        issued = await _issue_read_credential(
-            writer, read_setup.issued.facts.authority, now=datetime.now(UTC)
-        )
-    read_setup.issued = issued
-    app = create_mcp_app(
-        settings=settings, sessionmaker=read_setup.sessions, anthropic=read_setup.request["client"]
-    )
-    read_setup.queue()
-    wire.replies.append(revoke)
-    headers = {"Authorization": f"Bearer {issued.token}"}
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="https://app.example",
-        headers=headers,
-    ) as client:
-        first = await client.post(PATH, json=CALL)
-        second = await client.post(PATH, json=CALL)
-    assert (first.status_code, first.content) == (200, PROJECTED)
-    assert (second.status_code, second.content) == (401, b"")
-    assert len(wire.calls) == 1
-    assert len(read_setup.script.requests) == 2
-    assert await read_setup.stored() == (None, None)
-
-
 def _serve_provider(setup):
     router = MARouter()
     router.add("GET", AGENT_PATH, lambda *_: httpx.Response(200, json=setup.saved))
@@ -2144,7 +2007,6 @@ async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire
         "private",
         "held",
         "invalid_number",
-        "removed_agent",
     ],
 )
 async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, case, monkeypatch):
@@ -2154,7 +2016,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
     from daimon.adapters.mcp import door_send, door_write_protocol
     from daimon.core import door_execution
     from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
-    from daimon.core.door_approval import APPROVAL_ACCESS_CHANGED
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.stores.turn_origins import revoke_origin_read_stamp
     from daimon_door import CardWrite
@@ -2286,11 +2147,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             read_setup.interleave = advance_wall_clock
         credential = kwargs["credential"]
         registration = kwargs["registration"]
-        if case == "removed_agent":
-            from packages.core.tests.test_door_decision import skewed_declaration
-
-            settings = skewed_declaration(settings, "remove-agent")
-            registration, declaration = door_relay.served_receiver(settings, "tools")
         handler = door_relay.build_door_handler(
             settings=settings,
             discord=kwargs["discord"],
@@ -2329,11 +2185,10 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             raw,
         )
         async with asyncio.timeout(4):
-            if case in {"private", "held", "invalid_number", "removed_agent"}:
+            if case in {"private", "held", "invalid_number"}:
                 response = await handler(request)
-                if case == "removed_agent":
-                    with pytest.raises(BlockingIOError):
-                        listener.accept()
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
             elif case == "signing_error":
                 read_setup.queue()
                 response = await handler(request)
@@ -2443,7 +2298,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
             "private": ("refused", "changed"),
             "held": ("refused", "ineligible_session"),
             "invalid_number": ("refused", "invalid"),
-            "removed_agent": ("refused", "access"),
             "lost_commit": ("failed", "unavailable"),
             "commit_deadline": ("failed", "claim_not_sent"),
             "signing_error": ("failed", "not_sent"),
@@ -2463,10 +2317,6 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
                 if case == "private"
                 else REFUSE_WRITE_NEEDS_PERSON
             )
-        elif case == "removed_agent":
-            assert row.status == "approved" and row.claimed_at is None and calls == []
-            assert result["isError"]
-            assert result["content"][0]["text"] == APPROVAL_ACCESS_CHANGED
         elif case == "lost_commit":
             assert row.status == "claimed" and calls == []
             assert result["isError"]

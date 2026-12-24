@@ -3,6 +3,7 @@ place opens more of it."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from aiohttp import web
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core import door_routine
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import declared, review
 from daimon.core.connections.agent_use import OFF
@@ -60,7 +62,14 @@ from packages.core.tests.test_signed_evidence import (
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
-from .test_door_relay import CALL, PATH, PRIVATE_ERROR, PRIVATE_RESULT, RESULT, _json_reply
+from .test_door_relay import (
+    CALL,
+    PATH,
+    PRIVATE_ERROR,
+    PRIVATE_RESULT,
+    RESULT,
+    _json_reply,
+)
 from .test_door_relay import signed_call as signed_call
 from .test_door_relay import wire as wire
 from .test_personal_decision import evidence_time as evidence_time
@@ -171,6 +180,7 @@ async def both(evidence_time: None, signed_call: Any, read_setup: Any, wire: Any
             now=datetime.now(UTC),
             session_kind=setup.issued.credential.session_kind,
         )
+    setup.issued = issued
     router = MARouter()
     router.add("GET", r"/v1/agents$", lambda *_: list_response([setup.saved]))
     router.add("GET", AGENT_PATH, lambda *_: httpx.Response(200, json=setup.saved))
@@ -206,6 +216,47 @@ async def test_the_connection_answers_what_the_address_answers(
     new = await both.connection(reply=_reply(body, connection=True) if body else _broken)
     assert both.sent() == ["read"]
     assert new == old
+
+
+async def test_the_app_reads_the_room_from_discord_itself_once_for_both_doors(both: Both) -> None:
+    """The app's own reader asks Discord about its configured servers only, and the personal
+    door joins a scan that is running."""
+    discord, shared = both.setup.discord, []
+
+    async def also_personal(request: Any) -> Any:
+        if "limit" not in request.url.params:
+            return None  # one person looked up, not a scan of the room's readers
+        reader = both.app.state.decide_personal.keywords["discord"]
+        shared.append(asyncio.create_task(discord.observe(reader=reader)))
+        await asyncio.sleep(0)
+        return httpx.Response(403, json={"code": 50013})
+
+    discord.server.hooks["members"] = also_personal
+    both.settings.environment.name = "staging"
+    assert (await both.connection())["content"][0]["text"] == REFUSE_NO_ELIGIBLE_SPACE
+    assert discord.bot_reads == 0, "a lane bot reads only its configured servers"
+
+    both.settings.environment.name = ""
+    assert (await both.connection())["content"][0]["text"] == REFUSE_NO_ELIGIBLE_SPACE
+    assert await asyncio.gather(*shared) == ["bot_refused"]
+    assert discord.bot_reads == 1
+    assert {discord.server.reads[part] for part in ("guild", "channels", "threads")} == {1}
+    assert both.sent() == [] and await both.setup.stored() == (None, None)
+
+
+async def test_a_credential_revoked_during_a_read_makes_no_other(both: Both) -> None:
+    async def revoke(_request: Any) -> Any:
+        await both.setup.change_token(revoked_at=datetime.now(UTC))
+        return _reply(RESULT, connection=True)
+
+    assert not (await both.connection(reply=revoke))["isError"]
+    assert both.sent() == ["read"]
+    transport = httpx.ASGITransport(app=both.app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
+        headers = {"authorization": f"Bearer {both.token}"}
+        for path in ("/mcp", PATH):
+            assert (await http.post(path, headers=headers, json=CALL)).status_code == 401
+    assert both.sent() == [] and await both.setup.stored() == (None, None)
 
 
 @pytest.mark.parametrize("read_setup", [None, True], indirect=True, ids=["reads", "with-change"])
