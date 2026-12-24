@@ -105,7 +105,13 @@ Who reads the room also counts:
 
 Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin asks an agent in chat to let a connection work in rooms that people from outside read. Anyone there can then use it. Such a room uses nobody's own account.
 
-A routine, a timer, a watch or a workflow has nobody there to ask, so it uses only connections that need no question. A timer you set yourself also keeps the answer you gave in that conversation. In a thread several people share on OpenAI, Gemini or OpenRouter, and in a page's question to an agent, nobody's own account is used.
+A routine, a watch or a workflow has nobody there to ask. It uses what needs no question, and asks its owner once, by private message, for each connection of theirs it needs. That yes lasts until the owner stops it, and a change to the task asks again. A watch is made on a connection only in its owner's own message, a workflow gets its yes when published, and a timer you set yourself keeps your answer. If the owner loses the connection or leaves, the task stops using it and the owner, or the admins, are told once.
+
+<!-- knowledge: web -->
+A routine's or a workflow's page lists what it uses, with **Stop**. The owner's own change on the web keeps the yes.
+<!-- /knowledge -->
+
+In a thread several people share on OpenAI, Gemini or OpenRouter, and in a page's question to an agent, nobody's own account is used.
 
 Before each message Daimon tells the agent which connections it can use there. The short context Daimon asks a server for before a message follows the same rules. Pausing a connection, or a tool that waits for review, stops every use until an admin acts. While a connection's tool runs, the chat shows the connection's name and the tool. The agent can also [add a skill](mcp-skills.md) from a shared connection.
 
