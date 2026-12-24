@@ -18,7 +18,7 @@ from cryptography.fernet import InvalidToken
 from daimon.core.connections import definitions, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
-from daimon.core.connections.model import Changes, GivenTo, Person, SignIn, ToolKind
+from daimon.core.connections.model import GivenTo, Person, SignIn, ToolKind
 from daimon.core.connections.move import (
     APPROVE_FOR,
     Place,
@@ -249,7 +249,6 @@ class Planned:
     sign_in: SignIn
     """How everyone gets in; `own` says that some people's own sign-ins move beside a key."""
     own: bool
-    changes: Changes
     tools: tuple[tuple[str, ToolKind, moved.Level], ...] | None
     """Each tool, read or change, and what the definition says of it; None with no answer."""
     sign_in_again: tuple[str, ...]
@@ -326,7 +325,6 @@ async def _planned(
         url=server.url,
         sign_in=look.sign_in,
         own=bool(saved.holders) and saved.sign_in != "person",
-        changes=changes,
         tools=tools,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)
