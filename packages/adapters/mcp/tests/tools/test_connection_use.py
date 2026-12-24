@@ -76,6 +76,7 @@ from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import FERNET, Hub, Server
@@ -290,7 +291,10 @@ async def _scene(
             session, tenant_id=turns.tenant.id, key="tracker", name="Tracker", sign_in="none",
             url="https://tracker.example.com/mcp", signed_server=None, added_by=turns.ana.id,
         )  # fmt: skip
-    await asyncio.sleep(0.05)  # the database keeps its own clock
+        # Older than any card, however far ahead of this machine the database's clock runs.
+        await session.execute(
+            text("UPDATE connections SET created_at = created_at - interval '1 minute'")
+        )
 
     async def post(*_: object, card: object, **__: object) -> str:
         scene.posted.append(card)
