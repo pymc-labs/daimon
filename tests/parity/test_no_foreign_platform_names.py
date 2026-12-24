@@ -188,7 +188,6 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     # Reached only on a Teams origin, like the other Teams-not-configured refusals.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/_own_card.py": frozenset({"teams"}),
     # Registered on Discord alone (tests/parity/test_connections_discord_only.py).
-    "packages/adapters/mcp/daimon/adapters/mcp/tools/connections.py": frozenset({"discord"}),
     # `teams` is a field of the data server's answer: the company's own teams.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_company_data.py": frozenset({"teams"}),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py": frozenset({"teams"}),
@@ -208,6 +207,7 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
+    "packages/core/daimon/core/connections/people.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),
     "packages/core/daimon/core/chat_history.py": frozenset({"teams"}),
     # The User-Agent that Discord's own API asks a bot to send.

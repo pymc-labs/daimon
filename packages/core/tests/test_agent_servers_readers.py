@@ -117,9 +117,6 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "shows who signed in to a definition's server, which a connection keeps for itself": (
         WEB + "integrations.py",
     ),
-    "a watch asked for by server name: a given connection is named by its address": (
-        MCP + "tools/credential_requests.py",
-    ),
 }
 
 

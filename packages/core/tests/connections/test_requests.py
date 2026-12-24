@@ -126,7 +126,8 @@ async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
         "look": ("approved", "read"),
         "edit": ("approved", "change"),
     }
-    assert (await _stored(world, conn)).skills == "free"
+    chosen = "free" if isinstance(first, Decided) else "review"
+    assert (await _stored(world, conn)).skills == chosen, "the choice of the admin who decided"
 
 
 async def test_only_the_first_share_approves_tools_and_only_those_it_named(world: World) -> None:
