@@ -22,7 +22,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.tenants import background_tenant_ids
 from rich.console import Console
 
-connections_app = typer.Typer(help="Connections given to agents.")
+connections_app = typer.Typer(help="Connections of a workspace.")
 
 _SIGN_IN: Final = {
     "none": "no sign-in",
@@ -57,10 +57,18 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
         own = ", and people's own sign-ins" if each.own else ""
         how = _SIGN_IN[each.sign_in] + own
         lines.append(f"{each.agent_name}: {each.server} ({each.url}), {how}")
-        if each.tools is None:
+        if each.people is None:
+            lines.append("  who may use it: everyone here")
+        elif each.people:
+            lines.append(f"  who may use it: {', '.join(sorted(each.people))}")
+        else:
+            lines.append("  who may use it: an admin picks")
+        if each.sign_in == "signed":
+            lines.append("  tools: listed when someone first uses it")
+        elif each.tools is None:
             lines.append("  tools: no answer now; it is asked again for 7 days")
         for name, kind, level in each.tools or ():
-            said = {"off": ", off", "ask": ", asks first", "run": ""}[level]
+            said = {"none": ", off", "ask": ", asks first", "full": ""}[level]
             lines.append(f"  {name}: {'read' if kind == 'read' else 'change'}{said}")
         if each.sign_in_again:
             lines.append(f"  has to sign in again: {', '.join(each.sign_in_again)}")
