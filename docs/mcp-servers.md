@@ -256,7 +256,7 @@ that reads the entry before adding `titles`. Older releases refuse the entry.
 | `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
 | Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
 | Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. So does a request too long for the card in any later state. The refusal names the write and the reason, never a value. |
-| Reserved words | Daimon adds a Requester line and a Cancel button. No label can read `Requester` and no button can read `Cancel`. |
+| Reserved words | Daimon adds a Cancel button and tags the asker in threads. Labels cannot read `Requester`. Buttons cannot read `Cancel`. |
 
 For writes using a team's saved connection, put `team` on the private approval card.
 Declare a `connected_teams` read taking `tool`.

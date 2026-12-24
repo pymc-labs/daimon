@@ -100,7 +100,6 @@ if TYPE_CHECKING:
     from daimon.core.place_decision import Restriction
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
-    from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
@@ -471,7 +470,6 @@ DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRIT
 @dataclass(frozen=True)
 class RoomWriteHost:
     discord: DiscordAdmission
-    requester: KnownName
     wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
     file_edits: FileEditCards | None = None
     """Set in a private chat: the cards that ask once before edits to one file."""
@@ -569,7 +567,6 @@ async def decide_room_write(
             registration=registration,
             call=call,
             turn_ends_at=turn_ends_at,
-            requester=host.requester,
         )
         if not isinstance(issued, IssuedApproval):
             return ToolConfirmationResult(allow=False, deny_message=issued.title)
