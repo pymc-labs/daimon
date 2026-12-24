@@ -7,7 +7,7 @@ title on the tool it serves. An attached server's titles come from its reviewed
 registration (`DoorSettings.titles`).
 
 A title is short, in sentence case, starts with a verb and says what a person would say.
-`TITLE_MAX_CHARS` leaves room beside it for the server's name.
+`TITLE_MAX_CHARS` keeps a line short on a phone.
 """
 
 from __future__ import annotations
