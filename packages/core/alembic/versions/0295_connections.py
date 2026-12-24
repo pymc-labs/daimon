@@ -5,7 +5,9 @@ reaches a connection or an agent, and waits for an admin's approval; `connection
 row per wording of a tool) and `connection_skills` hold what a server lists, each with a digest
 so a changed one goes back to waiting, a tool with what it may do (`level`, empty while an
 admin has not said);
-`connection_requests` holds the decisions admins are asked for; `connection_consents` records
+`connection_requests` holds the decisions admins are asked for; `connection_run_asks` records
+that a routine, watch or workflow was refused a connection for want of its owner's yes, so the
+owner is asked once and told if they cannot use it any more; `connection_consents` records
 that a person let an agent use their connections in one place: a conversation, a routine, a
 watch, a workflow or a channel. `connections.outside` lets one be used where people from
 outside read. `workspace_members.is_guest` records whether Slack lists a member as a guest
@@ -245,6 +247,33 @@ def upgrade() -> None:
     )
     op.create_index("ix_connection_requests_state", "connection_requests", ["tenant_id", "state"])
 
+    tenant_column, tenant_key = _tenant("connection_run_asks")
+    op.create_table(
+        "connection_run_asks",
+        _id(),
+        tenant_column,
+        sa.Column("account_id", _UUID, nullable=True),
+        sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("place_id", sa.Text(), nullable=False),
+        sa.Column("connection_id", _UUID, nullable=False),
+        sa.Column("state", sa.Text(), server_default="pending", nullable=False),
+        _now("created_at"),
+        sa.Column("carded_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("retry_at", sa.DateTime(timezone=True), nullable=True),
+        sa.PrimaryKeyConstraint("id", name="pk_connection_run_asks"),
+        tenant_key,
+        _account("connection_run_asks", "account_id"),
+        _connection("connection_run_asks"),
+        sa.UniqueConstraint(
+            "tenant_id", "agent_id", "kind", "place_id", "connection_id",
+            name="uq_connection_run_asks_task",
+        ),
+        _one_of("connection_run_asks", "kind", "'routine', 'watch', 'workflow'"),
+        _one_of("connection_run_asks", "state", "'pending', 'allowed', 'declined', 'failed'"),
+    )  # fmt: skip
+    op.create_index("ix_connection_run_asks_place", "connection_run_asks", ["kind", "place_id"])
+
     tenant_column, tenant_key = _tenant("connection_consents")
     op.create_table(
         "connection_consents",
@@ -328,6 +357,7 @@ def downgrade() -> None:
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
         f"CHECK (kind IN ({_KINDS}))"
     )
+    op.drop_table("connection_run_asks")
     op.drop_table("connection_consents")
     op.drop_table("connection_requests")
     op.drop_table("connection_skills")

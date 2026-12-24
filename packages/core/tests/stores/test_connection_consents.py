@@ -5,13 +5,19 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 from daimon.core._models import CONSENT_PLACES, Account, ConnectionConsent
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
-from daimon.core.stores import connection_consents, routines, watches, workflows
+from daimon.core.stores import (
+    connection_consents,
+    connection_run_asks,
+    routines,
+    watches,
+    workflows,
+)
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.connection_consents import ConsentKey, PlaceKind, allow
 from daimon.core.stores.connections import ConnectionRow
@@ -437,6 +443,73 @@ async def test_a_yes_for_a_task_ends_when_the_task_is_deleted(db_session: AsyncS
     await watches.delete_watch(db_session, watch_id, now=now)
     assert [await is_allowed(db_session, k, now=now) for k in keys.values()] == [False] * 3
     assert await is_allowed(db_session, kept, now=now), "another task keeps its own"
+
+
+async def test_a_routine_edit_ends_its_yes_unless_its_owner_made_it_on_the_web(
+    db_session: AsyncSession,
+) -> None:
+    """The yes was for this task, this room and this agent; the owner's own web edit goes on
+    with it (a new agent too), every other change asks again."""
+    tenant = await make_tenant(db_session)
+    ana = await make_account(db_session, tenant=tenant)
+    docs = await _connection(db_session, tenant)
+    now = datetime.now(UTC)
+    routine = await routines.create_routine(
+        db_session, tenant_id=tenant.id, created_by_user_id="u-ana", agent_id="agent_1",
+        agent_name="Helper", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="report",
+        destination_kind="channel", destination_id="c1", channel_id="c1",
+    )  # fmt: skip
+    key = _task("routine", tenant, ana, str(routine.id), connection_id=None)
+
+    async def edit(**change: Any) -> None:
+        owner = change.pop("by", "u-ana")
+        web = change.pop("web", False)
+        await routines.update_routine(
+            db_session, routine.id, tenant_id=tenant.id, edited_by=owner, by_owner_on_web=web,
+            **change,
+        )  # fmt: skip
+
+    async def stands(agent: str = "agent_1") -> bool:
+        return await is_allowed(db_session, replace(key, agent_id=agent), now=now)
+
+    await allow(db_session, key)
+    await edit(cron_expr="0 10 * * *", enabled=False)
+    assert await stands(), "when it runs or whether it is on is not what was allowed"
+
+    for change in (
+        {"trigger_message": "another task"},
+        {"destination_kind": "channel", "destination_id": "c2", "channel_id": "c2"},
+        {"agent_id": "agent_2", "agent_name": "Other"},
+        {"trigger_message": "by an admin", "by": "u-admin", "web": True},
+        {"trigger_message": "from chat"},
+    ):
+        await allow(db_session, key)
+        await connection_run_asks.open_ask(
+            db_session, tenant_id=tenant.id, account_id=ana.id, agent_id="agent_1",
+            kind="routine", place_id=str(routine.id), connection_id=docs.id,
+        )  # fmt: skip
+        await edit(**change)
+        assert not await stands() and not await stands("agent_2"), change
+        assert not await connection_run_asks.list_for_task(
+            db_session, kind="routine", place_id=str(routine.id)
+        )
+
+    await allow(db_session, key)
+    current = await routines.get_routine(db_session, routine.id, tenant_id=tenant.id)
+    assert current is not None
+    await routines.operator_reword_routine(
+        db_session, routine.id, tenant_id=tenant.id, trigger_message="reworded",
+        expected_sha256=routines.prompt_sha256(current.trigger_message),
+        expected_updated_at=current.updated_at, operator="ops", reason="old tool",
+    )  # fmt: skip
+    assert not await stands(), "an operator's reword is a change of task too"
+
+    await allow(db_session, key)
+    await edit(trigger_message="the owner's web edit", web=True)
+    await edit(destination_kind="channel", destination_id="c3", channel_id="c3", web=True)
+    assert await stands(), "their own edit on the web goes on with it"
+    await edit(agent_id="agent_3", agent_name="Third", web=True)
+    assert await stands("agent_3") and not await stands(), "to the agent they gave it"
 
 
 async def test_the_person_less_yes_is_not_the_persons_to_see_or_erase(

@@ -19,7 +19,7 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.config import Settings, env_admits
-from daimon.core.connections import inbox, requests, words
+from daimon.core.connections import inbox, requests, run_cards, words
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
@@ -27,8 +27,10 @@ from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
+from daimon.core.stores.connection_run_asks import RunAskRow
 from daimon.core.stores.connections import ShareRow, SkillsMode
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import publish_asks, views
@@ -38,9 +40,11 @@ log = structlog.get_logger(__name__)
 
 #: A card button: `cnr:<request id>:<action>`. `review` and `free` approve a first share and
 #: set what skills do; `approve` approves any other request.
-CUSTOM_ID_PATTERN: Final[str] = r"cnr:(?P<id>[0-9a-f-]{36}):(?P<action>approve|review|free|decline)"
+CUSTOM_ID_PATTERN: Final[str] = (
+    r"cnr:(?P<id>[0-9a-f-]{36}):(?P<action>approve|review|free|decline|allow|later)"
+)
 _CUSTOM_ID = re.compile(CUSTOM_ID_PATTERN)
-Action = Literal["approve", "review", "free", "decline"]
+Action = Literal["approve", "review", "free", "decline", "allow", "later"]
 _SKILLS: Final[dict[Action, SkillsMode]] = {"review": "review", "free": "free"}
 
 OFF: Final = "Connections are off here. An admin can turn them on."
@@ -197,6 +201,8 @@ async def press(
     tenant_id = actor.person.tenant_id
     if not await enabled(deps.sessions, settings, tenant_id, actor.person.platform):
         return Refused(OFF)
+    if action in ("allow", "later"):
+        return await run_cards.press(deps, settings, actor, request_id, action)
     entry = await inbox.asked(deps.sessions, tenant_id, request_id)
     if entry is None:
         return Refused(GONE)
@@ -245,7 +251,15 @@ async def follow_connection_requests(
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
         decided = await queue.claim_untold(session, platform=platform, now=now)
         shares = await store.claim_untold_shares(session, platform=platform, now=now)
+        runs = await run_asks.claim_uncarded(session, platform=platform, now=now)
     moved = 0
+    for ask in runs:
+        moved += await _isolated(
+            sm,
+            _tell_run(deps, settings, ask, platform, send),
+            partial(run_asks.unclaim, ask_id=ask.id),
+            now,
+        )
     for request in fresh:
         moved += await _isolated(
             sm,
@@ -268,6 +282,15 @@ async def follow_connection_requests(
             now,
         )
     return moved
+
+
+async def _tell_run(
+    deps: Deps, settings: Settings, ask: RunAskRow, platform: str, send: CardSender
+) -> int | None:
+    """What a routine, watch or workflow lacks of its owner's yes, to the person it is for."""
+    if not await enabled(deps.sessions, settings, ask.tenant_id, platform):
+        return None
+    return await run_cards.tell(deps, settings, ask, platform, send)
 
 
 class _GiveBack(Protocol):

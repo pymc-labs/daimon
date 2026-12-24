@@ -26,6 +26,7 @@ from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, on_the_team, reachable
 from daimon.core.connections.model import OWN_ACCOUNT, Person, Reach, Refused
 from daimon.core.connections.people import person_of
+from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
@@ -40,7 +41,7 @@ from daimon.core.place_decision import (
 )
 from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_consents import ConsentKey, PlaceKind
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.connector_tokens import get_connector_token
@@ -51,6 +52,7 @@ from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import get_live_origin
+from daimon.core.stores.watches import get_firing, get_watch
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -221,9 +223,9 @@ async def owner_turn(
 
 async def _set_in_own_turn(
     session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
-) -> bool:
-    """Whether the turn is a timer's that its person set in a turn of their own, which keeps the
-    yes they gave there."""
+) -> str:
+    """The thread a timer was set in, when its person set it in a turn of their own, whose yes it
+    keeps; empty for any other turn."""
     row = await get_running_wake_row(
         session,
         tenant_id=origin.tenant_id,
@@ -232,13 +234,39 @@ async def _set_in_own_turn(
         owner=origin.id.hex,
         now=now,
     )
-    return (
+    mine = (
         row is not None
         and set_by_person(row)
         and row.own_turn
         and row.requester_account_id == place.person
         and row.target_ma_agent_id == origin.responder_ma_agent_id
     )
+    return row.thread_id if row is not None and mine else ""
+
+
+async def _watch_of_turn(
+    session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
+) -> tuple[PlaceKind, str] | None:
+    """The watch whose report this turn is, when it is its owner's with the agent it was made
+    for: nobody's own message began it, and only the watch's own yes counts in it."""
+    row = await get_running_wake_row(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=None,  # a report runs in a new thread or a private chat
+        owner=origin.id.hex,
+        now=now,
+    )
+    if row is None or row.reason not in WATCH_REASONS:
+        return None
+    firing = await get_firing(session, row.idempotency_key)
+    watch = None if firing is None else await get_watch(session, firing.watch_id)
+    mine = (
+        watch is not None
+        and watch.owner_account_id == place.person
+        and watch.agent_id == origin.responder_ma_agent_id
+    )
+    return ("watch", str(watch.id)) if watch is not None and mine else None
 
 
 async def _page_room(session: AsyncSession, origin: TurnOriginRow) -> RoomKind | None:
@@ -285,18 +313,25 @@ async def turn_of(
         )
     )
     keeps = person is not None and not common and not helps and place.held is None
-    conversation = keeps and (
-        began or (not place.attended and await _set_in_own_turn(session, origin, place, now=now))
+    timer = (
+        "" if began or place.attended else await _set_in_own_turn(session, origin, place, now=now)
+    )
+    conversation = (origin.session_thread_id if began else timer) if keeps else ""
+    task = (
+        None
+        if began or place.attended or helps or common or person is None
+        else await _watch_of_turn(session, origin, place, now=now)
     )
     return AgentTurn(
         place,
         agent_id,
         person,
-        origin.session_thread_id if conversation else "",
-        own=conversation and began and await own_turn(session, origin, now=now),
+        conversation,
+        own=bool(conversation) and began and await own_turn(session, origin, now=now),
         asked=began or page is not None or (helps and place.attended),
         common=common,
         page=page,
+        task=task,
     )
 
 
@@ -386,11 +421,14 @@ def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = F
 @dataclass(frozen=True, slots=True)
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show; `closed` is
-    why nothing more of the person's can be used now, the same whatever they have."""
+    why nothing more of the person's can be used now, the same whatever they have. `lacking` is
+    what a task would use here with its person's yes, which it does not have: only the task's
+    owner is told of it, never the agent."""
 
     room: Room
     usable: tuple[Reach, ...]
     closed: str | None
+    lacking: tuple[Reach, ...] = ()
 
     @property
     def note(self) -> str | None:
@@ -499,7 +537,18 @@ async def _read(
     ]
     known = {reach.connection.id for reach in usable}
     more = (reach for reach in guests if reach.connection.id not in known)
-    return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed))
+    lacking = (
+        ()
+        if turn.task is None
+        else tuple(
+            reach
+            for reach in reaches
+            if reach.connection.id not in known
+            and _runs_here(reach, room, yes=True)
+            and not (turn.common and reach.own_account)
+        )
+    )
+    return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed), lacking)
 
 
 def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
@@ -520,7 +569,7 @@ def _closed(turn: AgentTurn, room: Room, *, allowed: bool) -> str | None:
     if turn.person is None:
         return NOBODY
     if not turn.asks:
-        return IN_A_RUN if turn.place.entry == "routine" else YOUR_OWN
+        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else YOUR_OWN
     return None if allowed else ASK_FIRST
 
 
@@ -698,7 +747,7 @@ async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> N
     """Before an owner's account goes: an agent they own asks first again. A co-owner's going
     could leave only admins, and a primary owner's leaves the agent with no owner yet, which
     `member_owners` cannot name; this makes either wait for a new decision."""
-    account = await get_account_with_tenant(session, account_id=account_id)
+    account = await get_account(session, account_id)
     if account is None:
         return
     tenant_id = account.tenant_id

@@ -48,6 +48,7 @@ from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.artifact_pages.events import describe_where
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
+from daimon.core.connections import standing
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.poll_tools import (
     PAGE_DATA_TOOL,
@@ -66,7 +67,14 @@ from daimon.core.mcp_tool_call import McpCallError
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.stores import artifact_pages, mux_state, turn_origins, watches, web_people
+from daimon.core.stores import (
+    artifact_pages,
+    connection_consents,
+    mux_state,
+    turn_origins,
+    watches,
+    web_people,
+)
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, dm_enabled
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
@@ -790,8 +798,10 @@ async def create_mcp_watch(
 
     `server` is the server's URL or its name on this agent; the canonical URL is
     what gets stored and checked, never the name. The tool's live listing is read
-    with the poll's own credential before anything is saved.
+    with the poll's own credential before anything is saved. Where the server is a connection,
+    making the watch in the owner's own turn is their yes to it for this watch alone.
     """
+    watch_id, yes, kept = uuid.uuid4(), False, False
     try:
         agent = await retrieve_agent(
             runtime.client,
@@ -840,6 +850,19 @@ async def create_mcp_watch(
             )
         if operator_denied(runtime.settings.tool_safety, server_name=server_name, tool=tool):
             raise ValueError("Whoever runs this Daimon has blocked that tool")
+        connection = source_server.connection
+        if connection is not None:
+            async with runtime.session_factory.begin() as db:
+                await standing.allow(
+                    db,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.account_id,
+                    agent_id=binding.target_ma_agent_id,
+                    kind="watch",
+                    place_id=str(watch_id),
+                    connection_ids=[connection.id],
+                )
+            yes = True
         watching = polling.Watching(
             auth.tenant_id,
             binding.target_ma_agent_id,
@@ -848,6 +871,7 @@ async def create_mcp_watch(
             binding.parent_channel_id,
             binding.thread_id,
             delivery,
+            watch_id if yes else None,
         )
         try:
             # The same overall bound a poll has, so a slow server cannot hold the turn.
@@ -897,9 +921,11 @@ async def create_mcp_watch(
                 delivery=delivery,
                 max_turns_per_day=max_turns_per_day,
                 permanent_approved_by=permanent_approved_by,
+                watch_id=watch_id,
             )
             # Current owner/agent/seal policy, independently of the origin grant.
             await authorize_poll(runtime, watch)
+        kept = True
         return summary(watch)
     except PollAccessRevoked:
         raise ToolError(
@@ -907,6 +933,10 @@ async def create_mcp_watch(
         ) from None
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
+    finally:
+        if yes and not kept:  # no watch was made: its yes goes too
+            async with runtime.session_factory.begin() as db:
+                await connection_consents.end_for_place(db, kind="watch", place_id=str(watch_id))
 
 
 async def rotate_watch_impl(

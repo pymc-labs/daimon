@@ -27,11 +27,12 @@ from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_
 from daimon.adapters.mcp.tools._company_note import agent_note
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.core.connections import standing
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
 from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
 from daimon.core.connections.decide import Via
-from daimon.core.connections.model import Reach
+from daimon.core.connections.model import Reach, Refused
 from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_consents
 from fastmcp import Context, FastMCP
@@ -133,9 +134,46 @@ async def copy_connection_skill(
     return copied
 
 
-async def use_my_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> str:
-    """Keep the person's yes for this conversation, once their press on the card is proven."""
+async def allow_routine(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    deps: CallDeps,
+    asking: Asking,
+    *,
+    connection: str,
+    routine: str,
+) -> str:
+    """Keep the person's yes for one routine to use one connection, once their press on the
+    card that named both is proven. The routine and the connection are read again here, from
+    this turn, whatever the agent says."""
+    found = await standing.routine_yes(
+        deps.upstream.sessions, deps.settings, asking.turn,
+        connection=connection, routine=routine, now=deps.upstream.clock(),
+    )  # fmt: skip
+    if isinstance(found, Refused):
+        raise ToolError(found.text)
+    await require_card_in(runtime, auth, asking.origin, tool_name="use_my_connections")
+    person = asking.turn.person
+    assert person is not None, "a turn nobody asks in is refused above"
+    async with runtime.session_factory.begin() as session:
+        await standing.allow(
+            session, tenant_id=person.tenant_id, account_id=person.account_id,
+            agent_id=asking.turn.agent_id, kind="routine", place_id=str(found.routine.id),
+            connection_ids=[found.reach.connection.id],
+        )  # fmt: skip
+    return f"{found.name} can use your {found.reach.connection.name} now."
+
+
+async def use_my_connections_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, connection: str = "", routine: str = ""
+) -> str:
+    """Keep the person's yes for this conversation, or for one routine, once their press on the
+    card is proven."""
     deps, asking = await _asks(runtime, auth)
+    if routine:
+        return await allow_routine(
+            runtime, auth, deps, asking, connection=connection, routine=routine
+        )
     use = await _use(deps, asking)
     if (closed := use.closed) not in (None, ASK_FIRST):
         raise ToolError(closed or UNCHECKED)
@@ -156,15 +194,22 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(annotations=CHANGES)
     async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, origin_context_id: str
+        ctx: Context, origin_context_id: str, connection: str = "", routine: str = ""
     ) -> str:
         """Ask the person to let you use their own connections in this conversation, then show
         them. They answer on a card, and their yes lasts a day at most. Call it when a tool
         says to ask first and the request needs one; a tool that asks first still asks each
-        time."""
+        time.
+
+        To let one of their routines use one connection, send both: `routine` is its name and
+        `connection` the connection's name. Their yes then stands for that routine until they
+        stop it. A routine that runs with nobody there cannot ask, so call this right after you
+        made a routine that needs one of their connections."""
         # Who asks is read from the running turn, never from the id the agent sends.
         del origin_context_id
-        return await use_my_connections_impl(runtime, await _auth(ctx))
+        return await use_my_connections_impl(
+            runtime, await _auth(ctx), connection=connection, routine=routine
+        )
 
 
 __all__ = [

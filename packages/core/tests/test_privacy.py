@@ -1240,6 +1240,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "accounts.id FKs; workflows.erase_for_account",
         ),
         "company_data_calls": "account_id FK -> accounts.id, SET NULL: usage counts keep the row",
+        "connection_run_asks": "account_id FK -> accounts.id, SET NULL: a task and a connection id",
         "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",

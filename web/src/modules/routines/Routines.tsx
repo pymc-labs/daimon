@@ -22,6 +22,7 @@ import { GRANT } from "../workflows/kinds"
 import type { Grant } from "../workflows/types"
 import { Editor } from "./Editor"
 import { RunNow } from "./RunNow"
+import { Uses } from "./Uses"
 import type { Choices, Routine } from "./types"
 
 type MovePreview = { paused: boolean; grants: Grant[] }
@@ -198,6 +199,7 @@ function Detail({ routine: r, choices }: { routine: Routine; choices: Choices })
           ["Runs as", moved ? <Link key="wf" to={`/workflows/${moved.id}`} className="text-link hover:underline">{moved.name}</Link> : null],
         ]} />
       </PanelSection>
+      <Uses routine={r} />
       {r.last_output && <PanelSection title="Last result"><Prose text={r.last_output} breaks /></PanelSection>}
       {manage && <Editor key={[r.id, r.name, r.agent.id, r.cron, r.timezone, r.message, r.catch_up, r.destination?.id, r.dm].join("|")} routine={r} choices={choices} onDone={(id) => { if (!id) setRoutine(null) }} />}
     </div>

@@ -42,6 +42,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
+from daimon.core._models import ConnectionConsent
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
@@ -52,7 +53,7 @@ from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RELAY_CLAIM, IdentityClaims, IdentitySigner, parse_relay_claim
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_session
-from daimon.core.stores import agent_tool_rules, watches
+from daimon.core.stores import agent_tool_rules, connection_consents, watches
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.connections import drop_share, list_shares
 from daimon.core.stores.domain import FeatureTarget
@@ -70,7 +71,7 @@ from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import select, text
 from starlette.applications import Starlette
 
 from .test_watch_polling import attended_owner, runtime_watch  # noqa: F401
@@ -1241,6 +1242,29 @@ async def test_a_watch_reads_through_a_connection_its_owner_reaches(bridge, monk
     assert len(evidence) == 1 and "two" in evidence[0].payload
     assert held.server.keys == {"Bearer shared-key"}, "the connection's own key"
     assert await held.records() == [("fixture-bridge/fixture_counter_read", "ran")] * 2
+
+
+async def test_making_a_watch_on_a_connection_is_its_owner_s_yes_for_that_watch_alone(
+    bridge, monkeypatch
+):
+    held = await through_a_connection(bridge, "agent", monkeypatch)
+    created = await create(bridge)
+
+    async def yeses(watch_id):
+        async with bridge.runtime.session_factory() as db:
+            rows = await connection_consents.list_for_place(
+                db, kind="watch", place_id=str(watch_id)
+            )
+        return [(r.account_id, r.agent_id, r.connection_id) for r in rows]
+
+    me = bridge.native.owner_account_id
+    assert await yeses(created.watch_id) == [(me, bridge.native.agent_id, held.conn.id)]
+    await held.pause()
+    with pytest.raises(ToolError, match="paused"):
+        await create(bridge)
+    async with bridge.runtime.session_factory() as db:
+        every = await db.scalars(select(ConnectionConsent).filter_by(kind="watch"))
+    assert [c.place_id for c in every] == [str(created.watch_id)], "a watch never made has no yes"
 
 
 async def test_a_watch_with_its_owners_key_keeps_it_on_a_connection(bridge, monkeypatch):

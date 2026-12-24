@@ -14,7 +14,7 @@ import httpx
 import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import calls, review
+from daimon.core.connections import calls, review, standing
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_use import (
     IN_A_RUN,
@@ -50,7 +50,7 @@ from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.stores import connection_consents, connector_tokens
+from daimon.core.stores import connection_consents, connection_run_asks, connector_tokens
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -239,6 +239,22 @@ class Scene:
                 await set_feature_value(
                     session, tenant_id=self.conn.tenant_id, target=target, key=key, value="on",
                     set_by=None, surface="cli",
+                )  # fmt: skip
+
+    async def sign_in_both(self) -> None:
+        """Both people signed in to the connection with their own account."""
+        async with self.sessions.begin() as session:
+            for person in (self.adder, self.colleague):
+                await connector_tokens.upsert_connector_token(
+                    session, tenant_id=person.tenant_id, account_id=person.account_id,
+                    agent_id=self.conn.id, server_url=self.conn.url,
+                    access_token_encrypted=encrypt_token(
+                        self.deps.upstream.fernet, person.platform_user_id
+                    ),
+                    refresh_token_encrypted=None, token_endpoint="https://auth.example.com/token",
+                    client_id="client", client_secret_encrypted=None,
+                    token_endpoint_auth_method="none", scope=None, resource=None,
+                    expires_at=None, refresh_owner="daimon", now=NOW,
                 )  # fmt: skip
 
     async def with_shared_key(self) -> None:
@@ -482,19 +498,7 @@ async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(sc
     await scene.build(sign_in="person")
     await scene.share_with_everyone()
     await scene.for_agent()
-    async with scene.sessions.begin() as session:
-        for person in (scene.adder, scene.colleague):
-            await connector_tokens.upsert_connector_token(
-                session, tenant_id=person.tenant_id, account_id=person.account_id,
-                agent_id=scene.conn.id, server_url=scene.conn.url,
-                access_token_encrypted=encrypt_token(
-                    scene.deps.upstream.fernet, person.platform_user_id
-                ),
-                refresh_token_encrypted=None, token_endpoint="https://auth.example.com/token",
-                client_id="client", client_secret_encrypted=None,
-                token_endpoint_auth_method="none", scope=None, resource=None,
-                expires_at=None, refresh_owner="daimon", now=NOW,
-            )  # fmt: skip
+    await scene.sign_in_both()
     await scene.approve("search", "full")
     scene.server.keys.clear()
 
@@ -518,6 +522,45 @@ async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(sc
     assert await end_sign_in(scene.deps, scene.colleague, scene.conn.id)
     ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
     assert await used(own) == Refused(ask), "signed out"
+
+
+async def test_a_run_without_its_owner_s_yes_leaves_one_note_and_the_next_run_has_it(
+    scene: Scene,
+) -> None:
+    """Claim 3 and 4: the owner is asked once, not once a run; the yes opens this connection
+    for this task alone; losing the owner loses it, and the agent learns nothing of it."""
+    await scene.build(sign_in="person")
+    await scene.share_with_everyone()
+    await scene.for_agent()
+    await scene.sign_in_both()
+    await scene.approve("search", "full")
+    routine = scene.routine(scene.colleague)
+
+    async def used(agent: ByAgent, name: str = "docs") -> object:
+        return await call(scene.deps, agent, name, "search", {}, via="use_tool")
+
+    async def notes() -> list[tuple[str, str, object]]:
+        async with scene.sessions() as session:
+            found = await connection_run_asks.list_for_task(session, kind="routine", place_id="r-1")
+        return [(row.state, row.agent_id, row.connection_id) for row in found]
+
+    assert [await used(routine), await used(routine)] == [Refused(IN_A_RUN)] * 2
+    assert await used(routine, "nothing") == Refused(IN_A_RUN), "the same for what is not there"
+    assert await notes() == [("pending", AGENT, scene.conn.id)], "one note, for this connection"
+
+    async with scene.sessions.begin() as session:
+        await standing.allow(
+            session, tenant_id=scene.conn.tenant_id, account_id=scene.colleague.account_id,
+            agent_id=AGENT, kind="routine", place_id="r-1", connection_ids=[scene.conn.id],
+        )  # fmt: skip
+    assert isinstance(await used(routine), dict), "the next run has it"
+    assert await notes() == [("allowed", AGENT, scene.conn.id)]
+    other_task = replace(routine, turn=replace(routine.turn, task=("routine", "r-2")))
+    assert await used(other_task) == Refused(IN_A_RUN), "not another routine"
+
+    gone = scene.routine(None)
+    assert await used(gone) == Refused(NOBODY)
+    assert [state for state, *_ in await notes()] == ["failed"], "the yes is lost with its owner"
 
 
 async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scene) -> None:

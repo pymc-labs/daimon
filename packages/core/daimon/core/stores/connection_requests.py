@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
-from daimon.core._models import ConnectionRequest, Tenant
+from daimon.core._models import ConnectionRequest, ConnectionRunAsk, Tenant
 from daimon.core.stores import locked_batch_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, text, update
@@ -105,9 +105,12 @@ async def get_request(
 
 
 async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID | None:
-    """A request's workspace, for a press in a private message that names none."""
+    """A request's, or a run's ask's, workspace, for a press in a private message that names
+    none."""
     return await session.scalar(
         select(ConnectionRequest.tenant_id).where(ConnectionRequest.id == request_id)
+    ) or await session.scalar(
+        select(ConnectionRunAsk.tenant_id).where(ConnectionRunAsk.id == request_id)
     )
 
 

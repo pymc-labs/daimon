@@ -33,6 +33,7 @@ from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
+from daimon.core.connections.standing import routine_yes
 from daimon.core.connections.words import USES
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
@@ -162,6 +163,8 @@ async def connection_card(
         if turn.person is None or not turn.asks:
             return Refused(YOUR_OWN)
         return await manage_card(sessions, client, Actor(turn.person, admin), call)
+    if call.tool_name == "use_my_connections" and call.input.get("routine"):
+        return await _routine_card(sessions, settings, turn, call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use
@@ -190,6 +193,29 @@ async def connection_card(
         note=USES[conn.sign_in],
         denied=f"{action} not completed",
         values=True,
+    )
+
+
+async def _routine_card(
+    sessions: Sessions, settings: Settings, turn: AgentTurn, call: ToolCall
+) -> ConnectionCard | Refused:
+    """The card that asks to let one routine use one connection of the person's."""
+    found = await routine_yes(
+        sessions,
+        settings,
+        turn,
+        connection=str(call.input.get("connection") or ""),
+        routine=str(call.input.get("routine")),
+        now=datetime.now(UTC),
+    )
+    if isinstance(found, Refused):
+        return found
+    routine = card_words(found.name, limit=_NAME_WIDTH)
+    conn = card_words(found.reach.connection.name, limit=_NAME_WIDTH)
+    return ConnectionCard(
+        title=f"Let {routine} use your {conn}?",
+        note=f"Its answers go to {found.where}.",
+        denied=f"{routine} cannot use your {conn}",
     )
 
 
