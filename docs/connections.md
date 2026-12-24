@@ -151,9 +151,9 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 
 Whatever this setting says, a tool set to Ask first shows a card before each use, with the tool, the connection and what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
 
-Company data an operator set up for the agent is also in its conversation as tools of their own.
+Company data an operator set up for the agent is there too, as tools of its own.
 
-An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
+An admin or the agent's owner chooses Ask first or Blocked, an operator with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
 ## Share an agent
 
