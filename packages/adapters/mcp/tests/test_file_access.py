@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -11,8 +12,9 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp import file_access
+from daimon.adapters.mcp.company_data_changes import ChangeRefused
 from daimon.adapters.mcp.door_relay import EDITS_UNAVAILABLE
-from daimon.adapters.mcp.file_access import NOT_OPEN, TOO_MANY_OPEN, VIEW_ONLY
+from daimon.adapters.mcp.file_access import NOT_OPEN, TOO_MANY_OPEN, VIEW_ONLY, FileDesk
 from daimon.core.door_arguments import MAX_EDIT_BYTES
 from daimon.core.door_routine import EDIT_REFUSED
 from daimon.core.mcp_identity import generate_signing_key
@@ -164,6 +166,41 @@ async def test_one_yes_opens_one_file_for_reading_and_editing(app: App) -> None:
     assert isinstance(document.operation, FileGrantWrite) and document.operation.file == FILE
 
 
+async def test_each_edit_and_read_of_an_open_file_is_a_row_of_one_sitting(app: App) -> None:
+    await app.edit()
+    await app.open()
+    await app.read()
+    await app.edit("one")
+    await app.hub("stop_document_edits")
+    await app.edit()
+    async with asyncio.timeout(5):
+        while len(rows := await company._calls(app.on)) < 5:
+            await asyncio.sleep(0.05)
+    (grant,) = await sql(app.on, "SELECT id FROM file_grants")
+    assert [(r.tool, r.outcome, r.reason, r.sitting_id) for r in rows] == [
+        ("doc_edit", "refused", "file_not_open", None),
+        ("doc_facts", "answered", None, None),
+        ("doc_outline", "answered", None, grant.id),
+        ("doc_edit", "answered", None, grant.id),
+        ("doc_edit", "refused", "file_not_open", None),
+    ]
+
+
+async def test_a_refusal_without_a_word_of_its_own_still_counts_as_refused(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(*_: object, **__: object) -> str:
+        raise ChangeRefused("Not now.")
+
+    for name in ("edit", "read"):
+        monkeypatch.setattr(FileDesk, name, refuse)
+    assert await app.edit() == await app.read() == (True, "Not now.")
+    async with asyncio.timeout(5):
+        while len(rows := await company._calls(app.on)) < 2:
+            await asyncio.sleep(0.05)
+    assert {(r.outcome, r.reason) for r in rows} == {("refused", "not_admitted")}
+
+
 async def test_the_largest_edit_passes_and_one_byte_more_does_not(app: App) -> None:
     await app.open()
     around = json.dumps({"file": FILE, "text": ""}, separators=(",", ":"))
@@ -299,6 +336,10 @@ async def test_an_archived_agent_ends_the_permission(app: App) -> None:
     agent.archived_at = None
     assert await app.edit() == (True, EDIT_REFUSED["over"])
     assert await app.endings() == ["agent_gone"]
+    async with asyncio.timeout(5):
+        while len(rows := await company._calls(app.on)) < 3:
+            await asyncio.sleep(0.05)
+    assert ("refused", "connection") in [(row.outcome, row.reason) for row in rows]
 
 
 async def test_five_files_at_most(app: App) -> None:

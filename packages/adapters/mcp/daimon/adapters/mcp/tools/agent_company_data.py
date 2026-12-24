@@ -35,17 +35,20 @@ from daimon.adapters.mcp.personal_decision import (
     PersonalDecision,
     PersonalRefused,
 )
-from daimon.adapters.mcp.personal_relay import exchange_personal, refusal_answer
+from daimon.adapters.mcp.personal_relay import exchange_personal, note_refused, refusal_answer
 from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.agent_chat import session_setup
+from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.door_selection import door_declaration
+from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.ops_catalog import OTHER
 from daimon.core.stores.session_settle_state import (
     find_agent_chat_session,
     mark_company_data_read,
@@ -96,8 +99,24 @@ def register_agent_company_data_tools(
     signer: IdentitySigner,
     desk: ChangeDesk,
     files: FileDesk,
+    calls: CallLog,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
+    async def _record(ctx: Context, server: str | None, tool: str) -> OpenCall:
+        auth = await _auth(ctx)
+        found, name = called_tool(runtime.settings.mcp_identity.doors, server, tool)
+        return OpenCall(
+            tenant_id=auth.tenant_id,
+            account_id=auth.requester_account_id or auth.account_id,
+            agent_id=auth.chat_agent_id,
+            server=found,
+            tool=name,
+            place="app",
+            entry="coding_tool",
+            platform=auth.platform or OTHER,
+            counted=not is_eval_tenant(auth.tenant_id),
+        )
+
     async def _driver(auth: AuthIdentity) -> tuple[str, AgentChatDriver, str, SessionAgent]:
         access = get_access_token()
         if (
@@ -115,12 +134,14 @@ def register_agent_company_data_tools(
             or auth.hold is not None
             or auth.requester_account_id is not None
         ):
+            note("refused", "not_a_person")
             raise ToolError(NOT_A_PERSON)
         async with runtime.session_factory() as db:
             found = await find_agent_chat_session(
                 db, grant=auth.chat_session_id, account_id=auth.account_id
             )
         if found is None or found.channel_id is not None:
+            note("refused", "not_a_person")
             raise ToolError(NOT_A_PERSON)
         try:
             session = await retrieve_session(
@@ -132,6 +153,7 @@ def register_agent_company_data_tools(
         # transcript; a conversation without it is not private, whoever drives it now.
         stamp = (session.metadata or {}).get(MA_METADATA_KEY_PRIVATE_DM)
         if stamp != private_person_stamp(auth.account_id):
+            note("refused", "new_conversation")
             raise ToolError(NEW_CONVERSATION)
         driver = AgentChatDriver(
             auth.tenant_id,
@@ -160,6 +182,7 @@ def register_agent_company_data_tools(
             raise ToolError(NO_ANSWER) from None
         if agent is None or agent.archived_at is not None:
             await files.agent_gone(driver, target)
+            note("refused", "connection")
             raise ToolError(refusal_answer("connection")[1])
         return digest(session_setup(agent))
 
@@ -180,9 +203,11 @@ def register_agent_company_data_tools(
             if target.workspace_id == workspace and target.registration.name in names
         ]
         if len(targets) > 1:
+            note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))
             raise ToolError(f"This agent has several company-data servers. Pass server: {choices}.")
         if not targets:
+            note("refused", "connection")
             raise ToolError(refusal_answer("connection")[1])
         return targets[0]
 
@@ -215,6 +240,7 @@ def register_agent_company_data_tools(
                 admitted=DoorRequest(body, PROTOCOL_VERSION),
             )
         except PersonalRefused as refused:
+            note_refused(refused)
             if refused.reason == "driver":
                 message = BUSY
             elif refused.reason == "invalid":
@@ -226,6 +252,7 @@ def register_agent_company_data_tools(
                 message = refusal_answer(refused.reason)[1]
             raise ToolError(f"{NOTHING} {message}" if for_change is not None else message) from None
         if for_change is not None and for_change in decision.scope.tools.denied:
+            note("refused", "tool")
             raise ToolError(TOOL_DENIED)
         reply = await exchange_personal(
             decision,
@@ -237,7 +264,7 @@ def register_agent_company_data_tools(
             raise ToolError(TEAM_CHECK_FAILED if for_change is not None else NO_ANSWER)
         return decision, cast("dict[str, JsonValue]", reply.answer["result"])
 
-    async def _mark_read(session_id: str) -> None:
+    async def _mark_read(session_id: str, *, after_edit: bool = False) -> None:
         # Committed before the agent sees a word, an error's included. If it can't be
         # recorded, the agent gets nothing.
         try:
@@ -246,6 +273,8 @@ def register_agent_company_data_tools(
         except SQLAlchemyError:
             recorded = False
         if not recorded:
+            if not after_edit:
+                note("failed", "read_unrecorded")
             raise ToolError(NO_ANSWER)
 
     async def _check_team(
@@ -293,6 +322,8 @@ def register_agent_company_data_tools(
             or not isinstance(teams, list)
             or any(not isinstance(name, str) for name in teams)
         ):
+            if answer.get("isError") is not True:
+                note("failed", "invalid_response")
             raise ToolError(TEAM_CHECK_FAILED)
         if team not in teams:
             raise ToolError("Nothing changed. That team isn't connected.")
@@ -340,21 +371,34 @@ def register_agent_company_data_tools(
         change's tool name. Ask which team to use if several are connected.
         Pass ``retry_of``, the earlier request, only when the person knowingly asks again
         after an unknown or partial result."""
-        _, driver, token, target, _ = await _requester(ctx, server)
-        if not await desk.enabled():
-            raise ToolError(OFF)
-        await _check_team(driver, token, target, tool, arguments)
-        try:
-            change = await desk.prepare(
-                driver=driver,
-                token=token,
-                target=target,
-                tool=tool,
-                arguments=arguments,
-                retry_of=retry_of,
+        with calls.call(await _record(ctx, server, tool)) as call:
+            _, driver, token, target, _ = await _requester(ctx, server)
+            call.server, call.tool = called_tool(
+                runtime.settings.mcp_identity.doors, target.registration.name, tool
             )
-        except ChangeRefused as refused:
-            raise ToolError(str(refused)) from None
+            if not await desk.enabled():
+                note("refused", "not_prepared")
+                raise ToolError(OFF)
+            try:
+                await _check_team(driver, token, target, tool, arguments)
+                change = await desk.prepare(
+                    driver=driver,
+                    token=token,
+                    target=target,
+                    tool=tool,
+                    arguments=arguments,
+                    retry_of=retry_of,
+                )
+            except ChangeRefused as refused:
+                if call.outcome not in ("refused", "failed"):
+                    note("refused", "not_prepared")
+                raise ToolError(str(refused)) from None
+            except ToolError:
+                if call.outcome not in ("refused", "failed", "tool_error"):
+                    note("refused", "not_prepared")
+                raise
+            # The change is counted once the person confirms it.
+            call.counted = False
         if change.state != "waiting":
             return f"Request {change.code}. {outcome(change)}"
         minutes = max(1, int((change.expires_at - datetime.now(UTC)).total_seconds() // 60))
@@ -371,21 +415,27 @@ def register_agent_company_data_tools(
     ) -> str:
         """Ask the person to let you read the outline of and edit one Google file for 30 minutes.
         Pass the file's id. It gives you the file's title and owner, and changes nothing."""
-        session_id, driver, token, target, agent = await _requester(ctx, server)
-        try:
-            change = await files.prepare(
-                driver=driver,
-                token=token,
-                target=target,
-                file=file,
-                agent=agent.name,
-                setup=await _setup(ctx, driver, target, agent.id),
+        with calls.call(await _record(ctx, server, "")) as call:
+            session_id, driver, token, target, agent = await _requester(ctx, server)
+            call.server, call.tool = called_tool(
+                runtime.settings.mcp_identity.doors, target.registration.name, ""
             )
-        except ChangeRefused as refused:
+            try:
+                change = await files.prepare(
+                    driver=driver,
+                    token=token,
+                    target=target,
+                    file=file,
+                    agent=agent.name,
+                    setup=await _setup(ctx, driver, target, agent.id),
+                )
+            except ChangeRefused as refused:
+                if call.outcome is None:
+                    note("refused", "not_prepared")
+                await _mark_read(session_id)
+                raise ToolError(str(refused)) from None
+            # The title is the file owner's own text, so it counts as company data.
             await _mark_read(session_id)
-            raise ToolError(str(refused)) from None
-        # The title is the file owner's own text, so it counts as company data.
-        await _mark_read(session_id)
         return (
             f"Nothing is open yet. Request {change.code}: {change.change}\n"
             "The person's app gets this from Daimon and asks them. Say that it waits for their "
@@ -398,21 +448,27 @@ def register_agent_company_data_tools(
     ) -> str:
         """Edit the file the person opened for this conversation, with one of the file tools
         ``find_company_data`` lists. No approval per edit; it says so when the file is closed."""
-        session_id, driver, token, target, agent = await _requester(ctx, server)
-        try:
-            said = await files.edit(
-                driver=driver,
-                token=token,
-                target=target,
-                tool=tool,
-                arguments=arguments,
-                setup=await _setup(ctx, driver, target, agent.id),
+        with calls.call(await _record(ctx, server, tool)) as call:
+            session_id, driver, token, target, agent = await _requester(ctx, server)
+            call.server, call.tool = called_tool(
+                runtime.settings.mcp_identity.doors, target.registration.name, tool
             )
-        except ChangeRefused as refused:
-            await _mark_read(session_id)
-            raise ToolError(str(refused)) from None
-        await _mark_read(session_id)
-        return said
+            try:
+                said = await files.edit(
+                    driver=driver,
+                    token=token,
+                    target=target,
+                    tool=tool,
+                    arguments=arguments,
+                    setup=await _setup(ctx, driver, target, agent.id),
+                )
+            except ChangeRefused as refused:
+                if call.outcome is None:
+                    note("refused", "not_admitted")
+                await _mark_read(session_id, after_edit=True)
+                raise ToolError(str(refused)) from None
+            await _mark_read(session_id, after_edit=True)
+            return said
 
     @mcp.tool
     async def read_company_data(  # pyright: ignore[reportUnusedFunction]
@@ -422,26 +478,32 @@ def register_agent_company_data_tools(
         server: str | None = None,
     ) -> str:
         """Read company data as the person who asked. It changes nothing."""
-        session_id, driver, token, target, agent = await _requester(ctx, server)
-        if files.works_on_a_file(target, tool):
-            try:
-                said = await files.read(
-                    driver=driver,
-                    token=token,
-                    target=target,
-                    tool=tool,
-                    arguments=arguments or {},
-                    setup=await _setup(ctx, driver, target, agent.id),
-                )
-            except ChangeRefused as refused:
+        with calls.call(await _record(ctx, server, tool)) as call:
+            session_id, driver, token, target, agent = await _requester(ctx, server)
+            call.server, call.tool = called_tool(
+                runtime.settings.mcp_identity.doors, target.registration.name, tool
+            )
+            if files.works_on_a_file(target, tool):
+                try:
+                    said = await files.read(
+                        driver=driver,
+                        token=token,
+                        target=target,
+                        tool=tool,
+                        arguments=arguments or {},
+                        setup=await _setup(ctx, driver, target, agent.id),
+                    )
+                except ChangeRefused as refused:
+                    if call.outcome is None:
+                        note("refused", "not_admitted")
+                    await _mark_read(session_id)
+                    raise ToolError(str(refused)) from None
                 await _mark_read(session_id)
-                raise ToolError(str(refused)) from None
+                return said
+            _, result = await _call(
+                driver, token, target, "tools/call", {"name": tool, "arguments": arguments or {}}
+            )
             await _mark_read(session_id)
-            return said
-        _, result = await _call(
-            driver, token, target, "tools/call", {"name": tool, "arguments": arguments or {}}
-        )
-        await _mark_read(session_id)
         content = cast("list[dict[str, JsonValue]]", result["content"])
         said = "\n".join(str(block["text"]) for block in content if block["type"] == "text")
         if result.get("isError") is True:

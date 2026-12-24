@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import uuid
@@ -27,6 +28,7 @@ from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION, NOT_A_PERSON
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
+from daimon.core.company_data_calls import CallLog
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_PRIVATE_DM,
@@ -53,7 +55,9 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from packages.core.tests import test_personal_access as private
 from packages.core.tests.discord_admission import DiscordAPI
@@ -137,7 +141,9 @@ class Setup:
 
 
 @pytest.fixture
-async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, request) -> Setup:
+async def chat(
+    certified_room, pinned_identity, monkeypatch, evidence_time, request, db_nullpool_engine
+):
     """The person signed in to the hub started a turn; the agent holds its own credential."""
     room, person = certified_room, pinned_identity
     answer: dict[str, Any] = {"isError": False, "content": [{"type": "text", "text": "9 clicks"}]}
@@ -348,7 +354,10 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         "daimon.adapters.mcp.server.parse_deployment_default",
         lambda _root: DeploymentDefault(agent_name=AGENT_NAME, environment_name="test-env"),
     )
-    app = create_mcp_app(settings=settings, sessionmaker=room.sessions, anthropic=client)
+    calls = CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
+    app = create_mcp_app(
+        settings=settings, sessionmaker=room.sessions, call_log=calls, anthropic=client
+    )
 
     async def token(*, agent: uuid.UUID = agent, grant: str = GRANT) -> str:
         async with room.sessions.begin() as db:
@@ -372,7 +381,7 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         decide=app.state.decide_personal,
     )
     hub = make_hub(desk=app.state.change_desk, files=app.state.file_desk)
-    return Setup(
+    yield Setup(
         room,
         person,
         app,
@@ -390,6 +399,7 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         make_desk,
         provider_agent,
     )
+    await calls.close()
 
 
 async def test_the_agent_reads_as_the_person_who_asked(chat: Setup) -> None:
@@ -400,6 +410,38 @@ async def test_the_agent_reads_as_the_person_who_asked(chat: Setup) -> None:
     chat.answer.update(isError=True, content=[{"type": "text", "text": "Not in this run."}])
     refused, said = await chat.call("read_company_data", mine, tool="summary")
     assert refused and "Not in this run." in said, "the server's own words reach the agent"
+
+
+async def test_each_read_is_one_row_the_refused_ones_too(chat: Setup) -> None:
+    """Looking for tools is not a call. A made-up name is never stored."""
+    mine = await chat.token()
+    await chat.call("find_company_data", mine)
+    await chat.call("read_company_data", mine, tool="summary", arguments={"q": "private-words"})
+    await chat.call("read_company_data", mine, tool="invented-by-the-agent")
+    chat.answer.update(isError=True)
+    await chat.call("read_company_data", mine, tool="summary")
+    del chat.metadata[MA_METADATA_KEY_PRIVATE_DM]
+    await chat.call("read_company_data", mine, tool="summary")
+    await chat.call("read_company_data", await chat.token(grant=str(uuid.uuid4())), tool="summary")
+    async with asyncio.timeout(5):
+        while len(rows := await _calls(chat)) < 5:
+            await asyncio.sleep(0.05)
+    assert [(row.tool, row.outcome, row.reason) for row in rows] == [
+        ("summary", "answered", None),
+        ("other", "refused", "tool"),
+        ("summary", "tool_error", None),
+        ("summary", "refused", "new_conversation"),
+        ("summary", "refused", "not_a_person"),
+    ]
+    assert {(row.place, row.entry, row.server, row.account_id) for row in rows} == {
+        ("app", "coding_tool", "company", chat.person.account_id)
+    }
+    assert "private-words" not in repr(rows)
+
+
+async def _calls(chat: Setup) -> list[Any]:
+    async with chat.room.sessions() as db:
+        return list(await db.execute(text("SELECT * FROM company_data_calls ORDER BY at")))
 
 
 @pytest.mark.parametrize(

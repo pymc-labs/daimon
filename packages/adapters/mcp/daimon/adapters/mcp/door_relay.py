@@ -20,11 +20,13 @@ from daimon.adapters.mcp.door_transport import (
     edit_never_ran,
     edit_outcome,
     file_facts,
+    is_error,
     normalize_door_body,
     public_door_answer,
     rpc_refusal_message,
 )
 from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE
+from daimon.core.company_data_calls import note, open_call, server_time
 from daimon.core.config import DoorServer, Settings
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_approval import REFUSE_ROOM_MENTION
@@ -59,7 +61,7 @@ from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import door_offers
 from daimon.core.stores.file_grants import Conversation, forget_offer, save_offer, settle
 from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
-from daimon_door import FileFacts, FileGrantWrite, JsonValue, needs_exact_card
+from daimon_door import FileFacts, FileGrantWrite, JsonValue, Placed, needs_exact_card
 from starlette.responses import JSONResponse, Response
 
 __all__ = [
@@ -157,6 +159,14 @@ def _read_refusal(
         response=receiver_tool_error(admitted.body["id"], detail or message),
         hosted=hosted,
     )
+
+
+def _note_place(dispatch: ReadDecision | PrivateReadDecision) -> None:
+    call, place = open_call(), dispatch.document.place
+    if call is not None and isinstance(place, Placed):
+        call.place = "private" if place.kind == "private" else "room"
+    if call is not None and isinstance(dispatch, PrivateReadDecision) and dispatch.edit is not None:
+        call.sitting_id = dispatch.edit.grant_id
 
 
 def _expiry_reason(
@@ -426,8 +436,18 @@ def build_door_handler(
         def mark_write_exchange() -> None:
             nonlocal draft_exchange_started
             draft_exchange_started = True
+            note("unknown", "answer_lost")  # Until an answer says more.
+
+        def note_end(outcome: Literal["refused", "failed"], reason: str) -> None:
+            # Once a change has left, no failure can say that it did not happen.
+            if draft_exchange_started:
+                note("unknown", "answer_lost")
+            else:
+                note(outcome, reason)
 
         def refuse(status: int, reason: str) -> Response:
+            theirs = reason in ("malformed_request", "request_too_large")
+            note_end("refused" if theirs else "failed", reason)
             if request.body["method"] == "tools/call":
                 return _refuse(
                     200,
@@ -448,6 +468,7 @@ def build_door_handler(
         def refuse_read(
             reason: ReadRefusalReason, admitted: DoorRequest, *, detail: str | None = None
         ) -> Response:
+            note_end("failed" if reason == "unavailable" else "refused", reason)
             return _read_refusal(reason, admitted, server, detail=detail, hosted=hosted)
 
         try:
@@ -564,6 +585,7 @@ def build_door_handler(
                 correlated = False
                 try:
                     document = dispatch.document
+                    _note_place(dispatch)
                     if not _matches_dispatch(admitted, dispatch):
                         return refuse_read("access", admitted)
                     authority_deadline = dispatch.deadline
@@ -574,17 +596,18 @@ def build_door_handler(
                     if isinstance(dispatch, PrivateReadDecision):
                         signed_arguments = dispatch.signed_arguments
                         signing_at = dispatch.signing_at
-                    buffered = await buffer_door_reply(
-                        admitted,
-                        declaration,
-                        signer,
-                        workspace,
-                        signing_at if signing_at is not None else utc_now(),
-                        document,
-                        sign_by=sign_by,
-                        signed_arguments=signed_arguments,
-                        on_write_exchange=mark_write_exchange,
-                    )
+                    with server_time():
+                        buffered = await buffer_door_reply(
+                            admitted,
+                            declaration,
+                            signer,
+                            workspace,
+                            signing_at if signing_at is not None else utc_now(),
+                            document,
+                            sign_by=sign_by,
+                            signed_arguments=signed_arguments,
+                            on_write_exchange=mark_write_exchange,
+                        )
                     correlated = _correlates(buffered, dispatch)
                 finally:
                     # Whatever ended this, a recorded edit is settled: "failed" if none was sent.
@@ -604,6 +627,7 @@ def build_door_handler(
                 assert buffered is not None
                 facts = file_facts(buffered)
                 never_ran = edits and edit_never_ran(buffered)
+                unsure = edits and edit_outcome(buffered, sent=True) == "uncertain"
                 try:
                     if buffered.status not in (200, 202, 204):
                         if buffered.status == 403:
@@ -629,6 +653,7 @@ def build_door_handler(
                     except (ValueError, RecursionError):
                         return refuse(502, "invalid_response")
                     kept = answer if tool_name == CONNECTED_TEAMS else None
+                    said_error = answer is not None and is_error(answer)
                     try:
                         if answer is not None and "error" in answer:
                             message = rpc_refusal_message(answer["error"])
@@ -680,6 +705,12 @@ def build_door_handler(
                         await keep_teams(dispatch.asked, arguments.get("tool"), kept)
                     elif facts is not None:
                         await keep_offer(dispatch.asked, facts)
+                if never_ran:
+                    note("failed", "edits_unavailable")
+                elif unsure:
+                    note("unknown", "answer_lost")
+                else:
+                    note("tool_error" if said_error else "answered")
                 if call_id_digest is not None:
                     log.info(
                         "door.write_released" if draft_exchange_started else "door.read_released",

@@ -28,7 +28,8 @@ from daimon.adapters.mcp.personal_decision import (
     PersonalRefused,
     Step,
 )
-from daimon.adapters.mcp.personal_relay import refusal_answer
+from daimon.adapters.mcp.personal_relay import note_refused, refusal_answer
+from daimon.core.company_data_calls import note
 from daimon.core.company_data_line import NotShowable, change_words
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_arguments import ExactArguments, prepare_arguments, validate_argument_text
@@ -231,6 +232,7 @@ class ChangeDesk:
             door = decision.server.door
             card, kind = door.cards.get(tool), door.from_apps.get(tool)
             if card is None or (kind != "everyday" and kind != "sensitive"):
+                note("refused", "change_needs_chat")
                 raise ChangeRefused(CHAT)
             team = arguments.get("team")
             if "team" in dict(card.fields) and not (
@@ -354,6 +356,7 @@ class ChangeDesk:
                 step=step,
             )
         except PersonalRefused as refused:
+            note_refused(refused)
             if refused.reason == "tool":
                 raise ChangeRefused(TOOL_DENIED) from None
             raise ChangeRefused(f"{NOTHING} {refusal_answer(refused.reason)[1]}") from None

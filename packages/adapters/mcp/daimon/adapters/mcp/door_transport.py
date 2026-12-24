@@ -546,6 +546,12 @@ def project_door_reply(
     return public
 
 
+def is_error(answer: dict[str, JsonValue]) -> bool:
+    """Whether a tool's answer says that the call went wrong."""
+    result = answer.get("result")
+    return "error" in answer or (isinstance(result, dict) and result.get("isError") is True)
+
+
 def door_bearer(request: Request) -> str | None:
     authorization = request.headers.getlist("authorization")
     if len(authorization) != 1:

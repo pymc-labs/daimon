@@ -253,7 +253,10 @@ async def test_one_yes_covers_one_file_from_this_chat(read_setup: Any, chat: Cha
     allowed = await chat.press()
     for words in ("one", "two"):
         assert await chat.edit(words) == (False, "Edited. The revision is now r2.")
+        assert chat.entry.last.sitting_id == allowed.id
+        assert chat.entry.ended[-1] == ("answered", None)
     assert await chat.edit(file=OTHER) == (True, EDIT_REFUSED["none"])
+    assert chat.entry.ended[-1][0] == "refused" and chat.entry.last.sitting_id is None
     assert (await chat.call("doc_facts", file=FILE))[0], "an agent can't call the facts tool"
     assert chat.receiver.texts == ["one", "two"]
     operation = chat.receiver.documents[0].operation
@@ -358,6 +361,10 @@ async def test_every_recorded_edit_is_settled_from_the_answer(
     chat.receiver.answer = answer
     assert await chat.edit() == (True, words)
     assert await chat.attempts() == [state]
+    assert chat.entry.ended[-1] == {
+        "uncertain": ("unknown", "answer_lost"),
+        "failed": ("tool_error", None),
+    }.get(state if words != door_relay.EDITS_UNAVAILABLE else "", ("failed", "edits_unavailable"))
     async with read_setup.sessions.begin() as db:
         kept = await grants.fresh_offer(db, chat.where, FILE)
     assert (kept is None) is (state == "failed"), "a refusal makes what was said of the file stale"

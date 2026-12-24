@@ -55,6 +55,7 @@ KEPT_AS_HISTORY: frozenset[str] = frozenset(
         "company_data_changes",
         "file_grants",
         "file_grant_attempts",
+        "company_data_calls",
     }
 )
 
