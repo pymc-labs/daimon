@@ -24,6 +24,7 @@ from daimon.adapters.mcp.tools.connections import (
     _say,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.credential_requests import (
+    PRIVATE_CHAT_CARDS,
     _mint_and_post,  # pyright: ignore[reportPrivateUsage]
     _require_origin,  # pyright: ignore[reportPrivateUsage]
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
@@ -130,7 +131,8 @@ async def _post(
     links = await tenant_links(runtime, auth)
     url = None if links is None else links.connection_request(posted.message_id)
     where = "Connections in the web app" if url is None else f"this link: {url}"
-    after = _YOU_GO_ON if origin_place(origin) != "dm" else _ASK_AGAIN
+    goes_on = origin_place(origin) != "dm" or origin.platform in PRIVATE_CHAT_CARDS
+    after = _YOU_GO_ON if goes_on else _ASK_AGAIN
     return f"Tell the person to open {where} and finish connecting {card.name} there. {after}"
 
 

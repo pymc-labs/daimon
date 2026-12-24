@@ -46,6 +46,7 @@ from daimon.core.connections.model import (
 from daimon.core.connections.review import Listed
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
+from daimon.core.dm_access import private_chat_over
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow, start_url
 from daimon.core.mcp_server_url import same_mcp_url
@@ -359,6 +360,8 @@ async def _answer(
 ) -> Step:
     shown = shown_of(row)
     assert shown is not None, "a connection's card is posted with what it shows"
+    if (over := await _chat_over(deps, row)) is not None:
+        raise _Stop(over)
     shown = shown.model_copy(update={"choice": choice, "admin": actor.admin})
     person, now = actor.person, deps.upstream.clock()
     conn = await _still(deps, actor, row, shown)
@@ -411,6 +414,17 @@ async def _answer(
         row = await _finish(session, deps, person, row, shown, conn, listed)
     log.info("connections.connect.pressed", kind=row.kind, connection_id=str(conn.id))
     return Step("done", row=row)
+
+
+async def _chat_over(deps: CallDeps, row: CredentialRequestRow) -> str | None:
+    """Why the private conversation of this card can't go on any more; None anywhere else."""
+    async with deps.upstream.sessions() as session:
+        return await private_chat_over(
+            session,
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            scope_id=row.origin_thread_id or "",
+        )
 
 
 async def _still(
@@ -545,8 +559,10 @@ async def signed_in(
     configured_client: bool,
 ) -> Step:
     """The person came back from the server's own sign-in: their grant is stored and the press
-    is finished, in one transaction. The press checked who they are minutes ago.
-    Raises what `sign_in.complete` raises."""
+    is finished, in one transaction. The press checked who they are minutes ago. Refused where
+    their private conversation ended meanwhile. Raises what `sign_in.complete` raises."""
+    if (over := await _chat_over(deps, row)) is not None:
+        return Step("refused", over, row=await _end(deps, row, "policy_refused"), state="refused")
     shown = shown_of(row)
     assert shown is not None and deps.upstream.fernet is not None, "the press checked both"
     settled: list[CredentialRequestRow] = []

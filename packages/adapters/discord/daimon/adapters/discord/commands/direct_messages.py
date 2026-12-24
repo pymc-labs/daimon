@@ -104,7 +104,7 @@ from daimon.core.stores.direct_messages import (
     get_conversation,
     get_dm_agent_name,
 )
-from daimon.core.stores.domain import Role, TenantRow
+from daimon.core.stores.domain import Role, TaskContinuationRow, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
 from daimon.core.stores.thread_session_lineage import request_fresh_start
@@ -164,12 +164,16 @@ opened, access refused it, or it failed."""
 
 @dataclass(frozen=True)
 class _DmRequest:
-    """An explicit switch retains only its route and requester, never an old prompt."""
+    """An explicit switch retains only its route and requester, never an old prompt.
 
-    id: int
+    `continues` is the queued work a turn no message asked for carries on, with its key as
+    `id`."""
+
+    id: int | uuid.UUID
     author: discord.User | discord.Member
     channel: discord.DMChannel
     content: str = ""
+    continues: TaskContinuationRow | None = None
 
 
 def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachment]:
@@ -949,6 +953,22 @@ class DirectMessageCog(commands.Cog):
                 await started()
                 await self._turn(request, conversation, ())
         return "started"
+
+    async def go_on(
+        self, row: TaskContinuationRow, conversation: DirectMessageRow, seed: str
+    ) -> None:
+        """Go on with queued work of `conversation`'s person, as its next turn."""
+        user_id = int(conversation.external_user_id)
+        user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+        channel = await user.create_dm()
+        request = _DmRequest(row.idempotency_key, user, channel, seed, continues=row)
+        with self.bot.runtime.turn_deps.running_turns.track():
+            async with self._lock((user.id, channel.id)):
+                current = await self._conversation(request)
+                if current is None or current.scope_id != conversation.scope_id:
+                    self._suppress(request, "conversation_moved")
+                    return
+                await self._turn(request, current, ())
 
     @app_commands.command(name="new", description=DESCRIPTIONS["new"])
     # Listed in servers too, for threads where `thread_new` is on; elsewhere in a
@@ -1856,6 +1876,7 @@ class DirectMessageCog(commands.Cog):
                         ),
                         card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
                         platform_channel_id=str(message.channel.id),
+                        continues=(message.continues if isinstance(message, _DmRequest) else None),
                     )
             finally:
                 ticket.release()

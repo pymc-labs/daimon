@@ -13,6 +13,7 @@ import httpx
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
 from daimon.adapters.slack.output_delivery import NoticeKeys
+from daimon.adapters.slack.tool_confirmation import SlackConfirmationCards
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
@@ -73,6 +74,8 @@ class SlackRuntime:
     group_members: GroupMembersCache = field(default_factory=GroupMembersCache)
     # The messages each person sent in each direct message that no turn has answered yet.
     dm_bursts: DmBursts[tuple[str, str, str], dict[str, Any]] = field(default_factory=new_dm_bursts)
+    # Approval cards awaiting a click, in threads and private chats alike.
+    confirmations: SlackConfirmationCards = field(default_factory=SlackConfirmationCards)
     # Output-delivery notice dedup per thread, and each oversize output announced once; both
     # last as long as the process, in a thread and in a private chat alike.
     notice_keys: NoticeKeys = field(default_factory=NoticeKeys)
