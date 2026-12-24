@@ -14,6 +14,9 @@ from typing import Protocol, cast
 
 import anthropic
 import httpx
+from anthropic.types.beta.beta_managed_agents_session_agent import (
+    BetaManagedAgentsSessionAgent as SessionAgent,
+)
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.company_data_changes import (
     BAD_TEAM,
@@ -26,6 +29,7 @@ from daimon.adapters.mcp.company_data_changes import (
     outcome,
 )
 from daimon.adapters.mcp.door_transport import DoorRequest
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.personal_decision import (
     AgentChatDriver,
     PersonalDecision,
@@ -35,16 +39,18 @@ from daimon.adapters.mcp.personal_relay import exchange_personal, refusal_answer
 from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools.agent_chat import session_setup
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
 from daimon.core.door_selection import door_declaration
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
+from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores.session_settle_state import (
     find_agent_chat_session,
     mark_company_data_read,
 )
-from daimon_door import JsonValue
+from daimon_door import JsonValue, digest
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token
@@ -89,9 +95,10 @@ def register_agent_company_data_tools(
     decide: _Decide,
     signer: IdentitySigner,
     desk: ChangeDesk,
+    files: FileDesk,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
-    async def _driver(auth: AuthIdentity) -> tuple[str, AgentChatDriver, str, str]:
+    async def _driver(auth: AuthIdentity) -> tuple[str, AgentChatDriver, str, SessionAgent]:
         access = get_access_token()
         if (
             access is None
@@ -134,7 +141,27 @@ def register_agent_company_data_tools(
             auth.chat_session_id,
             datetime.fromtimestamp(access.expires_at, UTC),
         )
-        return found.managed_session_id, driver, access.token, session.agent.name
+        return found.managed_session_id, driver, access.token, session.agent
+
+    async def _setup(
+        ctx: Context, driver: AgentChatDriver, target: PersonalRegistration, agent_id: str
+    ) -> str:
+        """Read the current agent so a change to its setup ends the permission."""
+        try:
+            agent = await retrieve_agent(
+                runtime.client,
+                agent_id,
+                scope=mcp_scope(await _auth(ctx)),
+                records=runtime.session_factory,
+            )
+        except anthropic.NotFoundError:
+            agent = None
+        except (anthropic.APIError, MuxError):
+            raise ToolError(NO_ANSWER) from None
+        if agent is None or agent.archived_at is not None:
+            await files.agent_gone(driver, target)
+            raise ToolError(refusal_answer("connection")[1])
+        return digest(session_setup(agent))
 
     def _target(workspace: str | None, server: str | None, agent_name: str) -> PersonalRegistration:
         settings = runtime.settings
@@ -161,11 +188,11 @@ def register_agent_company_data_tools(
 
     async def _requester(
         ctx: Context, server: str | None
-    ) -> tuple[str, AgentChatDriver, str, PersonalRegistration]:
+    ) -> tuple[str, AgentChatDriver, str, PersonalRegistration, SessionAgent]:
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
-        session_id, driver, token, agent_name = await _driver(auth)
-        return session_id, driver, token, _target(auth.external_id, server, agent_name)
+        session_id, driver, token, agent = await _driver(auth)
+        return session_id, driver, token, _target(auth.external_id, server, agent.name), agent
 
     async def _call(
         driver: AgentChatDriver,
@@ -210,11 +237,7 @@ def register_agent_company_data_tools(
             raise ToolError(TEAM_CHECK_FAILED if for_change is not None else NO_ANSWER)
         return decision, cast("dict[str, JsonValue]", reply.answer["result"])
 
-    async def _ask(
-        ctx: Context, server: str | None, params: dict[str, JsonValue]
-    ) -> dict[str, JsonValue]:
-        session_id, driver, token, target = await _requester(ctx, server)
-        _, result = await _call(driver, token, target, "tools/call", params)
+    async def _mark_read(session_id: str) -> None:
         # Committed before the agent sees a word, an error's included. If it can't be
         # recorded, the agent gets nothing.
         try:
@@ -224,7 +247,6 @@ def register_agent_company_data_tools(
             recorded = False
         if not recorded:
             raise ToolError(NO_ANSWER)
-        return result
 
     async def _check_team(
         driver: AgentChatDriver,
@@ -282,10 +304,11 @@ def register_agent_company_data_tools(
         """List the company data this person may read and the changes an agent may prepare.
         Pass ``names`` to get the inputs for ``read_company_data`` or
         ``prepare_company_data_change``. Leave ``server`` out."""
-        _, driver, token, target = await _requester(ctx, server)
+        _, driver, token, target, _ = await _requester(ctx, server)
         decision, result = await _call(driver, token, target, "tools/list", {})
         tools = cast("list[dict[str, JsonValue]]", result["tools"])
-        kinds = dict(decision.server.door.tools)
+        door = decision.server.door
+        kinds = dict(door.tools)
         listed: list[dict[str, JsonValue]] = []
         for tool in tools:
             name = str(tool["name"])
@@ -296,7 +319,9 @@ def register_agent_company_data_tools(
                 if names is None
                 else dict(tool)
             )
-            if kinds.get(name) != "read":
+            if door.from_apps.get(name) == "file":
+                entry["change"] = "Works on one file the person opened: prepare_file_access first."
+            elif kinds.get(name) != "read":
                 entry["change"] = "Prepare it with prepare_company_data_change."
             listed.append(entry)
         return listed
@@ -315,7 +340,7 @@ def register_agent_company_data_tools(
         change's tool name. Ask which team to use if several are connected.
         Pass ``retry_of``, the earlier request, only when the person knowingly asks again
         after an unknown or partial result."""
-        _, driver, token, target = await _requester(ctx, server)
+        _, driver, token, target, _ = await _requester(ctx, server)
         if not await desk.enabled():
             raise ToolError(OFF)
         await _check_team(driver, token, target, tool, arguments)
@@ -341,6 +366,55 @@ def register_agent_company_data_tools(
         )
 
     @mcp.tool
+    async def prepare_file_access(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, file: str, server: str | None = None
+    ) -> str:
+        """Ask the person to let you read the outline of and edit one Google file for 30 minutes.
+        Pass the file's id. It gives you the file's title and owner, and changes nothing."""
+        session_id, driver, token, target, agent = await _requester(ctx, server)
+        try:
+            change = await files.prepare(
+                driver=driver,
+                token=token,
+                target=target,
+                file=file,
+                agent=agent.name,
+                setup=await _setup(ctx, driver, target, agent.id),
+            )
+        except ChangeRefused as refused:
+            await _mark_read(session_id)
+            raise ToolError(str(refused)) from None
+        # The title is the file owner's own text, so it counts as company data.
+        await _mark_read(session_id)
+        return (
+            f"Nothing is open yet. Request {change.code}: {change.change}\n"
+            "The person's app gets this from Daimon and asks them. Say that it waits for their "
+            "yes, and stop there."
+        )
+
+    @mcp.tool
+    async def edit_open_file(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, tool: str, arguments: dict[str, JsonValue], server: str | None = None
+    ) -> str:
+        """Edit the file the person opened for this conversation, with one of the file tools
+        ``find_company_data`` lists. No approval per edit; it says so when the file is closed."""
+        session_id, driver, token, target, agent = await _requester(ctx, server)
+        try:
+            said = await files.edit(
+                driver=driver,
+                token=token,
+                target=target,
+                tool=tool,
+                arguments=arguments,
+                setup=await _setup(ctx, driver, target, agent.id),
+            )
+        except ChangeRefused as refused:
+            await _mark_read(session_id)
+            raise ToolError(str(refused)) from None
+        await _mark_read(session_id)
+        return said
+
+    @mcp.tool
     async def read_company_data(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         tool: str,
@@ -348,7 +422,26 @@ def register_agent_company_data_tools(
         server: str | None = None,
     ) -> str:
         """Read company data as the person who asked. It changes nothing."""
-        result = await _ask(ctx, server, {"name": tool, "arguments": arguments or {}})
+        session_id, driver, token, target, agent = await _requester(ctx, server)
+        if files.works_on_a_file(target, tool):
+            try:
+                said = await files.read(
+                    driver=driver,
+                    token=token,
+                    target=target,
+                    tool=tool,
+                    arguments=arguments or {},
+                    setup=await _setup(ctx, driver, target, agent.id),
+                )
+            except ChangeRefused as refused:
+                await _mark_read(session_id)
+                raise ToolError(str(refused)) from None
+            await _mark_read(session_id)
+            return said
+        _, result = await _call(
+            driver, token, target, "tools/call", {"name": tool, "arguments": arguments or {}}
+        )
+        await _mark_read(session_id)
         content = cast("list[dict[str, JsonValue]]", result["content"])
         said = "\n".join(str(block["text"]) for block in content if block["type"] == "text")
         if result.get("isError") is True:

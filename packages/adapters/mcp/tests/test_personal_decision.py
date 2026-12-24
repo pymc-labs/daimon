@@ -422,7 +422,9 @@ async def test_personal_tool_refusal(build, fault):
         kind = "write" if fault == "write" else "needs_a_person"
         door = {"tools": [["summary", "read"], ["edit", kind]]}
         if reads_a_file:
-            # The list leaves such a read out. Naming it must not run it either.
+            # Only a Daimon conversation can work on a file, once the person opened it there. The
+            # list leaves such a read out, and naming it must not run it either.
+            expected = -32003
             door = {"tools": [["summary", "read"]], "from_apps": {"summary": fault}}
         receiver = _personal_receiver(
             "tools",
@@ -454,7 +456,9 @@ async def test_personal_tool_refusal(build, fault):
     assert refusal.detail["id"] == "09"
     error = refusal.detail["error"]
     assert error["code"] == expected
-    if expected == -32003:
+    if fault in ("file", "facts"):
+        assert error["data"] == {"changed": False} and "from a Daimon conversation" in str(error)
+    elif expected == -32003:
         assert error["data"]["changed"] is False
         code = "not_set_up" if fault == "absent" else "change_needs_chat"
         assert error["data"]["code"] == code

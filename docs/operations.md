@@ -173,10 +173,9 @@ transcripts.
 
 ### Restore a database
 
-Keep adapters and the scheduler stopped. Create an empty database, then restore
-with the Postgres 18 client image or matching local tools. Pass `PGHOST`,
-`PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` through your secret store,
-not as command arguments.
+Stop adapters and the scheduler. Restore a trusted backup to an empty database
+using the Postgres 18 client image or matching local tools. Pass `PGHOST`,
+`PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` through your secret store.
 
 ```bash
 docker compose exec postgres sh -c 'createdb -U "$POSTGRES_USER" daimon_recovery'
@@ -185,27 +184,41 @@ docker compose --profile backup run --rm \
   backup restore /backups/<timestamp>
 ```
 
-With local client tools instead:
+With local client tools:
 
 ```bash
 DAIMON_RESTORE_DATABASE="$PGDATABASE" sh scripts/backup/postgres.sh restore backups/<timestamp>
 ```
 
-The command checks the checksum, requires the target name, refuses any database
-that already has tables, and restores in one transaction. It never drops data.
-Restore only trusted archives, because dumps contain executable SQL. On
-failure, find the cause before retrying.
+Restore checks the checksum and target name, refuses populated databases,
+and runs in one transaction. Dumps contain executable SQL. Diagnose failures
+before retrying.
 
-Then restore file stores and the original keys, point the application at the
-recovered database and start the matching release. Check `alembic_version`,
-row counts, and a sample of tenant, credential, routine and usage records.
-Confirm decryption and platform IDs before enabling traffic. If the original
-Managed Agents workspace survives, keep its mappings. If it was lost, do not
-resume routines until you have rebuilt the objects and remapped IDs.
+Restore file stores and keys. Point Daimon at the recovered database. Before
+starting services, void requests and open files that may have ended since
+the backup.
 
-Run `sh scripts/backup/drill.sh` to rehearse the commands against a disposable
-Postgres container. It does not prove your own recovery time or that your
-external stores and keys are complete, so also rehearse a real recovery set.
+```bash
+daimon company-data app-changes off
+```
+
+Start the matching release. Check `alembic_version`, row counts, decryption,
+platform IDs, and a sample of tenant, credential, routine and usage records
+before enabling traffic. If you lost the original Managed Agents workspace,
+rebuild its objects and remap IDs before resuming routines.
+
+After services are running, you can turn changes from apps back on.
+
+```bash
+daimon company-data app-changes on
+```
+
+Rehearse with the disposable Postgres container in the recovery drill, then
+with a real backup to check timing, external stores and keys.
+
+```bash
+sh scripts/backup/drill.sh
+```
 
 ### Move to another Anthropic workspace
 

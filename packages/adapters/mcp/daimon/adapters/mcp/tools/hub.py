@@ -38,6 +38,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.identity import (
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
@@ -358,10 +359,14 @@ def register_hub_tools(
     *,
     billing_config: BillingConfig | None,
     desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> None:
     if desk is not None:
         register_change_tools(
-            mcp, desk, wait_left=lambda: request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left()
+            mcp,
+            desk,
+            files,
+            wait_left=lambda: request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left(),
         )
 
     async def _with_changes(
@@ -376,7 +381,15 @@ def register_hub_tools(
         try:
             async with runtime.session_factory() as db:
                 grant = await conversation_grant_of(db, managed_session_id=handle)
-            return await with_waiting_changes(ctx, desk, result, grant, auth.account_id, turn_began)
+            return await with_waiting_changes(
+                ctx,
+                desk,
+                result,
+                grant,
+                auth.account_id,
+                turn_began,
+                file_edits_available=files is not None,
+            )
         except Exception as error:
             if not is_database_io_failure(error):
                 raise

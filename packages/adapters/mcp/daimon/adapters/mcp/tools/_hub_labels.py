@@ -33,6 +33,7 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "artifact_db_query": _READ,
     "check_change": _READ,
     "await_turn": _AWAIT,
+    "stop_document_edits": _AWAIT,
     "ask": _SEND,
     "start_turn": _SEND,
     "continue_turn": _SEND,
@@ -43,4 +44,5 @@ HUB_LABELS: Final[Mapping[str, ToolAnnotations]] = {
     "artifact_transfer": _CHANGE,
     "confirm_change": _CONFIRM,
     "confirm_sensitive_change": _CONFIRM,
+    "allow_document_edits": _CONFIRM,
 }

@@ -16,6 +16,7 @@ workers only persist a subset of newly generated snapshots.
 from __future__ import annotations
 
 import re
+from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -30,6 +31,7 @@ from daimon.core.config import (
     DatabaseSettings,
     DiscordSettings,
     GeminiSettings,
+    McpIdentitySettings,
     McpSettings,
     MicrosoftAccountsSettings,
     NotebookSettings,
@@ -39,6 +41,7 @@ from daimon.core.config import (
     TurnSettings,
 )
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
+from daimon.core.mcp_identity import generate_signing_key
 from daimon.core.scope import DeploymentDefault
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
@@ -47,7 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from syrupy.assertion import SnapshotAssertion
 from syrupy.extensions.json import JSONSnapshotExtension
 
-from .hub.test_app import inspection_desk
+from .hub.test_app import inspection_desks
 
 # Tool names whose absence would mean a whole registration group silently
 # failed to register (e.g. a Settings regression that drops discord/slack or
@@ -86,7 +89,7 @@ def schema_sessionmaker() -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker()
 
 
-def _fully_configured_settings() -> Settings:
+def _fully_configured_settings(identity: McpIdentitySettings | None = None) -> Settings:
     """Every optional settings group populated so the whole tool registry
     registers — a partially-configured Settings would silently omit tools,
     which is the exact partial-truth failure this test exists to catch."""
@@ -100,6 +103,7 @@ def _fully_configured_settings() -> Settings:
             jwt_secret=SecretStr("a" * 32),
             public_url=HttpUrl("https://x/mcp"),
         ),
+        mcp_identity=identity or McpIdentitySettings(),
         discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
         slack=SlackSettings(
             signing_secret=SecretStr("test-signing-secret"),
@@ -202,12 +206,14 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
         settings=_fully_configured_settings(),
         deployment_default=DeploymentDefault(environment_name=None),
     )
+    desk, files = inspection_desks(runtime)
     mcp = build_hub_app(
         platform="discord",
         runtime=runtime,
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
-        desk=inspection_desk(runtime),
+        desk=desk,
+        files=files,
     )
     tools = await mcp.local_provider.list_tools()
 
@@ -215,6 +221,37 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
     assert rendered, "the hub tool registry must not be empty"
     assert mcp.instructions is not None, "the hub must tell clients to call list_daimons first"
     rendered["instructions"] = mcp.instructions.split("\n")
+    _assert_each_matches_snapshot(rendered, snapshot)
+
+
+async def test_rendered_agent_company_data_schema_matches_snapshot(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    snapshot: SnapshotAssertion,
+) -> None:
+    identity = McpIdentitySettings.model_validate(
+        {
+            "signing_key": urlsafe_b64encode(generate_signing_key().private_bytes_raw()).decode(),
+            "servers": [
+                {
+                    "name": "company",
+                    "url": "https://company.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "company",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                }
+            ],
+        }
+    )
+    app = create_mcp_app(
+        settings=_fully_configured_settings(identity),
+        sessionmaker=schema_sessionmaker,
+        auth=StaticTokenVerifier(tokens={}),
+        anthropic=build_stub_anthropic(),
+    )
+    mcp = app.state.mcp
+    names = ("prepare_file_access", "edit_open_file")
+    rendered = {name: _snapshot_value(await mcp.get_tool(name)) for name in names}
     _assert_each_matches_snapshot(rendered, snapshot)
 
 

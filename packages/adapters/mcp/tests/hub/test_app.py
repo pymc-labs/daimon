@@ -11,6 +11,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.app import build_hub_app, mount_hub_apps
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.personal_decision import decide_personal
@@ -91,21 +92,20 @@ def _runtime(sessionmaker: Any, settings: Settings | None = None) -> McpRuntime:
     )
 
 
-def inspection_desk(runtime: McpRuntime) -> ChangeDesk:
+def inspection_desks(runtime: McpRuntime) -> tuple[ChangeDesk, FileDesk]:
     sessions, settings = runtime.session_factory, runtime.settings
-    return ChangeDesk(
+    signer = IdentitySigner(generate_signing_key(), door_names=frozenset())
+    decide = partial(
+        decide_personal,
         sessions,
         settings=settings,
-        signer=IdentitySigner(generate_signing_key(), door_names=frozenset()),
-        decide=partial(
-            decide_personal,
-            sessions,
-            settings=settings,
-            discord=DiscordAdmission(settings, sessions),
-            client=runtime.client,
-            deployment=runtime.deployment_default,
-        ),
+        discord=DiscordAdmission(settings, sessions),
+        client=runtime.client,
+        deployment=runtime.deployment_default,
     )
+    desk = ChangeDesk(sessions, settings=settings, signer=signer, decide=decide)
+    files = FileDesk(sessions, settings=settings, signer=signer, decide=decide, changes=desk)
+    return desk, files
 
 
 @asynccontextmanager
@@ -184,16 +184,20 @@ async def test_every_hub_tool_has_annotations(
     sessionmaker: async_sessionmaker[AsyncSession], platform: Literal["discord", "slack"]
 ) -> None:
     runtime = _runtime(sessionmaker)
+    desk, files = inspection_desks(runtime)
     mcp = build_hub_app(
         platform=platform,
         runtime=runtime,
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
-        desk=inspection_desk(runtime),
+        desk=desk,
+        files=files,
     )
     tools = await mcp.local_provider.list_tools()
-    confirms = {"confirm_change", "confirm_sensitive_change"}
-    expected = _HUB_TOOLS | confirms | {"check_change"} if platform == "discord" else _HUB_TOOLS
+    confirms = {"confirm_change", "confirm_sensitive_change", "allow_document_edits"}
+    expected = _HUB_TOOLS
+    if platform == "discord":
+        expected = expected | confirms | {"check_change", "stop_document_edits"}
     assert {tool.name for tool in tools} == expected
 
     groups: dict[tuple[bool, bool, bool, bool], set[str]] = {}
@@ -231,6 +235,7 @@ async def test_every_hub_tool_has_annotations(
     if platform == "discord":
         expected_groups[(False, True, True, True)] = confirms
         expected_groups[(True, False, True, False)].add("check_change")
+        expected_groups[(False, False, True, False)].add("stop_document_edits")
     assert groups == expected_groups
 
 

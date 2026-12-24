@@ -29,6 +29,8 @@ do not use `ask`. Call `start_turn(daimon_id, message)`, then `await_turn(daimon
 `running`, call it again with the returned `cursor` as `after`. The final answer is the
 last of `messages` when `status` is `idle`. Never loop on `get_session`.
 
+For a Google file edit, ask the Daimon to prepare access to the file first, show the person the exact confirmation line, and wait for their answer.
+
 ## Failure modes
 
 - A server reports missing authentication: tell the user to run `/mcp` and authenticate

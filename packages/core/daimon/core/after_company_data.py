@@ -30,6 +30,10 @@ AFTER_COMPANY_DATA_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "prepare_company_data_change": (
             "stores a change that only the person's own app can confirm; sends nothing"
         ),
+        "prepare_file_access": (
+            "stores a request only the person's own app can say yes to; names the file only"
+        ),
+        "edit_open_file": "edits only a file the person opened for this conversation",
         "search_tools": "finds Daimon's own tools",
         "where_am_i": "describes the current place",
         "now": "wall-clock time",

@@ -21,6 +21,7 @@ from daimon.core._models import (
     WorkspaceMemberSync,
 )
 from daimon.core.stores import door_offers
+from daimon.core.stores.company_data_changes import read_switch
 from daimon.core.stores.door_offers import OfferKey
 from daimon_door import FILE_KEY, FileFacts, read_file_facts
 from sqlalchemy import (
@@ -521,13 +522,52 @@ async def _end_for_access_loss(db: AsyncSession, *where: ColumnElement[bool]) ->
     await _end(db, "access_lost", *where)
 
 
+async def left(
+    db: AsyncSession, where: Conversation, file: str, *, since: datetime, generation: int | None
+) -> tuple[timedelta, int] | None:
+    """The time and the edits left of the permission opened here at `since`. None: it is over."""
+    row = (
+        await db.execute(
+            select(
+                FileGrant.id,
+                FileGrant.status,
+                FileGrant.generation,
+                (FileGrant.expires_at - _now()).label("time"),
+            )
+            .where(_here(where), FileGrant.file_id == file, FileGrant.created_at >= since)
+            .order_by(FileGrant.created_at)
+            .limit(1)
+        )
+    ).one_or_none()
+    if row is None or row.status != "live" or row.generation != generation or not row.time:
+        return None
+    made = await db.scalar(select(func.count()).where(FileGrantAttempt.grant_id == row.id))
+    return (row.time, MAX_ATTEMPTS - (made or 0)) if row.time > timedelta() else None
+
+
+async def open_from_apps(db: AsyncSession, *, user: str, generation: int) -> int:
+    """How many files this person has open from apps now, in every workspace."""
+    count = select(func.count()).where(
+        FileGrant.platform_user_id == user,
+        FileGrant.origin == "app",
+        FileGrant.status == "live",
+        FileGrant.generation == generation,
+        FileGrant.expires_at > _now(),
+    )
+    return await db.scalar(count) or 0
+
+
 async def stop_app(db: AsyncSession, *, accounts: Sequence[uuid.UUID], user: str) -> list[str]:
     """End every file this person opened from an app. Answers with the titles still open."""
     for account in sorted(accounts):
         await _hold(db, account)
+    switch = await read_switch(db)
+    if not switch.enabled:
+        return []
     return await _end(
         db,
         "stopped",
+        FileGrant.generation == switch.generation,
         FileGrant.account_id.in_(accounts),
         FileGrant.platform_user_id == user,
         FileGrant.origin == "app",

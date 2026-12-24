@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.hazmat.primitives import serialization
 from daimon.adapters.mcp.company_data_changes import ChangeDesk
 from daimon.adapters.mcp.hub.app import build_hub_app
@@ -45,10 +46,11 @@ from daimon.core.stores.workspace_members import replace_members
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_ledger_entry, make_platform_principal
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon_door import Document, read_document
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic, session_response
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
@@ -119,6 +121,7 @@ class Setup:
     hub_events: list[dict[str, Any]]
     make_hub: Callable[..., Any]
     make_desk: Callable[..., ChangeDesk]
+    provider_agent: BetaManagedAgentsAgent
 
     async def ask_hub(self, name: str, *, bearer: str = "hub", **arguments: object) -> Any:
         app = self.hub.http_app(path="/mcp", stateless_http=True, json_response=True)
@@ -217,7 +220,14 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         "content": [{"type": "text", "text": "x"}],
         "processed_at": "2026-09-06T00:00:00Z",
     }
-    router = build_turn_router(str(room.tenant_id), send_events_data=[boundary])
+    provider_agent = ma_agent(id=AGENT_ID, name=AGENT_NAME, tenant_id=str(room.tenant_id))
+    router = MARouter()
+    router.add(
+        "GET",
+        rf"/v1/agents/{AGENT_ID}$",
+        lambda _request, _match: httpx.Response(200, json=provider_agent.model_dump(mode="json")),
+    )
+    build_turn_router(str(room.tenant_id), send_events_data=[boundary], router=router)
     metadata: dict[str, str] = {}
     hub_events: list[dict[str, Any]] = []
     router.add(
@@ -361,7 +371,7 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         signer=signer,
         decide=app.state.decide_personal,
     )
-    hub = make_hub(desk=app.state.change_desk)
+    hub = make_hub(desk=app.state.change_desk, files=app.state.file_desk)
     return Setup(
         room,
         person,
@@ -378,6 +388,7 @@ async def chat(certified_room, pinned_identity, monkeypatch, evidence_time, requ
         hub_events,
         make_hub,
         make_desk,
+        provider_agent,
     )
 
 
@@ -497,9 +508,15 @@ async def test_another_agent_reads_nothing(chat: Setup) -> None:
 
 
 async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setup) -> None:
-    query = {"query": "company data"}
+    query = {"query": "company data Google file edit"}
     seen: list[tuple[bool, list[str]]] = []
-    company_tools = {"find_company_data", "read_company_data", "prepare_company_data_change"}
+    company_tools = {
+        "find_company_data",
+        "read_company_data",
+        "prepare_company_data_change",
+        "prepare_file_access",
+        "edit_open_file",
+    }
     for bearer in (await chat.token(), await chat.token(grant=str(uuid.uuid4()))):
         found = (await chat.call("search_tools", bearer, **query))[1]
         reply: Any = await mcp_session(
@@ -551,6 +568,8 @@ async def test_an_agent_whose_tools_are_picked_by_name_lists_only_what_its_list_
         ("find_company_data", {}),
         ("read_company_data", {"tool": "summary"}),
         ("prepare_company_data_change", {"tool": "edit", "arguments": {"title": "Plan"}}),
+        ("prepare_file_access", {"file": "file"}),
+        ("edit_open_file", {"tool": "edit", "arguments": {"file": "file"}}),
     ):
         assert name not in discovered
         assert (await chat.call(name, bearer, **arguments))[0]
@@ -562,12 +581,20 @@ async def test_the_tools_ask_for_these_inputs(chat: Setup) -> None:
     app = chat.app.state.mcp
     inputs = {
         name: sorted((await app.get_tool(name)).parameters["properties"])
-        for name in ("find_company_data", "read_company_data", "prepare_company_data_change")
+        for name in (
+            "find_company_data",
+            "read_company_data",
+            "prepare_company_data_change",
+            "prepare_file_access",
+            "edit_open_file",
+        )
     }
     assert inputs == {
         "find_company_data": ["names", "server"],
         "read_company_data": ["arguments", "server", "tool"],
         "prepare_company_data_change": ["arguments", "retry_of", "server", "tool"],
+        "prepare_file_access": ["file", "server"],
+        "edit_open_file": ["arguments", "server", "tool"],
     }
 
 
