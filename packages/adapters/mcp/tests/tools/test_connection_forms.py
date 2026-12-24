@@ -4,12 +4,17 @@ are the core's; the presses are tested in the Discord adapter."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import MagicMock
 
+import discord
 import httpx
 import pytest
+import yarl
+from aioresponses import aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
 from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
@@ -34,15 +39,19 @@ from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_turns import AGENT, Turns, agent_turns
+from .agent_turns import AGENT, DM, Turns, agent_turns
 from .conftest import patch_discord_http
 from .test_credential_requests import (
     _SEND_MESSAGES,
+    _SLACK_TEAM_ID,
+    _SLACK_USER_ID,
     _VIEW_CHANNEL,
     _everyone_role,
     _guild_payload,
     _member_payload,
     _message_payload,
+    _register_slack_post_defaults,
+    _seed_slack_bot_token,
     _text_channel_payload,
 )
 
@@ -56,6 +65,9 @@ class Scene:
     turns: Turns
     server: ConnectionServer
     posts: list[dict[str, Any]] = field(default_factory=list)
+    # Whose private chat with the bot Discord channel 333 is, and whether it takes messages.
+    private: str = "1000"
+    open: bool = True
 
     def auth(self, **fields: Any) -> AuthIdentity:
         return self.turns.auth(**({"external_id": "111", "platform_user_id": "1000"} | fields))
@@ -72,6 +84,10 @@ class Scene:
         return await self.turns.turn(
             platform="web", parent_channel_id="web", thread_id="w1", platform_channel_id=None
         )
+
+    def link(self, row: CredentialRequestRow) -> str:
+        page = f"https://app.example.com/w/{self.turns.tenant.id}/integrations/mcp"
+        return f"{page}?request={row.idempotency_key}"
 
     async def add(
         self, origin: TurnOriginRow | None, auth: AuthIdentity | None = None, url: str = URL
@@ -108,18 +124,15 @@ class Scene:
             return await store.list_connections(session, tenant_id=self.turns.tenant.id)
 
 
-@pytest.fixture
-async def scene(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
-) -> Scene:
-    sessions, server, fernet = committing_sessionmaker, ConnectionServer(), make_fernet()
+async def _scene(sessions: async_sessionmaker[AsyncSession], platform: str = "discord") -> Scene:
+    server, fernet = ConnectionServer(), make_fernet()
     settings = make_settings().model_copy(
         update={
             "discord": DiscordSettings(bot_token=SecretStr("test")),
             "web": WebSettings(public_url=HttpUrl("https://app.example.com")),
         }
     )
-    turns = await agent_turns(sessions, settings)
+    turns = await agent_turns(sessions, settings, platform)
 
     def clock() -> datetime:
         return datetime.now(UTC)
@@ -138,15 +151,30 @@ async def scene(
     )  # fmt: skip
     turns.runtime = replace(turns.runtime, connections=deps)
     await turns.feature("connections", "on")
-    scene = Scene(turns, server)
+    return Scene(turns, server)
 
-    async def discord(route: Any, kwargs: dict[str, Any]) -> Any:
+
+@pytest.fixture
+async def scene(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> Scene:
+    scene = await _scene(committing_sessionmaker)
+
+    async def answer(route: Any, kwargs: dict[str, Any]) -> Any:
         match (route.method, route.path):
             case (_, "/guilds/{guild_id}"):
                 everyone = _everyone_role("111", _VIEW_CHANNEL | _SEND_MESSAGES)
                 return {**_guild_payload(), "roles": [everyone]}
             case (_, "/guilds/{guild_id}/members/{member_id}"):
                 return _member_payload()
+            case (_, "/channels/{channel_id}") if route.channel_id == 333:
+                person = {**_message_payload(message_id="1")["author"], "id": scene.private}
+                return {"id": "333", "type": 1, "last_message_id": None, "recipients": [person]}
+            case ("POST", "/channels/{channel_id}/messages") if not scene.open:
+                raise discord.Forbidden(
+                    MagicMock(status=403, reason="Forbidden"),
+                    {"message": "Cannot send messages to this user", "code": 50007},
+                )
             case (_, "/channels/{channel_id}"):
                 return _text_channel_payload()
             case ("POST", "/channels/{channel_id}/messages"):
@@ -157,7 +185,7 @@ async def scene(
                 raise AssertionError(f"unexpected route {other}")
         return _message_payload(message_id=str(9000 + len(scene.posts)))
 
-    patch_discord_http(monkeypatch, discord)
+    patch_discord_http(monkeypatch, answer)
     return scene
 
 
@@ -183,18 +211,68 @@ async def test_connecting_a_server_posts_one_card_with_the_work_that_waits(scene
     assert first.used_at is not None and second.used_at is None, "one card works at a time"
 
 
-@pytest.mark.parametrize(("where", "next_step"), [("web", "by yourself"), ("dm", "write to you")])
-async def test_a_chat_with_no_card_gets_a_link_to_the_same_request(
-    scene: Scene, where: str, next_step: str
-) -> None:
-    origin = await (scene.web() if where == "web" else scene.turns.turn())
+async def _link_only(scene: Scene, origin: TurnOriginRow, next_step: str) -> None:
     said = await scene.add(origin)
     [row] = await scene.requests()
-    page = f"https://app.example.com/w/{scene.turns.tenant.id}/integrations/mcp"
-    assert f"{page}?request={row.idempotency_key}" in said and next_step in said
+    assert scene.link(row) in said and next_step in said, said
     assert row.token not in said, "the link carries no secret"
     assert scene.posts == [] and row.posted_message_id is None and row.own_turn
-    assert await scene.connections() == []
+    assert await scene.connections() == [], "nothing is saved before the press"
+
+
+async def test_the_web_chat_gets_a_link_to_the_same_request(scene: Scene) -> None:
+    await _link_only(scene, await scene.web(), "by yourself")
+
+
+async def test_a_teams_private_chat_gets_the_link_and_the_person_writes_again(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    scene = await _scene(committing_sessionmaker, "teams")
+    scene.turns.runtime = replace(scene.turns.runtime, teams_client=MagicMock())
+    await _link_only(scene, await scene.turns.turn(), "write to you")
+
+
+async def test_a_private_chat_gets_the_card(scene: Scene) -> None:
+    said = await scene.add(await scene.turns.turn(parent_channel_id="333"))
+    [row], [post] = await scene.requests(), scene.posts
+    assert (row.channel_id, row.origin_thread_id, row.posted_message_id) == ("333", DM, "9001")
+    assert "Only for me" in repr(post) and "http" not in said, "the card is there, so no link"
+
+
+@pytest.mark.parametrize(
+    ("whose", "takes"), [("1000", False), ("77", True)], ids=["it is closed", "somebody else's"]
+)
+async def test_a_private_chat_that_takes_no_card_gets_the_link_and_still_goes_on(
+    scene: Scene, whose: str, takes: bool
+) -> None:
+    scene.private, scene.open = whose, takes
+    said = await scene.add(await scene.turns.turn(parent_channel_id="333"))
+    [row] = await scene.requests()
+    assert scene.posts == [] and row.posted_message_id is None, "nobody else sees a card"
+    assert scene.link(row) in said and "by yourself" in said, said
+
+
+@pytest.mark.parametrize("theirs", [True, False], ids=["the asker's", "somebody else's"])
+async def test_a_slack_private_chat_gets_the_card_when_it_is_the_askers(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], theirs: bool
+) -> None:
+    scene = await _scene(committing_sessionmaker, "slack")
+    fernet = await _seed_slack_bot_token(committing_sessionmaker)
+    scene.turns.runtime = replace(scene.turns.runtime, fernet=fernet)
+    auth = scene.auth(external_id=_SLACK_TEAM_ID, platform_user_id=_SLACK_USER_ID)
+    chat = {"id": "D1", "is_im": True, "user": _SLACK_USER_ID if theirs else "U_OTHER"}
+    with aioresponses() as slack:
+        info = re.compile(r"https://slack\.com/api/conversations\.info.*")
+        for send in (slack.get, slack.post):
+            send(info, payload={"ok": True, "channel": chat}, repeat=True)
+        _register_slack_post_defaults(slack, channel_id="D1")
+        said = await scene.add(await scene.turns.turn(), auth)
+        sent = slack.requests.get(("POST", yarl.URL("https://slack.com/api/chat.postMessage")), [])
+    [row] = await scene.requests()
+    assert (scene.link(row) in said) is not theirs and len(sent) == theirs, said
+    if theirs:
+        assert row.channel_id == "D1" and row.posted_message_id == "1700000009.000900"
+        assert sent[0].kwargs["json"].get("thread_ts") is None, "at the top of the chat"
 
 
 async def test_with_no_web_app_the_person_is_told_where_to_go(scene: Scene) -> None:
