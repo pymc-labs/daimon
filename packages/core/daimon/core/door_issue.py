@@ -92,7 +92,6 @@ from daimon.core.door_write_face import (
     Facts,
     PrivateApproval,
     Refusal,
-    Requester,
     ThreadApproval,
     render_stored_approval,
     render_write_face,
@@ -126,7 +125,6 @@ from daimon.core.stores.domain import (
     ProofSource,
     WriteProofRow,
 )
-from daimon.core.stores.platform_names import KnownName, get_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import CardWrite, Document, JsonValue, digest
@@ -306,32 +304,6 @@ def write_subject(
     )
 
 
-def _showable_facts(
-    name: KnownName,
-    *,
-    author_id: str,
-    server: DoorServer,
-    tool: str,
-    arguments: ExactArguments,
-    expires_at: int,
-    private: bool,
-) -> Facts | None:
-    labels = ("",) if private else (name.display_name, name.handle)
-    for label in labels:
-        if label is not None and (private or label):
-            facts = Facts(Requester(author_id, label), "pending", expires_at)
-            face = render_write_face(
-                server=server,
-                tool=tool,
-                arguments=arguments.ordered,
-                facts=facts,
-                private=private,
-            )
-            if not isinstance(face, Refusal):
-                return facts
-    return None
-
-
 async def issue_approval(
     sessions: Sessions,
     *,
@@ -345,13 +317,12 @@ async def issue_approval(
     registration: DoorRegistration,
     call: ToolCall,
     turn_ends_at: float,
-    requester: KnownName | None = None,
 ) -> IssuedApproval | Refusal:
     """Return a first card only after the pending row's commit is acknowledged.
 
     Pass the base receiver registration, as for a signed read. The proof
     records the shared relay address from the session's installed binding.
-    Pass the turn's end on the event loop clock and the asker's current name.
+    Pass the turn's end on the event loop clock.
     """
     loop = asyncio.get_running_loop()
     if not isfinite(turn_ends_at):
@@ -374,7 +345,6 @@ async def issue_approval(
                 registration=registration,
                 call=call,
                 turn_ends_at=turn_ends_at,
-                requester=requester,
                 deadline=deadline,
             )
             if isinstance(result, IssuedApproval) and turn_ends_at <= loop.time():
@@ -405,7 +375,6 @@ async def _issue(
     registration: DoorRegistration,
     call: ToolCall,
     turn_ends_at: float,
-    requester: KnownName | None,
     deadline: float,
 ) -> IssuedApproval | Refusal:
     tool = call.tool_name
@@ -447,29 +416,11 @@ async def _issue(
         execution = target.subject.evidence.execution
         author_id = pin.stamp.author_id
         expires_at = int(execution.recovery_deadline.timestamp())
-        display = _showable_facts(
-            requester or KnownName(),
-            author_id=author_id,
-            server=server,
-            tool=tool,
-            arguments=arguments,
-            expires_at=expires_at,
-            private=p.private,
+        facts = Facts(author_id, "pending", expires_at)
+        face = render_write_face(
+            server=server, tool=tool, arguments=arguments.ordered, facts=facts, private=p.private
         )
-        if display is None:
-            names = await get_user_names(
-                db, tenant_id=p.tenant_id, platform="discord", user_ids=(author_id,)
-            )
-            display = _showable_facts(
-                names.get(author_id, KnownName()),
-                author_id=author_id,
-                server=server,
-                tool=tool,
-                arguments=arguments,
-                expires_at=expires_at,
-                private=p.private,
-            )
-    if display is None:
+    if isinstance(face, Refusal):
         return _refuse("card_unshowable")
 
     observe, confirm = await write_comparison(
@@ -527,7 +478,7 @@ async def _issue(
 
     # A lost commit acknowledgement can leave a pending row counting against the request
     # until it expires.
-    approval = render_stored_approval(row, server=server, facts=display)
+    approval = render_stored_approval(row, server=server, facts=facts)
     if isinstance(approval, Refusal):
         return _refuse("card_unshowable")
 

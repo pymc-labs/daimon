@@ -2641,11 +2641,44 @@ def _plain_letter(char: str) -> str | None:
     return next(filter(None, plain), char).casefold()
 
 
+def card_reading(words: str, *, allow_unnamed: bool = False) -> str | None:
+    """Fold card words to comparable letters, keeping word boundaries and punctuation.
+
+    Unnamed and punctuation-like letters have no safe reading for plain values.
+    Declared wording retains its existing comparisons with allow_unnamed.
+    """
+    if words.isascii():
+        return words.lower().translate(_LOOK_ALIKES)
+    # Check before case folding turns long s into s, despite its resemblance to f.
+    if not allow_unnamed and any(" LONG S " in f"{unicodedata.name(char, '')} " for char in words):
+        return None
+
+    plain: list[str] = []
+    for char in words.replace("’", "'").casefold():
+        if char.isalpha():
+            letter = _plain_letter(char)
+            if not allow_unnamed and (
+                letter is None
+                or not letter.isascii()
+                or "CLICK" in unicodedata.name(char, "")
+                # A compatibility spelling can expose embedded punctuation, as in ŀ.
+                or any(
+                    unicodedata.category(part).startswith(("P", "S", "Z", "Lm"))
+                    for part in unicodedata.normalize("NFKD", char)
+                )
+            ):
+                return None
+            plain.append(letter or char)
+        elif not unicodedata.category(char).startswith("M"):
+            # Case folding can decompose a letter, such as a dotted capital I.
+            plain.append(char)
+    return "".join(plain).translate(_LOOK_ALIKES)
+
+
 def _card_readings(words: str) -> set[str]:
     """The letters a person may read: with `{n}` as `1`, and without any number."""
-    plain = "".join(_plain_letter(char) or char for char in words.casefold())
-    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
-    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
+    forms = (words.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", words))
+    return {re.sub(r"[^a-z]", "", card_reading(form, allow_unnamed=True) or "") for form in forms}
 
 
 type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
