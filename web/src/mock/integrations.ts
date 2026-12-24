@@ -109,7 +109,7 @@ const tokenHandlers: HttpHandler[] = [
 
 type Rec = {
   id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; skills: SkillsMode
-  paused: boolean; added_by: Ref; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
+  paused: boolean; added_by: Ref | null; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
 }
 type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string | null; agent?: Ref; by: Ref | null; created_at: string; detail: string; share?: string }
@@ -147,7 +147,7 @@ const recs: Rec[] = [
   },
   {
     id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", skills: "review", paused: false,
-    added_by: person("p_maya"), created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])],
+    added_by: null, created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])],
     tools: [
       tool("list_tables", "List the tables the warehouse exposes.", "read"), tool("describe_table", "Columns, types and row counts for one table.", "read"),
       tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change", "full"),
@@ -189,7 +189,7 @@ const find = (id: unknown) => recs.find((r) => r.id === id)
 const approved = (r: Rec) => r.shares.some((s) => s.state === "approved")
 const inSpace = (pid: string, sid: string | undefined) => !!sid && (IN_SPACE[pid] ?? []).includes(sid)
 const reaches = (r: Rec, pid: string) => !r.paused && r.shares.some((s) => s.state === "approved" && (s.audience === "everyone" || s.person?.id === pid || inSpace(pid, s.space?.id)))
-const visible = (r: Rec) => { const m = me()!; return writer() || r.added_by.id === m.id || reaches(r, m.id) }
+const visible = (r: Rec) => { const m = me()!; return writer() || r.added_by?.id === m.id || reaches(r, m.id) }
 const entitled = () => me()?.capabilities.includes("connections.use")
 const openRequest = (r: Rec, kind: Req["kind"], detail: string, by: Ref | null, shareId?: string) =>
   reqs.unshift({ id: `rq_${++seq}`, kind, connection: r.id, by, created_at: new Date().toISOString(), detail, share: shareId })
@@ -216,15 +216,15 @@ function status(r: Rec): ConnectionStatus {
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
 }
 const row = (r: Rec): ConnectionRow => {
-  const mine = r.added_by.id === me()!.id
+  const mine = r.added_by?.id === me()!.id
   return {
     id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.paused ? "paused" : "ready",
-    shares: writer() || mine ? r.shares : [], added_by: r.added_by, mine,
+    shares: writer() || mine ? r.shares : [], spaces_only: false, added_by: r.added_by, mine,
   }
 }
 function detail(r: Rec): Connection {
   const m = me()!
-  const mine = r.added_by.id === m.id
+  const mine = r.added_by?.id === m.id
   const all = writer() || (mine && !approved(r))
   return {
     ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
@@ -235,7 +235,6 @@ function detail(r: Rec): Connection {
   }
 }
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
-const SIGNED = ["warehouse", "finance"]
 
 /** What a freshly added connection lists, so the adder can test it before anyone else sees it. */
 const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", null), tool("update_item", "Change one item.", "change", null)]
@@ -291,23 +290,20 @@ export const connectionsHandlers: HttpHandler[] = [
     if (off()) return forbidden()
     if (connectionsMode() === "error") return HttpResponse.json({ detail: "Connections can't be reached right now." }, { status: 500 })
     const list = connectionsMode() === "empty" ? [] : recs.filter(visible)
-    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [], hub_address: "https://daimon.example.com/discord/mcp" }
+    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, hub_address: "https://daimon.example.com/discord/mcp" }
     return HttpResponse.json(body)
   }),
   http.post(BASE, async ({ request }) => {
     await wait(350)
     if (off()) return forbidden()
     const b = (await request.json()) as NewConnection
-    if (b.sign_in === "signed" && !writer()) return forbidden("Only an admin can add this kind of connection. Ask an admin.")
     if (!b.name.trim()) return invalid("Give the connection a name.")
-    const signed = b.sign_in === "signed"
-    if (signed && !b.signed_server) return invalid("This server is not set up for connections. Ask whoever runs Daimon.")
-    const url = signed ? `https://${b.signed_server}.example.com/mcp` : (b.url ?? "")
-    if (!signed && !/^https:\/\/[^\s/]+/.test(url)) return invalid("Use the public https address of the server, such as https://example.com/mcp.")
-    if (!signed && recs.some((r) => r.url === url)) return invalid("This server is already added. Ask an admin to share the existing connection.")
+    const url = b.url
+    if (!/^https:\/\/[^\s/]+/.test(url)) return invalid("Use the public https address of the server, such as https://example.com/mcp.")
+    if (recs.some((r) => r.url === url)) return invalid("This server is already added. Ask an admin to share the existing connection.")
     const m = me()!
     const r: Rec = {
-      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, skills: "review", paused: false,
+      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: null, skills: "review", paused: false,
       added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], signed_in: new Set(), calls: [],
     }
     recs.unshift(r)
@@ -422,7 +418,7 @@ export const connectionsHandlers: HttpHandler[] = [
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     const b = (await request.json()) as ShareBody
-    if (b.audience === "person" && b.person_id === r.added_by.id) return invalid(`The person who added ${r.name} already reaches it.`)
+    if (b.audience === "person" && b.person_id === r.added_by?.id) return invalid(`The person who added ${r.name} already reaches it.`)
     const s = addShare(r.shares, b)
     if (s instanceof Response) return s
     if (s.state === "approved") { if (r.shares.filter((x) => x.state === "approved").length === 1) firstShare(r) }

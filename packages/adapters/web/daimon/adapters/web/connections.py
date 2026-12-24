@@ -134,6 +134,8 @@ class Held(BaseModel):
 
 
 class Row(BaseModel):
+    """`spaces_only`: only a Space can have it, never everyone or one person."""
+
     id: str
     name: str
     host: str
@@ -141,6 +143,7 @@ class Row(BaseModel):
     paused: bool
     status: ConnectionStatus
     shares: list[Share]
+    spaces_only: bool
     added_by: Ref | None
     mine: bool
 
@@ -148,7 +151,6 @@ class Row(BaseModel):
 class Listing(BaseModel):
     connections: list[Row]
     pending: int
-    signed_servers: list[str]
     hub_address: str | None
 
 
@@ -211,9 +213,8 @@ class AgentShares(BaseModel):
 
 class NewBody(BaseModel):
     name: str
-    url: str | None = None
+    url: str
     sign_in: SignIn
-    signed_server: str | None = None
 
 
 class PatchBody(BaseModel):
@@ -319,6 +320,7 @@ class _Names:
             paused=conn.paused,
             status=entry.status,
             shares=[self.share(s) for s in entry.shares],
+            spaces_only=conn.kept_to_spaces,
             added_by=self.person(conn.added_by),
             mine=entry.mine,
         )
@@ -460,12 +462,10 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         if actor.admin:
             async with runtime.sessionmaker() as db:
                 pending = await queue.count_pending(db, tenant_id=actor.person.tenant_id)
-        call_deps = deps()
         return Listing(
             connections=[known.row(e) for e in entries],
             pending=pending,
-            signed_servers=list(views.signed_servers(call_deps, actor)),
-            hub_address=connection_deps.hub_address(call_deps.settings, actor.person.platform),
+            hub_address=connection_deps.hub_address(deps().settings, actor.person.platform),
         )
 
     @router.post(base, status_code=201)
@@ -480,7 +480,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 name=body.name,
                 url=body.url,
                 sign_in=body.sign_in,
-                signed_server=body.signed_server,
             ),
         )
         assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"

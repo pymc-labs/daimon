@@ -11,15 +11,15 @@ import type { AudienceOptions, ConnectionStatus, Share, ShareBody } from "./type
 
 /** Every waiting state, from a connection to one tool, wears this tone. */
 const WAIT = "bg-warning/10 text-warning"
-const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground" }
+const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground", withdrawn: "bg-muted text-muted-foreground" }
 export const WaitingPill = ({ children = "Waiting" }: { children?: React.ReactNode }) => <Pill className={cn("border-transparent", WAIT)}>{children}</Pill>
 export const StatusPill = ({ status }: { status: ConnectionStatus }) => <Pill className={cn("border-transparent", TONE[status])}>{STATUS[status]}</Pill>
 
 const shareKey = (s: Share) => (s.audience === "everyone" ? "everyone" : `${s.audience}:${(s.person ?? s.space)!.id}`)
 const ICON = { everyone: <Globe className="size-3.5" />, space: <Users className="size-3.5" />, person: <User className="size-3.5" /> }
 
-/** Chips for who something is shared with, and a searchable list to add Everyone, a Space or a person. A waiting share says so. `leaveOut` are people who reach it already. */
-export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [] }: { shares: Share[]; onAdd: (b: ShareBody) => void; onRemove: (s: Share) => void; disabled?: boolean; leaveOut?: (string | undefined)[] }) {
+/** Chips for who something is shared with, and a searchable list to add Everyone, a Space or a person. A waiting share says so. `leaveOut` are people who reach it already; `spacesOnly` offers Spaces alone. */
+export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [], spacesOnly }: { shares: Share[]; onAdd: (b: ShareBody) => void; onRemove: (s: Share) => void; disabled?: boolean; leaveOut?: (string | undefined)[]; spacesOnly?: boolean }) {
   const [text, setText] = useState("")
   const found = useQuery({
     queryKey: [...KEY, "audience", text], queryFn: () => api.get<AudienceOptions>(`${BASE}/audience?q=${encodeURIComponent(text)}`), placeholderData: (p) => p,
@@ -32,15 +32,15 @@ export function ShareEditor({ shares, onAdd, onRemove, disabled, leaveOut = [] }
     })
   }
   const options: PickItem[] = [
-    ...("everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
+    ...(!spacesOnly && "everyone".includes(text.toLowerCase()) ? [{ id: "everyone", label: "Everyone", icon: ICON.everyone }] : []),
     ...(found.data?.spaces ?? []).map((x) => ({ id: `space:${x.id}`, label: x.name, icon: ICON.space })),
-    ...(found.data?.people ?? []).filter((x) => !leaveOut.includes(x.id)).map((x) => ({ id: `person:${x.id}`, label: x.name, icon: ICON.person })),
+    ...(spacesOnly ? [] : found.data?.people ?? []).filter((x) => !leaveOut.includes(x.id)).map((x) => ({ id: `person:${x.id}`, label: x.name, icon: ICON.person })),
   ]
   for (const o of options) if (!items.has(o.id)) items.set(o.id, o)
   const byKey = new Map(shares.map((s) => [shareKey(s), s]))
   return (
     <MultiPicker
-      items={[...items.values()]} value={shares.map(shareKey)} disabled={disabled} placeholder="Search people and Spaces" addLabel="Share" onSearch={setText}
+      items={[...items.values()]} value={shares.map(shareKey)} disabled={disabled} placeholder={spacesOnly ? "Search Spaces" : "Search people and Spaces"} addLabel="Share" onSearch={setText}
       onAdd={(id) => {
         const [audience, ref] = id.split(":") as [ShareBody["audience"], string | undefined]
         onAdd(audience === "everyone" ? { audience } : { audience, [audience === "person" ? "person_id" : "space_id"]: ref })

@@ -13,7 +13,7 @@ export const SIGN_IN: Record<SignIn, string> = {
 export const LEVEL: Record<Level, string> = { none: "No access", ask: "Ask first", full: "Full access" }
 export const KIND: Record<ToolKind, string> = { read: "Reads", change: "Changes things" }
 export const SKILLS: Record<SkillsMode, string> = { review: "Wait for review", free: "Flow freely" }
-export const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused" }
+export const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused", withdrawn: "Not set up any more" }
 export const REQUEST_KIND: Record<RequestKind, string> = { share: "Share", tools: "New tools", skills: "New skills" }
 
 /** Who a share is for, in words. */
