@@ -33,12 +33,18 @@ async def answered_in_time[T](invoke: Awaitable[T]) -> T:
 
 
 def roster_member(
-    user_id: str, *, name: str = "", role: str | None = "user", tenant: str | None = None
+    user_id: str,
+    *,
+    name: str = "",
+    role: str | None = "user",
+    tenant: str | None = None,
+    email: str | None = None,
 ) -> dict[str, Any]:
     """One person of a roster, by Entra id. `role` is Teams' `userRole`: documented as the
     person's role in the conversation, "user" or "guest" as Teams answers."""
     member = {"id": f"29:{user_id}", "aadObjectId": user_id, "name": name}
-    return member | ({"userRole": role} if role else {}) | ({"tenantId": tenant} if tenant else {})
+    more = {"userRole": role, "tenantId": tenant, "email": email}
+    return member | {key: value for key, value in more.items() if value}
 
 
 def _card_words(card: Any) -> list[str]:  # noqa: ANN401  # Adaptive Card JSON
