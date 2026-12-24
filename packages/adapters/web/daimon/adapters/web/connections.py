@@ -48,6 +48,7 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.requests import ConnectionStatus
 from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.credential_requests import read_button_value
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.panel_audit import record_panel_write
@@ -247,18 +248,24 @@ class Link(BaseModel):
     link: str
 
 
+class AskedButton(BaseModel):
+    label: str
+    choice: str | None
+
+
 class Asked(BaseModel):
     """A person's own request card from a chat that shows none. `needs` is what its press takes,
     `chat` the web chat that goes on after it."""
 
     headline: str
     facts: list[str]
-    button: str | None
+    buttons: list[AskedButton]
     needs: Literal["key", "sign_in"] | None
     chat: str | None
 
 
 class PressBody(BaseModel):
+    choice: str | None = None
     key: str | None = None
 
 
@@ -331,7 +338,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @cache
     def deps() -> CallDeps:
-        return connection_deps.build(
+        return runtime.connections or connection_deps.build(
             sessions=runtime.sessionmaker,
             client=agents_client(runtime),
             fernet=runtime.fernet,
@@ -498,7 +505,12 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Asked(
             headline=_bare(card.headline),
             facts=["Use the newer link in your chat."] if card.state == "replaced" else facts,
-            button=_bare(card.buttons[0].label) if card.buttons else None,
+            buttons=[
+                AskedButton(
+                    label=_bare(button.label), choice=read_button_value(button.custom_id or "")[1]
+                )
+                for button in card.buttons
+            ],
             needs=None if shown is None else shown.needs,
             chat=chat.removeprefix("web:") if chat.startswith("web:") else None,
         )
@@ -509,7 +521,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         found = await connect.opened(deps(), actor, request_id)
         if found is None:
             raise HTTPException(status_code=404, detail=NO_LONGER_VALID_MESSAGE)
-        step = await connect.press(deps(), actor, found[0].token, key=body.key)
+        step = await connect.press(deps(), actor, found[0].token, choice=body.choice, key=body.key)
         text = "Enter the key." if step.kind == "form" else step.text
         await settle(actor, "connect", Refused(text) if text else Done())
         return Pressed(link=step.link)
