@@ -320,6 +320,14 @@ Paste `.env` contents into the multi-line field, since dialogs have no file
 input. For an MCP sign-in the agent sends a private link the same way. Once
 the value is saved, the card shows the outcome and waiting work resumes.
 
+### Connections
+
+[Connections](connections.md) work through an agent in chat; coding tools do not
+reach them on Teams. A group chat and a shared channel count as rooms people from
+outside read, and so does a channel whose kind Teams has not told Daimon. A guest
+does not count as everyone here. To share with a person, give the name Teams shows
+or their work email address.
+
 ### Microsoft account (optional)
 
 Each person can connect their own Microsoft 365 account, so the agent reads and

@@ -59,9 +59,9 @@ Until a connection is shared, only the person who added it can use it. That is h
 
 ## Share a connection
 
-The person who added a connection, or an admin, shares it with named people, a Space or everyone. Spaces exist where the chat app has them, as in Discord. An admin approves each share, and an admin's own share applies at once.
+The person who added a connection, or an admin, shares it with named people, a Space or everyone. On Teams, name a person as Teams shows them, or by work email address. Spaces exist where the chat app has them, as in Discord. An admin approves each share, and an admin's own share applies at once.
 
-Everyone means the team: not someone from another organisation, a web guest, a Slack guest, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
+Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
 
 A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message. A person a share names gets a private message that says where to use it.
 
@@ -184,7 +184,7 @@ Some connections ask each person to sign in with their own account. The first us
 In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
 
 <!-- knowledge: web -->
-The web app's chat and a Teams private chat show no card. Daimon gives a link that opens the request on the Connections tab. The web app's chat goes on after it. In Teams, write to the agent again.
+The web app's chat shows no card. Daimon gives a link that opens the request on the Connections tab, and the chat goes on after it.
 <!-- /knowledge -->
 
 ## See who used what
