@@ -11,8 +11,7 @@ dependencies = [
     "websockets>=13",
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
-    # Exact: the Docker image installs from this file without uv.lock, and
-    # the per-notebook token auth depends on marimo's session behaviour.
+    # Exact because per-notebook token auth depends on marimo's session behaviour.
     "marimo==0.23.8",
 ]
 

@@ -308,11 +308,9 @@ def test_marimo_is_quiet_so_its_banner_url_never_reaches_the_log(
     assert cmd[exe + 2] == "run"
 
 
-def test_marimo_is_pinned_to_the_locked_version(
+def test_marimo_uses_the_installed_version_without_resolving(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import importlib.metadata
-
     from notebook_host import lifecycle
 
     monkeypatch.setattr(lifecycle.shutil, "which", lambda _x: "/usr/bin/uv")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
@@ -330,8 +328,8 @@ def test_marimo_is_pinned_to_the_locked_version(
     paths.notebook.write_text("# stub", encoding="utf-8")
     lifecycle.spawn_marimo("nb", paths, 8100, access_token="t")
     cmd: list[str] = captured["cmd"]
-    pinned = f"marimo=={importlib.metadata.version('marimo')}"
-    assert cmd[cmd.index("--with") + 1] == pinned, "uv must not resolve a different marimo"
+    assert cmd[0] == "marimo", "the image must run its installed marimo"
+    assert "--with" not in cmd, "starting a notebook must not resolve packages"
 
 
 # --- uid reuse ------------------------------------------------------------------
@@ -601,7 +599,7 @@ def test_host_refuses_to_boot_serving_tokenized_links_over_plain_http(
 
 
 def test_notebook_host_pins_marimo_to_the_locked_version() -> None:
-    """The Docker image installs from pyproject.toml alone, without uv.lock."""
+    """Keep the host's session auth on the tested marimo version."""
     import importlib.metadata
     import tomllib
 

@@ -142,7 +142,7 @@ def test_own_subtree_reachable_via_absolute_path(tmp_path: Path) -> None:
     This is the exact property plan 05's live rehearsal found broken: under
     the old (incorrect) ``data_dir`` mode of 0700, resolving an absolute path
     requires the ``x`` bit on every component, so a dropped uid could not
-    even reach its OWN ``HOME`` — every non-break-glass ``uv run`` spawn
+    even reach its OWN ``HOME`` — every non-break-glass notebook spawn
     failed. Testing only cross-slug denial (as this module did before) let
     that unusable jail look correct; this test defends the other half.
     """
@@ -286,8 +286,8 @@ def test_proc_environ_closed_across_uids(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.geteuid() != 0, reason="uid drop requires root")
-def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
-    """uv run --with marimo actually works under a dropped uid, given a per-slug HOME.
+def test_installed_marimo_runs_under_the_dropped_uid(tmp_path: Path) -> None:
+    """Installed marimo runs under a dropped uid, given a per-slug HOME.
 
     This is the single most important test in the phase — it is the thing
     that was predicted to sink the whole mechanism (CONTEXT.md D-02), and the
@@ -297,16 +297,16 @@ def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
     ``lock_data_dir_root`` (the exact function ``migration.py`` calls on every
     boot) before spawning, closing that gap.
     """
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv not on PATH")
+    marimo = shutil.which("marimo")
+    if marimo is None:
+        pytest.skip("marimo not on PATH")
     paths = ensure_slug_jail(tmp_path, "slug-a", uid=_UID_A)
     lock_data_dir_root(tmp_path)
     env = scrub_env(dict(os.environ))
     env["HOME"] = str(paths.home)
 
     result = subprocess.run(
-        [uv, "run", "--with", "marimo", "marimo", "--version"],
+        [marimo, "--version"],
         cwd=str(paths.workspace),
         env=env,
         preexec_fn=build_jailed_preexec(_UID_A, rlimit_as_bytes=None, rlimit_cpu_seconds=None),
@@ -316,7 +316,7 @@ def test_uv_and_marimo_run_under_the_dropped_uid(tmp_path: Path) -> None:
     )
     combined = result.stdout + result.stderr
     assert result.returncode == 0, (
-        f"uv run --with marimo should succeed under the dropped uid: {combined}"
+        f"installed marimo should succeed under the dropped uid: {combined}"
     )
     assert "Permission denied" not in combined, (
         f"the dropped-uid run must not hit a permission error: {combined}"

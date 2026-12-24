@@ -138,11 +138,8 @@ def _make_fake_popen(alive: bool = True) -> subprocess.Popen[bytes]:
 def _marimo_subcommand(argv: list[str]) -> str:
     """Return the marimo subcommand (``edit``/``run``) from a captured argv.
 
-    The command is ``uv run --with marimo==<v> marimo -q <subcommand> ...`` — ``marimo``
-    appears twice (the ``--with`` arg and the executable), so we anchor off the
-    LAST occurrence; a forward ``index('marimo')`` would hit the ``--with`` arg.
-    A bare ``argv.index('run')`` is also wrong here because ``uv run`` injects
-    its own ``run``.
+    The command is ``marimo -q <subcommand> ...``. Search after the executable
+    so a notebook basename cannot be mistaken for the subcommand.
     """
     last_marimo = len(argv) - 1 - argv[::-1].index("marimo")
     return next(arg for arg in argv[last_marimo + 1 :] if not arg.startswith("-"))
@@ -1018,6 +1015,35 @@ def _capture_spawn_cmd(
     paths.notebook.write_text("# stub", encoding="utf-8")
     lifecycle.spawn_marimo("myslug", paths, 8100, access_token="t", sandbox=sandbox)
     return captured_args
+
+
+def test_spawn_marimo_uses_installed_command_without_resolution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cmd = _capture_spawn_cmd(monkeypatch, tmp_path, sandbox=False)
+    assert cmd[:3] == ["marimo", "-q", "edit"]
+    assert "uv" not in cmd and "--with" not in cmd
+
+
+def test_validate_notebook_uses_installed_command_without_resolution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from notebook_host import lifecycle
+    from notebook_host.jail import get_slug_paths
+
+    captured: list[str] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.extend(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", fake_run)
+    paths = get_slug_paths(tmp_path, "myslug")
+    paths.notebook.parent.mkdir(parents=True, exist_ok=True)
+    paths.notebook.write_text("# stub", encoding="utf-8")
+    assert lifecycle.validate_notebook("myslug", paths, timeout_s=5.0).ok
+    assert captured[:3] == ["marimo", "export", "html"]
+    assert "uv" not in captured and "--with" not in captured
 
 
 def test_spawn_marimo_inserts_sandbox_flag_after_edit_when_sandbox(
