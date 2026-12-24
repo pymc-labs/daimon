@@ -64,9 +64,6 @@
   "DELETE /api/integrations/connections/{connection_id}": {
    "tool": "remove_connection"
   },
-  "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": {
-   "tool": "take_connection_from_agent"
-  },
   "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": {
    "tool": "unshare_connection"
   },
@@ -373,9 +370,6 @@
   },
   "POST /api/integrations/connections/requests/{request_id}/decision": {
    "tool": "decide_connection_request"
-  },
-  "POST /api/integrations/connections/{connection_id}/agents": {
-   "tool": "give_connection_to_agent"
   },
   "POST /api/integrations/connections/{connection_id}/pause": {
    "tool": "change_connection"
