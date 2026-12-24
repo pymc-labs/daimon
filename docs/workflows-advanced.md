@@ -150,18 +150,25 @@ needs `workflow_scoped_writes` and an admin's approval of its grant.
 
 An Agent step on Claude can use a company data server when it works in a Discord channel
 or public thread. The agent must be allowed to use that server, and the
-[room rules](outside-people.md#data-servers-in-rooms) must hold at each call.
+[room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
+the person the run is for and for whoever published the version. In a test run they hold for
+whoever last edited the draft.
+
+A step's output shows what it read. Everyone who can open the workflow can see it, and
+publish warns when the workflow is shared.
 
 The step changes company data only through `writes_to`, in a live run. A `writes` setting
-is not enough. Actions that need a person, file edits and personal Google tools stay
+is not enough. The room must also be one that only the team can read. Actions that need a person, file edits and personal Google tools stay
 closed. A test run only reads. Publish again to let a step use tools added to the server
 since.
 
 Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
 with no place, off Discord or off Claude.
 
-If the server's answer to a change is lost, the step is told the change may already have
-been made. Daimon does not send it again.
+If a change may have been made but the answer is lost or unclear, the step is told so. It
+cannot send the same change again. If the step then fails, Daimon does not run it again by
+itself. The run stops at that step until a person decides, and a For each item fails. The
+same holds when a spending limit stops the step.
 
 ## Trust outside input
 

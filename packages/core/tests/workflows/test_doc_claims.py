@@ -59,6 +59,10 @@ _DATA_REFUSED = (
     _DATA_PUBLISH + "test_data_tools_work_only_on_discord",
     _DATA_PUBLISH + "test_data_tools_need_a_claude_step",
 )
+_DATA_AUTHOR = _DATA + "test_a_step_reads_only_what_its_author_may_read_too"
+_DATA_SEEN = _DATA_PUBLISH + "test_publishing_a_shared_workflow_warns_who_sees_company_data"
+_DATA_AGAIN = _DATA + "test_a_step_sends_the_same_change_again_only_after_a_certain_failure"
+_DATA_RETRY = _DATA + "test_a_step_that_changed_data_never_starts_again_by_itself"
 _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
@@ -753,10 +757,17 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_a_version_published_without_the_data_server_never_gets_it",
     "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
     "It also refuses one in a step with no place": _DATA_REFUSED,
-    "If the server's answer to a change is lost": _DATA
-    + "test_a_lost_answer_says_the_change_may_be_made_and_is_not_sent_again",
-    "Daimon does not send it again.": _DATA
-    + "test_a_lost_answer_says_the_change_may_be_made_and_is_not_sent_again",
+    "They hold for the person the run is for and for whoever": _DATA_AUTHOR,
+    "In a test run they hold for whoever last edited the draft.": _DATA_AUTHOR,
+    "A step's output shows what it read.": _DATA_SEEN,
+    "Everyone who can open the workflow can see it": _DATA_SEEN,
+    "The room must also be one that only the team can read.": _DATA
+    + "test_running_step_loses_only_its_changes",
+    "If a change may have been made but the answer is lost": _DATA_AGAIN,
+    "It cannot send the same change again.": _DATA_AGAIN,
+    "If the step then fails, Daimon does not run it again": _DATA_RETRY,
+    "The run stops at that step until a person decides": _DATA_RETRY,
+    "The same holds when a spending limit stops the step.": _DATA_RETRY,
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",

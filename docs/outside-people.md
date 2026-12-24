@@ -68,8 +68,9 @@ to an older release, run `clear` with `--all` in place of the channel id.
 With Spaces On, a staff member of the one fitting Space can call its attached data server
 with a typed mention in a public thread. A room routine can read on behalf of its owner,
 who must also be a staff member of that Space and able to view the room. A workflow's
-Agent step in a room reads under the same rules for the person the run is for. It can
-also [change data inside a scope](workflows-advanced.md#company-data-in-a-step).
+Agent step in a room reads under the same rules, for the person the run is for and for the
+workflow's author. In a room only the team can read, it can also
+[change data inside a scope](workflows-advanced.md#company-data-in-a-step).
 
 If a Space lists rooms, it fits only those rooms and every viewer must hold a member
 or guest role of the Space. If it lists no rooms, it fits rooms pinned to no named Space
