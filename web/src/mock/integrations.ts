@@ -5,7 +5,7 @@ import type {
   AgentShares, ApiToken, Asked, Audience, AudienceOptions, Changes, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
   Decision, Github, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
 } from "@/modules/integrations/types"
-import { forbidden, notFound, wait } from "./util"
+import { forbidden, wait } from "./util"
 import { AGENTS, connectionsMode, me, PEOPLE } from "./world"
 
 const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
@@ -110,7 +110,7 @@ const tokenHandlers: HttpHandler[] = [
 type Rec = {
   id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; changes: Changes; requested_changes: Changes | null; skills: SkillsMode
   paused: boolean; added_by: Ref; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
-  knowledge: { uri: string; name: string }[]; agents: string[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
+  knowledge: { uri: string; name: string }[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
 }
 type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string | null; agent?: Ref; by: Ref | null; created_at: string; detail: string; share?: string }
 
@@ -141,7 +141,7 @@ const recs: Rec[] = [
     added_by: person("p_jonas"), created_at: ago(24 * 40), key: false, shares: [share("everyone")],
     tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read")],
     skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide", state: "approved" }, { uri: "skill://docs/release-notes", name: "Release notes", state: "approved" }],
-    knowledge: [{ uri: "docs://handbook", name: "Handbook" }, { uri: "docs://glossary", name: "Glossary" }], agents: ["ag_default"], signed_in: new Set(),
+    knowledge: [{ uri: "docs://handbook", name: "Handbook" }, { uri: "docs://glossary", name: "Glossary" }], signed_in: new Set(),
     calls: [call(0.4, "p_priya", "search_docs", "ran", null, "ag_default"), call(1, null, "get_page", "ran", null, "ag_mmm"), call(2, "p_jonas", "get_page"), call(5, "p_maya", "search_docs", "ran", null, "gone"), call(30, "p_priya", "search_docs")],
   },
   {
@@ -154,27 +154,27 @@ const recs: Rec[] = [
       notes("Start with list_tables, then describe_table before a query.\nQueries time out after 60 seconds; add a LIMIT to large tables.\nrefresh_view locks the view for a minute, so run it outside working hours.\nexport_csv links expire after a day."),
     ],
     skill_list: [{ uri: "skill://warehouse/dashboards", name: "Dashboards", state: "waiting" }, { uri: "skill://warehouse/sql-style", name: "SQL style", state: "approved" }],
-    knowledge: [{ uri: "wh://schema", name: "Schema reference" }], agents: ["ag_mmm"], signed_in: new Set(),
+    knowledge: [{ uri: "wh://schema", name: "Schema reference" }], signed_in: new Set(),
     calls: [call(0.2, "p_priya", "run_query"), call(1, "p_priya", "refresh_view", "refused", "Changes ask first"), call(3, "p_jonas", "describe_table"), call(26, "p_priya", "drop_table", "refused", "Switched off")],
   },
   {
     id: "cn_tickets", name: "Ticket tracker", url: "https://tickets.example.com/mcp", sign_in: "person", signed_server: null, changes: "ask", requested_changes: "allowed", skills: "free", paused: false,
     added_by: person("p_priya"), created_at: ago(24 * 9), key: false, shares: [share("space", SPACES[0]), share("person", person("p_jonas"))],
     tools: [tool("find_tickets", "Search tickets by text, owner or status.", "read"), tool("open_ticket", "Open a new ticket.", "change"), tool("comment", "Add a comment to a ticket.", "change")],
-    skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], agents: [], signed_in: new Set(["p_priya"]),
+    skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], signed_in: new Set(["p_priya"]),
     calls: [call(0.9, "p_priya", "find_tickets"), call(8, "p_jonas", "open_ticket")],
   },
   {
     id: "cn_pricing", name: "Pricing notes", url: "https://notes.example.com/mcp", sign_in: "key", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
     added_by: person("p_priya"), created_at: ago(30), key: true, shares: [share("everyone", undefined, "pending")],
     tools: [tool("get_note", "Read one note by title.", "read", "waiting"), tool("search_notes", "Search all notes.", "read", "waiting"), tool("add_note", "Save a new note.", "change", "waiting"), notes("Search before you add a note, so the same note is not saved twice.", "waiting")],
-    skill_list: [], knowledge: [{ uri: "notes://index", name: "Index" }], agents: [], signed_in: new Set(), calls: [call(0.5, "p_priya", "search_notes")],
+    skill_list: [], knowledge: [{ uri: "notes://index", name: "Index" }], signed_in: new Set(), calls: [call(0.5, "p_priya", "search_notes")],
   },
   {
     id: "cn_calendar", name: "Team calendar", url: "https://calendar.example.com/mcp", sign_in: "person", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: true,
     added_by: person("p_jonas"), created_at: ago(24 * 60), key: false, shares: [share("everyone")],
     tools: [tool("list_events", "Events between two dates.", "read"), tool("find_free_time", "Slots when several people are free.", "read")],
-    skill_list: [], knowledge: [], agents: [], signed_in: new Set(), calls: [call(72, "p_priya", "list_events")],
+    skill_list: [], knowledge: [], signed_in: new Set(), calls: [call(72, "p_priya", "list_events")],
   },
 ]
 const reqs: Req[] = [
@@ -228,7 +228,7 @@ function detail(r: Rec): Connection {
   return {
     ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, requested_changes: r.requested_changes, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: all ? r.tools : r.tools.filter((t) => t.state === "approved"), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
-    knowledge: r.knowledge, agents: r.agents.map((id) => { const a = AGENTS.find((x) => x.id === id)!; return { id, name: a.name, avatar: a.avatar ?? null } }),
+    knowledge: r.knowledge,
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
@@ -259,7 +259,7 @@ function addShare(into: Share[], b: ShareBody): Share | Response {
 }
 
 const BASE = "/api/integrations/connections"
-/** Core's own words for a refusal (`connections.model`, `connections.agents`). */
+/** Core's own words for a refusal (`connections.model`). */
 const GONE = "This connection is gone. Ask an admin."
 const NOT_YOURS = "Only the person who added this connection, or an admin, can do this. Ask an admin."
 const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
@@ -268,8 +268,8 @@ const off = () => connectionsMode() === "off" || !entitled()
 
 /** A request the chat asked for: `new` wants nothing, `key` a key; one press settles it. */
 const asked: Record<string, Asked> = {
-  new: { headline: "Connect Linear to Daimon", facts: ["Address: mcp.linear.app", "You can use it at once.", "An admin is asked to allow it for others."], button: "Connect", needs: null, chat: null },
-  key: { headline: "Connect Notion to Daimon", facts: ["Address: mcp.notion.com", "You can use it at once."], button: "Connect", needs: "key", chat: null },
+  new: { headline: "Connect Linear to Daimon", facts: ["Address: mcp.linear.app", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: null, chat: null },
+  key: { headline: "Connect Notion to Daimon", facts: ["Address: mcp.notion.com", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: "key", chat: null },
 }
 
 export const connectionsHandlers: HttpHandler[] = [
@@ -307,7 +307,7 @@ export const connectionsHandlers: HttpHandler[] = [
     const m = me()!
     const r: Rec = {
       id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
-      added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], agents: [], signed_in: new Set(), calls: [],
+      added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], signed_in: new Set(), calls: [],
     }
     recs.unshift(r)
     return HttpResponse.json(detail(r), { status: 201 })
@@ -488,24 +488,6 @@ export const connectionsHandlers: HttpHandler[] = [
     k.state = "approved"
     if (!r.skill_list.some((x) => x.state === "waiting")) dropRequests(r, "skills")
     return HttpResponse.json(k)
-  }),
-  http.post(`${BASE}/:id/agents`, async ({ params, request }) => {
-    await wait(250)
-    const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
-    const b = (await request.json()) as { agent_id: string }
-    const a = AGENTS.find((x) => x.id === b.agent_id)
-    if (!a) return notFound()
-    if ((agentShares[a.id] ?? []).some((s) => s.state === "approved") && !writer()) return forbidden(NOT_YOURS)
-    if (!r.agents.includes(a.id)) r.agents.push(a.id)
-    return HttpResponse.json({ id: a.id, name: a.name, avatar: a.avatar ?? null }, { status: 201 })
-  }),
-  http.delete(`${BASE}/:id/agents/:agent`, async ({ params }) => {
-    await wait(200)
-    const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
-    r.agents = r.agents.filter((a) => a !== params.agent)
-    return new HttpResponse(null, { status: 204 })
   }),
   // Agent shares: who else may use an agent, approved by an admin like a connection's.
   http.get("/api/agents/:id/shares", async ({ params }) => {

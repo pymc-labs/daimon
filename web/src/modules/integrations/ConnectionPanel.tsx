@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert, X } from "lucide-react"
+import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -17,7 +17,6 @@ import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
 import { BASE, CHANGES, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
 import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
@@ -67,7 +66,7 @@ function Body({ c }: { c: Connection }) {
         )}
         menu={c.can.edit ? [{
           label: "Remove", icon: <Trash2 />, destructive: true, disabled: remove.isPending,
-          onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "Agents lose it and people stop seeing it.", action: "Remove", destructive: true })) remove.mutate() },
+          onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "People and agents can no longer use it.", action: "Remove", destructive: true })) remove.mutate() },
         }] : undefined}
       />
       {c.note && !(c.sign_in === "person" && !c.signed_in) && (
@@ -88,7 +87,6 @@ function Body({ c }: { c: Connection }) {
           </ul>
         </Block>
       )}
-      {c.can.edit && <Agents c={c} />}
       {c.can.review && <Calls c={c} />}
     </div>
   )
@@ -224,35 +222,6 @@ function Skill({ c, s }: { c: Connection; s: ConnectionSkill }) {
       {s.state === "waiting" && <WaitingPill />}
       {s.state === "waiting" && c.can.review && <Button size="sm" variant="outline" disabled={approve.isPending} onClick={() => approve.mutate()}>Approve</Button>}
     </div>
-  )
-}
-
-function Agents({ c }: { c: Connection }) {
-  const agents = useAgents()
-  const give = useWrite((agent_id: string) => api.post(path(c, "/agents"), { agent_id }), () => toast("Given to the agent"))
-  const take = useWrite((id: string) => api.del(path(c, `/agents/${id}`)))
-  const free = (agents.data ?? []).filter((a) => !c.agents.some((x) => x.id === a.id))
-  return (
-    <Block
-      title="Agents"
-      action={!c.paused && free.length > 0 && (
-        <Select value="" onValueChange={(v) => give.mutate(v)} disabled={give.isPending}>
-          <SelectTrigger size="sm" className="h-7 text-xs" aria-label="Give to an agent"><SelectValue placeholder="Give to an agent" /></SelectTrigger>
-          <SelectContent>{free.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
-        </Select>
-      )}
-    >
-      {!c.agents.length ? <None>None</None> : (
-        <ul className="-my-1">
-          {c.agents.map((a) => (
-            <li key={a.id} className="flex h-9 items-center gap-2 text-sm">
-              <AgentLink id={a.id} name={a.name} avatar={a.avatar} />
-              <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label={`Take from ${a.name}`} disabled={take.isPending} onClick={() => take.mutate(a.id)}><X /></Button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Block>
   )
 }
 

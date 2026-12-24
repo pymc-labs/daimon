@@ -13,7 +13,7 @@ export const SIGN_IN: Record<SignIn, string> = {
 export const CHANGES: Record<Changes, string> = { reads: "Reads only", ask: "Changes ask first", allowed: "Changes allowed" }
 export const SKILLS: Record<SkillsMode, string> = { review: "Wait for review", free: "Flow freely" }
 export const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused" }
-export const REQUEST_KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills", agent: "Give to an agent" }
+export const REQUEST_KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills" }
 
 /** Who a share is for, in words. */
 export const who = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)

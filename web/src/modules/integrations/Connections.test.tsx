@@ -20,7 +20,7 @@ const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs
 
 const open: Connection = {
   ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), requested_changes: null, has_key: false,
-  signed_in: true, tools: [], skill_list: [], knowledge: [], agents: [], can: { edit: false, resume: false, review: true }, note: null,
+  signed_in: true, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, review: true }, note: null,
 }
 
 const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }

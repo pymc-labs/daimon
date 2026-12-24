@@ -89,7 +89,6 @@ export type Connection = ConnectionRow & {
   tools: ConnectionTool[]
   skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]
-  agents: { id: string; name: string; avatar: string | null }[]
   can: { edit: boolean; resume: boolean; review: boolean }
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
@@ -105,7 +104,7 @@ export type ShareBody = { audience: Audience; person_id?: string; space_id?: str
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
 
-export type RequestKind = "share" | "changes" | "tools" | "skills" | "agent"
+export type RequestKind = "share" | "changes" | "tools" | "skills"
 export type ConnectionRequest = {
   id: string
   kind: RequestKind
