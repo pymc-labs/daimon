@@ -275,16 +275,32 @@ async def test_recovery_keeps_an_unconfirmed_first_card_post_attempt() -> None:
 
 @pytest.mark.parametrize("extra_render", [False, True])
 @pytest.mark.parametrize(
-    "ending", ["answer", "long_answer", "stopped", "failure", "external", "recovered"]
+    "ending",
+    [
+        "answer",
+        "long_answer",
+        "stopped",
+        "failure",
+        "external",
+        "recovered",
+        "restart",
+        "restart_timeout",
+    ],
 )
 async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
     monkeypatch: pytest.MonkeyPatch, extra_render: bool, ending: str
 ) -> None:
     """A held progress request cannot delay delivery; a late result is repaired."""
-    monkeypatch.setattr(lifecycle_module, "_PROGRESS_SETTLE_S", 0.01)
+    restarting = ending in {"restart", "restart_timeout"}
+    if not restarting:
+        monkeypatch.setattr(lifecycle_module, "_PROGRESS_SETTLE_S", 0.01)
     releases = [asyncio.Event(), asyncio.Event()]
     started = [asyncio.Event(), asyncio.Event()]
     current: dict[str, Any] = {}
+    restart_written = asyncio.Event()
+    progress_landed = asyncio.Event()
+    repair_started = asyncio.Event()
+    release_repair = asyncio.Event()
     sends: list[dict[str, Any]] = []
     progress_count = 0
     clock = [0.0]
@@ -297,15 +313,30 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
 
     async def edit(ref: Any, **kwargs: Any) -> None:
         nonlocal progress_count
-        if (_card(kwargs).title or "").startswith("Working"):
+        title = _card(kwargs).title or ""
+        if title.startswith("Working"):
+            if restarting:
+                assert _has_stop(kwargs)
             index = progress_count
             progress_count += 1
             started[index].set()
             await releases[index].wait()
+            progress_landed.set()
+        is_restart = _shown(kwargs).startswith("### Daimon restarted before this request finished.")
+        if is_restart and restart_written.is_set():
+            repair_started.set()
+            await release_repair.wait()
         current.update(kwargs)
+        if is_restart:
+            restart_written.set()
 
     lc = DiscordTurnLifecycle(
-        send=send, edit=edit, agent_name="test", model_id="m", clock=lambda: clock[0]
+        send=send,
+        edit=edit,
+        agent_name="test",
+        model_id="m",
+        clock=lambda: clock[0],
+        cancel_view=_stop_view() if restarting else None,
     )
     await lc.post_initial()
     clock[0] = 30.0
@@ -334,15 +365,49 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
         finish = asyncio.create_task(lc.on_terminal_failure(state, RuntimeError("failed")))
     elif ending == "external":
         finish = asyncio.create_task(lc.end_card("Outer turn failure"))
+    elif restarting:
+        from daimon.core.turn.errors import AdmissionDenied
+        from daimon.core.turn.output import OutputAuthorization
+
+        async def claim_released() -> None:
+            raise AdmissionDenied(reason="invoker_not_allowed")
+
+        lc.set_output_authorization(OutputAuthorization(claim_released))
+        lc.close_after_restart()
+        budget = 0.02 if ending == "restart_timeout" else 0.5
+        finish = asyncio.create_task(lifecycle_module.drain_retained_card_tasks(budget))
     else:
         finish = asyncio.create_task(lc.on_terminal_success(state))
-    await asyncio.wait_for(finish, 1)
-    delivered = dict(current)
-    assert _is_card(delivered), "the card stays a card"
-    assert not _has_stop(delivered), "a finished card has no Stop"
-    assert not releases[0].is_set(), "terminal delivery must precede held progress"
-    releases[0].set()
-    await asyncio.wait_for(asyncio.gather(*pending), 1)
+    try:
+        if restarting:
+            await asyncio.wait_for(restart_written.wait(), 1)
+        else:
+            await asyncio.wait_for(finish, 1)
+        delivered = dict(current)
+        assert _is_card(delivered), "the card stays a card"
+        assert not _has_stop(delivered), "a finished card has no Stop"
+        assert not releases[0].is_set(), "terminal delivery must precede held progress"
+        if ending == "restart":
+            done, _ = await asyncio.wait({finish}, timeout=0.01)
+            assert not done, "the drain must keep the client open for the held progress write"
+            releases[0].set()
+            await asyncio.wait_for(repair_started.wait(), 1)
+            assert progress_landed.is_set()
+            assert _has_stop(current), "late progress restored the working card"
+            done, _ = await asyncio.wait({finish}, timeout=0.01)
+            assert not done, "the same drain must wait for repair"
+            release_repair.set()
+            assert await asyncio.wait_for(finish, 1) == 0
+            assert _shown(current) == _shown(delivered)
+            assert not _has_stop(current)
+        elif ending == "restart_timeout":
+            assert await asyncio.wait_for(finish, 1) == 1
+            assert not progress_landed.is_set()
+    finally:
+        releases[0].set()
+        release_repair.set()
+        await asyncio.wait_for(asyncio.gather(*pending), 1)
+        await asyncio.wait_for(finish, 1)
     if ending == "recovered":
         successor = DiscordTurnLifecycle(
             send=send,
@@ -366,6 +431,15 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
     if ending == "external":
         assert component_text(current["view"].to_components()) == ["Outer turn failure"], (
             "an outer failure ends the card on the error card"
+        )
+    elif restarting:
+        assert (
+            _shown(current)
+            == _shown(delivered)
+            == (
+                "### Daimon restarted before this request finished.\n"
+                "Check what was done before you ask again."
+            )
         )
     else:
         assert not _has_stop(current)
@@ -1381,7 +1455,7 @@ class TestCleanReplace:
         card_id = 1
         assert [message_id for message_id, _ in thread.summary_footers()] == [card_id]
         assert thread.messages[card_id].card, "the summary goes back on the card, as a card"
-        assert _shown(lc._card_writes.terminal[card_id]) == lc._terminal_card
+        assert _shown(lc._card_writes.terminal[card_id].kwargs) == lc._terminal_card
         assert lc.feedback_message_id == str(card_id)
 
     async def test_final_answer_with_everyone_disables_all_mention_channels(self) -> None:

@@ -191,6 +191,14 @@ class DmBurst[T]:
             self.reply, person, self._text_of(item), self._key_of(item), load
         )
 
+    def discard_started(self, group: list[T]) -> None:
+        """A shutdown interrupted this group. Keep only the messages still waiting."""
+        del self.unanswered[: len(group)]
+        if (key_of := self._key_of) is not None:
+            self.unanswered = [
+                item for item in self.unanswered if not steering.take_processed(key_of(item))
+            ]
+
     async def close(self) -> list[T]:
         """Close the burst and unmark it; the messages it never answered."""
         self.closed = True
