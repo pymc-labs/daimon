@@ -15,8 +15,8 @@ import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
-from daimon.core.door_selection import PRIVATE_DRAFT
-from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit
+from daimon.core.door_selection import PRIVATE_DRAFT, run_writes
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit, SignedRunWrite
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
 from daimon_door import (
@@ -674,6 +674,7 @@ def edit_never_ran(reply: BufferedDoorReply) -> bool:
 
 class _SigningOptions(TypedDict, total=False):
     edit: SignedEdit
+    run_write: SignedRunWrite
     draft_arguments: str | None
 
 
@@ -713,6 +714,7 @@ async def buffer_door_reply(
     )
     draft = False
     edit: SignedEdit | None = None
+    run_write: SignedRunWrite | None = None
     if method == "tools/call":
         params = body["params"]
         assert isinstance(params, dict)
@@ -737,8 +739,16 @@ async def buffer_door_reply(
         ):
             edit = SignedEdit(name, signed_arguments, origin)
         if (
+            document is not None
+            and isinstance(document.operation, GateOff)
+            and document.operation.by == "routine"
+            and signed_arguments is not None
+        ):
+            run_write = SignedRunWrite(name, signed_arguments)
+        if (
             not draft
             and edit is None
+            and run_write is None
             and not (
                 document is not None
                 and isinstance(document.operation, Read)
@@ -756,6 +766,8 @@ async def buffer_door_reply(
         signing_options: _SigningOptions = {}
         if edit is not None:
             signing_options["edit"] = edit
+        elif run_write is not None:
+            signing_options["run_write"] = run_write
         elif draft:
             signing_options["draft_arguments"] = signed_arguments
         token, audience, call_digest = signer.door_token(
@@ -763,7 +775,7 @@ async def buffer_door_reply(
         )
     except ReservedAudience:
         return BufferedDoorReply(503)
-    writes = draft or edit is not None
+    writes = draft or edit is not None or run_write is not None
     if audience is not None:
         params = body["params"]
         assert isinstance(params, dict)
@@ -801,11 +813,12 @@ async def buffer_door_reply(
                     for name, kind in server.door.tools
                     if kind != "read"
                     and name in listed_names
-                    # `listed_session_tools` already chose the cards this place may show.
+                    # `listed_session_tools` already chose the writes this place may show.
                     and (
                         name == PRIVATE_DRAFT
                         or may_run_under_sitting(kind)
                         or name in server.door.cards
+                        or name in run_writes(server)
                     )
                 )
             _catalogue(result, names.union(app_changes))

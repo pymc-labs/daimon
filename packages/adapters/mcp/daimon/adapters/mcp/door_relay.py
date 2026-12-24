@@ -84,6 +84,7 @@ def _called(body: dict[str, JsonValue]) -> JsonValue:
 
 
 _DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
+_WRITE_UNCERTAIN = "This change may already have been made. Check before trying again."
 _DRAFT_STOPPED = "This run was stopped before saving your draft."
 _KEEP_TEAMS_S = 5
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
@@ -457,6 +458,9 @@ def build_door_handler(
                         request.body["id"],
                         _CALL_FAILED
                         if not draft_exchange_started
+                        else _WRITE_UNCERTAIN
+                        if isinstance(request.credential, SessionCredential)
+                        and request.credential.unattended
                         else _EDIT_UNCERTAIN
                         if _called(request.body) != PRIVATE_DRAFT
                         else _DRAFT_UNCERTAIN,
@@ -480,9 +484,11 @@ def build_door_handler(
                     params = request.body.get("params")
                     tool = params.get("name") if isinstance(params, dict) else None
                     # A Gmail draft needs no card: the read path decides it for a private chat.
+                    # Nobody can answer a card in an unattended run, so it decides those too.
                     if (
                         isinstance(tool, str)
                         and tool != PRIVATE_DRAFT
+                        and not request.credential.unattended
                         and needs_exact_card(dict(declaration.door.tools).get(tool))
                     ):
                         # The write transport owns the request deadline and classifies

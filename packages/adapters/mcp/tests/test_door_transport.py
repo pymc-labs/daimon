@@ -37,6 +37,7 @@ from daimon_door import (
     Read,
     Refused,
     Space,
+    UnattendedCaller,
     key_id,
 )
 from starlette.applications import Starlette
@@ -514,6 +515,55 @@ async def test_receiver_transport_refuses_unauthorized_writes(
         signed_arguments=signed,
     )
     assert reply == BufferedDoorReply(status)
+
+
+_RUN = replace(DOCUMENT, caller=UnattendedCaller("run", None))
+
+
+@pytest.mark.parametrize(
+    ("tool", "document", "signed", "status"),
+    [
+        pytest.param("rewrite", _RUN, "{}", 200, id="live run"),
+        pytest.param("rewrite", _RUN, '{"title":"changed"}', 503, id="other arguments"),
+        pytest.param("rewrite", _RUN, None, 403, id="arguments not checked"),
+        pytest.param("pay", _RUN, "{}", 503, id="needs a person"),
+        pytest.param(
+            "rewrite",
+            replace(_RUN, caller=UnattendedCaller("routine", None)),
+            "{}",
+            503,
+            id="routine",
+        ),
+    ],
+)
+async def test_an_unasked_write_is_signed_only_for_a_live_run(tool, document, signed, status):
+    door = REGISTRATION.door.model_copy(
+        update={"tools": (*REGISTRATION.door.tools, ("pay", "needs_a_person"))}
+    )
+    server = REGISTRATION.model_copy(update={"door": door})
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({server.name}), doors=(server,)
+    )
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx.Response(200, content=RESULT, headers={"content-type": "application/json"})
+
+    body = json.loads(CALL)
+    body["params"] = {"name": tool, "arguments": {}}
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        server,
+        signer,
+        "discord:19",
+        NOW,
+        replace(document, operation=GateOff("routine", _sha256(f"records\n{tool}\n{{}}"))),
+        transport=httpx.MockTransport(answer),
+        signed_arguments=signed,
+    )
+    assert reply.status == status, "only a live run's own write in a room is signed"
+    assert len(sent) == (status == 200), "an unsigned write is never sent"
 
 
 @pytest.mark.parametrize(

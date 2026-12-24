@@ -53,10 +53,12 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
+from daimon.core.door_selection import run_writes
 from daimon.core.door_send import may_send_write
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, SessionCredential
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
@@ -261,7 +263,7 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
         routine is None or turn.execution_id is None or turn.workflow_run_id is not None
     ):
         return None
-    if raw_routine is None and turn.execution_id is not None and turn.workflow_run_id is None:
+    if raw_routine is None and (turn.execution_id is None) != (turn.workflow_run_id is None):
         return None
     try:
         return SessionCredential(
@@ -277,6 +279,11 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
             routine_execution=(
                 (routine, turn.execution_id)
                 if routine is not None and turn.execution_id is not None
+                else None
+            ),
+            workflow_execution=(
+                WorkflowExecution(turn.workflow_run_id, turn.execution_id)
+                if turn.workflow_run_id is not None and turn.execution_id is not None
                 else None
             ),
         )
@@ -887,14 +894,23 @@ class ConnectorRelay:
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if served[1].workspaces == frozenset({workspace}):
-                if self._calls_declared_write(
-                    key, message, claims, room_only=credential.routine_execution is None
-                ) and (self._signed_door is None or not may_send_write(credential)):
+                params = message.get("params")
+                tool = params.get("name") if isinstance(params, dict) else None
+                if (
+                    self._calls_declared_write(
+                        key, message, claims, room_only=not credential.unattended
+                    )
+                    and (self._signed_door is None or not may_send_write(credential))
+                    and not (
+                        # The signed handler decides a workflow step's own writes.
+                        self._signed_door is not None
+                        and credential.workflow_execution is not None
+                        and tool in run_writes(served[1])
+                    )
+                ):
                     note("refused", "needs_person")
-                    params = message.get("params")
-                    tool = params.get("name") if isinstance(params, dict) else None
                     if (
-                        credential.routine_execution is not None
+                        credential.unattended
                         and isinstance(tool, str)
                         and may_run_under_sitting(dict(served[1].door.tools).get(tool))
                     ):

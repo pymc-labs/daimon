@@ -785,7 +785,7 @@ async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
                 routine_id=routine_id,
                 runs_as_user=_RECEIVER_USER,
                 routine_destination=routine_destination_key(routine),
-                room_routine=CallPlace(
+                unattended_room=CallPlace(
                     tenant_id,
                     "routine",
                     "discord",
