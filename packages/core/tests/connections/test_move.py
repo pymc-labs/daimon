@@ -1,0 +1,544 @@
+"""Servers in agents' definitions become connections of those agents: nobody loses a tool, a key
+or a sign-in, and nobody new can use or change anything."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+import httpx
+import pytest
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core._models import Routine, Tenant
+from daimon.core.authz import Subject
+from daimon.core.config import McpSettings
+from daimon.core.connections import access, move, move_sweep, review
+from daimon.core.connections.deps import build
+from daimon.core.connections.model import Person
+from daimon.core.github_credentials import decrypt_token, encrypt_token
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import (
+    agent_backends,
+    agent_mcp_credentials,
+    agent_owners,
+    agent_tool_rules,
+    connection_agent_people,
+    connection_moves,
+    connection_requests,
+    connector_tokens,
+    credential_requests,
+    mcp_oauth_flows,
+)
+from daimon.core.stores import connections as store
+from daimon.core.stores.connections import ConnectionAgentRow, ConnectionRow
+from daimon.testing.crypto import make_fernet
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_routine,
+    make_tenant,
+)
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_helpers import settings as make_settings
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from pydantic import HttpUrl
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .conftest import AGENT_ID, NOW
+
+URL = "https://docs.example.com/mcp"
+RUN = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+ASK = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+OFF = {**ASK, "enabled": False}
+FERNET = make_fernet()
+
+
+async def _public(_host: str, _port: int) -> str:
+    return "93.184.216.34"
+
+
+@dataclass
+class Install:
+    """Two people, agents that hold outside servers, and those servers."""
+
+    sessions: async_sessionmaker[AsyncSession]
+    now: datetime = NOW
+    state: FakeMAState = field(default_factory=FakeMAState)
+    tools: list[str] = field(default_factory=lambda: ["search", "delete", "wipe"])
+    refuses: int | None = None
+    """The status the outside server answers with instead."""
+    down: bool = False
+    asked_with: list[str | None] = field(default_factory=list[str | None])
+    on_update: Callable[[], httpx.Response | None] = lambda: None
+    """What happens as the provider is asked to change the definition."""
+
+    async def start(self) -> Install:
+        async with self.sessions.begin() as session:
+            tenant = await make_tenant(session)
+            self.tenant, self.tenant_id = tenant, tenant.id
+            self.people: list[Person] = []
+            for name in ("u-1", "u-2"):
+                account = await make_account(session, tenant=tenant)
+                await make_platform_principal(
+                    session, platform="discord", external_id=name, tenant=tenant, account=account
+                )
+                self.people.append(Person(tenant.id, account.id, "discord", name))
+        await self.open_workspace()
+        fake = make_fake_ma_handler(self.state)
+
+        def provider(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                if (answer := self.on_update()) is not None:
+                    return answer
+                agent = self.state.agents.get(request.url.path.rpartition("/")[2])
+                if agent and agent["version"] != json.loads(request.content)["version"]:
+                    error = {"type": "conflict_error", "message": "the agent changed"}
+                    return httpx.Response(409, json={"type": "error", "error": error})
+            return fake(request)
+
+        settings = make_settings().model_copy(
+            update={"mcp": McpSettings(public_url=HttpUrl("https://daimon.example.com/mcp"))}
+        )
+        self.deps = build(
+            sessions=self.sessions,
+            client=build_fake_anthropic(provider),
+            fernet=FERNET,
+            settings=settings,
+            clock=lambda: self.now,
+        )
+        object.__setattr__(self.deps.upstream, "resolve", _public)
+        object.__setattr__(self.deps.upstream, "wire", httpx.MockTransport(self.serve))
+        return self
+
+    async def open_workspace(self) -> None:
+        async with self.sessions.begin() as session:
+            await session.execute(
+                update(Tenant).values(servers_open_until=self.now + timedelta(days=7))
+            )
+
+    async def serve(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("no answer")
+        if request.method == "GET":
+            return httpx.Response(404)
+        self.asked_with.append(request.headers.get("authorization"))
+        if self.refuses is not None:
+            return httpx.Response(self.refuses)
+        message = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        listed = [{"name": tool, "inputSchema": {"type": "object"}} for tool in self.tools]
+        result = {"tools": listed} if message["method"] == "tools/list" else {}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    def agent(
+        self,
+        agent_id: str = AGENT_ID,
+        *,
+        name: str = "docs",
+        url: str = URL,
+        default: dict[str, object] = RUN,
+        tools: dict[str, dict[str, object]] | None = None,
+    ) -> None:
+        configs = [{"name": tool, **config} for tool, config in (tools or {}).items()]
+        toolset = {
+            "type": "mcp_toolset",
+            "mcp_server_name": name,
+            "default_config": default,
+            "configs": configs,
+        }
+        agent = ma_agent(
+            id=agent_id,
+            name=agent_id,
+            tenant_id=self.tenant_id,
+            mcp_servers=[{"type": "url", "name": name, "url": url}],
+            tools=[
+                {"type": "agent_toolset_20260401", "default_config": RUN, "configs": []},
+                toolset,
+            ],
+        )
+        self.state.agents[agent_id] = agent.model_dump(mode="json")
+
+    def ours(self, agent_id: str = AGENT_ID) -> uuid.UUID:
+        return derive_agent_uuid(tenant_id=self.tenant_id, ma_agent_id=agent_id)
+
+    async def key(self, plaintext: str, agent_id: str = AGENT_ID, url: str = URL) -> None:
+        async with self.sessions.begin() as session:
+            await agent_mcp_credentials.upsert_credential(
+                session,
+                tenant_id=self.tenant_id,
+                agent_id=self.ours(agent_id),
+                mcp_server_url=url,
+                encrypted_token=encrypt_token(FERNET, plaintext),
+            )
+
+    async def own(self, person: Person, agent_id: str = AGENT_ID) -> None:
+        async with self.sessions.begin() as session:
+            await connector_tokens.upsert_connector_token(
+                session,
+                tenant_id=self.tenant_id,
+                account_id=person.account_id,
+                agent_id=self.ours(agent_id),
+                server_url=URL,
+                access_token_encrypted=encrypt_token(FERNET, f"{person.platform_user_id} access"),
+                refresh_token_encrypted=encrypt_token(FERNET, "refresh"),
+                token_endpoint="https://docs.example.com/token",
+                client_id="daimon",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                scope=None,
+                resource=None,
+                expires_at=None,
+                refresh_owner="daimon",
+                now=self.now,
+            )
+
+    async def signed_in(self, person: Person) -> None:
+        """A sign-in made before Daimon kept its own: only the provider holds it."""
+        state = uuid.uuid4().hex
+        async with self.sessions.begin() as session:
+            asked = await credential_requests.create_credential_request(
+                session,
+                token=state,
+                kind="mcp_oauth",
+                tenant_id=self.tenant_id,
+                agent_id=self.ours(),
+                account_id=person.account_id,
+                target="docs",
+                mcp_server_url=URL,
+                requester_platform_user_id=person.platform_user_id,
+                channel_id="c-1",
+                expires_at=self.now,
+                idempotency_key=uuid.uuid4(),
+                target_ma_agent_id=AGENT_ID,
+                target_name="helper",
+                requested_work=None,
+            )
+            await mcp_oauth_flows.create_flow(
+                session,
+                state=state,
+                request_token=asked.token,
+                tenant_id=self.tenant_id,
+                account_id=person.account_id,
+                agent_id=self.ours(),
+                server_name="docs",
+                mcp_server_url=URL,
+                redirect_uri="https://daimon.example.com/callback",
+                code_verifier="v",
+                expires_at=self.now,
+            )
+            await mcp_oauth_flows.mark_flow_completed(session, state=state, now=self.now)
+
+    async def owns(self, person: Person, agent_id: str = AGENT_ID) -> None:
+        async with self.sessions.begin() as session:
+            await agent_owners.set_owner(
+                session,
+                tenant_id=self.tenant_id,
+                agent_id=self.ours(agent_id),
+                owner_account_id=person.account_id,
+                source="created",
+            )
+
+    async def on_relay(self, agent_id: str = AGENT_ID) -> None:
+        async with self.sessions.begin() as session:
+            await agent_backends.put_revision(
+                session,
+                tenant_id=self.tenant_id,
+                agent_id=self.ours(agent_id),
+                local=1,
+                backend="openai",
+                digest="d",
+                previous_local=None,
+                agent_name=agent_id,
+                preview_digest="p",
+            )
+
+    async def sweep(self) -> bool:
+        return await move_sweep.sweep(self.deps, again=True, pace_s=0)
+
+    async def held(
+        self, agent_id: str = AGENT_ID
+    ) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
+        async with self.sessions() as session:
+            return await store.agent_connections(
+                session, tenant_id=self.tenant_id, agent_id=agent_id
+            )
+
+    async def states(self, conn: ConnectionRow) -> dict[str, str]:
+        async with self.sessions() as session:
+            rows = await store.list_tools(session, tenant_id=self.tenant_id, connection_id=conn.id)
+        return {row.name: row.state for row in rows}
+
+    def servers(self, agent_id: str = AGENT_ID) -> list[object]:
+        agent = self.state.agents[agent_id]
+        toolsets = [t for t in agent["tools"] if t["type"] == "mcp_toolset"]  # type: ignore[attr-defined]
+        assert len(toolsets) == len(agent["mcp_servers"]), "a server goes with its tools"  # type: ignore[arg-type]
+        return agent["mcp_servers"]  # type: ignore[return-value]
+
+
+@pytest.fixture
+async def install(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Install:
+    return await Install(committing_sessionmaker).start()
+
+
+@pytest.fixture(params=["claude", "relay"])
+async def provider(request: pytest.FixtureRequest, install: Install) -> str:
+    if request.param == "relay":
+        await install.on_relay()
+    return request.param
+
+
+async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -> None:
+    install.agent(tools={"wipe": OFF, "delete": ASK})
+    await install.key("s3cret")
+    before = install.state.agents[AGENT_ID].copy()
+
+    assert await install.sweep(), "nothing is left to do"
+    first = await install.held()
+    await install.sweep()
+
+    assert await install.held() == first, "a second run changes nothing"
+    [(conn, given)] = first
+    assert conn.key_ciphertext is not None
+    assert decrypt_token(FERNET, conn.key_ciphertext) == "s3cret", "the key is kept"
+    assert (conn.sign_in, conn.changes, given.name) == ("key", "allowed", "docs")
+    assert given.outside is (provider == "claude"), "only there it worked where outsiders read"
+    assert given.asks == (() if provider == "claude" else ("delete",)), "it asked only there"
+    assert await install.states(conn) == {
+        "search": "approved",
+        "delete": "approved",
+        "wipe": "off",
+    }, "tools are approved as they are, and what was off stays off"
+    assert install.servers() == [], "the server left the definition"
+    assert install.asked_with[-1] == "Bearer s3cret"
+    async with install.sessions() as session:
+        asked = await connection_requests.list_open(session, tenant_id=install.tenant_id)
+    assert not asked, "no admin has to review what the agent already had"
+
+    [undone] = await move.undo(install.deps, install.tenant_id)
+    assert (undone.back, undone.left, undone.new_keys) == (("docs",), (), ())
+    after = install.state.agents[AGENT_ID]
+    assert (after["mcp_servers"], after["tools"]) == (before["mcp_servers"], before["tools"])
+    assert await move.undo(install.deps, install.tenant_id) == [], "nothing is left to undo"
+
+    await install.sweep()
+    assert [c.id for c, _ in await install.held()] == [conn.id], "the same connection again"
+    assert install.servers() == []
+
+
+async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider: str) -> None:
+    ana, ben = install.people
+    install.agent()
+    await install.key("shared")
+    await install.own(ana)
+    await install.sweep()
+
+    shared, own = await install.held()
+    assert (shared[0].sign_in, own[0].sign_in) == ("key", "person")
+    assert [row.name for _, row in (shared, own)] == ["docs", "docs"], "one name for both"
+    async with install.sessions() as session:
+        yes = [
+            await connection_agent_people.allowed(
+                session,
+                tenant_id=install.tenant_id,
+                agent_id=AGENT_ID,
+                account_id=person.account_id,
+            )
+            for person in (ana, ben)
+        ]
+    assert yes == [{own[0].id}, set()], "only who signed in said yes, and only for this agent"
+    assert store.answering([shared, own], yes[0])[0][0].id == own[0].id, "their own wins"
+    assert store.answering([shared, own], yes[1])[0][0].id == shared[0].id
+    assert "Bearer u-1 access" in install.asked_with, "their sign-in still works"
+
+    await move.undo(install.deps, install.tenant_id)
+    async with install.sessions() as session:
+        [back] = await connector_tokens.list_holders(
+            session, tenant_id=install.tenant_id, agent_id=install.ours(), server_url=URL
+        )
+    assert back.account_id == ana.account_id, "the agent has the sign-in back"
+
+
+async def test_a_lost_sign_in_is_asked_for_once(install: Install) -> None:
+    ana, ben = install.people
+    install.agent()
+    await install.signed_in(ana)
+    await install.signed_in(ben)
+    async with install.sessions.begin() as session:
+        for user_id in ("u-1", "somebody else"):
+            await make_routine(
+                session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id=user_id
+            )
+    await install.sweep()
+
+    [(conn, _)] = await install.held()
+    assert conn.sign_in == "person", "each person signs in themselves, as before"
+    async with install.sessions() as session:
+        found = await session.execute(select(Routine.created_by_user_id, Routine.owner_notice))
+    notices = {owner: notice for owner, notice in found}
+    assert notices["somebody else"] is None
+    assert "docs" in notices["u-1"]["body"], "the owner hears of it before the next run"
+
+
+async def test_who_manages_it_and_who_sees_it(install: Install) -> None:
+    ana, ben = install.people
+    for agent_id, person, key in (
+        ("agent_1", ana, "same"),
+        ("agent_2", ana, "same"),
+        ("agent_3", ana, "other"),
+        ("agent_4", ben, "same"),
+    ):
+        install.agent(agent_id)
+        await install.owns(person, agent_id)
+        await install.key(key, agent_id)
+    await install.sweep()
+
+    [one], [two], [three], [four] = [await install.held(f"agent_{n}") for n in range(1, 5)]
+    assert one[0].id == two[0].id, "one owner, one server and one key: one connection"
+    assert len({one[0].id, three[0].id, four[0].id}) == 3, "another key or owner stays apart"
+    assert (one[0].added_by, four[0].added_by) == (ana.account_id, ben.account_id)
+    async with install.sessions() as session:
+        shares = await store.list_shares(session, tenant_id=install.tenant_id)
+    mine = await access.reachable(install.sessions, ana, now=NOW)
+    assert not shares, "shared with nobody"
+    assert mine == (), "nobody gets it in their own coding tool"
+
+
+async def test_rules_and_names_go_on(install: Install) -> None:
+    install.agent(url="http://docs.example.com:80/mcp")
+    async with install.sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session,
+            tenant_id=install.tenant_id,
+            agent_id=AGENT_ID,
+            agent_name="Helper",
+            tool_key="docs/delete",
+            server_url="http://docs.example.com:80/mcp",
+            rule="deny",
+            set_by="u-1",
+            actor=Subject(is_admin=True),
+        )
+    await install.sweep()
+
+    [(conn, given)] = await install.held()
+    assert (conn.url, given.name) == ("https://docs.example.com/mcp", "docs")
+    async with install.sessions() as session:
+        [rule] = await agent_tool_rules.list_rules(
+            session, tenant_id=install.tenant_id, agent_id=AGENT_ID
+        )
+    assert (rule.rule, rule.server_url) == ("deny", conn.url)
+
+
+@pytest.mark.parametrize("trouble", ["down", "refuses"])
+async def test_a_server_that_gives_no_tools(install: Install, trouble: str) -> None:
+    install.agent(tools={"wipe": OFF})
+    install.down, install.refuses = trouble == "down", 401 if trouble == "refuses" else None
+    assert not await install.sweep(), "it is asked again later"
+    [(conn, _)] = await install.held()
+    assert await install.states(conn) == {}
+    async with install.sessions() as session:
+        [row] = await connection_moves.list_moves(session, tenant_id=install.tenant_id)
+    assert (conn.sign_in, row.needs) == (("none", None) if trouble == "down" else ("key", "key"))
+
+    if trouble == "down":
+        install.down, install.now = False, NOW + timedelta(days=6)
+        assert await install.sweep()
+        assert (await install.states(conn))["search"] == "approved", "within the week"
+
+
+async def test_after_a_week_an_admin_reviews_the_tools(install: Install) -> None:
+    install.agent(tools={"wipe": OFF})
+    install.down = True
+    await install.sweep()
+    [(conn, _)] = await install.held()
+    install.down, install.now = False, NOW + timedelta(days=8)
+    async with install.sessions.begin() as session:
+        listed = [{"name": tool} for tool in install.tools]
+        await review.note_listing(session, conn, listed, now=install.now)
+    assert await install.states(conn) == {"search": "waiting", "delete": "waiting", "wipe": "off"}
+
+
+async def test_a_server_found_later_waits_for_an_admin(install: Install) -> None:
+    await install.sweep()  # closes the workspace
+    install.agent()
+    agent = await move.before_turn(
+        install.deps,
+        install.tenant_id,
+        BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),
+    )
+
+    assert agent.mcp_servers == [] and install.servers() == []
+    assert install.asked_with == [], "the turn does not wait for the server"
+    [(conn, _)] = await install.held()
+    assert conn.changes == "ask"
+    async with install.sessions.begin() as session:
+        await review.note_listing(session, conn, [{"name": "search"}], now=install.now)
+    assert await install.states(conn) == {"search": "waiting"}
+
+
+async def test_a_move_stopped_halfway_is_finished(install: Install) -> None:
+    install.agent()
+    await install.key("k")
+    install.on_update = lambda: httpx.Response(400, json={"error": {"type": "x", "message": "no"}})
+    assert not await install.sweep()
+    assert len(install.servers()) == 1, "the server is still there"
+    halfway = await install.held()
+
+    install.on_update = lambda: None
+    assert await install.sweep()
+    assert install.servers() == []
+    assert [c.id for c, _ in await install.held()] == [c.id for c, _ in halfway], "one connection"
+
+
+async def test_an_edit_at_that_moment_is_kept(install: Install) -> None:
+    install.agent()
+
+    def edited() -> None:
+        install.on_update = lambda: None
+        install.agent(tools={"search": OFF})
+        install.state.agents[AGENT_ID]["version"] = 9
+
+    install.on_update = edited
+    await install.sweep()
+    assert len(install.servers()) == 1, "what someone just changed is not thrown away"
+    await install.sweep()
+    [(conn, _)] = await install.held()
+    assert install.servers() == [] and (await install.states(conn))["search"] == "off"
+
+
+async def test_an_agent_deleted_halfway_leaves_nothing_given(install: Install) -> None:
+    install.agent()
+
+    def gone() -> httpx.Response | None:
+        install.state.agents.clear()
+        return None
+
+    install.on_update = gone
+    assert await install.sweep()
+    assert await install.held() == []
+
+
+async def test_many_tools_and_a_plan_that_changes_nothing(install: Install) -> None:
+    install.agent(tools={"tool_1": OFF})
+    install.tools = [f"tool_{n}" for n in range(500)]
+    [planned] = await move_sweep.plan(install.deps, install.tenant_id)
+    assert planned.tools is not None and len(planned.tools) == 500
+    assert planned.tools[1] == ("tool_1", "change", "off")
+    assert await install.held() == [] and len(install.servers()) == 1, "a dry run changes nothing"
+
+    await install.sweep()
+    [(conn, _)] = await install.held()
+    assert list((await install.states(conn)).values()).count("approved") == 499
+
+
+async def test_two_processes_move_an_agent_once(install: Install) -> None:
+    install.agent()
+    await asyncio.gather(
+        *(move.move_agent(install.deps, install.tenant_id, AGENT_ID) for _ in range(2))
+    )
+    assert len(await install.held()) == 1

@@ -158,11 +158,12 @@ async def unclaim(session: AsyncSession, *, tenant_id: uuid.UUID, claimed_at: da
     )
 
 
-async def unlisted(session: AsyncSession) -> list[tuple[uuid.UUID, uuid.UUID]]:
-    """The moved connections with no good listing yet, as `(workspace, connection)`."""
+async def unlisted(session: AsyncSession, *, now: datetime) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    """The moved connections whose first good listing is still approved as it is, as
+    `(workspace, connection)`."""
     rows = await session.execute(
         select(Connection.tenant_id, Connection.id)
-        .where(Connection.approve_until.is_not(None), Connection.for_agents)
+        .where(Connection.approve_until > now, Connection.for_agents)
         .order_by(Connection.created_at)
     )
     return [(tenant_id, connection_id) for tenant_id, connection_id in rows]

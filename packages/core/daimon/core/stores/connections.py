@@ -735,6 +735,26 @@ async def set_agent_outside(
     return _changed(result)
 
 
+async def set_agent_asks(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    agent_id: str,
+    asks: Sequence[str],
+) -> None:
+    """What asks before each call for this agent (`ConnectionAgentRow.asks`)."""
+    await session.execute(
+        update(ConnectionAgent)
+        .where(
+            ConnectionAgent.tenant_id == tenant_id,
+            ConnectionAgent.connection_id == connection_id,
+            ConnectionAgent.agent_id == agent_id,
+        )
+        .values(asks=list(asks))
+    )
+
+
 async def ungive_agent(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, agent_id: str
 ) -> bool:

@@ -20,6 +20,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_github import agent_name_of
 from daimon.core.authz import agent_names
+from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import agents, inbox
 from daimon.core.connections.access import shareable_agent
 from daimon.core.connections.model import (
@@ -107,7 +108,7 @@ def status(
     return "review" if shared and waiting else "ready"
 
 
-def _slug(name: str, taken: set[str]) -> str:
+def free_key(name: str, taken: set[str]) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:26].strip("-") or "connection"
     key, number = base, 2
     while key in taken:
@@ -123,15 +124,17 @@ async def _connection(
     )
 
 
-def _is_door(deps: Deps, key: str, url: str) -> bool:
+def is_door(identity: McpIdentitySettings, public_url: str | None, key: str, url: str) -> bool:
     """A connection under a door's name, or at a door's own address or either relay address
     (identity or connector). A door is reserved for its receiver, so no connection stands in
     for it."""
-    doors = deps.identity.doors
+    doors = identity.doors
     addresses = [door.url for door in doors]
-    if (root := deps.public_url) is not None:
-        addresses += [url(root, door.name) for door in doors for url in (relay_url, connector_url)]
-    return adds_or_repoints_door((), [(key, url)], deps.identity.door_names) or any(
+    if public_url is not None:
+        addresses += [
+            url(public_url, door.name) for door in doors for url in (relay_url, connector_url)
+        ]
+    return adds_or_repoints_door((), [(key, url)], identity.door_names) or any(
         same_receiver_endpoint(url, address) is not False for address in addresses
     )
 
@@ -176,12 +179,12 @@ async def add(
         taken = {
             c.key for c in await store.list_connections(session, tenant_id=actor.person.tenant_id)
         }
-        key = _slug(name, taken)
+        key = free_key(name, taken)
         if get_mcp_server_name_rejection(key) or get_reserved_mcp_rejection(
             server_name=key, url=url, public_url=deps.public_url
         ):
             return Refused("This name or address is kept for Daimon itself. Choose another.")
-        if _is_door(deps, key, url):
+        if is_door(deps.identity, deps.public_url, key, url):
             return Refused(DOOR_CONNECTION_REFUSAL)
         try:
             conn = await store.create_connection(
