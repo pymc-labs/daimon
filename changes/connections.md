@@ -1,8 +1,8 @@
 - **Connections: share an outside server with a team (Discord, off by default).**
   A connection is an outside server that carries tools, skills and knowledge. Anyone
   adds one in chat or on the web app's Integrations page and tries it alone. In chat,
-  Daimon finds out how people sign in, and one card connects the server, gives it to the
-  agent, takes the key or the sign-in, and asks an admin where one must approve; the agent
+  Daimon finds out how people sign in, and one card connects the server for
+  that person alone and takes the key or the sign-in; the agent
   then goes on with the work that waited. In the web app's chat a link opens the same
   request. An admin approves
   each share with named people, a Space or everyone (the team: not a person from another
@@ -11,11 +11,12 @@
   coding tool once, with one address shown in chat and on the Connections tab, and use
   every connection they reach there. Each connection has a sign-in kind, a changes
   setting (reads only, ask first, allowed), and tools and skills that wait for an
-  admin's review. An agent can be given one, and shared the same way. What it was given
-  also serves its workflows, watches and the context asked for before each message. A setting per agent
-  (`agent_connections`) says whether it uses people's connections: On, Ask first or
-  Blocked. An agent uses them for the person it answers, and each change waits for that
-  person's press on a card. In chat, so does managing connections, such as sharing or
+  admin's review. An agent can be shared the same way. It is never given a
+  connection: it reaches what the person it works for reaches, also in their workflows, watches
+  and routines and in the context asked for before each message. In a room it uses only what
+  everyone there has. Where people from outside read, only what an admin opened to them works. A
+  setting per agent (`agent_connections`) says whether it uses people's connections: On, Ask
+  first or Blocked. Each change waits for that person's press on a card. In chat, so does managing connections, such as sharing or
   reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`

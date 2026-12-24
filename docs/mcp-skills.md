@@ -15,8 +15,9 @@ A server with a shared token is asked with it. A relay server is asked with a
 signed token naming the person asking and the channel. A server that signs
 each person in separately cannot serve skills to Daimon.
 
-From a [connection given to the agent](connections.md#give-a-connection-to-an-agent),
-ask that agent itself. It can add only skills an admin approved on the connection.
+From a shared [connection](connections.md#use-connections-through-an-agent) you have,
+ask the agent that should get the skill. It can add only skills an admin approved on the
+connection, and none from a connection where each person signs in.
 
 <!-- knowledge: web -->
 ### Follow a server's skills in the web app
