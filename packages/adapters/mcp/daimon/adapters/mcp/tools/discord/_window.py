@@ -20,7 +20,11 @@ from daimon.adapters.mcp.tools.discord._client import (
     _resolve_member,  # pyright: ignore[reportPrivateUsage]
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.discord._read import (
+    _sealed_thread_named,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.mcp.tools.discord._visibility import (
+    _bot_lacks_read_permission,  # pyright: ignore[reportPrivateUsage]
     _bot_read_error,  # pyright: ignore[reportPrivateUsage]
     _check_history_permission,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
@@ -103,8 +107,10 @@ async def walk_window(
     until: datetime,
     exclude: frozenset[str],
     threads: bool,
+    read_policy: ChannelReadPolicy,
+    bot_read_status: Callable[[Any], Awaitable[str | None]] | None = None,
 ) -> Window:
-    """Every message in `parents` and, with `threads`, their public threads that `may_read`
+    """Permitted messages in `parents` and, with `threads`, their public threads that `may_read`
     allows, in `[since, until)`, oldest first. An excluded channel's threads are left out too.
     Active threads are listed before and after the archive walk, so one archived meanwhile is
     not missed. Any failed page raises: there is no partial window."""
@@ -133,16 +139,30 @@ async def walk_window(
     ]
     messages: list[WindowMessage] = []
     size = 0
+    count = 0
     places = [(p, None) for p in parents if str(p.id) not in exclude]
     for place, parent in [*places, *((t, str(t.parent_id)) for t in kept)]:
+        saw_message = False
         async for m in place.history(limit=None, after=since, before=until, oldest_first=True):
+            saw_message = True
             if m.created_at < since or m.created_at >= until:
                 continue
             row = _row(m, parent)
             size += len(row.model_dump_json())
-            messages.append(row)
-            if len(messages) > MAX_MESSAGES or size > MAX_BYTES:
+            count += 1
+            if count > MAX_MESSAGES or size > MAX_BYTES:
                 raise ToolError(TOO_MUCH)
+            if _sealed_thread_named(m, read_policy, parent_id=str(place.id)) is not None:
+                continue
+            if row.forwarded:
+                row = row.model_copy(update={"content": ""})
+            messages.append(row)
+        if (
+            not saw_message
+            and bot_read_status is not None
+            and (missing := await bot_read_status(place))
+        ):
+            raise _bot_read_error(place, missing_history=missing == "history")
     messages.sort(key=lambda r: (r.at, int(r.id)))
     return Window(
         until=until.isoformat(),
@@ -203,6 +223,10 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
         if not (flags.gateway_message_content or flags.gateway_message_content_limited):
             raise ToolError(NO_INTENT)
         guild, member = await _resolve_member(c, guild_id, user)
+
+        async def bot_read_status(place: Any) -> str | None:  # noqa: ANN401 - a Discord channel or thread
+            return await _bot_lacks_read_permission(guild, place)
+
         parents: list[Any] = []
         for channel_id in dict.fromkeys(channels):
             channel = _require_guild_channel(await _resolve_channel(c, channel_id), guild_id)
@@ -224,6 +248,8 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
                 until=end,
                 exclude=frozenset(exclude),
                 threads=threads,
+                read_policy=read_policy,
+                bot_read_status=bot_read_status,
             )
         except discord.Forbidden as exc:
             raise _bot_read_error(channels[0]) from exc
