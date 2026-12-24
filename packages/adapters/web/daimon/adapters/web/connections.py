@@ -770,7 +770,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         """Only the caller's own sign-in ends, so this works with Connections off too: the
         profile lists it either way."""
         actor = await asker(caller)
-        await calls.end_sign_in(deps(), actor.person, connection_id)
+        await calls.end_sign_in(runtime.sessionmaker, actor.person, connection_id)
         await settle(actor, "sign_out", Done())
         return Response(status_code=204)
 

@@ -432,7 +432,9 @@ async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to
     assert no_sign_in == Refused(NO_OWN_SIGN_IN)
     assert await sign_in_refusal(scene.deps, adder, keyed.id) == no_sign_in, "asked first"
     assert await sign_in_refusal(scene.deps, adder, scene.conn.id) is None
-    assert not await end_sign_in(scene.deps, scene.adder, scene.conn.id), "never signed in"
+    assert not await end_sign_in(scene.deps.upstream.sessions, scene.adder, scene.conn.id), (
+        "never signed in"
+    )
 
 
 async def test_a_listing_is_cached_for_the_person_and_offers_only_approved_tools(
@@ -519,7 +521,7 @@ async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(sc
     assert set(scene.server.keys) == {"Bearer u-2"}, "their own, nobody else's"
     others = scene.routine(scene.adder)
     assert await used(others) == Refused(IN_A_RUN), "the yes was not theirs"
-    assert await end_sign_in(scene.deps, scene.colleague, scene.conn.id)
+    assert await end_sign_in(scene.deps.upstream.sessions, scene.colleague, scene.conn.id)
     ask = "Sign in to Docs first: call sign_in_to_connection. Then call again."
     assert await used(own) == Refused(ask), "signed out"
 

@@ -489,10 +489,12 @@ async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) 
     return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
 
 
-async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) -> bool:
+async def end_sign_in(
+    sessions: async_sessionmaker[AsyncSession], person: Person, connection_id: uuid.UUID
+) -> bool:
     """Sign this person out of a connection of their workspace, whether or not they still
     reach it: only their own sign-in is deleted. False when they were not signed in."""
-    async with deps.upstream.sessions.begin() as session:
+    async with sessions.begin() as session:
         conn = await store.get_connection(
             session, tenant_id=person.tenant_id, connection_id=connection_id
         )
