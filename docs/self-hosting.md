@@ -193,6 +193,24 @@ after 5 seconds and changes nothing. Run that `up` command: it removes the worke
 migrates again. No data is lost beyond the copied chat. Downgrading builds an empty store;
 copied rows do not come back.
 
+### Move agents' servers to connections
+
+An outside server in an agent's definition becomes a [connection](connections.md) given to that agent alone. The scheduler does this when it starts, then each hour until every server has listed its tools. An agent whose definition still holds one is moved before its next turn. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url); without it nothing moves and the log says so once.
+
+```bash
+uv run daimon connections move --dry-run   # what would move and who has to do something
+uv run daimon connections move             # do it now
+uv run daimon connections move --undo      # before going back to an older version
+```
+
+Replace every process at once: an older one does not know the connections. After `--undo`, start the older version right away, because this version moves the servers again when it starts. A sign-in or key changed after the move may have to be entered again.
+
+Tools a server lists within 7 days are approved as they are, and a tool that was off stays off. After that an admin reviews them. These need a person:
+
+- **A server on plain `http` that does not answer on `https`:** an admin changes the server.
+- **A key Daimon holds no copy of:** an admin enters it again.
+- **A sign-in Daimon holds no copy of:** the person signs in when the agent next needs it. The owner of a routine hears before its next run.
+
 ## Store charts and artifacts
 
 Hosted MCP clients receive bounded chart images directly from the Anthropic
