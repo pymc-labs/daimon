@@ -79,7 +79,10 @@ roles can grant access to data.
 Everything listed for a guest room can reach its guests, including progress text.
 Writes and staff-only tools stay closed in rooms with outside viewers.
 After taking away someone's Space role, also remove their view of the room and start new
-threads there, since open threads keep what they already read.
+threads there, since an open thread can still show earlier messages to its viewers.
+If the fitting Space changes during an answer, Daimon stops posting it. The next
+request starts a clean conversation for the room's current Space. A room read is
+checked again before its result reaches the agent.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.

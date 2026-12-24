@@ -43,6 +43,7 @@ from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_execution_origin_id
@@ -71,7 +72,18 @@ from packages.core.tests.test_door_decision import (
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at, _tie_address
+from packages.core.tests.test_signed_evidence import (
+    AGENT,
+    ASKER,
+    GENERAL,
+    OTHER,
+    TEAM,
+    VR,
+    _at,
+    _ordinary,
+    _set_spaces,
+    _tie_address,
+)
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
@@ -1492,7 +1504,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                 finish_reply.set()
                 response = await task
         assert (response.status_code, response.content) == (200, RESULT)
-        assert commits == 1
+        assert commits == 2, "dispatch and release each confirm under their own lock"
         assert await setup.stored() == (None, None)
         events = [("tools", _digest(identity.token_id))]
         assert (
@@ -1502,6 +1514,81 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
         )
     finally:
         finish_commit.set()
+        finish_reply.set()
+
+
+async def test_room_read_stops_before_release_when_its_turn_is_unbound(
+    signed_call, read_setup, wire
+):
+    setup = read_setup
+    setup.queue()
+    receiving, finish_reply = asyncio.Event(), asyncio.Event()
+
+    async def reply(_request):
+        receiving.set()
+        await finish_reply.wait()
+        return _json_reply(RESULT)
+
+    wire.replies.append(reply)
+    try:
+        with capture_logs() as logs:
+            async with _running(signed_call.request(CALL)) as task:
+                await _arrive(receiving, task)
+                await setup.change_origin(chat_session_id=None)
+                finish_reply.set()
+                response = await task
+        assert response.content == _tool_error("I can’t use this data server here.")
+        assert not _read_events(logs, "door.read_released")
+    finally:
+        finish_reply.set()
+
+
+@pytest.mark.parametrize("change", ["viewer", "space"])
+async def test_room_read_stops_before_release_when_its_space_changes(
+    signed_call, read_setup, wire, change
+):
+    setup = read_setup
+    setup.queue()
+    receiving, finish_reply = asyncio.Event(), asyncio.Event()
+
+    async def reply(_request):
+        receiving.set()
+        await finish_reply.wait()
+        return _json_reply(RESULT)
+
+    wire.replies.append(reply)
+    try:
+        with capture_logs() as logs:
+            async with _running(signed_call.request(CALL)) as task:
+                await _arrive(receiving, task)
+                if change == "viewer":
+                    raw = replace(
+                        setup.room.raw,
+                        roles={**setup.room.raw.roles, "91": VR},
+                        members=tuple(
+                            replace(member, role_ids=("91",)) if member.id == OTHER else member
+                            for member in setup.room.raw.members
+                        ),
+                    )
+                    await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+                    setup.discord.load(raw)
+                    await mark_material_change(setup.sessions, setup.room.tenant_id)
+                else:
+                    await _set_spaces(
+                        setup.room,
+                        {
+                            "south": {
+                                "member_roles": [TEAM],
+                                "rooms": [GENERAL],
+                                "mcp_servers": ["tools"],
+                            }
+                        },
+                    )
+                finish_reply.set()
+                response = await task
+        assert response.json()["result"]["isError"] is True
+        assert not _read_events(logs, "door.read_released")
+    finally:
         finish_reply.set()
 
 
@@ -1741,7 +1828,9 @@ async def test_signed_read_discards_incomplete_exchange_without_release(
     assert signed_call.ended == [("failed", reason)]
 
 
-async def test_signed_read_revocation_applies_to_the_next_request(signed_call, read_setup, wire):
+async def test_signed_read_revocation_stops_release_and_the_next_request(
+    signed_call, read_setup, wire
+):
     async def revoke(_request):
         await read_setup.change_token(revoked_at=_at(3))
         return _json_reply(PRIVATE_RESULT)
@@ -1770,7 +1859,10 @@ async def test_signed_read_revocation_applies_to_the_next_request(signed_call, r
     ) as client:
         first = await client.post(PATH, json=CALL)
         second = await client.post(PATH, json=CALL)
-    assert (first.status_code, first.content) == (200, PROJECTED)
+    assert (first.status_code, first.content) == (
+        200,
+        _tool_error("I can’t use this data server here."),
+    )
     assert (second.status_code, second.content) == (401, b"")
     assert len(wire.calls) == 1
     assert len(read_setup.script.requests) == 2
@@ -2041,7 +2133,7 @@ async def test_door_handler_bounds_the_entire_request(
 
 @pytest.mark.parametrize(
     ("read_setup", "expected", "released"),
-    [(None, RESULT, 1), ("private", _tool_error(CALL_FAILED), 0)],
+    [(None, _tool_error(CALL_FAILED), 0), ("private", _tool_error(CALL_FAILED), 0)],
     indirect=["read_setup"],
     ids=["room", "private"],
 )

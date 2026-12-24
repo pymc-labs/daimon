@@ -28,7 +28,7 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
-from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
 from daimon.core.door_comparison import (
     installed_door_registration,
@@ -742,7 +742,7 @@ async def _decide_room_routine_read(
     )
 
     async def room_proof(
-        db: AsyncSession, now: datetime
+        db: AsyncSession, now: datetime, observed: LiveGuild
     ) -> tuple[CallerProof, datetime, RoutineRow]:
         current = await _room_routine(db, credential, claim)
         execution = await read_routine_execution(db, tenant_id, *claim)
@@ -753,7 +753,7 @@ async def _decide_room_routine_read(
             routine=current,
             platform=platform,
             origin=None,
-            thread_parent=routine_thread_parent(current, live),
+            thread_parent=routine_thread_parent(current, observed),
             execution=execution,
             now=now,
         )
@@ -766,7 +766,7 @@ async def _decide_room_routine_read(
         return proof, execution.expires_at, current
 
     async with read_only_snapshot(sessions) as db:
-        proof, _, _ = await room_proof(db, await database_clock(db))
+        proof, _, _ = await room_proof(db, await database_clock(db), live)
         scope = await room_read_scope(
             db, proof=proof, room_id=room_id, thread_id=thread_id, operation=operation, live=live
         )
@@ -793,7 +793,7 @@ async def _decide_room_routine_read(
         # As in a private routine, sample the running fire after all locks and observation checks.
         sampled_at = loop.time()
         now = await database_clock(db)
-        current_proof, expires_at, current = await room_proof(db, now)
+        current_proof, expires_at, current = await room_proof(db, now, live)
         if proof != current_proof:
             raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
         owner = live_member_subject(live.snapshot.members, current.created_by_user_id)
@@ -822,6 +822,64 @@ async def _decide_room_routine_read(
         if loop.time() >= deadline:
             raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
         document = room_read_document(scope)
+
+        async def confirm_release(by: float) -> float:
+            release_by = min(by, deadline)
+            fresh_live = await discord.read_for_room(
+                tenant_id=tenant_id,
+                guild_id=guild_id,
+                parent_id=room_id,
+                thread_id=thread_id,
+                ready_by=release_by,
+            )
+            if isinstance(fresh_live, str):
+                raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+            async with sessions.begin() as release_db:
+                token = await read_locked_door_token(release_db, jti=credential.jti)
+                if token is None or not live_session_token_row(
+                    token,
+                    authority=credential,
+                    jti=credential.jti,
+                    expires_at=credential.expires_at,
+                ):
+                    raise ReadRefused("access")
+                now = await database_clock(release_db)
+                current_proof, expires_at, _current = await room_proof(release_db, now, fresh_live)
+                if proof != current_proof:
+                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                current_scope = await room_read_scope(
+                    release_db,
+                    proof=current_proof,
+                    room_id=room_id,
+                    thread_id=thread_id,
+                    operation=operation,
+                    live=fresh_live,
+                )
+                if isinstance(current_scope, CallerRefused):
+                    raise ReadRefused("access", current_scope.message)
+                if room_read_document(current_scope) != document:
+                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                policy = await current_read_policy(
+                    release_db, tenant_id=tenant_id, revision=scope.policy_rev
+                )
+                if policy is None or not await fresh_live.confirm_in(
+                    release_db, tenant_id, deadline=release_by
+                ):
+                    raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+                release_by = min(
+                    release_by,
+                    current_scope.deadline,
+                    loop.time() + (min(expires_at, credential.expires_at) - now).total_seconds(),
+                )
+                if loop.time() >= release_by:
+                    raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                return release_by
+
         return PrivateReadDecision(
-            tool_name, arguments_json, document, document_text(document).encode("utf-8"), deadline
+            tool_name,
+            arguments_json,
+            document,
+            document_text(document).encode("utf-8"),
+            deadline,
+            confirm_release=confirm_release,
         )

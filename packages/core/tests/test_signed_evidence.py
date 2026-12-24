@@ -38,6 +38,7 @@ from daimon.core.place_decision import (
     Restriction,
     decide_operation,
 )
+from daimon.core.room_space import room_space_binding
 from daimon.core.signed_contents import (
     ScanFacts,
     preview_features,
@@ -428,6 +429,22 @@ async def certified_room(
             {"gateway": DISCORD_GATEWAY_LOCK_KEY, "owner": owner_key},
         )
         yield replace(room, gateway=gateway)
+
+
+async def test_room_space_binding_follows_the_fitting_space(certified_room: CertifiedRoom) -> None:
+    room = certified_room
+
+    async def current() -> str | None:
+        return await room_space_binding(room.sessions, room.caller, clock=lambda: _at(3))
+
+    assert await current() == "north"
+    await _set_spaces(
+        room,
+        {"south": {"member_roles": [TEAM], "rooms": [GENERAL, SMALL], "mcp_servers": ["tools"]}},
+    )
+    assert await current() == "south"
+    await _set_spaces(room, {})
+    assert await current() == ""
 
 
 @pytest.mark.parametrize("unpinned", [False, True])

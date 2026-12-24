@@ -339,6 +339,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
+                    **(
+                        {"space_binding": request.space_binding}
+                        if request.space_binding is not None
+                        else {}
+                    ),
                     **loader_refs(split.identity, split.loadable, downloads=downloads),
                 },
             }
@@ -353,6 +358,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
+            carry=old.binding.native_refs.get("space_binding") == request.space_binding,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -384,6 +390,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 model="",
                 plan_digest=loadable,
                 environment=setup,
+                space_binding=request.space_binding,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
         )

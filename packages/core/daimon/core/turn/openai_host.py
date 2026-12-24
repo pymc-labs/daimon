@@ -630,6 +630,11 @@ async def _prepare_with_runtime(
                 "account_scope": runtime.account_scope_id,
                 "model": revision.model or "",
                 "plan_digest": plan_digest,
+                **(
+                    {"space_binding": request.space_binding}
+                    if request.space_binding is not None
+                    else {}
+                ),
                 **({ENV_REF: env.sha256} if env is not None else {}),
                 **({ENV_FILE_REF: file_id} if file_id else {}),
                 **(
@@ -664,6 +669,7 @@ async def _prepare_with_runtime(
         model=revision.model or "",
         plan_digest=plan_digest,
         env_sha256=env.sha256 if env is not None else "",
+        space_binding=request.space_binding,
     )
     decision = (
         None
@@ -742,6 +748,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
+            carry=old.native_refs.get("space_binding") == request.space_binding,
             create=successor,
             now=request.now(),
             model_id=revision.model or "",

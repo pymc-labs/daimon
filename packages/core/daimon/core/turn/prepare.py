@@ -280,6 +280,8 @@ class PreparedTurn:
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
     hosted_receiver_names: tuple[str, ...] = field(default=(), kw_only=True)
+    # None outside a Space-decided room; an empty name records a room with no fitting Space.
+    space_binding: str | None = field(default=None, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -327,6 +329,7 @@ class ProviderPreparationRequest:
     # A channel-less preview: every platform the agent answers on. Per-platform
     # features resolve as the strictest across them; empty reads `platform` alone.
     answers_on: tuple[str, ...] = field(default=(), kw_only=True)
+    space_binding: str | None = field(default=None, kw_only=True)
 
 
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
@@ -676,6 +679,45 @@ def _door_request(
         attended=True,
     )
     return DoorRequest(settings, candidates, caller)
+
+
+async def room_space_for_turn(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    now: Callable[[], dt.datetime],
+) -> str | None:
+    """The Space this room's data access belongs to; None when Spaces do not decide it."""
+    from daimon.core.call_place import CallPlace
+    from daimon.core.room_space import room_space_binding
+
+    grant = admission.grant
+    if (
+        platform != "discord"
+        or grant is None
+        or grant.platform != platform
+        or grant.tenant_id != tenant_id
+        or grant.surface != Surface.CHANNEL
+        or grant.is_dm
+        or not grant.channel_id
+    ):
+        return None
+    caller = CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "channel",
+        admission.account_id,
+        grant.subject.platform_user_id,
+        grant.channel_id,
+        grant.thread_id,
+        public_thread=grant.public_thread,
+        held=admission.hold.channel_id if admission.hold else None,
+        attended=True,
+    )
+    return await room_space_binding(deps.sessionmaker, caller, clock=now)
 
 
 def _unchanged_mount_admission(
@@ -1358,6 +1400,7 @@ async def create_fresh_session(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     fresh_start: bool = False,
+    space_binding: str | None = None,
     door_candidates: tuple[DoorRegistration, ...] = (),
     receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
@@ -1439,6 +1482,10 @@ async def create_fresh_session(
             extra_resources=extra_resources,
             predecessor_session_id=predecessor_session_id,
             platform=platform,
+        )
+        created = replace(
+            created,
+            snapshot=created.snapshot.model_copy(update={"space_binding": space_binding}),
         )
         if not created.snapshot.receiver_bindings:
             check_forward(guarded)
@@ -1995,6 +2042,12 @@ async def bind_session_impl(
                 selected = await read_preparation_counterpart(request)
             else:
                 selected = await with_recorded(request)
+            selected = replace(
+                selected,
+                space_binding=await room_space_for_turn(
+                    deps, selected.admission, tenant_id=tenant_id, platform=platform, now=now
+                ),
+            )
             result = await prepare(selected)
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.
@@ -2041,7 +2094,7 @@ async def bind_session_impl(
                 raise ScopeViolation("preparation", "provider returned a foreign prepared session")
             if runtimes is not None:
                 result = replace(result, runtime=result.runtime or runtimes.resolved)
-            return result
+            return replace(result, space_binding=selected.space_binding)
 
         try:
             timeout = remaining_s(effective_deadline, now=now(), refuse_expired=False)

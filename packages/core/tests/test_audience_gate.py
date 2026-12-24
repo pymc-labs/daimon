@@ -222,6 +222,30 @@ async def test_mode_off_reads_no_fact_and_posts(world: _World) -> None:
     assert (world.mode_reads, world.fact_reads) == (1, 0)
 
 
+async def test_a_changed_space_stops_the_answer_before_a_post(world: _World) -> None:
+    current = "north"
+
+    async def space() -> str:
+        return current
+
+    check = audience_output_check(
+        _Sessions(),  # type: ignore[arg-type]
+        tenant_id=TENANT, platform="discord", channel_id="room-1", thread_id=None,
+        hold=None, agent="helper", space_binding="north", space_check=space,
+    )  # fmt: skip
+    assert check is not None
+    gate = OutputGate()
+    gate.set_output_authorization(OutputAuthorization(check))
+    send = AsyncMock(return_value="sent")
+    world.facts["room-1"] = OPEN
+    await gate.guarded_output(send)()
+    current = "south"
+    with pytest.raises(AdmissionDenied) as denied:
+        await gate.guarded_output(send)()
+    assert denied.value.detail == "audience_contained"
+    assert send.await_count == 1
+
+
 async def test_an_outsider_added_between_the_internal_read_and_the_post_blocks_the_post(
     world: _World,
 ) -> None:

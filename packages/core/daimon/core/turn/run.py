@@ -763,6 +763,7 @@ def _install_audience_gate(
     admission: Admission,
     lifecycle: TurnLifecycle,
     prior: OutputAuthorization | None,
+    space_binding: str | None = None,
 ) -> OutputAuthorization | None:
     """The output guard of a turn: its earlier latch (a watch's, a DM's) and the audience check.
 
@@ -770,6 +771,14 @@ def _install_audience_gate(
     audience check to make (a platform without `audience_hold`, or a turn with no room) it
     returns None and changes nothing.
     """
+
+    async def current_space() -> str | None:
+        from daimon.core.turn.prepare import room_space_for_turn
+
+        return await room_space_for_turn(
+            deps, admission, tenant_id=tenant_id, platform=platform, now=lambda: datetime.now(UTC)
+        )
+
     check = audience_output_check(
         deps.sessionmaker,
         tenant_id=tenant_id,
@@ -779,6 +788,8 @@ def _install_audience_gate(
         hold=admission.hold,
         agent=admission.agent.name,
         mode=admission.audience_mode,
+        space_binding=space_binding,
+        space_check=current_space if space_binding is not None else None,
     )
     if check is None:
         return None
@@ -3278,6 +3289,7 @@ async def run_prepared_turn_impl(
             admission=prepared.admission,
             lifecycle=lifecycle,
             prior=delivery or getattr(lifecycle, "output_authorization", None),
+            space_binding=prepared.space_binding,
         )
         guard = audience_guard or delivery
         if delivery is not None:
@@ -3564,6 +3576,11 @@ async def run_prepared_turn_impl(
                         admission=recovery.admission or prepared.admission,
                         lifecycle=new_lifecycle,
                         prior=getattr(new_lifecycle, "output_authorization", None),
+                        space_binding=(
+                            recovery.snapshot.space_binding
+                            if recovery.snapshot is not None
+                            else prepared.space_binding
+                        ),
                     )
                     with (
                         output_authorization(recovery_guard)

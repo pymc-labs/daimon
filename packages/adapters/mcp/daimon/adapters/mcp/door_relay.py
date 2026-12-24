@@ -677,10 +677,7 @@ def build_door_handler(
 
                 if expiry := _expiry_reason(monotonic(), request_deadline):
                     return refuse(503, expiry)
-                if (
-                    isinstance(dispatch, PrivateReadDecision)
-                    and dispatch.confirm_release is not None
-                ):
+                if dispatch.confirm_release is not None:
                     try:
                         authority_deadline = await confirm_private_read_release(
                             dispatch.confirm_release, ready_by=sign_by

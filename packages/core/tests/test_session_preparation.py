@@ -99,6 +99,7 @@ from daimon.core.turn.prepare import (
     ReceiverOffers,
     bind_recorder,
     create_fresh_session,
+    room_space_for_turn,
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_sweep import settle_stamped_session
@@ -6118,6 +6119,13 @@ async def _receiver_creation_world(
         thread_id=_RECEIVER_THREAD,
         session_account_id=principal.account_id,
         door_candidates=candidates,
+        space_binding=await room_space_for_turn(
+            deps,
+            admission,
+            tenant_id=principal.tenant_id,
+            platform="discord",
+            now=lambda: now,
+        ),
     )
     return deps, create, transport, vaults, watch_id
 
@@ -6402,6 +6410,13 @@ async def test_a_legacy_refused_receiver_can_be_retried_twice(
         ordinary = await create_fresh_session(
             deps,
             admission,
+            space_binding=await prepare.room_space_for_turn(
+                deps,
+                admission,
+                tenant_id=create.keywords["tenant_id"],
+                platform=create.keywords["platform"],
+                now=lambda: _NOW,
+            ),
             **{
                 key: create.keywords[key]
                 for key in ("tenant_id", "platform", "thread_id", "session_account_id")
@@ -6710,9 +6725,10 @@ async def test_failed_room_receiver_installation(committing_sessionmaker, monkey
                     db, tenant_id=tenant_id, policy=policy.model_copy(update={"spaces": {}})
                 )
             refused = await prepare.bind_session(worker, owner, **kwargs)
-            assert refused.ma_session_id == first.ma_session_id
+            assert refused.ma_session_id != first.ma_session_id
             assert refused.snapshot is not None
-            assert refused.snapshot.receiver_offered == first.snapshot.receiver_offered
+            assert refused.snapshot.space_binding != first.snapshot.space_binding
+            assert refused.continuity.state == "replaced"
             async with committing_sessionmaker.begin() as db:
                 await set_access_policy(db, tenant_id=tenant_id, policy=policy)
 
@@ -6751,7 +6767,9 @@ async def test_failed_room_receiver_installation(committing_sessionmaker, monkey
         assert reused.ma_session_id == last.ma_session_id
         assert reused.snapshot is not None and last.snapshot is not None
         assert reused.snapshot.receiver_offered == last.snapshot.receiver_offered
-        assert transport.creates == (2 if outcome == "second-succeeds" else 3)
+        assert transport.creates == (
+            2 if outcome == "second-succeeds" else 4 if outcome == "room-stops-fitting" else 3
+        )
     finally:
         await engine.dispose()
         await deps.anthropic.close()

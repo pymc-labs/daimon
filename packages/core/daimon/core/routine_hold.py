@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_audience_mode
@@ -186,11 +187,23 @@ async def result_is_held(
         return parent.contained
 
 
-def delivery_hold_value(hold: TurnHold | None) -> dict[str, Any]:
+def delivery_hold_value(
+    hold: TurnHold | None, *, space_binding: str | None = None
+) -> dict[str, Any]:
     """What `routines.delivery_hold` stores for a fire run under `hold` (None: not held)."""
-    if hold is None:
-        return {"held": False}
-    return {"held": True, "channel_id": hold.channel_id, "client": hold.client, "relay": hold.relay}
+    value: dict[str, Any] = (
+        {"held": False}
+        if hold is None
+        else {
+            "held": True,
+            "channel_id": hold.channel_id,
+            "client": hold.client,
+            "relay": hold.relay,
+        }
+    )
+    if space_binding is not None:
+        value["space_binding"] = space_binding
+    return value
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,7 @@ class StoredHold:
 
     recorded: bool
     hold: TurnHold | None = None
+    space_binding: str | None = None
 
 
 def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
@@ -209,6 +223,8 @@ def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
     raw = row.delivery_hold
     if raw is None:
         return StoredHold(recorded=False)
+    space_binding = raw.get("space_binding")
+    space_binding = space_binding if isinstance(space_binding, str) else None
     channel_id = raw.get("channel_id")
     if raw.get("held") is True and isinstance(channel_id, str) and channel_id:
         return StoredHold(
@@ -219,8 +235,9 @@ def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
                 client=raw.get("client") is True,
                 relay=raw.get("relay") is True,
             ),
+            space_binding=space_binding,
         )
-    return StoredHold(recorded=True)
+    return StoredHold(recorded=True, space_binding=space_binding)
 
 
 @dataclass(frozen=True)
@@ -282,6 +299,33 @@ class DeliveryGate:
             routine_id=self.routine_id,
             mode=self.mode,
         )
+
+    async def space_changed(self, row: DeliveryFacts) -> bool:
+        """Whether the room's result would cross the Space that admitted its fire."""
+        expected = self.stored.space_binding
+        if expected is None:
+            return False
+        from daimon.core.call_place import of_routine
+        from daimon.core.room_space import room_space_binding
+        from daimon.core.stores.identity import find_platform_principal
+
+        if row.created_by_user_id is None:
+            return True
+        async with self.sessionmaker() as db:
+            principal = await find_platform_principal(
+                db,
+                tenant_id=row.tenant_id,
+                platform=self.platform,
+                external_id=row.created_by_user_id,
+            )
+        if principal is None:
+            return True
+        current = await room_space_binding(
+            self.sessionmaker,
+            of_routine(row, platform=self.platform, owner=principal.account_id),
+            clock=lambda: datetime.now(UTC),
+        )
+        return current != expected
 
 
 async def delivery_gate(

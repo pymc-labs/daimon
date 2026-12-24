@@ -103,6 +103,7 @@ class BindingFacts:
     """Set by a host whose plan names its environment (self-hosted)."""
     env_sha256: str = ""
     """The mounted keys file's hash, set by a host that mounts it only at creation (OpenAI)."""
+    space_binding: str | None = None
 
 
 def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> BindingFacts:
@@ -118,6 +119,7 @@ def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> Bi
         model=refs.get("model", ""),
         plan_digest=refs.get("plan_digest", ""),
         env_sha256=refs.get(ENV_REF, ""),
+        space_binding=refs.get("space_binding"),
     )
 
 
@@ -141,6 +143,7 @@ def _snapshot(facts: BindingFacts, updatable: frozenset[BindingField]) -> Sessio
         env_sha256=facts.env_sha256 or None,
         agent_version=0,
         agent_name="",
+        space_binding=facts.space_binding,
     )
 
 
@@ -548,6 +551,7 @@ async def replace_binding(
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
+    carry: bool = True,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
@@ -573,15 +577,16 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            conversation = await read_turns(reading_scope, old)
+            conversation = await read_turns(reading_scope, old) if carry else None
             workspace = (
                 await carry_workspace(old, reading_scope, era)
-                if carry_workspace is not None and conversation is not None
+                if carry and carry_workspace is not None and conversation is not None
                 else None
             )
             mounts, files = (
                 await carry_files(reading_scope, old, target_artifacts, key, files_dir=files_dir)
-                if target_artifacts is not None
+                if carry
+                and target_artifacts is not None
                 and conversation is not None
                 and not (workspace is not None and workspace.in_place)
                 else ((), ())
@@ -604,12 +609,16 @@ async def replace_binding(
                 await abandon(successor)
             raise _busy(renewed_at, "binding_changed") from error
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
-    carried = carry_framing(
-        conversation=conversation,
-        files=files,
-        model_id=model_id,
-        agent_name=agent_name,
-        workspace=workspace,
+    carried = (
+        carry_framing(
+            conversation=conversation,
+            files=files,
+            model_id=model_id,
+            agent_name=agent_name,
+            workspace=workspace,
+        )
+        if carry
+        else None
     )
     log.info(
         "binding.replaced",
@@ -618,8 +627,8 @@ async def replace_binding(
         provider=binding.provider,
         profile=binding.profile,
         reasons=list(reasons),
-        state=carried.state,
-        transfer_kind=carried.transfer_kind,
+        state=carried.state if carried is not None else "replaced",
+        transfer_kind=carried.transfer_kind if carried is not None else None,
         files_carried=len(files),
         workspace_in_place=workspace is not None and workspace.in_place,
         old_session_terminated=terminated,
@@ -637,5 +646,9 @@ async def replace_binding(
             predecessor_session_id=old.session_id,
             files=held_files(target_artifacts),
             has_previous_session=carried.framing.has_previous_session,
+        )
+        if carried is not None
+        else ContinuityOutcome(
+            state="replaced", applied=reasons, predecessor_session_id=old.session_id
         ),
     )

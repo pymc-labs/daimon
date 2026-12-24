@@ -342,6 +342,8 @@ def make_discord_poster(
                 return False
             if await creator_still_cleared(job) is not None:
                 return False
+            if gate is not None and await gate.space_changed(job):
+                return False
             if isinstance(destination, discord.TextChannel | discord.Thread):
                 placement = await channel_placement(destination, fetch_channel)
                 if placement is None or job.created_by_user_id is None:
@@ -597,6 +599,8 @@ def make_discord_poster(
         except Exception as exc:
             log.warning("routine.delivery_audience_unreadable", error_type=type(exc).__name__)
             return DeliveryOutcome(status="skipped", note="audience_unreadable")
+        if await gate.space_changed(job):
+            return DeliveryOutcome(status="skipped", note="audience_contained")
         decision = authorize(
             policy,
             subject=Subject(),
@@ -623,6 +627,8 @@ def make_discord_poster(
             """The audience check, asked again before each chunk: a room can become one that
             outsiders read while a long result is still going out."""
             # `shadow` logged its record at the first check; only `on` refuses a chunk.
+            if await gate.space_changed(job):
+                return DeliveryOutcome(status="skipped", note="audience_contained")
             if gate.mode != "on" or not gate.stored.recorded:
                 return None
             try:

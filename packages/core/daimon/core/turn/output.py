@@ -164,6 +164,8 @@ def audience_output_check(
     hold: TurnHold | None,
     agent: str | None,
     mode: AudienceMode | None = None,
+    space_binding: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> Callable[[], Awaitable[None]] | None:
     """Gate A: the check a turn's output latch runs before each post and edit in its room.
 
@@ -190,6 +192,12 @@ def audience_output_check(
     state: dict[str, AudienceMode | bool] = {} if mode is None else {"mode": mode}
 
     async def check() -> None:
+        if (
+            space_binding is not None
+            and space_check is not None
+            and await space_check() != space_binding
+        ):
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
         mode = state.get("mode")
         if mode is None:
             mode = state["mode"] = await read_audience_mode(

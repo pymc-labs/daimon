@@ -99,12 +99,14 @@ class _Backend:
     archive_supported: bool = False
     payloads: tuple[object, ...] = TEXT_ONLY
     more_pages: bool = False
+    reads: int = 0
 
     def __post_init__(self) -> None:
         self.events = SimpleNamespace(list=self._list)
         self.sessions = SimpleNamespace(archive=self._archive, delete=self._delete)
 
     async def _list(self, scope: Scope, ref: ResourceRef, *, page: object) -> object:
+        self.reads += 1
         events = [SimpleNamespace(typed_payload=lambda p=p: p) for p in self.payloads]
         cursor = "next" if self.more_pages else None
         return SimpleNamespace(data=events, has_more=self.more_pages, next_cursor=cursor)
@@ -151,6 +153,25 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
         generation=1,
         config_revision=facts.config_revision,
         legacy_account_id="a",
+    )
+
+
+@pytest.mark.parametrize("profile", sorted(HOSTS))
+def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) -> None:
+    recorded = _facts(profile)
+    binding = _binding(recorded)
+    assert recorded_facts(binding).space_binding is None
+    assert isinstance(
+        binding_decision(recorded_facts(binding), replace(recorded, space_binding="north")),
+        ReplaceSession,
+    )
+    north = binding.model_copy(
+        update={"native_refs": {**binding.native_refs, "space_binding": "north"}}
+    )
+    assert recorded_facts(north).space_binding == "north"
+    assert isinstance(
+        binding_decision(recorded_facts(north), replace(recorded, space_binding="south")),
+        ReplaceSession,
     )
 
 
@@ -213,6 +234,31 @@ async def test_every_binding_field_change_continues_without_raising(
     # Only text was exchanged, so the transcript carried all of it.
     assert continuity.transfer_kind == "full" and continuity.session_state().lost == ()
     assert "held no files" in continuity.user_prefix
+
+
+async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
+    old = _binding(_facts("openai.persistent_workspace"))
+    store = MemoryStateStore()
+    await store.put_binding(old, expected_generation=0)
+    backend = _Backend(archive_supported=True)
+    ref = ResourceRef(
+        id="old-session", kind="session", provider="openai", account_scope_id="scope-1"
+    )
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return old.model_copy(update={"native_refs": {"session": f"new{era}"}})
+
+    replaced = await replace_binding(
+        store=store, slot=SLOT, scope=SCOPE,
+        old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
+        reasons=("space_binding",), create=create, now=datetime.now(UTC),
+        model_id="gpt-5", agent_name="Daimon", carry=False,
+    )  # fmt: skip
+    assert backend.reads == 0
+    assert backend.ended == ["old-session"]
+    assert replaced.continuity.user_prefix == ""
+    assert replaced.continuity.system_blocks == ()
+    assert replaced.continuity.transfer_kind is None
 
 
 def _framing(continuity: object) -> str:

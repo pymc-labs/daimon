@@ -324,7 +324,7 @@ async def carry_on_adoption(
 ) -> CarriedOver | None:
     """What a host's first session on `slot` starts with; None when nothing came before."""
     predecessor = await adoption_predecessor(request, store, slot)
-    if predecessor is None:
+    if predecessor is None or predecessor.native_refs.get("space_binding") != request.space_binding:
         return None
     return await carry_over(
         request,

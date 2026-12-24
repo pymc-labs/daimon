@@ -1,0 +1,1 @@
+- **Room answers follow the current Space.** Daimon stops an answer when the fitting Space changes, checks room reads again before using them, and starts a clean conversation for the room's current Space.

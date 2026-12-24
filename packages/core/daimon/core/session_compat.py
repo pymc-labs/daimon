@@ -56,6 +56,7 @@ type ChangeReason = Literal[
     "vault",
     "credential_hold",
     "memory_scope",
+    "space_binding",
     "tools",
     "mcp_servers",
     "env_file",
@@ -239,6 +240,7 @@ def identity_change_reasons(
         # Independent of the store ids: a held place whose store failed to
         # provision mounts nothing, yet the session is still that place's.
         (recorded.memory_scope != desired.memory_scope, "memory_scope"),
+        (recorded.space_binding != desired.space_binding, "space_binding"),
     )
     return tuple(reason for differs, reason in checks if differs)
 
