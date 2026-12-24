@@ -2,8 +2,8 @@
 import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type {
-  AgentShares, ApiToken, Asked, Audience, AudienceOptions, Changes, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
-  Decision, Github, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
+  AgentShares, ApiToken, Asked, Audience, AudienceOptions, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
+  Decision, Github, Level, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
 } from "@/modules/integrations/types"
 import { forbidden, wait } from "./util"
 import { AGENTS, connectionsMode, me, PEOPLE } from "./world"
@@ -108,7 +108,7 @@ const tokenHandlers: HttpHandler[] = [
 // Connections ---------------------------------------------------------------------------------------------------
 
 type Rec = {
-  id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; changes: Changes; requested_changes: Changes | null; skills: SkillsMode
+  id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; skills: SkillsMode
   paused: boolean; added_by: Ref; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
 }
@@ -118,10 +118,11 @@ const person = (id: string): Ref => ({ id, name: PEOPLE.find((p) => p.id === id)
 const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field", name: "Field sales" }]
 /** The spaces each person is in. */
 const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
-const tool = (name: string, description: string, suggested: "read" | "change", state: ConnectionTool["state"] = "approved", kind: "read" | "change" | null = suggested): ConnectionTool =>
-  ({ name, description, suggested, kind: state === "waiting" ? null : kind, state, instructions: false })
-const notes = (description: string, state: ConnectionTool["state"] = "approved"): ConnectionTool =>
-  ({ ...tool("Server instructions", description, "read", state), instructions: true })
+/** A tool at its usual level unless one is given; null waits for an admin. */
+const tool = (name: string, description: string, kind: ConnectionTool["kind"], level: Level | null = kind === "read" ? "full" : "ask"): ConnectionTool =>
+  ({ name, description, kind, level, suggested: level ? null : kind === "read" ? "full" : "ask", instructions: false })
+const notes = (description: string, level: Level | null = "full"): ConnectionTool =>
+  ({ ...tool("Server instructions", description, "read", level), instructions: true })
 let seq = 0
 const share = (audience: Audience, who?: Ref, state: Share["state"] = "approved"): Share => ({
   id: `sh_${++seq}`, audience, person: audience === "person" ? who! : null, space: audience === "space" ? who! : null, state,
@@ -137,7 +138,7 @@ const call = (h: number, by: string | null, name: string, outcome: "ran" | "refu
 
 const recs: Rec[] = [
   {
-    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, skills: "review", paused: false,
     added_by: person("p_jonas"), created_at: ago(24 * 40), key: false, shares: [share("everyone")],
     tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read")],
     skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide", state: "approved" }, { uri: "skill://docs/release-notes", name: "Release notes", state: "approved" }],
@@ -145,46 +146,44 @@ const recs: Rec[] = [
     calls: [call(0.4, "p_priya", "search_docs", "ran", null, "ag_default"), call(1, null, "get_page", "ran", null, "ag_mmm"), call(2, "p_jonas", "get_page"), call(5, "p_maya", "search_docs", "ran", null, "gone"), call(30, "p_priya", "search_docs")],
   },
   {
-    id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", changes: "ask", requested_changes: null, skills: "review", paused: false,
+    id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", skills: "review", paused: false,
     added_by: person("p_maya"), created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])],
     tools: [
       tool("list_tables", "List the tables the warehouse exposes.", "read"), tool("describe_table", "Columns, types and row counts for one table.", "read"),
-      tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change"),
-      tool("export_csv", "Write a query result to a CSV file and return its link.", "change", "waiting"), tool("drop_table", "Remove a table.", "change", "off"),
+      tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change", "full"),
+      tool("export_csv", "Write a query result to a CSV file and return its link.", "change", null), tool("drop_table", "Remove a table.", "change", "none"),
       notes("Start with list_tables, then describe_table before a query.\nQueries time out after 60 seconds; add a LIMIT to large tables.\nrefresh_view locks the view for a minute, so run it outside working hours.\nexport_csv links expire after a day."),
     ],
     skill_list: [{ uri: "skill://warehouse/dashboards", name: "Dashboards", state: "waiting" }, { uri: "skill://warehouse/sql-style", name: "SQL style", state: "approved" }],
     knowledge: [{ uri: "wh://schema", name: "Schema reference" }], signed_in: new Set(),
-    calls: [call(0.2, "p_priya", "run_query"), call(1, "p_priya", "refresh_view", "refused", "Changes ask first"), call(3, "p_jonas", "describe_table"), call(26, "p_priya", "drop_table", "refused", "Switched off")],
+    calls: [call(0.2, "p_priya", "run_query"), call(1, "p_priya", "refresh_view", "refused", "A change sent as a read"), call(3, "p_jonas", "describe_table"), call(26, "p_priya", "drop_table", "refused", "An admin gave this tool no access")],
   },
   {
-    id: "cn_tickets", name: "Ticket tracker", url: "https://tickets.example.com/mcp", sign_in: "person", signed_server: null, changes: "ask", requested_changes: "allowed", skills: "free", paused: false,
+    id: "cn_tickets", name: "Ticket tracker", url: "https://tickets.example.com/mcp", sign_in: "person", signed_server: null, skills: "free", paused: false,
     added_by: person("p_priya"), created_at: ago(24 * 9), key: false, shares: [share("space", SPACES[0]), share("person", person("p_jonas"))],
     tools: [tool("find_tickets", "Search tickets by text, owner or status.", "read"), tool("open_ticket", "Open a new ticket.", "change"), tool("comment", "Add a comment to a ticket.", "change")],
     skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], signed_in: new Set(["p_priya"]),
     calls: [call(0.9, "p_priya", "find_tickets"), call(8, "p_jonas", "open_ticket")],
   },
   {
-    id: "cn_pricing", name: "Pricing notes", url: "https://notes.example.com/mcp", sign_in: "key", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+    id: "cn_pricing", name: "Pricing notes", url: "https://notes.example.com/mcp", sign_in: "key", signed_server: null, skills: "review", paused: false,
     added_by: person("p_priya"), created_at: ago(30), key: true, shares: [share("everyone", undefined, "pending")],
-    tools: [tool("get_note", "Read one note by title.", "read", "waiting"), tool("search_notes", "Search all notes.", "read", "waiting"), tool("add_note", "Save a new note.", "change", "waiting"), notes("Search before you add a note, so the same note is not saved twice.", "waiting")],
+    tools: [tool("get_note", "Read one note by title.", "read", null), tool("search_notes", "Search all notes.", "read", null), tool("add_note", "Save a new note.", "change", null), notes("Search before you add a note, so the same note is not saved twice.", null)],
     skill_list: [], knowledge: [{ uri: "notes://index", name: "Index" }], signed_in: new Set(), calls: [call(0.5, "p_priya", "search_notes")],
   },
   {
-    id: "cn_calendar", name: "Team calendar", url: "https://calendar.example.com/mcp", sign_in: "person", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: true,
+    id: "cn_calendar", name: "Team calendar", url: "https://calendar.example.com/mcp", sign_in: "person", signed_server: null, skills: "review", paused: true,
     added_by: person("p_jonas"), created_at: ago(24 * 60), key: false, shares: [share("everyone")],
     tools: [tool("list_events", "Events between two dates.", "read"), tool("find_free_time", "Slots when several people are free.", "read")],
     skill_list: [], knowledge: [], signed_in: new Set(), calls: [call(72, "p_priya", "list_events")],
   },
 ]
 const reqs: Req[] = [
-  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves: add_note (change), get_note (read), search_notes (read), Server instructions", share: recs[3]!.shares[0]!.id },
-  { id: "rq_2", kind: "changes", connection: "cn_tickets", by: person("p_priya"), created_at: ago(20), detail: "Changes allowed" },
-  { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv (change)" },
+  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves with full access: get_note, search_notes, Server instructions\nTools it approves that ask first: add_note", share: recs[3]!.shares[0]!.id },
+  { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "New tools that ask first: export_csv" },
   { id: "rq_4", kind: "skills", connection: "cn_warehouse", by: null, created_at: ago(31), detail: "Dashboards" },
 ]
 
-const RANK: Record<Changes, number> = { reads: 0, ask: 1, allowed: 2 }
 const AUDIENCE_NAME = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)
 const find = (id: unknown) => recs.find((r) => r.id === id)
 const approved = (r: Rec) => r.shares.some((s) => s.state === "approved")
@@ -196,10 +195,12 @@ const openRequest = (r: Rec, kind: Req["kind"], detail: string, by: Ref | null, 
   reqs.unshift({ id: `rq_${++seq}`, kind, connection: r.id, by, created_at: new Date().toISOString(), detail, share: shareId })
 const dropRequests = (r: Rec, kind: Req["kind"]) => { for (let i = reqs.length - 1; i >= 0; i--) if (reqs[i]!.connection === r.id && reqs[i]!.kind === kind) reqs.splice(i, 1) }
 
-/** The first approved share settles the review: waiting tools take their suggested kind and the skills are in. */
+const waits = (r: Rec) => r.tools.some((t) => t.level === null)
+const approveTools = (r: Rec) => { for (const t of r.tools) if (t.level === null) Object.assign(t, { level: t.suggested, suggested: null }) }
+/** The first approved share settles the review: waiting tools take their suggested level and the skills are in. */
 function firstShare(r: Rec, skills?: SkillsMode) {
   if (skills) r.skills = skills
-  for (const t of r.tools) if (t.state === "waiting") Object.assign(t, { state: "approved", kind: t.suggested })
+  approveTools(r)
   for (const k of r.skill_list) k.state = "approved"
   dropRequests(r, "tools"); dropRequests(r, "skills")
 }
@@ -211,13 +212,13 @@ function approveShare(r: Rec, s: Share, skills?: SkillsMode) {
 
 function status(r: Rec): ConnectionStatus {
   if (r.paused) return "paused"
-  if (approved(r) && (r.tools.some((t) => t.state === "waiting") || r.skill_list.some((k) => k.state === "waiting"))) return "review"
+  if (approved(r) && (waits(r) || r.skill_list.some((k) => k.state === "waiting"))) return "review"
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
 }
 const row = (r: Rec): ConnectionRow => {
   const mine = r.added_by.id === me()!.id
   return {
-    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: writer() || mine ? status(r) : r.paused ? "paused" : "ready",
+    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.paused ? "paused" : "ready",
     shares: writer() || mine ? r.shares : [], added_by: r.added_by, mine,
   }
 }
@@ -226,8 +227,8 @@ function detail(r: Rec): Connection {
   const mine = r.added_by.id === m.id
   const all = writer() || (mine && !approved(r))
   return {
-    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, requested_changes: r.requested_changes, has_key: r.key, signed_in: r.signed_in.has(m.id),
-    tools: all ? r.tools : r.tools.filter((t) => t.state === "approved"), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
+    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
+    tools: all ? r.tools : r.tools.filter((t) => t.level && t.level !== "none" && !t.instructions), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
     knowledge: r.knowledge,
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
@@ -237,7 +238,7 @@ const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 
 const SIGNED = ["warehouse", "finance"]
 
 /** What a freshly added connection lists, so the adder can test it before anyone else sees it. */
-const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", "waiting"), tool("update_item", "Change one item.", "change", "waiting")]
+const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", null), tool("update_item", "Change one item.", "change", null)]
 
 const agentShares: Record<string, Share[]> = { ag_mmm: [share("space", SPACES[0])], ag_default: [share("everyone")] }
 const refusal = (id: string) => {
@@ -306,7 +307,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!signed && recs.some((r) => r.url === url)) return invalid("This server is already added. Ask an admin to share the existing connection.")
     const m = me()!
     const r: Rec = {
-      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, skills: "review", paused: false,
       added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], signed_in: new Set(), calls: [],
     }
     recs.unshift(r)
@@ -338,11 +339,8 @@ export const connectionsHandlers: HttpHandler[] = [
       const s = r.shares.find((x) => x.id === q.share)
       if (s && d.approve) approveShare(r, s, d.skills)
       else if (s) r.shares.splice(r.shares.indexOf(s), 1)
-    } else if (q.kind === "changes") {
-      if (d.approve && r.requested_changes) r.changes = r.requested_changes
-      r.requested_changes = null
     } else if (q.kind === "tools") {
-      for (const t of r.tools) if (t.state === "waiting") Object.assign(t, d.approve ? { state: "approved", kind: t.suggested } : { state: "off" })
+      if (d.approve) approveTools(r)
     } else {
       for (const k of r.skill_list) if (k.state === "waiting") k.state = "approved"
     }
@@ -377,21 +375,10 @@ export const connectionsHandlers: HttpHandler[] = [
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     if (!detail(r).can.edit) return forbidden(NOT_YOURS)
-    const b = (await request.json()) as { changes?: Changes; skills?: SkillsMode }
+    const b = (await request.json()) as { skills?: SkillsMode }
     if (b.skills) {
       if (!writer()) return forbidden(ADMIN_ONLY)
       r.skills = b.skills
-    }
-    if (b.changes) {
-      if (RANK[b.changes] > RANK[r.changes] && !writer()) {
-        r.requested_changes = b.changes
-        dropRequests(r, "changes")
-        openRequest(r, "changes", { ask: "Changes ask first", allowed: "Changes allowed", reads: "Reads only" }[b.changes], person(me()!.id))
-      } else {
-        r.changes = b.changes
-        r.requested_changes = null
-        dropRequests(r, "changes")
-      }
     }
     return HttpResponse.json(detail(r))
   }),
@@ -473,9 +460,9 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden()
     const t = r.tools.find((x) => x.name === params.name)
     if (!t) return invalid("This connection does not list that tool. Check its tools again.")
-    const b = (await request.json()) as { kind?: "read" | "change"; state: "approved" | "off" }
-    Object.assign(t, { state: b.state, kind: b.kind ?? t.kind ?? t.suggested })
-    if (!r.tools.some((x) => x.state === "waiting")) dropRequests(r, "tools")
+    const b = (await request.json()) as { level: Level }
+    Object.assign(t, { level: b.level, suggested: null })
+    if (!waits(r)) dropRequests(r, "tools")
     return HttpResponse.json(t)
   }),
   http.put(`${BASE}/:id/skills/:uri`, async ({ params }) => {

@@ -15,7 +15,7 @@ import { plural } from "@/lib/format"
 import { useCan } from "@/lib/hooks"
 import { AddConnection } from "./AddConnection"
 import { ConnectionPanel } from "./ConnectionPanel"
-import { BASE, CHANGES, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
+import { BASE, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { Mcp } from "./Mcp"
 import { RequestPanel } from "./RequestPanel"
@@ -98,7 +98,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
           <TableHead>Name</TableHead><TableHead className="max-md:hidden">Sign-in</TableHead>{shares && <TableHead className="max-sm:hidden">Shared with</TableHead>}
-          <TableHead className="max-lg:hidden">Changes</TableHead><TableHead className="text-right">Status</TableHead>
+          <TableHead className="text-right">Status</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -110,7 +110,6 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>
             {shares && <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? (manages(c) && <span className="text-faint">Not shared</span>)}</TableCell>}
-            <TableCell className="max-lg:hidden">{CHANGES[c.changes]}</TableCell>
             <TableCell className="text-right"><StatusPill status={c.status} /></TableCell>
           </TableRow>
         ))}

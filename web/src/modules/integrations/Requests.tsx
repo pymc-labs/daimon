@@ -34,7 +34,7 @@ export function RequestActions({ r, className }: { r: ConnectionRequest; classNa
   )
 }
 
-/** What admins decide: shares, looser changes, and the tools and skills Daimon found waiting. */
+/** What admins decide: shares, and the tools and skills Daimon found waiting. */
 export function Requests() {
   const [, open] = useParam("connection")
   const rows = useRequests().data ?? []

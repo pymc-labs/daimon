@@ -35,7 +35,8 @@ export type Minted = { token: string; id: string; scopes: string[]; expires_at: 
 
 // Connections: outside servers of tools, skills and knowledge linked to the workspace. Paths live under `/api/integrations/connections`.
 export type SignIn = "none" | "key" | "person" | "signed"
-export type Changes = "reads" | "ask" | "allowed"
+/** What a tool may do. `ask` asks a person before each use. */
+export type Level = "none" | "ask" | "full"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
 /** What the Status pill says: paused, or ready to use; for who manages the connection also a share that waits or something new to review. */
@@ -45,8 +46,8 @@ export type ToolKind = "read" | "change"
 export type Ref = { id: string; name: string }
 /** `person` or `space` names who the share is for; both are null for everyone. */
 export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null; state: "pending" | "approved" }
-/** One wording of a tool, or the server's instructions (`instructions`), which have no kind. */
-export type ConnectionTool = { name: string; description: string; suggested: ToolKind | null; kind: ToolKind | null; state: "waiting" | "approved" | "off"; instructions: boolean }
+/** One wording of a tool, or the server's instructions (`instructions`). `level` is null while it waits for an admin; `suggested` is then the level an approval gives it. */
+export type ConnectionTool = { name: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean }
 export type ConnectionSkill = { uri: string; name: string; state: "waiting" | "approved" }
 
 /** One row of the list. `shares` holds approved and waiting shares; `waiting` counts what an admin still has to review. */
@@ -56,7 +57,6 @@ export type ConnectionRow = {
   /** Where it lives, as everyone who reaches it reads it. */
   host: string
   sign_in: SignIn
-  changes: Changes
   paused: boolean
   status: ConnectionStatus
   shares: Share[]
@@ -80,8 +80,6 @@ export type Connection = ConnectionRow & {
   signed_server: string | null
   skills: SkillsMode
   created_at: string
-  /** A looser Changes setting waiting for an admin. */
-  requested_changes: Changes | null
   /** The shared key is saved; never the key itself. */
   has_key: boolean
   /** The reader's own sign-in, for "Each person signs in". */
@@ -95,7 +93,7 @@ export type Connection = ConnectionRow & {
 }
 /** `url` is left out for the signed kinds: they take the operator's server address. */
 export type NewConnection = { name: string; url?: string; sign_in: SignIn; signed_server?: string }
-export type ConnectionPatch = { changes?: Changes; skills?: SkillsMode }
+export type ConnectionPatch = { skills?: SkillsMode }
 
 /** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */
 export type Asked = { headline: string; facts: string[]; button: string | null; needs: "key" | "sign_in" | null; chat: string | null }
@@ -104,7 +102,7 @@ export type ShareBody = { audience: Audience; person_id?: string; space_id?: str
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
 
-export type RequestKind = "share" | "changes" | "tools" | "skills"
+export type RequestKind = "share" | "tools" | "skills"
 export type ConnectionRequest = {
   id: string
   kind: RequestKind
@@ -114,7 +112,7 @@ export type ConnectionRequest = {
   /** Null when Daimon raised it: new tools and skills. */
   requested_by: Ref | null
   created_at: string
-  /** What is asked, in a few words: who it is shared with, the new setting, tool or skill names. */
+  /** What is asked, in a few words: who it is shared with, tool or skill names. */
   detail: string
   /** The first approved share also sets the skills mode. */
   first_share: boolean

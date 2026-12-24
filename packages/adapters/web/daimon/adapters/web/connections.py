@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from functools import cache
 from typing import Annotated, Literal
@@ -22,7 +23,7 @@ from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import calls, connect, inbox, keys, requests, views
+from daimon.core.connections import calls, connect, inbox, keys, requests, review, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
@@ -32,9 +33,9 @@ from daimon.core.connections.model import (
     NOT_YOURS,
     Actor,
     Audience,
-    Changes,
     Decided,
     Done,
+    Level,
     Outcome,
     Person,
     Refused,
@@ -46,7 +47,6 @@ from daimon.core.connections.model import (
     shown_host,
 )
 from daimon.core.connections.requests import ConnectionStatus
-from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
@@ -56,7 +56,7 @@ from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores.connection_requests import RequestKind
-from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.connections import ConnectionToolRow, ShareRow
 from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.spaces import space_ids
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -94,14 +94,26 @@ class Share(BaseModel):
 
 
 class Tool(BaseModel):
-    """One wording of a tool, or the server's instructions (`instructions`), which have no kind."""
+    """One wording of a tool, or the server's instructions (`instructions`). `level` is null
+    while it waits for an admin; `suggested` is then the level an approval gives it."""
 
     name: str
     description: str
-    suggested: ToolKind | None
-    kind: ToolKind | None
-    state: Literal["waiting", "approved", "off"]
+    kind: ToolKind
+    level: Level | None
+    suggested: Level | None
     instructions: bool
+
+
+def _tool(row: ConnectionToolRow, rows: Sequence[ConnectionToolRow]) -> Tool:
+    return Tool(
+        name=row.name,
+        description=str(row.snapshot.get("description") or ""),
+        kind=row.kind,
+        level=row.level,
+        suggested=review.proposed(row, rows) if row.level is None else None,
+        instructions=row.name == review.INSTRUCTIONS,
+    )
 
 
 class Skill(BaseModel):
@@ -126,7 +138,6 @@ class Row(BaseModel):
     name: str
     host: str
     sign_in: SignIn
-    changes: Changes
     paused: bool
     status: ConnectionStatus
     shares: list[Share]
@@ -152,7 +163,6 @@ class Connection(Row):
     signed_server: str | None
     skills: SkillsMode
     created_at: datetime
-    requested_changes: Changes | None
     has_key: bool
     signed_in: bool
     tools: list[Tool]
@@ -207,7 +217,6 @@ class NewBody(BaseModel):
 
 
 class PatchBody(BaseModel):
-    changes: Changes | None = None
     skills: SkillsMode | None = None
 
 
@@ -227,8 +236,7 @@ class DecisionBody(BaseModel):
 
 
 class ToolBody(BaseModel):
-    kind: ToolKind | None = None
-    state: Literal["approved", "off"]
+    level: Level
 
 
 class SkillBody(BaseModel):
@@ -308,7 +316,6 @@ class _Names:
             name=conn.name,
             host=shown_host(conn),
             sign_in=conn.sign_in,
-            changes=conn.changes,
             paused=conn.paused,
             status=entry.status,
             shares=[self.share(s) for s in entry.shares],
@@ -399,20 +406,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             signed_server=conn.signed_server,
             skills=conn.skills,
             created_at=conn.created_at,
-            requested_changes=found.requested_changes,
             has_key=conn.key_ciphertext is not None,
             signed_in=found.signed_in,
-            tools=[
-                Tool(
-                    name=t.name,
-                    description=str(t.snapshot.get("description") or ""),
-                    suggested=t.suggested,
-                    kind=t.kind,
-                    state=t.state,
-                    instructions=t.name == INSTRUCTIONS,
-                )
-                for t in found.tools
-            ],
+            tools=[_tool(t, found.tools) for t in found.tools],
             skill_list=[Skill(uri=s.uri, name=s.name, state=s.state) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
             can=Can(edit=found.can_edit, resume=found.can_resume, review=found.can_review),
@@ -645,7 +641,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.patch(f"{base}/{{connection_id}}")
     async def change(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: PatchBody, caller: User, response: Response
+        connection_id: uuid.UUID, body: PatchBody, caller: User
     ) -> Connection:
         actor = await asker(caller)
         if body.skills is not None:
@@ -654,14 +650,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 "skills",
                 await requests.set_skills_mode(deps().changes, actor, connection_id, body.skills),
             )
-        if body.changes is not None:
-            done = await settle(
-                actor,
-                "changes",
-                await requests.set_changes(deps().changes, actor, connection_id, body.changes),
-            )
-            if isinstance(done, Waiting):
-                response.status_code = 202
         return await connection_doc(actor, connection_id)
 
     @router.delete(f"{base}/{{connection_id}}", status_code=204)
@@ -744,20 +732,10 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         caller: Manager,
     ) -> Tool:
         actor = await asker(caller)
-        off, kind = body.state == "off", body.kind
         await settle(
             actor,
             "tool",
-            await requests.review(
-                deps().changes,
-                actor,
-                connection_id,
-                reads=(name,) if kind == "read" and not off else (),
-                changes=(name,) if kind == "change" and not off else (),
-                off=(name,) if off else (),
-            )
-            if off or kind is not None
-            else Refused("Choose whether this tool reads or changes."),
+            await requests.review(deps().changes, actor, connection_id, tools={name: body.level}),
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_tools(
@@ -766,14 +744,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         row = next((t for t in rows if t.name == name), None)
         if row is None:
             raise HTTPException(status_code=404, detail=GONE)
-        return Tool(
-            name=row.name,
-            description=str(row.snapshot.get("description") or ""),
-            suggested=row.suggested,
-            kind=row.kind,
-            state=row.state,
-            instructions=row.name == INSTRUCTIONS,
-        )
+        return _tool(row, rows)
 
     @router.put(f"{base}/{{connection_id}}/skills/{{uri:path}}")
     async def approve_skill(  # pyright: ignore[reportUnusedFunction]

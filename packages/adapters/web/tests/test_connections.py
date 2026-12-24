@@ -17,6 +17,7 @@ from daimon.core.connections import calls
 from daimon.core.connections.connect_card import Shown
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import WebPersonRow
@@ -120,6 +121,43 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_applies(
     ], "the admin sees the request"
     assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
     assert listed["pending"] == 0, "the admin's own share settled the request"
+
+
+async def test_only_an_admin_sets_a_tool_s_level(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _add(member)
+        async with db_session_factory.begin() as session:
+            await store.note_tools(
+                session, tenant_id=owner.tenant_id, connection_id=uuid.UUID(conn["id"]),
+                listed=[
+                    store.ToolNote("get_page", "d1", "read", {"description": "Read a page"}),
+                    store.ToolNote("delete_page", "d2", "change", {}),
+                ],
+            )  # fmt: skip
+        path = f"{BASE}/{conn['id']}"
+
+        async def tools() -> dict[str, tuple[str, str | None, str | None]]:
+            shown = (await member.get(path)).json()["tools"]
+            return {t["name"]: (t["kind"], t["level"], t["suggested"]) for t in shown}
+
+        waiting = await tools()
+        for level in ("none", "ask", "full"):
+            refused = await member.put(f"{path}/tools/get_page", json={"level": level}, headers=OWN)
+            assert refused.status_code == 403, f"{level}: who added it is no admin"
+        assert await tools() == waiting
+        for name, level in (("get_page", "ask"), ("delete_page", "full"), ("get_page", "none")):
+            saved = await admin.put(f"{path}/tools/{name}", json={"level": level}, headers=OWN)
+            assert (saved.status_code, saved.json()["level"]) == (200, level), saved.text
+        odd = await admin.put(f"{path}/tools/get_page", json={"level": "allowed"}, headers=OWN)
+        after = await tools()
+    assert waiting == {
+        "get_page": ("read", None, "full"),
+        "delete_page": ("change", None, "ask"),
+    }, "each waits, with the level an approval gives it"
+    assert odd.status_code == 422, odd.text
+    assert after == {"get_page": ("read", "none", None), "delete_page": ("change", "full", None)}
 
 
 async def test_a_member_cannot_read_a_connection_they_neither_added_nor_reach(

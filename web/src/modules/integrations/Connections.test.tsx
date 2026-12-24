@@ -7,19 +7,19 @@ import { api } from "@/lib/api"
 import type { Capability } from "@/lib/types"
 import { renderAt } from "@/test/render"
 import { Integrations } from "./Integrations"
-import type { Connection, ConnectionCall, Connections, ConnectionRow } from "./types"
+import type { Connection, ConnectionCall, Connections, ConnectionRow, ConnectionTool } from "./types"
 
-vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn() } }))
+vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }))
 
 const row = (id: string, name: string): ConnectionRow => ({
-  id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
+  id, name, host: `${id}.example.com`, sign_in: "none", paused: false, status: "ready",
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
 const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], hub_address: "https://daimon.example.com/discord/mcp" }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 const open: Connection = {
-  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), requested_changes: null, has_key: false,
+  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), has_key: false,
   signed_in: true, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, review: true }, note: null,
 }
 
@@ -120,6 +120,36 @@ describe("Connections", () => {
     await userEvent.click(within(panel).getByRole("button", { name: "Skills" }))
     await userEvent.click(await screen.findByRole("menuitem", { name: "Flow freely" }))
     expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "free" })
+  })
+
+  const tool = (name: string, over: Partial<ConnectionTool>): ConnectionTool => ({ name, description: "", kind: "change", level: null, suggested: null, instructions: false, ...over })
+
+  it("approves a waiting tool with the level it had, and sets the level of any other", async () => {
+    vi.mocked(api.put).mockResolvedValue(undefined as never)
+    const tools = [
+      tool("delete_page", { suggested: "none" }), tool("get_page", { kind: "read", level: "full" }),
+      tool("Server instructions", { kind: "read", level: "full", instructions: true }),
+    ]
+    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, tools })
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByRole("combobox", { name: "delete_page level" })).toHaveTextContent("No access")
+    await userEvent.click(within(panel).getByRole("button", { name: "Approve" }))
+    expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/tools/delete_page", { level: "none" })
+    const pick = (name: string) => { within(panel).getByRole("combobox", { name }).focus(); return userEvent.keyboard("{Enter}") }
+    await pick("get_page level")
+    await userEvent.click(await screen.findByRole("option", { name: "Ask first" }))
+    expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/tools/get_page", { level: "ask" })
+    await pick("Server instructions level")
+    expect(await screen.findByRole("option", { name: "No access" })).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: "Ask first" })).not.toBeInTheDocument()
+  })
+
+  it("only says a tool's level to someone who may not set it", async () => {
+    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: false }, tools: [tool("add_page", { level: "ask" })] })
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByText("Ask first")).toBeInTheDocument()
+    expect(within(panel).getByText("Changes things")).toBeInTheDocument()
+    expect(within(panel).queryByRole("combobox", { name: /level/ })).not.toBeInTheDocument()
   })
 
   it("does not offer a share to the person who added the connection", async () => {
