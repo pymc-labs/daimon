@@ -95,18 +95,25 @@ async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Tur
 
 
 @pytest.mark.parametrize(
-    ("page", "room"), [("workspace", "open"), ("public", "outsiders"), ("gone", None)]
+    ("page", "room"),
+    [
+        ("workspace", "open"),
+        ("public", "outsiders"),
+        ("unreadable", "outsiders"),
+        ("gone", None),
+    ],
 )
 async def test_a_page_s_question_runs_for_its_viewer_in_the_page_s_own_room(
     turns: Turns, page: str, room: str | None
 ) -> None:
     """Claim 9. Its text is the page's, so nobody there can say yes, and what it answers with
-    everyone who can open the page may read. Without its page it is an ordinary chat."""
+    everyone who can open the page may read. Without its page it is an ordinary chat. A public
+    page whose link's key was lost still has readers from outside."""
     async with turns.runtime.session_factory.begin() as session:
         ids = {"tenant_id": turns.tenant.id, "agent_id": AGENT}
         artifact = await artifact_pages.publish(
             session, account_id=turns.ben.id, is_admin=False, slug="report", title="Report",
-            html="<p>r</p>", change=PageChange(access="public" if page == "public" else "workspace"),
+            html="<p>r</p>", change=PageChange(access="workspace" if room == "open" else "public"),
             origin=None, new_link=False, now=datetime.now(UTC), limits=ArtifactPagesSettings(),
             **ids,
         )  # fmt: skip
@@ -115,6 +122,8 @@ async def test_a_page_s_question_runs_for_its_viewer_in_the_page_s_own_room(
             agent_name="Analyst", title="Ask", **ids,
             artifact_id=None if page == "gone" else artifact.id,
         )  # fmt: skip
+        if page == "unreadable":
+            await session.execute(text("UPDATE artifacts SET link_secret = 'lost'"))
     await turns.turn(
         platform="web", parent_channel_id="web", thread_id=f"web:{thread.id}",
         platform_channel_id=None, human_invocation=page == "gone",
