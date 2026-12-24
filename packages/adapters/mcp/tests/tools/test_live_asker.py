@@ -9,16 +9,15 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp.tools._live_asker import live_asker
-from daimon.core._models import Artifact
 from daimon.core.agent_chat_turns import agent_chat_scope
-from daimon.core.artifact_pages.model import new_public_id
+from daimon.core.artifact_pages.access import PageChange
+from daimon.core.config import ArtifactPagesSettings
 from daimon.core.connections.model import Person
 from daimon.core.connections.requests import go_on
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import agent_chat_conversations as conversations
-from daimon.core.stores import web_chat
-from daimon.core.stores.artifact_pages import seal_link_secret
+from daimon.core.stores import artifact_pages, web_chat
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.lead_intake import routine_execution
@@ -105,13 +104,12 @@ async def test_a_page_s_question_runs_for_its_viewer_in_the_page_s_own_room(
     everyone who can open the page may read. Without its page it is an ordinary chat."""
     async with turns.runtime.session_factory.begin() as session:
         ids = {"tenant_id": turns.tenant.id, "agent_id": AGENT}
-        artifact = Artifact(
-            public_id=new_public_id(), slug="report", title="Report", owner_account_id=turns.ben.id,
-            access="public" if page == "public" else "workspace", ask=page != "public",
-            link_secret=seal_link_secret(session, "s") if page == "public" else None, **ids,
+        artifact = await artifact_pages.publish(
+            session, account_id=turns.ben.id, is_admin=False, slug="report", title="Report",
+            html="<p>r</p>", change=PageChange(access="public" if page == "public" else None),
+            origin=None, new_link=False, now=datetime.now(UTC), limits=ArtifactPagesSettings(),
+            **ids,
         )  # fmt: skip
-        session.add(artifact)
-        await session.flush()
         thread = await web_chat.create_thread(
             session, person_id=(await make_web_person(session, account=turns.ana)).id,
             agent_name="Analyst", title="Ask", **ids,

@@ -155,8 +155,9 @@ async def share_connection(
             await store.set_key(session, **ids, ciphertext=encrypt_token(fernet, key))
         await store.set_changes(session, **ids, changes=changes)
         await store.add_share(
-            session, **ids, audience="everyone", state="approved", requested_by=admin
-        )
+            session, tenant_id=tenant_id, connection_id=conn.id, audience="everyone",
+            state="approved", requested_by=admin,
+        )  # fmt: skip
         await _approve(session, conn, server, admin)
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
