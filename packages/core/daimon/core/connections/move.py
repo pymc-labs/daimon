@@ -1,9 +1,10 @@
-"""Outside servers in agents' definitions become connections given to those agents.
+"""Outside servers in agents' definitions become connections of the people who can ask those agents.
 
 `move_agent` does it for one agent, in an order that is safe to stop after any step and to run
-twice: one transaction makes the connections, copies the key and the sign-ins as they are stored
-and notes what the definition held (`connection_moves`), and only then does the server leave the
-definition. Nobody else sees, uses or manages a server because of it.
+twice: one transaction makes the connections, copies the key and the sign-ins as they are stored,
+shares them, writes the yeses that keep things working and notes what the definition held
+(`connection_moves`), and only then does the server leave the definition. Nobody reaches a server
+because of it whose agent they could not ask that day (`could_ask`).
 
 `move_sweep` runs it for every agent when Daimon starts. `before_turn` runs it for an agent that
 still holds one when a turn begins, without asking the server anything. `undo` puts all of it back.
@@ -12,8 +13,8 @@ still holds one when a turn begins, without asking the server anything. `undo` p
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -23,13 +24,15 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.channel_backend import agent_native_provider
-from daimon.core.config import Settings
-from daimon.core.connections import definitions, moved, review
+from daimon.core.config import DoorServer, Settings
+from daimon.core.connections import definitions, move_runs, moved, review
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import Server, is_record, outside_servers
 from daimon.core.connections.deps import build
-from daimon.core.connections.moved import over_https
-from daimon.core.connections.requests import free_key
+from daimon.core.connections.model import free_key, own_account
+from daimon.core.connections.moved import Safety, over_https, rules_for
+from daimon.core.connections.review import strictest
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
@@ -40,17 +43,29 @@ from daimon.core.stores import (
     agent_mcp_credentials,
     agent_owners,
     agent_tool_rules,
-    connection_agent_people,
+    connection_consents,
     connector_tokens,
+    identity,
     mcp_oauth_flows,
     routines,
 )
 from daimon.core.stores import connection_moves as moves
+from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_moves import MoveRow
-from daimon.core.stores.connections import ConnectionAgentRow, ConnectionRow, SignIn
-from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow
+from daimon.core.stores.connections import (
+    ConnectionRow,
+    ConnectionToolRow,
+    ShareRow,
+    ShareState,
+    SignIn,
+)
+from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow, TenantRow
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import SERVER_SEPARATOR
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -94,19 +109,25 @@ async def move_agent(
     it is gone. One that `undo` put back is moved again only with `again`."""
     sessions = deps.upstream.sessions
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+
+    async def left(session: AsyncSession, servers: Sequence[Server]) -> list[Server]:
+        rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
+        back = {row.name for row in rows if row.undone_at is not None and not again}
+        return [server for server in servers if server.name not in back]
+
     try:
         # Read before the lock, which holds a database connection this may need too.
         agent, servers = await definitions.read(deps, tenant_id, agent_id)
+        async with sessions() as session:
+            servers = await left(session, servers)
         if not servers:
             return agent
+        asked = await who_could_ask(deps, tenant_id, agent)
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
-            if not again:
-                rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
-                back = {row.name for row in rows if row.undone_at is not None}
-                servers = [server for server in servers if server.name not in back]
-            if not servers:
+            if not (servers := await left(session, servers)):
                 return agent
             place = await Place.read(session, deps, tenant_id, agent)
+            place = await place.asked_by(asked, agent)
             lost: dict[uuid.UUID, list[str]] = {}
             for server in servers:
                 for person in await place.connect(server):
@@ -119,11 +140,34 @@ async def move_agent(
 
         updated = await definitions.change(deps, tenant_id, agent_id, still_there)
     except definitions.AgentGone:
-        async with sessions.begin() as session:
-            await store.forget_agent(session, tenant_id=tenant_id, agent_id=agent_id)
         return None
     log.info("connections.moved", agent_id=agent_id, servers=len(servers))
     return updated
+
+
+async def keep_data_servers(
+    deps: CallDeps, tenant_id: uuid.UUID, agents: Sequence[BetaManagedAgentsAgent]
+) -> None:
+    """The data servers of a workspace are connections already, and their Spaces say who reaches
+    them. For each agent their declaration lists, the tools of the day of the first sweep are let
+    in as they are, and its routines, watches and workflows keep them."""
+    async with deps.upstream.sessions.begin() as session:
+        await lock_access_policy(session, tenant_id=tenant_id)
+        found = {
+            conn.signed_server: conn
+            for conn in await store.list_connections(session, tenant_id=tenant_id)
+            if conn.signed_server is not None and not conn.withdrawn
+        }
+        for server in deps.settings.mcp_identity.doors:
+            if (conn := found.get(server.name)) is None:
+                continue
+            rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
+            kept = {row.agent_id for row in rows}
+            for agent in agents:
+                if agent.name in server.agents and str(agent.id) not in kept:
+                    place = await Place.read(session, deps, tenant_id, agent)
+                    if not place.late:
+                        await place.keep(server, conn, agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,11 +210,24 @@ async def read_saved(
 
 
 @dataclass(frozen=True, slots=True)
+class Askers:
+    """`CouldAsk`, by account."""
+
+    people: frozenset[uuid.UUID] | None
+    """None is everyone here; nobody where it cannot be told, so an admin picks."""
+    channels: Mapping[str, frozenset[uuid.UUID] | None]
+    guest_channels: frozenset[str]
+    outside: bool
+    tasks: Sequence[move_runs.Task]
+
+
+@dataclass(frozen=True, slots=True)
 class Place:
     """One agent, inside the transaction that moves its servers."""
 
     session: AsyncSession
-    tenant_id: uuid.UUID
+    settings: Settings
+    tenant: TenantRow
     agent_id: str
     agent_name: str
     ours: uuid.UUID
@@ -179,8 +236,14 @@ class Place:
     late: bool
     """Found after the workspace's first sweep: an admin reviews the tools."""
     on_claude: bool
+    rules: Sequence[agent_tool_rules.AgentToolRule]
     fernet: MultiFernet | None
     now: datetime
+    askers: Askers = Askers(frozenset(), {}, frozenset(), False, ())
+
+    @property
+    def tenant_id(self) -> uuid.UUID:
+        return self.tenant.id
 
     @classmethod
     async def read(
@@ -192,122 +255,220 @@ class Place:
     ) -> Place:
         agent_id, now = str(agent.id), deps.upstream.clock()
         ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+        tenant = await get_tenant(session, tenant_id)
+        assert tenant is not None, "an agent's workspace"
         manager = await agent_owners.owner_of(session, tenant_id, ours)
         if manager is not None:
             role = await role_of_account(
                 session, tenant_id=tenant_id, account_id=manager, chat_admin=False
             )
-            manager = None if role is not None and is_admin(role) else manager
+            manager = None if role is None or is_admin(role) else manager
         until = await moves.open_until(session, tenant_id=tenant_id)
         provider = await agent_native_provider(
             session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent.name
         )
         return cls(
             session,
-            tenant_id,
+            deps.settings,
+            tenant,
             agent_id,
             agent.name,
             ours,
             manager,
             until is None or until <= now,
             provider is None and not is_record(agent_id),
+            await agent_tool_rules.list_rules(session, tenant_id=tenant_id, agent_id=agent_id),
             deps.upstream.fernet,
             now,
         )
 
-    async def connect(self, server: Server) -> frozenset[uuid.UUID]:
-        """Give the agent the server as a connection, with its key and each person's sign-in, and
-        note what the definition held. What an earlier run did is found and kept. Answers with
-        the people who have to sign in again, once."""
-        session, tenant_id, url = self.session, self.tenant_id, over_https(server.url)
-        agent_id = self.agent_id
-        saved = await read_saved(session, tenant_id, self.ours, server.url)
-        what = moved.said(server.entry)
-        given = {
-            conn.id: (conn, row)
-            for conn, row in await store.agent_connections(
-                session, tenant_id=tenant_id, agent_id=agent_id
+    async def asked_by(self, asked: CouldAsk, agent: BetaManagedAgentsAgent) -> Place:
+        """The same with the people who could ask the agent. The agent's owner manages what they
+        could use through it; the admins do otherwise."""
+        everyone = set(asked.people or ())
+        for readers in asked.channels.values():
+            everyone |= readers or frozenset[str]()
+        known = {
+            row.external_id: row.account_id
+            for row in await identity.list_principals_by_external_ids(
+                self.session, tenant_id=self.tenant_id, external_ids=everyone
             )
+            if row.platform == self.tenant.platform
         }
-        rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
-        before = next((row for row in rows if row.name == server.name), None)
-        first, own = (
-            None if before is None or each is None else given.get(each)
-            for each in (before and before.connection_id, before and before.own_connection_id)
-        )
-        if before is not None and before.url != server.url:  # another server took the name
-            await self._leave_to_admins(first, own)
-            first = own = None
-        elif (
-            before is not None and first is not None and await self._parted(first[0], before, what)
-        ):
-            await store.ungive_agent(
-                session, tenant_id=tenant_id, connection_id=first[0].id, agent_id=agent_id
+        for user_id in sorted(everyone - known.keys()):
+            made = await identity.get_or_create_platform_principal(
+                self.session,
+                tenant_id=self.tenant_id,
+                platform=self.tenant.platform,
+                external_id=user_id,
             )
-            del given[first[0].id]
-            first = None
-        news = before is None or before.undone_at is not None or before.entry != server.entry
-        lost: frozenset[uuid.UUID] = frozenset()
-        if first is None:
-            conn, name = await self._first(server, url, saved, [row for _, row in given.values()])
+            known[user_id] = made.account_id
+
+        def accounts(people: frozenset[str] | None) -> frozenset[uuid.UUID] | None:
+            return None if people is None else frozenset(known[each] for each in people)
+
+        people = accounts(asked.people)
+        tasks = await move_runs.tasks_of(
+            self.session, self.settings, self.tenant, agent, now=self.now
+        )
+        return replace(
+            self,
+            manager=self.manager if people is None or self.manager in people else None,
+            askers=Askers(
+                people,
+                {channel: accounts(readers) for channel, readers in asked.channels.items()},
+                asked.guest_channels if self.on_claude else frozenset(),
+                asked.outside and self.on_claude,
+                tasks,
+            ),
+        )
+
+    def said(self, server: Server) -> MoveRow:
+        """What decides about the server's tools now, as the move notes it."""
+        safety = self.settings.tool_safety
+        return MoveRow(
+            tenant_id=self.tenant_id,
+            agent_id=self.agent_id,
+            name=server.name,
+            agent_name=self.agent_name,
+            url=server.url,
+            entry=server.entry,
+            safety=Safety(
+                asked=not self.on_claude,
+                hints=server.name in safety.trusted_annotations,
+                policy=safety,
+                rules=rules_for(self.rules, server.name, server.url),
+            ).model_dump(mode="json"),
+            connection_id=None,
+            own_connection_id=None,
+            moved_at=self.now,
+        )
+
+    async def connect(self, server: Server) -> frozenset[uuid.UUID]:
+        """Make the server a connection of the people who could ask the agent, with its key and
+        each person's sign-in, and note what the definition held. What an earlier run did is
+        found and kept. Answers with the people who have to sign in again, once."""
+        session, tenant_id = self.session, self.tenant_id
+        saved = await read_saved(session, tenant_id, self.ours, server.url)
+        rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=self.agent_id)
+        before, says = next((r for r in rows if r.name == server.name), None), self.said(server)
+        # It orders what two agents' moves make of one server.
+        await lock_access_policy(session, tenant_id=tenant_id)
+        conn = await self._get(before and before.connection_id)
+        mine = await self._get(before and before.own_connection_id)
+        if before is not None and before.url != server.url:  # another server took the name
+            await self._leave_to_admins(conn, mine)
+            conn = mine = None
+        elif before is not None and conn is not None and await self._parted(conn, before, says):
+            conn = None
+        # Back in the definition after `undo`: its people get it again.
+        again = before is not None and before.undone_at is not None
+        new = {"conn": conn is None or again, "mine": mine is None or again}
+        found, lost = conn, frozenset[uuid.UUID]()
+        if conn is None:
+            conn = await self._first(server, saved, says, {row.connection_id for row in rows})
             lost = saved.lost if conn.sign_in == "person" else lost
-        else:
-            conn, name = first[0], first[1].name
-            if before is not None and news:
-                await self._tighten(conn, before, saved, what)
-        mine = None if own is None else own[0]
-        if mine is None and saved.holders and conn.sign_in != "person":
-            mine = await self._add(server.name, url, "person", None, what)
-            await self._give(mine, name, what, own_first=True)
-        await self._hand_over(mine or conn, saved.holders)
-        if url != server.url:
+        if mine is None and saved.holders and conn.sign_in not in ("person", "signed"):
+            url = over_https(server.url)
+            mine = await self._twin(url, "person", None, says, frozenset()) or await self._add(
+                f"{server.name} (own sign-in)", url, "person", None
+            )
+        now = says.model_copy(
+            update={
+                "connection_id": conn.id,
+                "own_connection_id": mine and mine.id,
+                "stopped": [] if conn.sign_in == "person" else self._stopped(),
+            }
+        )
+        if again or before is None or _unlike(before, now):
+            await moves.save(session, now)
+        if found is not None and before is not None:
+            await self._new_key(conn, before, saved)
+        for each, share in ((conn, new["conn"]), (mine, new["mine"])):
+            if each is not None:
+                holds = each.sign_in == "person"
+                await self._hand_over(each, saved.holders if holds else (), share=share)
+                await self._relevel(each, loosen=found is None and not self.late)
+        if conn.url != server.url:
             await agent_tool_rules.follow_server(
                 session,
                 tenant_id=tenant_id,
-                agent_id=agent_id,
+                agent_id=self.agent_id,
                 server_name=server.name,
                 old_url=server.url,
-                new_url=url,
-            )
-        if news or first is None:
-            await moves.save(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                agent_name=self.agent_name,
-                name=server.name,
-                url=server.url,
-                entry=server.entry,
-                connection_id=conn.id,
-                own_connection_id=None if mine is None else mine.id,
-                now=self.now,
+                new_url=conn.url,
             )
         return lost
 
+    async def keep(
+        self, server: DoorServer, conn: ConnectionRow, agent: BetaManagedAgentsAgent
+    ) -> None:
+        """`keep_data_servers`, for one of them."""
+        says = self.said(Server(server.name, server.url, {}))
+        safety = Safety.model_validate(says.safety)
+        reads = {
+            f"{server.name}{SERVER_SEPARATOR}{tool}": "read"
+            for tool, kind in server.door.tools
+            if kind == "read"
+        }
+        policy = safety.policy.model_copy(update={"effects": {**safety.policy.effects, **reads}})
+        safety = safety.model_copy(update={"policy": policy, "asked": False})
+        noted = {"entry": None, "connection_id": conn.id, "safety": safety.model_dump(mode="json")}
+        await moves.save(self.session, says.model_copy(update=noted))
+        await self._let_in(conn)
+        tasks = await move_runs.tasks_of(
+            self.session, self.settings, self.tenant, agent, now=self.now
+        )
+        await move_runs.allow(self.session, self.tenant_id, self.agent_id, tasks, conn.id, None)
+
+    async def _get(self, connection_id: uuid.UUID | None) -> ConnectionRow | None:
+        if connection_id is None:
+            return None
+        return await store.get_connection(
+            self.session, tenant_id=self.tenant_id, connection_id=connection_id
+        )
+
     async def _first(
-        self, server: Server, url: str, saved: Saved, held: Sequence[ConnectionAgentRow]
-    ) -> tuple[ConnectionRow, str]:
-        """The connection everyone who talks to the agent uses, and what the agent calls it: the
-        manager's own one for the same server, key and tools, else a new one."""
-        what, names = moved.said(server.entry), {row.name for row in held}
-        name = free_key(server.name, names) if server.name in names else server.name
-        conn = await self._twin(url, saved, what, {row.connection_id for row in held})
-        if conn is None:
-            conn = await self._add(server.name, url, saved.sign_in, saved.key, what)
-        await self._give(conn, name, what)
-        return conn, name
+        self,
+        server: Server,
+        saved: Saved,
+        says: MoveRow,
+        held: Collection[uuid.UUID | None],
+    ) -> ConnectionRow:
+        """The connection everyone who could ask the agent uses: the operator's own, one that an
+        earlier move made where nothing differs, else a new one."""
+        if server.declared is not None:
+            conns = await store.list_connections(self.session, tenant_id=self.tenant_id)
+            [conn] = [conn for conn in conns if conn.signed_server == server.declared]
+            await self._let_in(conn)
+            return conn
+        url = over_https(server.url)
+        return await self._twin(url, saved.sign_in, saved.key, says, held) or await self._add(
+            server.name, url, saved.sign_in, saved.key
+        )
+
+    async def _let_in(self, conn: ConnectionRow) -> None:
+        """The first listing of an operator's server that no admin looked at is approved as it
+        is, as agents use it today."""
+        if not self.late and not conn.reviewed and conn.approve_until is None:
+            await store.set_approve_until(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                until=self.now + APPROVE_FOR,
+            )
 
     async def _add(
-        self,
-        name: str,
-        url: str,
-        sign_in: SignIn,
-        key: AgentMcpCredentialRow | None,
-        what: moved.Said,
+        self, name: str, url: str, sign_in: SignIn, key: AgentMcpCredentialRow | None
     ) -> ConnectionRow:
-        changes, _ = moved.terms(what, late=self.late, asked=not self.on_claude)
+        """A new connection, called as the server was; with the agent's name where agents had
+        several servers of that name."""
+        taken = await moved.taken_keys(self.session, self.tenant_id)
         rows = await store.list_connections(self.session, tenant_id=self.tenant_id)
-        taken = {row.key for row in rows}
+        if free_key(name, ()) in {row.key for row in rows}:
+            name = f"{name} ({self.agent_name})"
+        else:
+            taken.discard(free_key(name, ()))
         while True:
             free = free_key(name, taken)
             try:
@@ -319,12 +480,10 @@ class Place:
                     url=url,
                     sign_in=sign_in,
                     signed_server=None,
-                    changes=changes,
                     added_by=self.manager,
-                    for_agents=True,
                     approve_until=self.now if self.late else self.now + APPROVE_FOR,
                 )
-            except store.ConnectionTaken:  # by another agent's move, at this moment
+            except store.ConnectionTaken:  # by a person, at this moment
                 taken.add(free)
                 continue
             if key is not None:
@@ -339,107 +498,112 @@ class Place:
             ciphertext=key.encrypted_token,
         )
 
-    async def _give(
-        self, conn: ConnectionRow, name: str, what: moved.Said, *, own_first: bool = False
-    ) -> None:
-        """Outsiders read what the agent does with it only where they do today: on Claude."""
-        _, asks = moved.terms(what, late=self.late, asked=not self.on_claude)
-        await store.give_agent(
-            self.session,
-            tenant_id=self.tenant_id,
-            connection_id=conn.id,
-            agent_id=self.agent_id,
-            name=name,
-            given_by=None,
-            outside=self.on_claude,
-            own_first=own_first,
-            asks=asks,
-        )
-
     async def _twin(
-        self, url: str, saved: Saved, what: moved.Said, held: Collection[uuid.UUID]
+        self,
+        url: str,
+        sign_in: SignIn,
+        saved: AgentMcpCredentialRow | None,
+        says: MoveRow,
+        held: Collection[uuid.UUID | None],
     ) -> ConnectionRow | None:
-        """A connection an earlier move made, that this agent can use too with nothing changing
-        for anyone: same manager, server, key and tools, and as the move left it."""
-        if self.late or saved.sign_in == "person":
+        """A connection an earlier move made that is this one too: the same server and key, for
+        the same people, with every tool the same, and as the move left it. Where people sign in
+        themselves only the server has to be the same. Two managers leave it to the admins."""
+        session, tenant_id = self.session, self.tenant_id
+        if self.late:
             return None
-        key = None if saved.key is None else saved.key.encrypted_token
-        for conn in await store.list_connections(self.session, tenant_id=self.tenant_id):
-            if (
-                conn.for_agents
-                and conn.id not in held
-                and (conn.added_by, conn.url, conn.sign_in) == (self.manager, url, saved.sign_in)
-                and conn.changes == "allowed"
-                and not conn.paused
+        key = None if saved is None else saved.encrypted_token
+        shares = await store.list_shares(session, tenant_id=tenant_id)
+        for conn in await store.list_connections(session, tenant_id=tenant_id):
+            if conn.id in held or conn.paused or (conn.url, conn.sign_in) != (url, sign_in):
+                continue
+            rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
+            tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+            if not rows or any(tool.reviewed_by is not None for tool in tools):
+                continue
+            theirs = [share for share in shares if share.connection_id == conn.id]
+            if any(share.requested_by or share.decided_by for share in theirs):
+                continue
+            has = {share.person_id for share in theirs if share.state == "approved"}
+            same = (
+                has == ({None} if self.askers.people is None else self.askers.people)
                 and _same_key(self.fernet, conn.key_ciphertext, key)
-                and await self._as_moved(conn, what)
-            ):
+                and all(moved.same_terms(row, says) for row in rows)
+            )
+            if same or sign_in == "person":
+                if conn.added_by != self.manager:
+                    await store.leave_to_admins(session, tenant_id=tenant_id, connection_id=conn.id)
                 return conn
         return None
 
-    async def _as_moved(self, conn: ConnectionRow, what: moved.Said) -> bool:
-        """Nobody shared it or decided on a tool since, and it leaves the same tools on."""
-        session, tenant_id = self.session, self.tenant_id
-        shares = await store.list_shares(session, tenant_id=tenant_id)
-        tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-        rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
-        return (
-            all(share.connection_id != conn.id for share in shares)
-            and all(tool.reviewed_by is None and tool.state != "waiting" for tool in tools)
-            and bool(rows)
-            and all(moved.same_tools(moved.said(row.entry), what) for row in rows)
-        )
-
-    async def _tighten(
-        self, conn: ConnectionRow, before: MoveRow, saved: Saved, what: moved.Said
-    ) -> None:
-        """The server is in the definition again. What is turned off there now is off here too,
-        and a key entered there since `undo` is the key."""
-        session, tenant_id = self.session, self.tenant_id
-        _, asks = moved.terms(what, late=self.late, asked=not self.on_claude)
-        await store.set_agent_asks(
-            session, tenant_id=tenant_id, connection_id=conn.id, agent_id=self.agent_id, asks=asks
-        )
-        rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-        for name in {row.name for row in rows} - {review.INSTRUCTIONS}:
-            if what.level(name) == "off":
+    async def _relevel(self, conn: ConnectionRow, *, loosen: bool) -> None:
+        """Tools that are listed already, by what every agent's server said of them now. What an
+        admin decided, and all that would loosen where that is not asked, only gets stricter."""
+        tenant_id = self.tenant_id
+        rows = await moves.list_moves(self.session, tenant_id=tenant_id, connection_id=conn.id)
+        listed: dict[str, list[ConnectionToolRow]] = {}
+        for tool in await store.list_tools(
+            self.session, tenant_id=tenant_id, connection_id=conn.id
+        ):
+            if tool.level is not None and tool.name != review.INSTRUCTIONS:
+                listed.setdefault(tool.name, []).append(tool)
+        for name, tools in listed.items():
+            had = strictest(tool.level for tool in tools if tool.level is not None)
+            level = strictest(
+                moved.level(rows, name, review.hints_of(tool.snapshot)) for tool in tools
+            )
+            if not loosen or any(tool.reviewed_by is not None for tool in tools):
+                level = strictest([level, had])
+            if level != had:
                 await store.set_tool(
-                    session,
+                    self.session,
                     tenant_id=tenant_id,
                     connection_id=conn.id,
                     name=name,
-                    state="off",
-                    kind=None,
+                    level=level,
                     by=None,
                     now=self.now,
                 )
+
+    async def _new_key(self, conn: ConnectionRow, before: MoveRow, saved: Saved) -> None:
+        """A key entered at the agent since `undo` is the key."""
         key, undone = saved.key, before.undone_at
         if key is not None and undone is not None and key.updated_at > undone:
             await self._copy_key(conn, key)
 
-    async def _parted(self, conn: ConnectionRow, before: MoveRow, what: moved.Said) -> bool:
+    async def _parted(self, conn: ConnectionRow, before: MoveRow, says: MoveRow) -> bool:
         """Whether this agent's tools now differ from those of other agents on the connection."""
-        if moved.same_tools(moved.said(before.entry), what):
+        if conn.sign_in in ("person", "signed") or moved.same_terms(before, says):
             return False
-        held = await store.list_agents(
-            self.session, tenant_id=self.tenant_id, connection_id=conn.id
-        )
-        return len(held) > 1
+        rows = await moves.list_moves(self.session, tenant_id=self.tenant_id, connection_id=conn.id)
+        return any(row.agent_id != self.agent_id for row in rows)
 
-    async def _leave_to_admins(
-        self, *pairs: tuple[ConnectionRow, ConnectionAgentRow] | None
-    ) -> None:
+    async def _leave_to_admins(self, *found: ConnectionRow | None) -> None:
         """What says which tools were off is about to be written over, so an admin decides."""
-        for pair in pairs:
-            if pair is not None:
+        for conn in found:
+            if conn is not None:
                 await store.end_approve_until(
-                    self.session, tenant_id=self.tenant_id, connection_id=pair[0].id
+                    self.session, tenant_id=self.tenant_id, connection_id=conn.id
                 )
 
-    async def _hand_over(self, conn: ConnectionRow, holders: Sequence[ConnectorTokenRow]) -> None:
-        """Each person's sign-in, still sealed, and their yes to this agent using it."""
+    async def _hand_over(
+        self, conn: ConnectionRow, holders: Sequence[ConnectorTokenRow], *, share: bool
+    ) -> None:
+        """Each person's sign-in, still sealed: of two of one person the newest stays. Then, where
+        `share`, who may use the connection and the yeses that keep what works working."""
+        signed_in: set[uuid.UUID] = set()
         for held in holders:
             if held.account_id is None:
+                continue
+            signed_in.add(held.account_id)
+            has = await connector_tokens.get_connector_token(
+                self.session,
+                tenant_id=self.tenant_id,
+                account_id=held.account_id,
+                agent_id=conn.id,
+                server_url=conn.url,
+            )
+            if has is not None and has.updated_at > held.updated_at:
                 continue
             await connector_tokens.hand_over(
                 self.session,
@@ -449,13 +613,91 @@ class Place:
                 stale_before=self.now - REFRESH_LEASE,
                 now=self.now,
             )
-            await connection_agent_people.allow(
+        if conn.kept_to_spaces:
+            return
+        if share:
+            await self._share(conn)
+        if share or signed_in:
+            await self._allow(conn, signed_in)
+
+    async def _share(self, conn: ConnectionRow) -> None:
+        """One share to everyone here, or one to each person; where nobody can tell who they are,
+        a share that an admin has to approve."""
+        people = self.askers.people
+
+        async def share(person: uuid.UUID | None, state: ShareState) -> ShareRow:
+            return await store.add_share(
                 self.session,
                 tenant_id=self.tenant_id,
                 connection_id=conn.id,
-                agent_id=self.agent_id,
-                account_id=held.account_id,
+                audience="everyone" if person is None else "person",
+                person_id=person,
+                state=state,
+                requested_by=None,
             )
+
+        for person in sorted(people or ()):
+            await share(person, "approved")
+        if people is None:
+            await share(None, "approved")
+        elif not people and (asked := await share(None, "pending")).state == "pending":
+            await queue.open_request(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                kind="share",
+                share_id=asked.id,
+                payload={"moved": True},
+                requested_by=None,
+            )
+        if self.askers.outside and not own_account(conn):
+            await store.set_outside(
+                self.session, tenant_id=self.tenant_id, connection_id=conn.id, outside=True
+            )
+
+    def _stopped(self) -> list[str]:
+        """What runs for someone who may not use a connection that everyone who asks may."""
+        people = self.askers.people
+        if people is not None and not people:  # told by the card that asks an admin who may
+            return []
+        return [
+            task.name
+            for task in self.askers.tasks
+            if task.owner is None or (people is not None and task.owner not in people)
+        ]
+
+    async def _allow(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
+        """The channel yeses of an agent kept to channels, for its people and with no person for
+        those from outside, and the standing yes of its routines, watches and workflows. What
+        uses a person's own sign-in is allowed only for who had one."""
+        own, askers = conn.sign_in == "person", self.askers
+
+        async def allow(channel: str, account_id: uuid.UUID | None) -> None:
+            key = ConsentKey(
+                self.tenant_id, account_id, self.agent_id, self.tenant.platform, channel,
+                "channel", conn.id,
+            )  # fmt: skip
+            await connection_consents.allow(self.session, key)
+
+        for channel, readers in askers.channels.items():
+            people = readers or ()
+            if own:
+                people = signed_in if readers is None else readers & set(signed_in)
+            for account_id in sorted(people):
+                await allow(channel, account_id)
+        if not own_account(conn):
+            for channel in sorted(askers.guest_channels):
+                await allow(channel, None)
+        # A yes opens nothing its person does not reach, so it also waits for the admin's pick.
+        owners = signed_in if own else askers.people or None
+        await move_runs.allow(
+            self.session, self.tenant_id, self.agent_id, askers.tasks, conn.id, owners
+        )
+
+
+def _unlike(before: MoveRow, now: MoveRow) -> bool:
+    ignored = {"moved_at", "stopped", "needs", "told_at", "agent_name"}
+    return before.model_dump(exclude=ignored) != now.model_dump(exclude=ignored)
 
 
 async def _tell_routine_owners(
@@ -504,7 +746,7 @@ async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
     async with deps.upstream.sessions() as session:
         rows = await moves.list_moves(session, tenant_id=tenant_id)
     done: list[Undone] = []
-    for agent_id, name in {r.agent_id: r.agent_name for r in rows if r.undone_at is None}.items():
+    for agent_id, name in {r.agent_id: r.agent_name for r in rows if _in_place(r)}.items():
         try:
             undone = await _undo_agent(deps, tenant_id, agent_id)
         except Exception:  # named boundary: one agent must not stop the others
@@ -515,12 +757,17 @@ async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
     return done
 
 
+def _in_place(row: MoveRow) -> bool:
+    """Moved out of a definition, and not put back."""
+    return row.undone_at is None and row.entry is not None
+
+
 async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Undone | None:
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
         found = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
-        rows = [row for row in found if row.undone_at is None]
+        rows = [row for row in found if _in_place(row)]
         if not rows:
             return None
         left: set[str] = set()
@@ -529,7 +776,7 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
             held = {server.name: str(server.url) for server in fresh.mcp_servers}
             left.clear()
             left.update(row.name for row in rows if held.get(row.name, row.url) != row.url)
-            return (), [row.entry for row in rows if row.name not in held]
+            return (), [row.entry for row in rows if row.entry and row.name not in held]
 
         fernet = deps.upstream.fernet
         new_keys = [row.name for row in rows if await _hand_back(session, fernet, ours, row, now)]
@@ -541,8 +788,25 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
         await moves.mark_undone(
             session, tenant_id=tenant_id, agent_id=agent_id, names=names, now=now
         )
+        for connection_id in {c for r in rows for c in (r.connection_id, r.own_connection_id)}:
+            if connection_id is not None:
+                await _take_back(session, tenant_id, connection_id)
     back = tuple(row.name for row in rows if row.name not in left)
     return Undone(rows[-1].agent_name, back, tuple(sorted(left)), tuple(new_keys))
+
+
+async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> None:
+    """End what the move shared, once every agent has the server back. What a person asked for
+    or an admin approved stays."""
+    rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=connection_id)
+    if any(row.undone_at is None for row in rows):
+        return
+    for share in await store.list_shares(session, tenant_id=tenant_id):
+        if share.connection_id == connection_id and not (share.requested_by or share.decided_by):
+            await store.drop_share(session, tenant_id=tenant_id, share_id=share.id)
+    await store.set_outside(
+        session, tenant_id=tenant_id, connection_id=connection_id, outside=False
+    )
 
 
 async def _hand_back(
@@ -564,14 +828,6 @@ async def _hand_back(
         ):
             if held.account_id is None:
                 continue
-            yes = await connection_agent_people.allowed(
-                session,
-                tenant_id=row.tenant_id,
-                agent_id=row.agent_id,
-                account_id=held.account_id,
-            )
-            if connection_id not in yes:
-                continue
             await connector_tokens.hand_over(
                 session,
                 token_id=held.id,
@@ -580,21 +836,21 @@ async def _hand_back(
                 stale_before=now - REFRESH_LEASE,
                 now=now,
             )
-    if (url := over_https(row.url)) != row.url:
+    conn = row.connection_id and await store.get_connection(
+        session, tenant_id=row.tenant_id, connection_id=row.connection_id
+    )
+    if not conn:
+        return False
+    if conn.url != row.url:
         await agent_tool_rules.follow_server(
             session,
             tenant_id=row.tenant_id,
             agent_id=row.agent_id,
             server_name=row.name,
-            old_url=url,
+            old_url=conn.url,
             new_url=row.url,
         )
-    if row.connection_id is None:
-        return False
-    conn = await store.get_connection(
-        session, tenant_id=row.tenant_id, connection_id=row.connection_id
-    )
-    if conn is None or conn.sign_in != "key":
+    if conn.sign_in != "key":
         return False
     saved = await read_saved(session, row.tenant_id, ours, row.url)
     key = None if saved.key is None else saved.key.encrypted_token

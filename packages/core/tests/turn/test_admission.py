@@ -31,9 +31,9 @@ from daimon.core.features.tool_gate import SESSION_KEPT_TOOLS
 from daimon.core.ma_resolver import MAResolverMissError, ResolverCache, new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef
+from daimon.core.stores import connection_moves, connections
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import agent_connections
 from daimon.core.stores.domain import FeatureTarget, FundingMode, Role, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_read import get_scope
@@ -765,8 +765,10 @@ async def test_a_turn_begins_on_the_agent_without_its_outside_server(
 
     assert admission.agent.mcp_servers == [], "the turn no longer mounts it"
     async with committing_sessionmaker() as session:
-        [(conn, given)] = await agent_connections(session, tenant_id=tenant.id, agent_id="ag_1")
-    assert (given.name, conn.url) == ("docs", "https://docs.example.com/mcp")
+        [row] = await connection_moves.list_moves(session, tenant_id=tenant.id, agent_id="ag_1")
+        [conn] = await connections.list_connections(session, tenant_id=tenant.id)
+    assert (row.name, row.connection_id) == ("docs", conn.id)
+    assert conn.url == "https://docs.example.com/mcp"
 
 
 async def test_admission_limits_follow_their_settings(

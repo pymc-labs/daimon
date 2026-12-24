@@ -194,6 +194,16 @@ async def list_holders(
     return tuple(ConnectorTokenRow.model_validate(row) for row in rows)
 
 
+async def has_token(session: AsyncSession, *, agent_id: uuid.UUID, account_id: uuid.UUID) -> bool:
+    """Whether the person has a sign-in kept for this agent or connection that Daimon renews."""
+    found = select(ConnectorToken.id).where(
+        ConnectorToken.agent_id == agent_id,
+        ConnectorToken.account_id == account_id,
+        ConnectorToken.refresh_owner == "daimon",
+    )
+    return await session.scalar(found.limit(1)) is not None
+
+
 class GrantBusy(Exception):
     """The grant is being renewed right now: hand it over later."""
 

@@ -52,6 +52,17 @@ def _calls(spec: Spec) -> list[tuple[str | None, str]]:
     return found
 
 
+def uses_agent(spec: Spec, key: str, *, default_agent: str) -> bool:
+    """Whether a step, a wait or a poll trigger of the spec runs on the agent `key`
+    (`catalog.agent_key`), which then may use any connection."""
+    names = {name for name, _ in _calls(spec)}
+    for node in spec.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(step, AgentNode):
+            names.add(agent_of(spec, step))
+    return key in {slug(name) if name else default_agent for name in names}
+
+
 async def named(
     sm: Sessions,
     agents: AgentLister | None,

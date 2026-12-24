@@ -15,15 +15,20 @@ from daimon.core.agent_editing import ma_tool_to_param
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_servers import definition_may_hold
 from daimon.core.config import Settings
+from daimon.core.connections import declared
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.requests import is_door
+from daimon.core.connections.model import free_key
 from daimon.core.connector_relay import Connector, connectors_of, harness_connectors
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
+from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
 from daimon.core.defaults.rename_agents import agent_scope
 from daimon.core.features.model_input import is_isolated
 from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED
 from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.mux_compat import retrieve_agent, update_agent
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.ids import Revision
@@ -40,11 +45,13 @@ class AgentGone(Exception):
 class Server:
     """An outside server as a definition holds it. `entry` is all of it, to put it back:
     `toolsets` in the provider's shape, which `moved.said` reads, and for an agent Daimon runs
-    itself also its `record`."""
+    itself also its `record`. `declared` names the operator's server it is, where that one is a
+    connection already."""
 
     name: str
     url: str
     entry: dict[str, Any]
+    declared: str | None = None
 
 
 Change = tuple[Collection[str], Sequence[Mapping[str, Any]]]
@@ -67,7 +74,10 @@ def outside_servers(
     found: list[Server] = []
     for server in agent.mcp_servers:
         name, url = str(server.name), str(server.url)
-        if definition_may_hold(url, settings) or _reserved(name, url, settings, str(public)):
+        ours = _declared(agent, name, url, settings, str(public))
+        if ours is None and (
+            definition_may_hold(url, settings) or _reserved(name, url, settings, str(public))
+        ):
             continue
         entry: dict[str, Any] = {
             "server": server.model_dump(mode="json", exclude_none=True),
@@ -76,14 +86,13 @@ def outside_servers(
                 for tool in agent.tools
                 if tool.type == "mcp_toolset" and tool.mcp_server_name == name
             ],
-            "trusted_hints": name in settings.tool_safety.trusted_annotations,
         }
         if record is not None:
             kept = _of_record(record, name)
             if kept is None:
                 continue
             entry |= kept
-        found.append(Server(name, url, entry))
+        found.append(Server(name, url, entry, ours))
     return found
 
 
@@ -121,6 +130,25 @@ def _toolset(connector: Connector) -> dict[str, Any]:
     }
 
 
+def _declared(
+    agent: BetaManagedAgentsAgent, name: str, url: str, settings: Settings, public_url: str
+) -> str | None:
+    """The operator's server that is a connection and that this agent can use through the relay
+    now. One whose declaration does not list the agent gives it nothing, and stays."""
+    built_in = agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true" and _is_built_in(agent.name)
+    for server in declared.servers(settings.mcp_identity):
+        if server.name != name or not same_ascii_mcp_url(url, relay_url(public_url, name)):
+            continue
+        listed = not server.agents or agent.name in server.agents
+        if listed or (built_in and any(map(_is_built_in, server.agents))):
+            return name
+    return None
+
+
+def _is_built_in(name: str) -> bool:
+    return normalize_agent_name(name) in BUILTIN_AGENT_NAMES
+
+
 def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
     """A name or address that is Daimon's or the operator's, though the definition holds it
     wrongly: Daimon's own server, a door, or a relay of a public address used before."""
@@ -128,10 +156,12 @@ def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
     return (
         get_mcp_server_name_rejection(name) is not None
         or get_reserved_mcp_rejection(server_name=name, url=url, public_url=public_url) is not None
-        or is_door(settings.mcp_identity, public_url, name, url)
+        or declared.looks_declared(
+            settings.mcp_identity, public_url, name=name, key=free_key(name, ()), url=url
+        )
         or any(
             path == urlsplit(relay_url(public_url, server.name)).path
-            for server in settings.mcp_identity.ordinary_servers
+            for server in (*settings.mcp_identity.doors, *settings.mcp_identity.ordinary_servers)
         )
     )
 

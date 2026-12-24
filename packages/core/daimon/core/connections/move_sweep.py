@@ -17,11 +17,13 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
 from daimon.core.connections import definitions, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
+from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
-from daimon.core.connections.model import GivenTo, Person, SignIn, ToolKind
+from daimon.core.connections.model import Person, SignIn, ToolKind
 from daimon.core.connections.move import (
     APPROVE_FOR,
     Place,
+    keep_data_servers,
     move_agent,
     read_saved,
 )
@@ -42,7 +44,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_moves import Need
-from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.tenants import background_tenant_ids
 from pydantic import JsonValue
 from sqlalchemy import text
@@ -77,7 +79,7 @@ async def _look(
 ) -> Look:
     """Ask the server for its tools, as the agent does, or as each of a few people signed in, as
     it may word them for each. `plain`: the definition had it on `http`."""
-    askers: list[Person | GivenTo] = [GivenTo(conn.tenant_id)]
+    askers: Sequence[Person | None] = [None]
     if conn.sign_in == "person":
         askers = await _people(deps, accounts[:_LISTERS])
     found: list[dict[str, JsonValue]] = []
@@ -107,8 +109,8 @@ async def _look(
     return Look(None, "key", "key")
 
 
-async def _people(deps: CallDeps, accounts: Sequence[uuid.UUID]) -> list[Person | GivenTo]:
-    people: list[Person | GivenTo] = []
+async def _people(deps: CallDeps, accounts: Sequence[uuid.UUID]) -> list[Person]:
+    people: list[Person] = []
     async with deps.upstream.sessions() as session:
         for account_id in accounts:
             row = await get_account_with_tenant(session, account_id=account_id)
@@ -219,8 +221,9 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool:
         by_tenant = await list_agents_by_tenants(
             deps.changes.client, tenant_ids=tenants, records=sessions
         )
-        done = True
+        done, moved_all = True, list[uuid.UUID]()
         for tenant_id, agents in by_tenant.items():
+            await keep_data_servers(deps, tenant_id, agents)
             failed = 0
             for agent in agents:
                 if not outside_servers(agent, deps.settings):
@@ -233,10 +236,14 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool:
                 await asyncio.sleep(pace_s)
             if failed:
                 done = False
-                continue
-            async with sessions.begin() as session:
+            else:
+                moved_all.append(tenant_id)
+        # Listed first, so that what needs an admin is in the one message a workspace gets.
+        listed = await list_moved(deps)
+        async with sessions.begin() as session:
+            for tenant_id in moved_all:
                 await moves.set_open_until(session, None, tenant_id=tenant_id)
-        return await list_moved(deps) and done
+        return listed and done
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,8 +256,11 @@ class Planned:
     sign_in: SignIn
     """How everyone gets in; `own` says that some people's own sign-ins move beside a key."""
     own: bool
-    tools: tuple[tuple[str, ToolKind, moved.Level], ...] | None
-    """Each tool, read or change, and what the definition says of it; None with no answer."""
+    tools: tuple[tuple[str, ToolKind, Level], ...] | None
+    """Each tool, read or change, and what it may do; None with no answer."""
+    people: frozenset[str] | None
+    """Who may use it, by platform user id: those who could ask the agent. None is everyone
+    here; nobody where it cannot be told, so an admin picks."""
     sign_in_again: tuple[str, ...]
     """The people, by platform user id, whose sign-in only the provider holds."""
     needs: Need | None
@@ -269,7 +279,8 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
                 agent, servers = await definitions.read(deps, tenant_id, agent_id)
             except AgentGone:
                 return []
-            return [await _planned(deps, tenant_id, agent, server) for server in servers]
+            asked = await who_could_ask(deps, tenant_id, agent)
+            return [await _planned(deps, tenant_id, agent, server, asked) for server in servers]
 
     found = await asyncio.gather(
         *(
@@ -283,40 +294,44 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
 
 
 async def _planned(
-    deps: CallDeps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, server: Server
+    deps: CallDeps,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    server: Server,
+    asked: CouldAsk,
 ) -> Planned:
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
     async with deps.upstream.sessions() as session:
         saved = await read_saved(session, tenant_id, ours, server.url)
-        place = await Place.read(session, deps, tenant_id, agent)
+        says = (await Place.read(session, deps, tenant_id, agent)).said(server)
         lost = [
             (await get_account_with_tenant(session, account_id=account_id), account_id)
             for account_id in (saved.lost if saved.sign_in == "person" else ())
         ]
-    what = moved.said(server.entry)
-    changes, _ = moved.terms(what, late=place.late, asked=not place.on_claude)
-    # As the agent holds it now: people's sign-ins are kept under the agent's own id.
-    conn = ConnectionRow(
-        id=ours,
-        tenant_id=tenant_id,
-        key=server.name,
-        name=server.name,
-        url=saved.holders[0].server_url if saved.holders else over_https(server.url),
-        sign_in=saved.sign_in,
-        signed_server=None,
-        key_ciphertext=None if saved.key is None else saved.key.encrypted_token,
-        changes=changes,
-        skills="review",
-        paused=False,
-        added_by=place.manager,
-        created_at=place.now,
-    )
-    people = [row.account_id for row in saved.holders if row.account_id is not None]
-    look = await _look(deps, conn, people, plain=_plain(server.url))
-    tools: tuple[tuple[str, ToolKind, moved.Level], ...] | None = None
+    if server.declared is not None:  # only a call for a person can ask it
+        look = Look(None, "signed")
+    else:
+        # As the agent holds it now: people's sign-ins are kept under the agent's own id.
+        conn = ConnectionRow(
+            id=ours,
+            tenant_id=tenant_id,
+            key=server.name,
+            name=server.name,
+            url=saved.holders[0].server_url if saved.holders else over_https(server.url),
+            sign_in=saved.sign_in,
+            signed_server=None,
+            key_ciphertext=None if saved.key is None else saved.key.encrypted_token,
+            skills="review",
+            paused=False,
+            added_by=None,
+            created_at=deps.upstream.clock(),
+        )
+        people = [row.account_id for row in saved.holders if row.account_id is not None]
+        look = await _look(deps, conn, people, plain=_plain(server.url))
+    tools: tuple[tuple[str, ToolKind, Level], ...] | None = None
     if look.listed is not None:
         tools = tuple(
-            (note.name, review.kind_found(note, hints=what.trusted_hints), what.level(note.name))
+            (note.name, note.kind, moved.level([says], note.name, review.hints_of(note.snapshot)))
             for note in review.tool_notes(review.one_per_name(look.listed))
         )
     return Planned(
@@ -324,8 +339,9 @@ async def _planned(
         server=server.name,
         url=server.url,
         sign_in=look.sign_in,
-        own=bool(saved.holders) and saved.sign_in != "person",
+        own=bool(saved.holders) and look.sign_in not in ("person", "signed"),
         tools=tools,
+        people=asked.people,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)
         ),
