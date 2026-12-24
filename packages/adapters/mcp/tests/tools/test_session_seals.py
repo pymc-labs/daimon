@@ -510,6 +510,7 @@ async def test_an_unfound_agents_session_reads_and_follow_up_name_the_missing_ag
         with pytest.raises(ToolError, match="this conversation's agent could not be found") as exc:
             await read()
         assert "channel read only from inside" not in str(exc.value)
+    assert await _list_sessions_impl(runtime, auth, None, None) == []
     assert world.sent == []
 
 

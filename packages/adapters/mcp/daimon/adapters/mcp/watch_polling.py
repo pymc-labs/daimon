@@ -129,6 +129,10 @@ class PollAccessRevoked(ValueError):
     pass
 
 
+class PollAgentArchived(PollAccessRevoked):
+    """The watch's executing agent was archived."""
+
+
 class CredentialMissing(Exception):
     """The owner's own key for this server is gone; pauses as `credential_missing`."""
 
@@ -358,7 +362,7 @@ async def _checked_watch_agent(runtime: McpRuntime, watch: WatchRow) -> BetaMana
         records=runtime.session_factory,
     )
     if agent.archived_at is not None:
-        raise PollAccessRevoked("Agent archived")
+        raise PollAgentArchived("Agent archived")
     return agent
 
 
@@ -919,6 +923,9 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                         AccessPolicyUnreadable,
                     ),
                 ),
+                revoked_reason="agent_archived"
+                if isinstance(exc, PollAgentArchived)
+                else "access_revoked",
                 now=datetime.now(UTC),
             )
             if floor:

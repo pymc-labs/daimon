@@ -605,6 +605,7 @@ async def test_archived_agent_pauses_watch_before_source_read(
     db_session_factory, monkeypatch, platform: str
 ):
     from daimon.adapters.mcp.watch_polling import PollAccessRevoked
+    from daimon.core.continuity.watch_notices import poll_watch_notices
 
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
     now = datetime.now(UTC)
@@ -692,8 +693,20 @@ async def test_archived_agent_pauses_watch_before_source_read(
     assert ("GET", "/v1/agents/agent-bound") in requests
     assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
     async with db_session_factory() as db:
-        assert (await watches.get_watch(db, watch.id)).status == "paused"
+        paused = await watches.get_watch(db, watch.id)
+        assert paused.status == "paused"
+        assert paused.source_state["reason"] == "agent_archived"
     assert requests.count(("GET", "/v1/agents/agent-bound")) == 2
+    messages: list[str] = []
+
+    async def deliver(_watch, _workspace, message, *, attempt):
+        messages.append(message)
+        return True
+
+    await poll_watch_notices(db_session_factory, deliver=deliver, platform=platform)
+    assert len(messages) == 1
+    assert "its agent was archived. Make a new watch with another agent." in messages[0]
+    assert "owner access was revoked" not in messages[0]
 
     def unavailable_provider(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))
