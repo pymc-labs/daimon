@@ -98,7 +98,7 @@ _FOOTER_MAX_CHARS = SUMMARY_LINE_MAX - len(_SUBTEXT)
 # ---------------------------------------------------------------------------
 
 
-def _escape_markdown(text: str) -> str:
+def escape_markdown(text: str) -> str:
     """Escape Discord markdown so truncated preview text renders literally
     (a clipped draft can otherwise leave unclosed code fences / bold markers)."""
     for char in r"\`*_~|>[]()#":
@@ -142,7 +142,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         )
         # The name gives way so the numbers always fit the footer line.
         room = _FOOTER_MAX_CHARS - len(numbers) - len(SUMMARY_GAP)
-        name = _clip(_escape_markdown(_one_line(state.agent_name)), room) if room > 1 else ""
+        name = _clip(escape_markdown(_one_line(state.agent_name)), room) if room > 1 else ""
         footer = format_summary(
             agent_name=name or None,
             elapsed_seconds=elapsed,
@@ -153,7 +153,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         title = ""
         if state.phase is TurnPhase.ERROR:
             title = _clip(
-                _escape_markdown(_one_line(state.notice_title or "Something went wrong.")),
+                escape_markdown(_one_line(state.notice_title or "Something went wrong.")),
                 _TITLE_MAX_CHARS,
             )
             description = state.notice or "@mention Daimon to try again."
@@ -179,7 +179,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         )
 
     draft_lines = draft_log(state.earlier_drafts, state.text_preview)
-    model = _escape_markdown(_one_line(state.model_label))
+    model = escape_markdown(_one_line(state.model_label))
     if state.timed:
         footer = f"{model}{SUMMARY_GAP}/model to change" if model else None
     else:
@@ -189,7 +189,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         phase=state.phase,
         title=headline(lambda word: word),
         headline=headline(_bold),
-        description="\n".join(f"> {_escape_markdown(line)}" for line in draft_lines),
+        description="\n".join(f"> {escape_markdown(line)}" for line in draft_lines),
         footer=_clip(footer, _FOOTER_MAX_CHARS) if footer else None,
         plan=_code_lines(state.plan_lines),
         details=_code_lines(state.tool_lines),
@@ -310,8 +310,8 @@ def is_working_content(text: str) -> bool:
 
 def format_termination_notice(notice: TerminationNotice) -> str:
     """Draw the core notice below the ERROR card's title, in Discord markdown."""
-    lines = [_escape_markdown(notice.next_step)]
+    lines = [escape_markdown(notice.next_step)]
     if (work := notice.work_line()) is not None:
-        lines.append(f"-# {_escape_markdown(work)}")
+        lines.append(f"-# {escape_markdown(work)}")
     tail = f"-# {notice.ref_line}" if notice.ref_line else None
     return fit_notice(lines, tail=tail, limit=_NOTICE_MAX_CHARS)

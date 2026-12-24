@@ -70,6 +70,7 @@ from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRME
 from daimon.core.channel_budget import balance_footer
 from daimon.core.cost_footer import cost_footer_shown
 from daimon.core.features.model_input import ANSWER_MESSAGES
+from daimon.core.message_split import UnbreakableTextError
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import tag_opt_outs
@@ -411,27 +412,25 @@ def _as_delivered(sent: object, shown: str, body: str) -> str:
     return body
 
 
-def _split_with_name_prefix(
-    text: str, agent_name: str, *, limit: int = ANSWER_CHUNK_LIMIT
-) -> list[str]:
-    """Keep the fallback sender label attached to the first answer chunk."""
-    prefix = fallback_name_prefix(agent_name, "")
-    chunks = split_for_discord_safe(text, limit=limit - len(prefix))
-    chunks[0] = prefix + chunks[0]
-    return chunks
-
-
 def _split_answer(
-    text: str, agent_name: str, *, name_prefix: bool, limit: int = ANSWER_CHUNK_LIMIT
+    text: str,
+    agent_name: str,
+    *,
+    name_prefix: bool,
+    limit: int = ANSWER_CHUNK_LIMIT,
+    keep_table_links: bool = False,
 ) -> list[str]:
     """An answer in chunks of at most ``limit``, which leaves room for what ends it.
 
     `ANSWER_CHUNK_LIMIT` leaves room for the summary line; a stopped answer's
     chunks leave room for the stop's own lines as well.
     """
-    if name_prefix:
-        return _split_with_name_prefix(text, agent_name, limit=limit)
-    return split_for_discord_safe(text, limit=limit)
+    prefix = fallback_name_prefix(agent_name, "") if name_prefix else ""
+    chunks = split_for_discord_safe(
+        text, limit=limit - len(prefix), keep_table_links=keep_table_links
+    )
+    chunks[0] = prefix + chunks[0]
+    return chunks
 
 
 _BLOCK_START = re.compile(r"\||```|#|>|[-*+] |\d+[.)] ")
@@ -1700,13 +1699,19 @@ class DiscordTurnLifecycle(OutputGate):
             response_text, table_files = await render_discord_tables(
                 response_text, enabled=self._render_tables
             )
-        chunks = split(response_text, name_prefix=use_name_prefix)
+        try:
+            chunks = split(
+                response_text, name_prefix=use_name_prefix, keep_table_links=bool(table_files)
+            )
+        except UnbreakableTextError:
+            chunks = []
 
         # Table links can expand a short source beyond the remaining budget.
-        if len(chunks) > remaining:
+        if not chunks or len(chunks) > remaining:
             self._log_output_limit()
             for file in table_files:
                 file.close()
+                file.fp.close()  # discord.File leaves caller-owned buffers open.
             table_files = []
             overflow_files = [self._overflow_file(original_response_text)]
             chunks = [collapsed_notice]
