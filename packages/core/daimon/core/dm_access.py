@@ -63,7 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
-DMS_OFF = "Daimon DMs are off here.\n\nAsk an admin to run /dm-me enable."
+DMS_OFF = "Daimon DMs are off here.\n\nAsk an admin to turn on Direct messages in settings."
 _TEAMS_CHATS_OFF = (
     "Private chats with Daimon are off here.\n\n"
     "Ask an admin to turn on Direct messages in settings."
