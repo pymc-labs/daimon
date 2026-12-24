@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from daimon.core.authz import Subject
 from daimon.core.stores import agent_tool_rules, connection_moves, workflow_proposals, workflows
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows import engine, runs, service
@@ -46,7 +47,7 @@ def _action(tool_id: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _scene(
-    db_session: AsyncSession, nodes: dict[str, Any], **shared: Any
+    db_session: AsyncSession, nodes: dict[str, Any], *, offers: Any = TOOLS, **shared: Any
 ) -> tuple[World, SharedConnection, McpToolClient]:
     """A flow whose agent has nothing in its definition and Docs as a connection everyone has."""
     world = await make_world(db_session, nodes, next(iter(nodes)))
@@ -61,7 +62,7 @@ async def _scene(
         world.sm,
         world.settings,
         tenant_id=world.tenant_id,
-        server=FakeServer(TOOLS),
+        server=FakeServer(offers),
         **shared,
     )
     state = FakeMAState()
@@ -134,25 +135,54 @@ async def test_an_action_goes_on_under_the_name_the_agent_had_for_the_server(
     [
         ("pause", "paused", "is paused"),
         ("reword", "tool_waiting", "waiting for an admin"),
-        ("ask", "nobody_here", "An admin can give this tool full access."),
     ],
 )
 async def test_an_action_is_refused_as_the_connection_refuses_and_nothing_goes_out(
     db_session: AsyncSession, closed: str, reason: str, says: str
 ) -> None:
     world, docs, tools = await _scene(
-        db_session,
-        _action("docs/post", {"text": "hi"}),
-        changes="ask" if closed == "ask" else "full",
+        db_session, _action("docs/post", {"text": "hi"}), changes="full"
     )
-    if closed != "ask":
-        await getattr(docs, closed)()
+    await getattr(docs, closed)()
 
     step = await _act(world, tools)
 
     assert step["status"] == "failed" and says in step["error_message"], step
     assert docs.server.calls == []
     assert await docs.records() == [("docs/post", reason)]
+
+
+@pytest.mark.parametrize("rule", [None, "ask"])
+async def test_an_action_an_admin_granted_writes_where_its_tool_asks_first(
+    db_session: AsyncSession, rule: Any
+) -> None:
+    """The grant to publish it is the yes; a rule that asks about the tool still stops it."""
+    world, docs, tools = await _scene(
+        db_session, _action("docs/post", {"text": "hi"}), changes="ask"
+    )
+    if rule is not None:
+        await _rule(world, docs, "docs/post", rule)
+
+    step = await _act(world, tools)
+
+    assert step["status"] == ("succeeded" if rule is None else "failed"), step
+    assert docs.server.calls == ([("post", {"text": "hi"})] if rule is None else [])
+
+
+async def test_a_change_that_reads_by_its_name_got_no_grant_and_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    """Publishing asked no admin about `get_draft`, so nobody said it may run alone."""
+    offers = [tool("get_draft", reads=False)]
+    world, docs, tools = await _scene(
+        db_session, _action("docs/get_draft", {}), offers=offers, changes="ask"
+    )
+
+    step = await _act(world, tools)
+
+    assert step["status"] == "failed", step
+    assert "An admin can give this tool full access." in step["error_message"]
+    assert docs.server.calls == []
 
 
 async def _rule(world: World, docs: SharedConnection, key: str, rule: Any) -> None:
@@ -339,6 +369,28 @@ async def test_a_listed_tool_of_a_paused_connection_is_refused(db_session: Async
     (said,), _ = await _decide(world, tools, _use("search", q="x"))
 
     assert not said.allow and "is paused" in str(said.deny_message), said
+
+
+@pytest.mark.parametrize(
+    ("writes", "listed", "runs"),
+    [
+        ({"docs/post": "allow"}, (), True),
+        (None, ("*",), False),
+        ("policy", ("*",), True),
+        ("policy", (), False),
+    ],
+)
+async def test_a_step_changes_what_asks_first_only_where_it_was_let(
+    db_session: AsyncSession, writes: Any, listed: tuple[str, ...], runs: bool
+) -> None:
+    """By an admin's grant for the tool, or by the operator's list where the step follows it."""
+    world, _, tools = await _scene(db_session, _step(writes=writes), changes="ask")
+    safety = ToolSafetyPolicy(enabled=True, unattended_writes=listed)
+    world = replace(world, settings=world.settings.model_copy(update={"tool_safety": safety}))
+
+    (said,), _ = await _decide(world, tools, _use("post", text="hi"))
+
+    assert said.allow is runs, said
 
 
 async def test_a_change_through_a_connection_is_proposed_as_that_tool(

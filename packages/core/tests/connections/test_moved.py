@@ -63,10 +63,11 @@ def test_a_tool_does_no_more_than_it_did(
     assert level(rows, tool, None) == expected
 
 
-def test_a_write_the_operator_let_runs_do_goes_on_in_runs() -> None:
-    policy = ToolSafetyPolicy(enabled=True, unattended_writes=("docs/create_page",))
-    assert level([_row(policy=policy)], "create_page", None) == "full"
-    assert level([_row(policy=policy)], "delete_page", None) == "ask"
+@pytest.mark.parametrize("named", ["docs/create_page", "docs", "*"])
+def test_a_write_the_operator_lets_runs_do_still_asks_in_chat(named: str) -> None:
+    """In a run nobody watches the operator's list lets it go on (`agent_safety.runs_alone`)."""
+    policy = ToolSafetyPolicy(enabled=True, unattended_writes=(named,))
+    assert level([_row(policy=policy)], "create_page", None) == "ask"
 
 
 def test_two_agents_share_a_connection_only_where_every_tool_is_the_same() -> None:

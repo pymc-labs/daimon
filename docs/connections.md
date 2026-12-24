@@ -131,7 +131,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-Whatever this setting says, a tool set to Ask first shows the person a card before each use. The card names the tool and the connection and shows what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask, so it runs only tools with Full access. A workflow can also run a change its reviewer approved.
+Whatever this setting says, a tool set to Ask first shows the person a card before each use. The card names the tool and the connection and shows what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
 
 In a room, the agent lists and names only the connections that work there.
 

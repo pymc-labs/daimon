@@ -221,7 +221,7 @@ In the web app, admins also decide on the Connections tab.
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins. Routines, watches and workflows need no new yes, nor does an agent in the channels it is kept to. Elsewhere it may ask a person once in each conversation.
 
-Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. With `unattended_writes` set to `*`, a tool that changes something asks first, so a routine stops using it until an admin gives it full access.
+Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 
 A [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry moves too, from each agent its `agents` list names. Keep that list until the move is done: it has no other effect on a connection.
 

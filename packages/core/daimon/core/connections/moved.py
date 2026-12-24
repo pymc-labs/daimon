@@ -30,7 +30,6 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
     decide_tool_call,
-    operator_names_write,
     stricter_agent_tool_rule,
 )
 from pydantic import BaseModel, ConfigDict
@@ -119,9 +118,8 @@ def _level(row: MoveRow, tool: str, hints: ToolAnnotations | None) -> Level:
         ).outcome
         for attended in (True, False)
     )
-    # A write the operator names for runs still asks in chat (`agent_safety.safety_of`).
-    named = operator_names_write(safety.policy, server_name=row.name, tool_name=tool)
-    return "full" if run == "allow" and (chat == "allow" or named) else "ask"
+    # What the operator lets runs do goes on in them at "ask" too (`agent_safety.runs_alone`).
+    return "full" if chat == run == "allow" else "ask"
 
 
 def level(rows: Sequence[MoveRow], tool: str, hints: ToolAnnotations | None) -> Level:

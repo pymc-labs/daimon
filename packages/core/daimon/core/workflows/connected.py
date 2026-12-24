@@ -17,9 +17,9 @@ from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.connections import review
-from daimon.core.connections.agent_safety import safety_of
+from daimon.core.connections.agent_safety import runs_alone, safety_of
 from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn, pick
-from daimon.core.connections.decide import decide_call
+from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
 from daimon.core.connections.model import Level, Offered, Refused
 from daimon.core.mcp_server_url import same_ascii_mcp_url
@@ -112,7 +112,7 @@ async def turn_of_run(
 class Behind:
     """The tool behind `use_tool` or `make_change`: the call as if its server were attached to
     the agent, whether it is a read, what tool safety says of it, and `asks`: the refusal where
-    its level asks a person first, as nobody is there in a run."""
+    its level asks a person first and nobody let it run alone."""
 
     call: ToolCall
     reads: bool
@@ -169,7 +169,8 @@ def behind_of(
             update={"server_name": reach.handle, "tool_name": name, "input": arguments}
         )
         verdict = await safety_of(sm, policy, turn, reach, inner, reads=tool.reads)
-        alone = decide_call(reach, tool, "run", app=False, attended=False)
+        rule: Rule = "alone" if runs_alone(policy, turn, reach, tool) else "allow"
+        alone = decide_call(reach, tool, "run", app=False, rule=rule, attended=False)
         if verdict.outcome != "allow" or alone.verdict == "run":
             return Behind(inner, tool.reads, verdict)
         asks = verdict.model_copy(update={"outcome": "deny", "reason": "agent_rule_ask"})

@@ -45,8 +45,8 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
     ToolVerdict,
     decide_tool_call,
-    operator_names_write,
     stricter_agent_tool_rule,
+    unattended_write_listed,
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
@@ -77,9 +77,26 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
             tool_name=tool.name,
             input=dict(arguments),
         )
-        return (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
+        said = (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
+        return "alone" if said == "allow" and runs_alone(policy, turn, reach, tool) else said
 
     return verdict
+
+
+def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Offered) -> bool:
+    """Whether a change that asks first may run in this turn because nobody is there to ask and
+    the operator lets it (`unattended_writes`), by the agent's name for the connection or its
+    key. A change to what is kept to Spaces is always a person's."""
+    conn = reach.connection
+    return (
+        not tool.reads
+        and not turn.place.attended
+        and not conn.kept_to_spaces
+        and any(
+            unattended_write_listed(policy, server_name=name, tool_name=tool.name)
+            for name in (reach.handle, conn.key)
+        )
+    )
 
 
 async def connection_rule(
@@ -107,7 +124,7 @@ async def safety_of(
     and for `<name>/*` counts whatever the two switches say: with them off, only an "ask" or a
     "deny" does, and the stricter of the rule and tool safety's own answer wins. Tool safety
     judges a change as a read, as the tool's level already says whether a change asks first: only
-    a tool the operator lists or names as a write is tightened. The verdict's effect stays true.
+    a tool the operator says writes is tightened. The verdict's effect stays true.
     A rule or list for a name the connection had on some agent still holds
     (`connections.move`): each name is judged and the strictest answer counts."""
     unread = False
@@ -162,13 +179,12 @@ async def _judged(
         ),
     )
     rule, unread = await connection_rule(policy, call, lookup)
-    writes = not reads and operator_names_write(policy, server_name=name, tool_name=call.tool_name)
     decided = decide_tool_call(
         policy,
         call,
         attended=place.attended,
         agent_rule=rule,
-        annotations=ToolAnnotations(read_only_hint=not writes),
+        annotations=ToolAnnotations(read_only_hint=True),
     )
     if not reads:
         decided = decided.model_copy(update={"effect": "write"})
@@ -313,5 +329,6 @@ __all__ = [
     "connection_rule",
     "inner_verdict",
     "names_of",
+    "runs_alone",
     "safety_of",
 ]

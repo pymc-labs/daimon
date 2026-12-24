@@ -16,7 +16,12 @@ from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace
 from daimon.core.config import PollableTool, Settings
 from daimon.core.connections import calls
-from daimon.core.connections.agent_safety import connection_rule, inner_verdict, names_of
+from daimon.core.connections.agent_safety import (
+    connection_rule,
+    inner_verdict,
+    names_of,
+    runs_alone,
+)
 from daimon.core.connections.agent_use import AgentTurn, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.decide import Rule
@@ -53,7 +58,7 @@ from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import ANY_KEY, DAIMON_SERVER_NAME, ToolCall, classify_tool
 from daimon.core.turn.approvals import agent_rule_lookup, rule_for
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
 from daimon.core.workflows.connected import connection_address, connection_at, turn_of_run
@@ -268,7 +273,13 @@ class McpToolClient:
         claim: Claim | None,
     ) -> JsonValue:
         """`tool` of the person's connection `name`, by the connection's own rules and the agent's
-        for it. A change that waits for a person runs only where one approved it (`asked`)."""
+        for it. A change that asks a person first runs where one approved it (`asked`), or where
+        an admin granted the write when the workflow was published."""
+        safety = self.settings.tool_safety
+        granted = classify_tool(safety, server_name=name, tool_name=tool) == "write"
+        let = safety.model_copy(update={"unattended_writes": (ANY_KEY,) if granted else ()})
+        async with self.sm() as s:
+            turn = await turn_of_run(s, work, agent_id)
 
         async def verdict(reach: Reach, offered: Offered, _: object) -> Rule:
             url, name = reach.connection.url, offered.name
@@ -276,14 +287,14 @@ class McpToolClient:
                 await self._rule(work, agent_id, server, name, url, channel, held=True)
                 for server in await names_of(self.sm, reach)
             ]
-            return max(rules, key=_LOOSEST.index)
+            strictest = max(rules, key=_LOOSEST.index)
+            alone = strictest == "allow" and runs_alone(let, turn, reach, offered)
+            return "alone" if alone else strictest
 
         async def sending() -> None:
             if claim is not None and not await claim():
                 raise NotClaimed
 
-        async with self.sm() as s:
-            turn = await turn_of_run(s, work, agent_id)
         result = await calls.call(
             deps,
             ByAgent(turn, verdict, approved=asked),

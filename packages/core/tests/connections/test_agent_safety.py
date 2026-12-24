@@ -405,7 +405,7 @@ def _tracker(conn: ConnectionRow) -> Reach:
         (ON, WRITE, False, "allow"),
         (PINNED, WRITE, True, "ask"),
         (PINNED, WRITE, False, "deny"),
-        (PINNED.model_copy(update={"unattended_writes": ("tracker",)}), WRITE, False, "allow"),
+        (PINNED.model_copy(update={"unattended_writes": ("tracker",)}), WRITE, False, "alone"),
         (PINNED, READ, True, "ask"),
     ],
     ids=[
@@ -447,6 +447,32 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
         agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
     )
     assert await decide(renamed, READ, {}) != "allow", "a rule nobody can read does not allow"
+
+
+@pytest.mark.parametrize(
+    ("listed", "attended", "verdict"),
+    [
+        (("*",), False, "alone"),
+        (("tracker",), False, "alone"),
+        (("docs/create_issue",), False, "alone"),  # by the connection's own key
+        (("tracker/other", "elsewhere"), False, "allow"),
+        (("*",), True, "allow"),
+    ],
+)
+async def test_a_write_the_operator_lets_runs_do_runs_alone(
+    asking: World, listed: tuple[str, ...], attended: bool, verdict: str
+) -> None:
+    """Claim 5: `unattended_writes` means for a connection what it means for any server."""
+    policy = ToolSafetyPolicy(enabled=True, unattended_writes=listed)
+    decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
+    docs = _tracker(connection(key="docs"))
+    assert await decide(docs, WRITE, {}) == verdict
+    assert await decide(docs, READ, {}) == "allow", "a read that asks first is no write"
+    kept = _tracker(connection(key="docs", kept_to_spaces=True))
+    assert await decide(kept, WRITE, {}) == "allow", "a data server's change is a person's"
+    await _keep(asking, "tracker/create_issue", "ask")
+    stopped = await decide(docs, WRITE, {})
+    assert stopped == ("ask" if attended else "deny"), "the agent's rule still asks"
 
 
 # --- The agent's rules for a connection hold with the switches off -------------------------

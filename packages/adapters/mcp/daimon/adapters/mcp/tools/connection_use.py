@@ -29,13 +29,14 @@ from daimon.adapters.mcp.tools._company_note import agent_note
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import calls, standing
-from daimon.core.connections.agent_safety import inner_verdict
+from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
 from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
 from daimon.core.connections.decide import Via
-from daimon.core.connections.model import Reach, Refused
+from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_consents
+from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
@@ -78,6 +79,12 @@ class _Approved(Connection):
     runtime: McpRuntime
     auth: AuthIdentity
     asking: Asking
+    policy: ToolSafetyPolicy
+
+    def _shown(self, tool: Offered) -> Offered:
+        """What runs here without a press does not say it asks first: no run has `make_change`."""
+        alone = runs_alone(self.policy, self.asking.turn, self.reach, tool)
+        return replace(tool, level="full") if alone else tool
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         # With nobody there to approve, `calls` refuses what asks first itself.
@@ -124,7 +131,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         if only is None or only:
             using = _Approved(
                 deps, caller, reach, reach.handle,
-                only=only, runtime=runtime, auth=auth, asking=asking,
+                only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
             )  # fmt: skip
             sources.append(using)
     return Found(

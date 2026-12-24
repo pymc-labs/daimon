@@ -562,6 +562,33 @@ async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:
     return routine, conn
 
 
+@pytest.mark.parametrize("listed", ["*", "tracker", "tracker/create_issue", "docs", None])
+async def test_a_routine_changes_what_asks_first_only_where_the_operator_lets_runs_write(
+    scene: Scene, listed: str | None
+) -> None:
+    """Nobody is there to press, so `unattended_writes` decides, and the list the agent reads
+    says the same. In a chat the tool still asks."""
+    routine, _ = await _owned_by_ben(scene)
+    scene.configure(_settings(ToolSafetyPolicy(unattended_writes=(listed,) if listed else ())))
+    let = listed not in (None, "docs")
+
+    async with _routine_run(scene, routine) as run:
+        shown = await scene.call("what_can_i_use", identity=run)
+        assert ("create_issue (changes things)" in shown) is let, shown
+        assert ("create_issue (changes things, ask first)" in shown) is not let, shown
+        if let:
+            assert await scene.call("use_tool", CHANGE, identity=run) == "ran create_issue"
+        else:
+            with pytest.raises(ToolError, match="nobody is here to say yes"):
+                await scene.call("use_tool", CHANGE, identity=run)
+
+    await scene.turns.turn()
+    await scene.allow()
+    assert "create_issue (changes things, ask first)" in await scene.call("what_can_i_use")
+    with pytest.raises(ToolError, match="Call make_change"):
+        await scene.call("use_tool", CHANGE)
+
+
 async def _told(scene: Scene) -> list[tuple[str, str]]:
     """Every private message the next round sends, as (who, headline)."""
     sent: list[tuple[str, str]] = []
