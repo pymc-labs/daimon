@@ -602,6 +602,7 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
         PRIVATE_DRAFT,
         "google_mail_find",
         "google_mail_labels",
+        "google_mail_read",
         "google_mail_settings",
         "google_calendar_events",
         "google_calendar_event",
