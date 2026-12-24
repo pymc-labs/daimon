@@ -9,7 +9,16 @@ import uuid
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
-from daimon.core.connections.model import NOT_YOURS, Actor, Decided, Done, Refused, Waiting
+from daimon.core.connections.model import (
+    NOT_YOURS,
+    Actor,
+    Decided,
+    Done,
+    Person,
+    Refused,
+    Waiting,
+)
+from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -250,6 +259,25 @@ async def test_a_share_names_someone_of_this_workspace(world: World, who: str) -
         await requests.share(world.deps, world.admin, conn.id, audience="space", space_id=space),
         Done,
     ), "so is a named Space of it"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_space_is_an_audience_only_where_spaces_have_members(
+    world: World, platform: str
+) -> None:
+    async with world.deps.sessions.begin() as session:
+        tenant = await make_tenant(session, platform=platform)  # pyright: ignore[reportArgumentType]
+        account = await make_account(session, tenant=tenant)
+    admin = Actor(Person(tenant.id, account.id, platform, "u9"), admin=True)
+    conn = await _add(world, admin)
+    space = await named_space(world.deps.sessions, tenant.id, "Research")
+
+    shared = await requests.share(world.deps, admin, conn.id, audience="space", space_id=space)
+
+    if platform in SPACE_MEMBERS:
+        assert isinstance(shared, Done)
+    else:
+        assert shared == Refused(NO_SPACE_MEMBERS), "Spaces have no members to share with here"
 
 
 async def test_the_adder_is_not_offered_a_share(world: World) -> None:

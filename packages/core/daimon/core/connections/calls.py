@@ -138,7 +138,6 @@ class CallDeps:
     """What using a connection needs. `tools` holds listings between calls (one per process);
     `app_root_url` is where sign-in links point, None where none is set up; `changes` is what
     the rules that change a connection take, for when a listing changes what agents may use;
-    `hub_address` is what a person adds to their coding tool, None where the hub is not set up;
     `settings` decide what an agent may use; `failed` remembers listings that failed.
     `connections.deps.build` makes one."""
 
@@ -147,7 +146,6 @@ class CallDeps:
     tools: ToolsCache
     app_root_url: str | None
     changes: Deps
-    hub_address: str | None = None
     failed: ListingFailures = field(default_factory=ListingFailures)
 
 

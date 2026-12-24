@@ -216,14 +216,17 @@ class World:
     sessions: Sessions
     tenant: Any
     asker: Any
+    platform: str = "discord"
 
     @property
     def agent_id(self) -> uuid.UUID:
         return derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
 
     def turn(self, place: CallPlace = DM, *, asked: bool = True, own: bool = True) -> AgentTurn:
-        place = replace(place, tenant_id=self.tenant.id, person=self.asker.id)
-        person = Person(self.tenant.id, self.asker.id, "discord", "u1")
+        place = replace(
+            place, tenant_id=self.tenant.id, person=self.asker.id, platform=self.platform
+        )
+        person = Person(self.tenant.id, self.asker.id, self.platform, "u1")
         if not asked:
             return AgentTurn(replace(place, entry="routine", attended=False), AGENT, signer=person)
         return AgentTurn(place, AGENT, person, "t", own=own, signer=person)
@@ -256,11 +259,21 @@ class World:
 
 @pytest.fixture
 async def world(committing_sessionmaker: Sessions) -> World:
+    return await _world(committing_sessionmaker, "discord")
+
+
+@pytest.fixture(params=["discord", "slack"])
+async def any_world(committing_sessionmaker: Sessions, request: pytest.FixtureRequest) -> World:
+    return await _world(committing_sessionmaker, request.param)
+
+
+async def _world(sessions: Sessions, platform: str) -> World:
+    committing_sessionmaker = sessions
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
         asker = await make_account(s, tenant=tenant)
         await make_platform_principal(
-            s, platform="discord", external_id="u1", tenant=tenant, account=asker
+            s, platform=platform, external_id="u1", tenant=tenant, account=asker
         )
         made = {
             key: await store.create_connection(
@@ -277,7 +290,7 @@ async def world(committing_sessionmaker: Sessions) -> World:
             s, tenant_id=tenant.id, connection_id=made["held"].id, agent_id=AGENT, name="held",
             given_by=None,
         )  # fmt: skip
-    world = World(committing_sessionmaker, tenant, asker)
+    world = World(committing_sessionmaker, tenant, asker, platform)
     await world.set("connections", "on")
     return world
 
@@ -302,8 +315,10 @@ async def test_before_the_yes_every_name_gets_the_same_answer(world: World) -> N
     assert _says(use, "nothing") == rule.UNKNOWN
 
 
-async def test_a_room_never_names_what_only_the_person_has(world: World) -> None:
-    """Claim 6: the list, its note and a guess by name say nothing about `mine`."""
+async def test_a_room_never_names_what_only_the_person_has(any_world: World) -> None:
+    """Claim 6: the list, its note and a guess by name say nothing about `mine`. A shared
+    channel (a Slack Connect channel on Slack) is read by outsiders."""
+    world = any_world
     await world.allow()
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), use.note) == (["all", "held"], rule.ROOM_NOTE)
@@ -311,10 +326,16 @@ async def test_a_room_never_names_what_only_the_person_has(world: World) -> None
     assert "mine" not in repr(use), "nor does a log line of it"
     async with world.sessions.begin() as s:
         await mark_channel_shared(
-            s, tenant_id=world.tenant.id, platform="discord", channel_id="100", source="platform"
+            s,
+            tenant_id=world.tenant.id,
+            platform=world.platform,
+            channel_id="100",
+            source="platform",
         )
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), use.note) == ([], rule.OUTSIDERS), "people from outside read it"
+    use = await world.ready(world.turn(DM))
+    assert (_keys(use), use.note) == (["all", "held", "mine"], None), "a direct message is private"
 
 
 async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:
