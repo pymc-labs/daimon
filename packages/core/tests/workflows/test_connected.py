@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from daimon.core.authz import Subject
-from daimon.core.stores import agent_tool_rules, workflow_proposals, workflows
+from daimon.core.stores import agent_tool_rules, connection_moves, workflow_proposals, workflows
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
@@ -27,6 +27,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import (
     FakeServer,
     SharedConnection,
+    moved_row,
     share_connection,
     tool,
 )
@@ -98,6 +99,34 @@ async def test_an_action_calls_a_connection_of_its_person_and_it_is_recorded(
     assert docs.server.calls == [("post", {"text": "hi"})]
     assert docs.server.keys == {"Bearer shared-key"}, "with the connection's own key"
     assert await docs.records() == [("docs/post", "ran")]
+
+
+@pytest.mark.parametrize("rule", [None, "deny"])
+async def test_an_action_goes_on_under_the_name_the_agent_had_for_the_server(
+    db_session: AsyncSession, rule: Any
+) -> None:
+    """The step still says `papers`, and a rule for that name still counts."""
+    world, docs, tools = await _scene(
+        db_session, _action("papers/post", {"text": "hi"}), changes="full"
+    )
+    async with world.sm.begin() as session:
+        await connection_moves.save(
+            session,
+            moved_row(
+                tenant_id=world.tenant_id,
+                agent_id=AGENT,
+                agent_name="helper",
+                name="papers",
+                connection_id=docs.conn.id,
+            ),
+        )
+    if rule is not None:
+        await _rule(world, docs, "papers/post", rule)
+
+    step = await _act(world, tools)
+
+    assert step["status"] == ("succeeded" if rule is None else "failed"), step
+    assert docs.server.calls == ([("post", {"text": "hi"})] if rule is None else [])
 
 
 @pytest.mark.parametrize(

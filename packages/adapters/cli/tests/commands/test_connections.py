@@ -68,6 +68,7 @@ async def test_move_shows_then_moves_then_puts_back(
     before = held()
     shown = await run(dry_run=True)
     assert f"helper: docs ({_URL}), no sign-in" in shown and "no answer now" in shown
+    assert "who may use it: everyone here" in shown
     assert held() == before, "a dry run changes nothing"
 
     assert "Some are left" in await run(), "the server that gave no tools is asked again"
