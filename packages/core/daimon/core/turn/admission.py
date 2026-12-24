@@ -1844,7 +1844,11 @@ async def _admit_gates(
             else:
                 try:
                     agent = await retrieve_agent_cached(
-                        deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                        deps.anthropic,
+                        deps.resolver_cache,
+                        tenant_id,
+                        agent_id,
+                        records=deps.sessionmaker,
                     )
                 except APIStatusError as err:
                     if err.status_code not in (400, 404):

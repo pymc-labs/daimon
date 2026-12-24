@@ -36,6 +36,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "mcp_attach",
                 "mcp_oauth/handshake",
                 "mcp_token_connect",
+                "mux_compat",
                 "neutral_resources",
                 "specs",
             ]
