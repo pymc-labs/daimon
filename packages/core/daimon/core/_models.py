@@ -131,6 +131,9 @@ class Tenant(Base):
     archived_at: Mapped[datetime | None]
     # Data deleted, accounting kept (`stores.tenant_retirement`).
     retired_at: Mapped[datetime | None]
+    # Until then a server found in an agent's definition becomes a connection with its tools
+    # approved as they are; NULL or past, they wait for an admin (`connections.move`).
+    servers_open_until: Mapped[datetime | None]
     registered_at: Mapped[TsNow]
     created_at: Mapped[TsNow]
 
@@ -8866,8 +8869,10 @@ class Connection(Base):
     sign-in or a signed identity (`signed`). `key` is the short name
     people and tools use, and never changes; two may have one address. `signed_server` names the
     operator entry a `signed` connection uses. `reviewed` is set once an admin decided a tool of
-    it or it was first shared: a later share approves no tool. Erasure only clears who added
-    it."""
+    it or it was first shared: a later share approves no tool. `for_agents` marks one made from a
+    server an agent had: `added_by` manages it, and only agents use it. `approve_until` is set until
+    its first good listing, whose tools are approved as they are up to that time and wait for an
+    admin after it. Erasure only clears who added it."""
 
     __tablename__ = "connections"
     __table_args__ = (
@@ -8895,6 +8900,8 @@ class Connection(Base):
     paused: Mapped[FalseFlag]
     reviewed: Mapped[FalseFlag]
     added_by: Mapped[AccountSetNull]
+    for_agents: Mapped[FalseFlag]
+    approve_until: Mapped[datetime | None]
     created_at: Mapped[TsNow]
 
 
@@ -9007,12 +9014,17 @@ class ConnectionSkill(Base):
 class ConnectionAgent(Base):
     """An agent a connection was given to; `agent_id` is the Managed Agents id. `name` is what
     this agent calls the server: tool rules and call records go by it. `outside` lets the agent
-    use it where people from outside read. Erasure only clears who gave it."""
+    use it where people from outside read. Two may share a name where one is `own_first`: whoever
+    lets the agent use their own sign-in uses that one, everyone else the other. `asks` names the
+    tools that ask before each call; `*` first turns it around: every tool but those named.
+    Erasure only clears who gave it."""
 
     __tablename__ = "connection_agents"
     __table_args__ = (
         PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
-        UniqueConstraint("tenant_id", "agent_id", "name", name="uq_connection_agents_name"),
+        UniqueConstraint(
+            "tenant_id", "agent_id", "name", "own_first", name="uq_connection_agents_name"
+        ),
     )
 
     tenant_id: Mapped[TenantFK]
@@ -9022,6 +9034,8 @@ class ConnectionAgent(Base):
     agent_id: Mapped[str]
     name: Mapped[str]
     outside: Mapped[FalseFlag]
+    own_first: Mapped[FalseFlag]
+    asks: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
     given_by: Mapped[AccountSetNull]
     given_at: Mapped[TsNow]
 
@@ -9139,6 +9153,37 @@ class ConnectionConsent(Base):
     platform: Mapped[str]
     thread_id: Mapped[str]
     allowed_at: Mapped[TsNow]
+
+
+class ConnectionMove(Base):
+    """A server taken out of an agent's definition and made a connection. `agent_id` is the Managed
+    Agents id, `name` and `url` what the definition had, `entry` the server and its tool settings as
+    they were there, to put back. `connection_id` holds its key, or people's sign-ins where it had
+    no key; `own_connection_id` the sign-ins beside a key. `needs` is what an admin has to do:
+    the server has no `https` address, or its key has to be entered again."""
+
+    __tablename__ = "connection_moves"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "agent_id", "name", name="pk_connection_moves"),
+        _one_of("needs", ("https", "key"), "connection_moves", nullable=True),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[str]
+    name: Mapped[str]
+    agent_name: Mapped[str]
+    url: Mapped[str]
+    entry: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="SET NULL")
+    )
+    own_connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="SET NULL")
+    )
+    needs: Mapped[str | None]
+    told_at: Mapped[datetime | None]
+    undone_at: Mapped[datetime | None]
+    moved_at: Mapped[TsNow]
 
 
 class WorkspaceMoveMap(Base):

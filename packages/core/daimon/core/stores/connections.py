@@ -10,7 +10,7 @@ The vocabularies here are the one definition: the rules that read these rows imp
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, cast
@@ -45,6 +45,9 @@ SkillState = Literal["waiting", "approved"]
 Audience = Literal["person", "everyone", "space"]
 ShareState = Literal["pending", "approved"]
 
+EVERY_TOOL: Final = "*"
+"""First in `ConnectionAgentRow.asks`: every tool asks but those named after it (`asks_for`)."""
+
 WORDINGS: Final = 8
 """The most wordings a tool keeps, so a server that words a tool anew each time cannot fill
 the store."""
@@ -74,6 +77,8 @@ class ConnectionRow(BaseModel):
     paused: bool
     reviewed: bool = False
     added_by: uuid.UUID | None
+    for_agents: bool = False
+    approve_until: datetime | None = None
     created_at: datetime
 
 
@@ -127,7 +132,8 @@ class ConnectionSkillRow(BaseModel):
 
 class ConnectionAgentRow(BaseModel):
     """A connection an agent was given. `name` is what the agent calls it, `outside` whether it
-    may be used where people from outside read."""
+    may be used where people from outside read. Of two with one name, `own_first` is for whoever
+    lets the agent use their own sign-in to it, the other for everyone else (`answering`)."""
 
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -136,8 +142,30 @@ class ConnectionAgentRow(BaseModel):
     agent_id: str
     name: str
     outside: bool = False
+    own_first: bool = False
+    asks: tuple[str, ...] = ()
     given_by: uuid.UUID | None
     given_at: datetime
+
+
+def asks_for(asks: Sequence[str], tool: str) -> bool:
+    """Whether `tool` asks before each call, by `ConnectionAgentRow.asks`."""
+    if EVERY_TOOL in asks[:1]:
+        return tool not in asks[1:]
+    return tool in asks
+
+
+def answering(
+    held: Sequence[tuple[ConnectionRow, ConnectionAgentRow]], signed_in: Collection[uuid.UUID] = ()
+) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
+    """One connection for each name the agent has: the `own_first` one where whoever the agent
+    works for signed in to it (`signed_in`) or there is no other, else the other. The one place
+    that decides it."""
+    chosen: dict[str, tuple[ConnectionRow, ConnectionAgentRow]] = {}
+    for conn, row in sorted(held, key=lambda pair: pair[1].own_first):
+        if row.name not in chosen or conn.id in signed_in:
+            chosen[row.name] = (conn, row)
+    return [chosen[name] for name in sorted(chosen)]
 
 
 @dataclass(frozen=True)
@@ -175,9 +203,12 @@ async def create_connection(
     changes: Changes = "reads",
     skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
+    for_agents: bool = False,
+    approve_until: datetime | None = None,
 ) -> ConnectionRow:
     """Add a connection. Raises `ConnectionTaken` when the key is in use; an address may have
-    any number of connections."""
+    any number of connections. `for_agents` and `approve_until` are the move's
+    (`connections.move`)."""
     orm = Connection(
         tenant_id=tenant_id,
         key=key,
@@ -188,6 +219,8 @@ async def create_connection(
         changes=changes,
         skills=skills,
         added_by=added_by,
+        for_agents=for_agents,
+        approve_until=approve_until,
     )
     try:
         async with session.begin_nested():
@@ -259,6 +292,27 @@ async def set_key(
 ) -> bool:
     """Store the connection's key, already encrypted (`encrypt_token`); None removes it."""
     return await _update_connection(session, tenant_id, connection_id, key_ciphertext=ciphertext)
+
+
+async def set_sign_in(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, sign_in: SignIn
+) -> bool:
+    return await _update_connection(session, tenant_id, connection_id, sign_in=sign_in)
+
+
+async def end_approve_until(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> datetime | None:
+    """Take a moved connection's `approve_until`, so one listing alone is approved by it. None
+    when another took it."""
+    until = await session.scalar(
+        select(Connection.approve_until)
+        .where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
+        .with_for_update()
+    )
+    if until is not None:
+        await _update_connection(session, tenant_id, connection_id, approve_until=None)
+    return until
 
 
 async def set_changes(
@@ -516,11 +570,11 @@ async def set_tool(
     name: str,
     state: ToolState,
     kind: ToolKind | None,
-    by: uuid.UUID,
+    by: uuid.UUID | None,
     now: datetime,
     digest: str | None = None,
 ) -> bool:
-    """An admin's decision on a tool, for every wording of it, or only the wording `digest`
+    """A decision on a tool by an admin, or by the move (`by` None): for every wording, or `digest`
     (its kind still goes to every wording: a tool has one kind). `approved` needs a kind;
     `off` and `waiting` may keep or drop it. False when the tool is not listed."""
     named = (
@@ -629,6 +683,9 @@ async def give_agent(
     agent_id: str,
     name: str,
     given_by: uuid.UUID | None,
+    outside: bool = False,
+    own_first: bool = False,
+    asks: Sequence[str] = (),
 ) -> bool:
     """Record that the connection was given to a Managed Agents agent, which calls it `name`.
     False when it already was: nothing changes then. Raises `AgentNameTaken` when the agent calls
@@ -641,6 +698,9 @@ async def give_agent(
             agent_id=agent_id,
             name=name,
             given_by=given_by,
+            outside=outside,
+            own_first=own_first,
+            asks=list(asks),
         )
         .on_conflict_do_nothing(index_elements=["connection_id", "agent_id"])
     )
@@ -724,7 +784,7 @@ async def agent_connections(
         select(Connection, ConnectionAgent)
         .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
         .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
-        .order_by(ConnectionAgent.name)
+        .order_by(ConnectionAgent.name, ConnectionAgent.own_first)
     )
     return [
         (ConnectionRow.model_validate(conn), ConnectionAgentRow.model_validate(held))

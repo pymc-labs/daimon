@@ -59,6 +59,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("compute_sessions", "agent_id"),
         ("connection_agent_people", "agent_id"),
         ("connection_agents", "agent_id"),
+        ("connection_moves", "agent_id"),
         ("connection_requests", "agent_id"),
         ("connection_shares", "agent_id"),
         ("connector_tokens", "agent_id"),
@@ -177,6 +178,7 @@ _NOT_AGENT_PRINCIPALS: Final = frozenset(
 # still checked.
 _NOT_ID_COLUMNS: Final = frozenset(
     {
+        ("connections", "for_agents"),
         ("usage_reconcile_progress", "agent_chat_signed_in"),
         ("usage_reconcile_progress", "agent_chat_sends"),
         ("usage_reconcile_progress", "agent_chat_recorded_send"),
