@@ -732,7 +732,8 @@ def test_fastmcp_bounds_the_body_before_authentication(size: int, status: int, p
     if status == 413:  # the client has more to send after the chunk that goes over
         events[-1]["more_body"] = True
         events.append({"type": "http.request", "body": b" ", "more_body": False})
-    for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"999999999")]):
+    # The large one stays under the 4 MiB from which the mcp library itself refuses a length.
+    for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"2000000")]):
         spent = Recorded()
         _, server = _fastmcp_own(spent)
         sent, asked = _drive(server, _http(_token(), *declared), events)

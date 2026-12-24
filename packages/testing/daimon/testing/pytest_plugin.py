@@ -8,8 +8,10 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import pytest_asyncio
@@ -17,6 +19,7 @@ import structlog
 from hypothesis import settings
 
 if TYPE_CHECKING:
+    from aiohttp.abc import AbstractStreamWriter
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import FileMetadata
     from daimon.testing.db import DatabasePreflight
@@ -65,8 +68,25 @@ def ignore_env_file(path: Path) -> None:
     DotEnvSettingsSource._read_env_file = read_unless_skipped  # pyright: ignore[reportPrivateUsage]
 
 
+def let_aioresponses_answer_new_aiohttp() -> None:
+    """Give aioresponses' faked responses the argument aiohttp 3.14 made required.
+
+    aioresponses 0.7.9 builds a `ClientResponse` without `stream_writer`. For a request that
+    was already sent, aiohttp reads only its `output_size`. Remove this once a release of
+    aioresponses passes it.
+    """
+    try:
+        import aioresponses.core as fake
+        from aiohttp import ClientResponse
+    except ImportError:  # a package tested on its own may not install them
+        return
+    already_sent = cast("AbstractStreamWriter", SimpleNamespace(output_size=0))
+    fake.__dict__["ClientResponse"] = partial(ClientResponse, stream_writer=already_sent)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     ignore_env_file(config.rootpath / ".env")
+    let_aioresponses_answer_new_aiohttp()
     use_plain_console_tracebacks()
     # Tests run with artifacts in every workspace, off for an agent as deployed; a test of
     # the list sets its own, and one of pages turns them on (`features={"artifacts": "on"}`).
