@@ -303,7 +303,7 @@ def test_marimo_is_quiet_so_its_banner_url_never_reaches_the_log(
     paths.notebook.write_text("# stub", encoding="utf-8")
     lifecycle.spawn_marimo("nb", paths, 8100, access_token="t", mode="run")
     cmd: list[str] = captured["cmd"]
-    exe = len(cmd) - 1 - cmd[::-1].index("marimo")
+    exe = next(i for i, arg in enumerate(cmd) if Path(arg).name == "marimo")
     assert cmd[exe + 1] == "-q", "marimo -q suppresses the stdout banner"
     assert cmd[exe + 2] == "run"
 
@@ -328,7 +328,9 @@ def test_marimo_uses_the_installed_version_without_resolving(
     paths.notebook.write_text("# stub", encoding="utf-8")
     lifecycle.spawn_marimo("nb", paths, 8100, access_token="t")
     cmd: list[str] = captured["cmd"]
-    assert cmd[0] == "marimo", "the image must run its installed marimo"
+    assert cmd[0] == str(Path(lifecycle.sys.executable).parent / "marimo"), (
+        "the host must run marimo from its own Python environment"
+    )
     assert "--with" not in cmd, "starting a notebook must not resolve packages"
 
 

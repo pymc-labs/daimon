@@ -287,7 +287,7 @@ def test_proc_environ_closed_across_uids(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.skipif(os.geteuid() != 0, reason="uid drop requires root")
 def test_installed_marimo_runs_under_the_dropped_uid(tmp_path: Path) -> None:
-    """Installed marimo runs under a dropped uid, given a per-slug HOME.
+    """Installed marimo and uv run under a dropped uid, given a per-slug HOME.
 
     This is the single most important test in the phase — it is the thing
     that was predicted to sink the whole mechanism (CONTEXT.md D-02), and the
@@ -297,16 +297,17 @@ def test_installed_marimo_runs_under_the_dropped_uid(tmp_path: Path) -> None:
     ``lock_data_dir_root`` (the exact function ``migration.py`` calls on every
     boot) before spawning, closing that gap.
     """
-    marimo = shutil.which("marimo")
-    if marimo is None:
-        pytest.skip("marimo not on PATH")
+    marimo = Path(sys.executable).parent / "marimo"
+    assert marimo.is_file(), f"expected installed marimo beside {sys.executable}"
+    uv = shutil.which("uv")
+    assert uv is not None, "declared-package sandboxes require uv on PATH"
     paths = ensure_slug_jail(tmp_path, "slug-a", uid=_UID_A)
     lock_data_dir_root(tmp_path)
     env = scrub_env(dict(os.environ))
     env["HOME"] = str(paths.home)
 
     result = subprocess.run(
-        [marimo, "--version"],
+        [str(marimo), "--version"],
         cwd=str(paths.workspace),
         env=env,
         preexec_fn=build_jailed_preexec(_UID_A, rlimit_as_bytes=None, rlimit_cpu_seconds=None),
@@ -321,6 +322,21 @@ def test_installed_marimo_runs_under_the_dropped_uid(tmp_path: Path) -> None:
     assert "Permission denied" not in combined, (
         f"the dropped-uid run must not hit a permission error: {combined}"
     )
+
+    sandbox_result = subprocess.run(
+        [uv, "run", "--with", "marimo", "marimo", "--version"],
+        cwd=str(paths.workspace),
+        env=env,
+        preexec_fn=build_jailed_preexec(_UID_A, rlimit_as_bytes=None, rlimit_cpu_seconds=None),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    sandbox_output = sandbox_result.stdout + sandbox_result.stderr
+    assert sandbox_result.returncode == 0, (
+        f"uv run --with marimo must work under the dropped uid: {sandbox_output}"
+    )
+    assert "Permission denied" not in sandbox_output
 
 
 @pytest.mark.slow

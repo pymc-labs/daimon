@@ -102,7 +102,8 @@ def _pid_matches_record(rec: PidRecord) -> bool:
     Liveness alone is not identity — PIDs are recycled by the OS, so a
     persisted record can point at a number the kernel has since handed to an
     unrelated process. This reads the live process's argv and requires both
-    the ``marimo`` token and the exact ``/n/<slug>`` value passed to
+    a ``marimo`` executable (the installed path or the earlier uv form) and
+    the exact ``/n/<slug>`` value passed to
     ``--base-url`` (``spawn_marimo``), so the check is specific to *that*
     slug's subprocess, not merely "some marimo". A PID we cannot identify —
     ``/proc`` entry gone, or unreadable — must not be signalled.
@@ -118,7 +119,7 @@ def _pid_matches_record(rec: PidRecord) -> bool:
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return False
     argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-    return "marimo" in argv and f"/n/{rec.slug}" in argv
+    return any(Path(arg).name == "marimo" for arg in argv) and f"/n/{rec.slug}" in argv
 
 
 def reap_orphans(path: Path, *, term_wait_seconds: float = 5.0) -> list[PidRecord]:

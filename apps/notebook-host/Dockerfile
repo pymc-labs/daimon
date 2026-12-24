@@ -21,6 +21,18 @@ RUN --mount=type=bind,source=apps/notebook-host,target=/src,readonly \
     uv build --wheel /src --out-dir /tmp/wheels && \
     uv pip install --python /opt/notebook-host/bin/python --no-deps /tmp/wheels/*.whl
 
+# Check the installed closure against the exact lock export, then run a cell
+# with no network. Inline-dependency notebooks still use uv's own sandbox.
+COPY scripts/check_report_host_lock.py /tmp/check_report_host_lock.py
+COPY apps/notebook-host/pyproject.toml /tmp/notebook-host-pyproject.toml
+RUN uv venv /tmp/checker && \
+    uv pip install --python /tmp/checker/bin/python packaging && \
+    /tmp/checker/bin/python /tmp/check_report_host_lock.py \
+      /tmp/notebook-host-requirements.txt /opt/notebook-host/bin/python \
+      /tmp/notebook-host-pyproject.toml
+COPY scripts/check_notebook_host_image.py /tmp/check_notebook_host_image.py
+RUN --network=none /opt/notebook-host/bin/python /tmp/check_notebook_host_image.py
+
 FROM mirror.gcr.io/library/python:3.12-slim
 
 WORKDIR /app

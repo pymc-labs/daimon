@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 import pytest
+from notebook_host.jail import get_slug_paths
+from notebook_host.lifecycle import NotebookProcess, kill, spawn_marimo, wait_for_port
 from notebook_host.pids_store import (
     PidRecord,
     load_pids,
@@ -107,18 +109,28 @@ def _process_state(child: subprocess.Popen[bytes]) -> str:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")
-def test_reap_orphans_kills_live_process_whose_cmdline_matches_slug(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "marimo_args",
+    [
+        ["uv", "run", "--with", "marimo==0.23.8", "marimo", "-q", "edit"],
+        ["/opt/notebook-host/bin/marimo", "-q", "edit"],
+    ],
+    ids=["previous-uv-command", "installed-command"],
+)
+def test_reap_orphans_kills_live_process_whose_cmdline_matches_slug(
+    tmp_path: Path, marimo_args: list[str]
+) -> None:
     """A live PID whose cmdline still identifies it as that slug's marimo is SIGTERM'd."""
     # Spawn a real child we can prove was killed. Its argv carries the same
-    # markers spawn_marimo's cmd does (`marimo` + `--base-url /n/<slug>`), so
-    # the identity check recognizes it without needing marimo installed.
+    # markers from the previous uv command or installed marimo command, plus
+    # the exact notebook base URL. This does not require marimo installed.
     argv = [
         sys.executable,
         "-c",
         "import sys; print('ready', flush=True); sys.stdin.read()",
+        *marimo_args,
         "--base-url",
         "/n/live",
-        "marimo",
     ]
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
@@ -133,7 +145,7 @@ def test_reap_orphans_kills_live_process_whose_cmdline_matches_slug(tmp_path: Pa
                 {"live": PidRecord(slug="live", pid=child.pid, port=8100, started_at=time.time())},
             )
 
-            reaped = reap_orphans(path, term_wait_seconds=3.0)
+            reaped = reap_orphans(path, term_wait_seconds=0.0)
 
             assert [r.slug for r in reaped] == ["live"], (
                 "a live PID whose cmdline still names this slug's marimo must be reaped; "
@@ -148,6 +160,30 @@ def test_reap_orphans_kills_live_process_whose_cmdline_matches_slug(tmp_path: Pa
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")
+@pytest.mark.asyncio
+async def test_reap_orphans_stops_a_real_installed_notebook(tmp_path: Path) -> None:
+    paths = get_slug_paths(tmp_path, "orphan")
+    paths.notebook.parent.mkdir(parents=True, exist_ok=True)
+    paths.notebook.write_text("import marimo\napp = marimo.App()\n", encoding="utf-8")
+    proc = spawn_marimo("orphan", paths, 8198, access_token="t")
+    notebook = NotebookProcess(
+        slug="orphan", port=8198, process=proc, public_host="localhost", host_port=8001
+    )
+    try:
+        assert await wait_for_port(8198, "orphan", 5.0, access_token="t")
+        path = tmp_path / "pids.json"
+        save_pids(
+            path,
+            {"orphan": PidRecord(slug="orphan", pid=proc.pid, port=8198, started_at=time.time())},
+        )
+        assert [r.slug for r in reap_orphans(path, term_wait_seconds=0.0)] == ["orphan"]
+        assert proc.wait(timeout=5) is not None
+        assert load_pids(path) == {}
+    finally:
+        kill(notebook)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")
@@ -173,6 +209,39 @@ def test_reap_orphans_does_not_signal_live_pid_whose_cmdline_does_not_match_slug
     assert reaped == [], "a PID whose cmdline does not match the recorded slug must not be reaped"
     assert os.kill(own_pid, 0) is None, "the test process itself must still be alive"
     assert load_pids(path) == {}, "the stale record is still cleared from the file"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")
+def test_reap_orphans_does_not_signal_installed_marimo_for_another_slug(tmp_path: Path) -> None:
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys; print('ready', flush=True); sys.stdin.read()",
+        "/opt/notebook-host/bin/marimo",
+        "-q",
+        "edit",
+        "--base-url",
+        "/n/another",
+    ]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            assert child.stdout is not None
+            readable, _, _ = select.select([child.stdout], [], [], 5)
+            assert readable and child.stdout.readline() == b"ready\n"
+            path = tmp_path / "pids.json"
+            save_pids(
+                path,
+                {
+                    "stale": PidRecord(
+                        slug="stale", pid=child.pid, port=8100, started_at=time.time()
+                    )
+                },
+            )
+            assert reap_orphans(path, term_wait_seconds=0.0) == []
+            assert child.poll() is None, "a different notebook must stay alive"
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def test_reap_orphans_on_non_linux_platform_signals_nothing_and_still_empties_file(

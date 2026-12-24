@@ -11,7 +11,7 @@ flags a cell collision and that the output parser catches it.
 from __future__ import annotations
 
 import os
-import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,8 +19,9 @@ from notebook_host.jail import get_slug_paths
 from notebook_host.lifecycle import validate_notebook
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("DAIMON_NOTEBOOK_VALIDATION_IT") != "1" or shutil.which("marimo") is None,
-    reason="set DAIMON_NOTEBOOK_VALIDATION_IT=1 (and have marimo on PATH) to run validation IT",
+    os.environ.get("DAIMON_NOTEBOOK_VALIDATION_IT") != "1"
+    or not (Path(sys.executable).parent / "marimo").is_file(),
+    reason="set DAIMON_NOTEBOOK_VALIDATION_IT=1 with marimo installed beside Python",
 )
 
 # These notebooks test the dataflow check rather than library availability.
@@ -64,7 +65,7 @@ def test_validate_notebook_passes_clean_notebook(tmp_path: Path) -> None:
     assert result.ok, f"a clean notebook should validate; got errors: {result.errors}"
 
 
-def test_validate_notebook_imports_baked_data_stack_offline(tmp_path: Path) -> None:
+def test_validate_notebook_completes_baked_data_stack(tmp_path: Path) -> None:
     paths = get_slug_paths(tmp_path, "data_stack")
     paths.notebook.parent.mkdir(parents=True, exist_ok=True)
     paths.notebook.write_text(
@@ -80,7 +81,9 @@ def test_validate_notebook_imports_baked_data_stack_offline(tmp_path: Path) -> N
         encoding="utf-8",
     )
     result = validate_notebook("data_stack", paths, timeout_s=120.0)
-    assert result.ok, f"the baked pandas and pymc stack must work offline: {result.errors}"
+    assert result.ok and not result.timed_out, (
+        f"the baked pandas and pymc cell must finish: {result.errors}"
+    )
 
 
 def test_validate_notebook_flags_loop_variable_collision(tmp_path: Path) -> None:

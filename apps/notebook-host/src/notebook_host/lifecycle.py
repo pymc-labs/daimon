@@ -37,6 +37,14 @@ _ATTACHMENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
 _INLINE_SCRIPT_METADATA = re.compile(r"^# /// script$", re.MULTILINE)
 
 
+def _marimo_executable() -> str:
+    """Use marimo installed in the host's own Python environment."""
+    marimo = Path(sys.executable).parent / "marimo"
+    if not marimo.is_file():
+        raise RuntimeError(f"marimo not installed beside {sys.executable}")
+    return str(marimo)
+
+
 def has_inline_script_metadata(source: str) -> bool:
     """True when the notebook declares PEP 723 inline dependencies.
 
@@ -288,12 +296,13 @@ def spawn_marimo(
     ``None`` (the default), behaviour is unchanged from before this uid split
     existed — the existing rlimit-only preexec, with its non-Linux warning.
     """
-    if shutil.which("marimo") is None:
-        raise RuntimeError("marimo not on PATH")
+    marimo = _marimo_executable()
+    if sandbox and shutil.which("uv") is None:
+        raise RuntimeError("uv not on PATH for notebook sandbox")
     workspace = _prepare_workspace(paths)
     # -q: marimo prints its URL, token included, to stdout, which is the
     # slug's log file.
-    cmd = ["marimo", "-q", mode]
+    cmd = [marimo, "-q", mode]
     if sandbox:
         cmd.append("--sandbox")
     cmd += [
@@ -441,8 +450,9 @@ def validate_notebook(
     than false-rejected, while the fast structural errors this targets
     (collisions, import failures) surface near-instantly at graph-build time.
     """
-    if shutil.which("marimo") is None:
-        raise RuntimeError("marimo not on PATH")
+    marimo = _marimo_executable()
+    if sandbox and shutil.which("uv") is None:
+        raise RuntimeError("uv not on PATH for notebook sandbox")
     workspace = _prepare_workspace(paths)
     if jail_uid is not None:
         preexec = build_jailed_preexec(
@@ -461,7 +471,7 @@ def validate_notebook(
             # the export fails for every notebook the moment the jail is on,
             # looking like a marimo export error rather than a permissions bug.
             os.chown(tmp, jail_uid, jail_uid)
-        cmd = ["marimo", "export", "html"]
+        cmd = [marimo, "export", "html"]
         if sandbox:
             cmd.append("--sandbox")
         cmd += [paths.notebook.name, "-o", str(Path(tmp) / "check.html")]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest.mock
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -138,11 +139,10 @@ def _make_fake_popen(alive: bool = True) -> subprocess.Popen[bytes]:
 def _marimo_subcommand(argv: list[str]) -> str:
     """Return the marimo subcommand (``edit``/``run``) from a captured argv.
 
-    The command is ``marimo -q <subcommand> ...``. Search after the executable
+    The command is ``<venv>/bin/marimo -q <subcommand> ...``. Search after the executable
     so a notebook basename cannot be mistaken for the subcommand.
     """
-    last_marimo = len(argv) - 1 - argv[::-1].index("marimo")
-    return next(arg for arg in argv[last_marimo + 1 :] if not arg.startswith("-"))
+    return next(arg for arg in argv[1:] if not arg.startswith("-"))
 
 
 def test_allocate_port_returns_first_free_port_when_no_processes_used() -> None:
@@ -1021,7 +1021,7 @@ def test_spawn_marimo_uses_installed_command_without_resolution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cmd = _capture_spawn_cmd(monkeypatch, tmp_path, sandbox=False)
-    assert cmd[:3] == ["marimo", "-q", "edit"]
+    assert cmd[:3] == [str(Path(sys.executable).parent / "marimo"), "-q", "edit"]
     assert "uv" not in cmd and "--with" not in cmd
 
 
@@ -1042,7 +1042,7 @@ def test_validate_notebook_uses_installed_command_without_resolution(
     paths.notebook.parent.mkdir(parents=True, exist_ok=True)
     paths.notebook.write_text("# stub", encoding="utf-8")
     assert lifecycle.validate_notebook("myslug", paths, timeout_s=5.0).ok
-    assert captured[:3] == ["marimo", "export", "html"]
+    assert captured[:3] == [str(Path(sys.executable).parent / "marimo"), "export", "html"]
     assert "uv" not in captured and "--with" not in captured
 
 
@@ -1214,9 +1214,7 @@ def test_spawn_marimo_run_mode_with_sandbox_places_flag_after_run(
     lifecycle.spawn_marimo("myslug", paths, 8100, access_token="t", mode="run", sandbox=True)
 
     assert _marimo_subcommand(captured) == "run", "marimo subcommand must be `run`"
-    marimo_subcommand_idx = captured.index(
-        "run", len(captured) - 1 - captured[::-1].index("marimo")
-    )
+    marimo_subcommand_idx = captured.index("run")
     assert captured[marimo_subcommand_idx + 1] == "--sandbox", (
         "--sandbox must immediately follow `run`"
     )
