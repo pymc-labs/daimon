@@ -45,7 +45,7 @@ export function Inspector(props: Props) {
   const skill = kind === "skill" ? config.skills.find((s) => `skill:${s.skill_id}` === node) : undefined
   const platform = kind === "node" ? agent.nodes.find((n) => `node:${n.kind}` === node && n.server) : undefined
   const title = server ? "Server" : skill ? "Skill" : platform ? platform.label : kind === "place" ? TITLES.places! : TITLES[node] ?? ""
-  const effect = ["history", "features", "connections", "keys", "coding", "people", "knowledge", "github"].includes(node) || server || (p.ro && kind !== "node") ? null : nodeEffect(kind === "place" ? "places" : kind, agent.model.backend)
+  const effect = ["history", "features", "connections", "keys", "coding", "people", "knowledge", "github"].includes(node) || (p.ro && kind !== "node") ? null : nodeEffect(kind === "place" ? "places" : kind, agent.model.backend)
   let body: React.ReactNode = null
   if (node === "agent") body = <AgentEditor {...p} />
   else if (node === "instructions") body = <InstructionsEditor {...p} />

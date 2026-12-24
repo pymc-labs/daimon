@@ -180,8 +180,9 @@ async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> 
     assert body["memory"] == [] and body["connections"] == [], f"nothing else is held: {body}"
 
 
-async def test_the_profile_lists_the_connections_a_person_signed_in_to(rig: Rig) -> None:
-    """Only the person's own sign-in to a connection lists, under the connection's name."""
+async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:
+    """Only the person's own sign-in lists, under the connection's name, and only it ends:
+    also where Connections is off, as here."""
     async with rig.open() as (client, ws):
         other = await funded_workspace(rig.factory)
         async with rig.factory.begin() as db:
@@ -202,9 +203,16 @@ async def test_the_profile_lists_the_connections_a_person_signed_in_to(rig: Rig)
                     resource=None, expires_at=None, refresh_owner="daimon", now=datetime.now(UTC),
                 )  # fmt: skip
         body = (await client.get("/api/profile")).json()
+        ended = await client.delete(f"/api/integrations/connections/{mine.id}/sign-in")
+        after = (await client.get("/api/profile")).json()
+        async with rig.factory() as db:
+            others = await connector_tokens.has_token(
+                db, agent_id=mine.id, account_id=other.person.account_id
+            )
     assert body["connections"] == [{"kind": "connection", "label": "Docs", "key": str(mine.id)}], (
         body
     )
+    assert (ended.status_code, after["connections"], others) == (204, [], True), ended.text
 
 
 async def test_a_person_revokes_their_own_key_and_never_anothers(rig: Rig) -> None:
