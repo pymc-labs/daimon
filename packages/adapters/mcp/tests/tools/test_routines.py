@@ -33,10 +33,13 @@ from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core import routine_service
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.connections import standing
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_cli_mcp_token
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connection_consents
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
@@ -58,6 +61,7 @@ _delete_routine_impl = _routines_mod._delete_routine_impl  # pyright: ignore[rep
 _get_routine_impl = _routines_mod._get_routine_impl  # pyright: ignore[reportPrivateUsage]
 _list_routines_impl = _routines_mod._list_routines_impl  # pyright: ignore[reportPrivateUsage]
 _update_routine_impl = _routines_mod._update_routine_impl  # pyright: ignore[reportPrivateUsage]
+_stop_connection_impl = _routines_mod._stop_connection_impl  # pyright: ignore[reportPrivateUsage]
 
 
 def _ma_agent(*, agent_id: str, name: str, tenant_id: uuid.UUID) -> dict[str, object]:
@@ -343,6 +347,57 @@ async def test_update_routine_patches_only_provided_fields(
     assert updated.next_fire_at == datetime(2026, 6, 1, 9, 0, tzinfo=UTC), (
         "next_fire_at must not be recomputed when only enabled changes"
     )
+
+
+async def test_a_routine_s_owner_takes_back_their_own_yes_for_a_connection_in_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    mine = await make_account(db_session, tenant=tenant)
+    theirs = await make_account(db_session, tenant=tenant)
+    made = await create_routine(
+        db_session, tenant_id=tenant.id, created_by_user_id="u_test", agent_id="agent_a",
+        agent_name="daimon", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="orig",
+        enabled=True, next_fire_at=datetime(2026, 6, 1, 9, 0, tzinfo=UTC),
+    )  # fmt: skip
+    conn = await connection_store.create_connection(
+        db_session, tenant_id=tenant.id, key="linear", name="Linear",
+        url="https://linear.example.com/mcp", sign_in="none", signed_server=None,
+        added_by=mine.id,
+    )  # fmt: skip
+    await standing.allow(
+        db_session, tenant_id=tenant.id, account_id=mine.id, agent_id="agent_a",
+        kind="routine", place_id=str(made.id), connection_ids=[conn.id],
+    )  # fmt: skip
+    await db_session.commit()
+    runtime = _runtime(committing_sessionmaker)
+    owner = dataclasses.replace(
+        _auth_identity(tenant_id=tenant.id, talking_to="agent_a"), account_id=mine.id
+    )
+    admin = dataclasses.replace(
+        _auth_identity(
+            tenant_id=tenant.id, talking_to="agent_a", is_admin=True, platform_user_id="u_admin"
+        ),
+        account_id=theirs.id,
+    )
+
+    async def kept() -> set[uuid.UUID | None]:
+        async with committing_sessionmaker() as db:
+            rows = await connection_consents.list_for_place(
+                db, kind="routine", place_id=str(made.id)
+            )
+        return {r.account_id for r in rows}
+
+    stop = _stop_connection_impl
+    with pytest.raises(ToolError, match=re.escape(standing.NOT_YOUR_YES)):
+        await stop(runtime, admin, routine_id=made.id, name="Linear")
+    with pytest.raises(ToolError, match="does not use a connection called Notion"):
+        await stop(runtime, owner, routine_id=made.id, name="Notion")
+    assert await kept() == {mine.id}, "nothing was taken back"
+
+    await stop(runtime, owner, routine_id=made.id, name=" linear ")
+    assert await kept() == set(), "their own yes is taken back"
 
 
 async def test_update_routine_recomputes_next_fire_at_when_cron_changes(

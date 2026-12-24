@@ -17,7 +17,7 @@ import structlog
 from daimon.core.config import Settings
 from daimon.core.connections import standing
 from daimon.core.connections.access import reachable
-from daimon.core.connections.model import Actor, Deps, Refused
+from daimon.core.connections.model import Actor, Deps, Person, Refused
 from daimon.core.connections.people import person_of
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.stores import connection_run_asks as asks
@@ -26,6 +26,7 @@ from daimon.core.stores.connection_run_asks import RunAskRow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.watches import get_watch
 from daimon.core.stores.workflows import get_workflow
+from daimon.core.stores.workspace_members import list_chat_standings
 from daimon.core.workflows import publish_asks, views
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -155,6 +156,13 @@ async def press(
     return outcome_card(task, conn.name, allowed=True)
 
 
+async def _left(session: AsyncSession, person: Person) -> bool:
+    """The workspace's member list is known and no longer has them."""
+    key = (person.tenant_id, person.account_id)
+    standing_of = (await list_chat_standings(session, people=[key])).get(key)
+    return standing_of is not None and standing_of.synced and not standing_of.member
+
+
 async def tell(
     deps: Deps,
     settings: Settings,
@@ -172,6 +180,8 @@ async def tell(
             session, tenant_id=ask.tenant_id, connection_id=ask.connection_id
         )
         owner = await person_of(session, ask.tenant_id, ask.account_id)
+        if owner is not None and await _left(session, owner):
+            owner = None
     if task is None or conn is None:
         async with sm.begin() as session:
             await asks.delete_one(
@@ -179,6 +189,8 @@ async def tell(
             )
         return 0
     state = ask.state
+    if owner is None and state == "pending":  # nobody left to ask
+        return 0
     if state == "failed" and owner is not None:
         still = {reach.connection.id for reach in await reachable(sm, owner, now=deps.clock())}
         if conn.id in still:  # they reach it again another way: they are asked, not told

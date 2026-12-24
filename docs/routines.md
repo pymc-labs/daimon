@@ -55,6 +55,14 @@ owner's own.
 `schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
 token), a bad timezone or cron expression, and an agent outside the tenant.
 
+### Use a connection
+
+A routine uses a [connection](connections.md#use-connections-through-an-agent) of its owner's only with their yes, asked once by private message the first time a run needs it. The yes stays until they stop it. Changing the task, room or agent asks again.
+
+<!-- knowledge: web -->
+The routine's page lists what it uses, with **Stop**. The owner's own change on the web keeps the yes.
+<!-- /knowledge -->
+
 ### Set a destination
 
 Set `destination_kind` and `destination_id` together on `create_routine` or

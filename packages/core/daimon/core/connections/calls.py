@@ -525,6 +525,21 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     raise _Stop("not_here", found.text)
 
 
+async def search_words(deps: CallDeps, reach: Reach) -> str:
+    """What a search may match of a connection a run lacks the yes for: its name, its key and its
+    tools as Daimon already knows them. The server is not asked, so nothing is used."""
+    rows = await _tool_rows(deps, reach.connection)
+    tools = (
+        f"{row.name} {row.snapshot.get('description', '')}" for row in rows if row.level != "none"
+    )
+    return " ".join((*reach.names, *tools))
+
+
+async def note_search(deps: CallDeps, caller: ByAgent, reach: Reach) -> None:
+    """A search of a run matched a connection it lacks the yes for: the same note a call leaves."""
+    await _note_run(deps.upstream.sessions, caller.turn, (reach,), reach.handle)
+
+
 async def _note_run(
     sessions: Sessions, turn: AgentTurn, lacking: tuple[Reach, ...], key: str
 ) -> None:

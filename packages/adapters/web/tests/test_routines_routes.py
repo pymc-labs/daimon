@@ -30,7 +30,7 @@ from daimon.core.stores.domain import AgentSandboxPin, WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.testing.builders import new_routine
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import SecretStr
@@ -473,6 +473,38 @@ async def test_a_routine_page_shows_what_it_uses_and_its_owner_can_stop_it(rig: 
         stopped = await client.post(f"/api/routines/{place}/uses/{conn}/stop")
         assert stopped.json()["uses"] == [{"id": str(conn), "name": "Linear", "state": "declined"}]
         assert await _kept(rig.factory, place) == 0
+
+
+async def test_an_owner_moving_their_routine_on_the_web_keeps_its_yes(rig: Rig) -> None:
+    async with rig.open(discord_id="222222222222222222") as (client, ws, member):
+        place = (await client.post("/api/routines", json=_NEW)).json()["id"]
+        conn = await _connection(rig.factory, ws.tenant_id, member.account_id)
+        await _yes(rig.factory, ws.tenant_id, member.account_id, place, conn)
+
+        moved = await client.patch(f"/api/routines/{place}", json={"dm": True})
+
+    assert moved.json()["uses"][0]["state"] == "allowed"
+    assert await _kept(rig.factory, place) == 1
+
+
+async def test_an_admin_changing_someone_else_s_routine_ends_its_yes(rig: Rig) -> None:
+    async with rig.open(as_="owner") as (client, ws, _):
+        theirs = await _seed(rig.factory, ws.tenant_id, owner="someone-else", message="theirs")
+        async with rig.factory.begin() as db:
+            tenant = await tenants_store.get_tenant(db, ws.tenant_id)
+            admin = await accounts_store.get_account(db, ws.person.account_id)
+            await make_platform_principal(
+                db, platform="discord", external_id="333333333333333333", tenant=tenant,
+                account=admin,
+            )  # fmt: skip
+            owner = await make_account(db, tenant=tenant)
+        conn = await _connection(rig.factory, ws.tenant_id, owner.id)
+        await _yes(rig.factory, ws.tenant_id, owner.id, str(theirs), conn)
+
+        edited = await client.patch(f"/api/routines/{theirs}", json={"message": "mine now"})
+
+    assert edited.status_code == 200, edited.text
+    assert await _kept(rig.factory, str(theirs)) == 0, "the owner agreed to other words"
 
 
 async def test_only_a_routines_owner_sees_or_stops_what_it_uses(rig: Rig) -> None:

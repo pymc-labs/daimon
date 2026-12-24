@@ -46,6 +46,7 @@ from daimon.adapters.mcp.watch_polling import (
 from daimon.core import channel_backend
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.artifact_pages.events import describe_where
+from daimon.core.call_place import of_turn
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
 from daimon.core.connections import standing
@@ -657,6 +658,7 @@ async def create_watch_impl(
             delivery=delivery,
             max_turns_per_day=daily,
             permanent_approved_by=approved_by,
+            origin=origin,
         )
     try:
         async with runtime.session_factory.begin() as db:
@@ -774,6 +776,26 @@ async def create_callback_watch(
     return summary(watch)
 
 
+async def require_owner_asked(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, *, now: datetime
+) -> None:
+    """The watch's yes is written only in a turn the owner began themselves."""
+    held = None if auth.hold is None else auth.hold.channel_id
+    shared = auth.requester_account_id is not None
+    place = of_turn(
+        origin,
+        person=auth.requester_account_id or origin.account_id,
+        asker_user_id=None if origin.platform == "web" else auth.platform_user_id,
+        held=held,
+    )
+    async with runtime.session_factory() as db:
+        mine = await standing.asked_by_owner(
+            db, origin, place, owner=auth.account_id, shared=shared, now=now
+        )
+    if not mine:
+        raise ValueError(standing.NOT_YOUR_OWN)
+
+
 async def create_mcp_watch(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -793,6 +815,7 @@ async def create_mcp_watch(
     delivery: WatchDelivery = "thread",
     max_turns_per_day: int = watches.DEFAULT_WATCH_CAP,
     permanent_approved_by: uuid.UUID | None = None,
+    origin: TurnOriginRow,
 ) -> WatchSummary:
     """A watch on a listed read tool of a server this agent attaches.
 
@@ -852,6 +875,12 @@ async def create_mcp_watch(
             raise ValueError("Whoever runs this Daimon has blocked that tool")
         connection = source_server.connection
         if connection is not None:
+            await require_owner_asked(runtime, auth, origin, now=now)
+            if server not in (connection.name, source_server.name):
+                raise ValueError(
+                    f"Name this connection by its name, {connection.name}, so its owner sees "
+                    "what they agree to."
+                )
             async with runtime.session_factory.begin() as db:
                 await standing.allow(
                     db,

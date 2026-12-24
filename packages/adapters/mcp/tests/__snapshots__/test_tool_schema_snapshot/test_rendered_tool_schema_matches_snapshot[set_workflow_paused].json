@@ -1,12 +1,34 @@
 {
   "description": [
-    "Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin."
+    "Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin.",
+    "",
+    "`stop_connection` is a connection's name: you take back your own yes for the workflow",
+    "to use it, with no card. Send it alone."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
       "paused": {
-        "type": "boolean"
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "stop_connection": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "workflow_id": {
         "format": "uuid",
@@ -14,8 +36,7 @@
       }
     },
     "required": [
-      "workflow_id",
-      "paused"
+      "workflow_id"
     ],
     "type": "object"
   }

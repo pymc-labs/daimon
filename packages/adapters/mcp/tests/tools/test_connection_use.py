@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -38,24 +39,31 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.connections import agent_use as rule
-from daimon.core.connections import standing
+from daimon.core.connections import chat_cards, requests, standing
 from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
+from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import connection_consents, mux_state
+from daimon.core.posted_controls import PostedCard
+from daimon.core.routine_approval import revision_now
+from daimon.core.stores import connection_consents, connection_run_asks, mux_state
 from daimon.core.stores import connections as store
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connection_requests import open_request
-from daimon.core.stores.domain import AccountRow, TurnOriginRow
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
-from daimon.core.stores.routines import create_routine, list_routines_for_tenant
+from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.stores.web_notices import WebControlNotice
+from daimon.core.stores.workspace_members import replace_members
 from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
@@ -479,6 +487,152 @@ async def test_a_press_lets_one_routine_use_one_connection_and_nothing_else(
         assert await connection_consents.held(session, other, now=now) == {}
         here = replace(key, kind="conversation", platform="discord", place_id=DM)
         assert await connection_consents.held(session, here, now=now) == {}, "not this chat"
+
+
+async def _routine(scene: Scene, owner: str, name: str = "Weekly report") -> uuid.UUID:
+    async with scene.sessions.begin() as session:
+        made = await create_routine(
+            session, tenant_id=scene.turns.tenant.id, created_by_user_id=owner, agent_id=AGENT,
+            agent_name="Analyst", cron_expr="0 9 * * 1", timezone_="UTC", trigger_message="Check",
+            name=name, destination_kind="channel", destination_id="C1", channel_id="C1",
+        )  # fmt: skip
+    return made.id
+
+
+@asynccontextmanager
+async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthIdentity]:
+    """One run of the routine, with nobody there."""
+    tenant = scene.turns.tenant
+    async with scene.sessions() as session:
+        row = await get_routine(session, routine, tenant_id=tenant.id)
+        assert row is not None
+        began = await revision_now(session, row)
+    async with routine_execution(scene.sessions, tenant.id, routine, lifetime_s=60, revision=began):
+        grant = current_intake_execution.get()
+        assert grant is not None
+        yield scene.turns.auth(routine_id=routine, execution_id=grant[1], is_chat_execution=True)
+
+
+async def test_a_run_that_only_searches_asks_its_owner_for_the_connection_it_looked_for(
+    scene: Scene,
+) -> None:
+    """Claim 3: a search that matches what the run lacks leaves the note a call leaves, for that
+    connection alone; one that matches nothing asks nothing; the agent reads the same either way."""
+    conn = await scene.connection()
+    origin = await scene.turns.turn()  # Ana lists Tracker once, so its tools are known
+    await scene.allow()
+    await scene.call("what_can_i_use")
+    await _ended(scene, origin)
+
+    async def asked(run: uuid.UUID) -> list[tuple[str, object]]:
+        async with scene.sessions() as session:
+            rows = await connection_run_asks.list_for_task(
+                session, kind="routine", place_id=str(run)
+            )
+        return [(row.state, row.connection_id) for row in rows]
+
+    routine = await _routine(scene, "u-ana")
+    async with _routine_run(scene, routine) as run:
+        nothing = await scene.call("find_tools", {"query": "weather forecast"}, identity=run)
+        assert await asked(routine) == [], "a search that matches nothing asks nothing"
+        for words in ("check Tracker", "tracker", "list issues"):
+            found = await scene.call("find_tools", {"query": words}, identity=run)
+            assert found == nothing, "the agent reads the same empty answer"
+            assert await asked(routine) == [("pending", conn.id)], f"{words}: one note"
+
+
+async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:
+    """Ana, an admin reachable by private message, shared Tracker with Ben, whose routine holds
+    his yes for it and runs it."""
+    turns = scene.turns
+    async with scene.sessions.begin() as session:
+        await set_role(session, turns.ana.id, Role.ADMIN)
+        await set_dm_enabled(session, tenant_id=turns.tenant.id, enabled=True)
+    await scene.share(turns.ben)
+    conn = await scene.connection()
+    routine = await _routine(scene, "u-ben")
+    async with scene.sessions.begin() as session:
+        await standing.allow(
+            session, tenant_id=turns.tenant.id, account_id=turns.ben.id, agent_id=AGENT,
+            kind="routine", place_id=str(routine), connection_ids=[conn.id],
+        )  # fmt: skip
+    async with _routine_run(scene, routine) as run:
+        assert await scene.call("use_tool", READ, identity=run) == "ran list_issues"
+    await _told(scene)  # what setting it up sent is not under test
+    return routine, conn
+
+
+async def _told(scene: Scene) -> list[tuple[str, str]]:
+    """Every private message the next round sends, as (who, headline)."""
+    sent: list[tuple[str, str]] = []
+
+    async def send(_: uuid.UUID, user: str, card: PostedCard) -> object:
+        sent.append((user, card.headline))
+        return object()
+
+    async def links(*_: object) -> None:
+        return None
+
+    runtime = scene.turns.runtime
+    assert runtime.connections is not None
+    await chat_cards.follow_connection_requests(
+        runtime.connections.changes, runtime.settings, platform="discord",
+        send=send, links=links, now=datetime.now(UTC),
+    )  # fmt: skip
+    return sent
+
+
+async def _runs_without_its_yes(scene: Scene, routine: uuid.UUID) -> None:
+    async with _routine_run(scene, routine) as run:
+        with pytest.raises(ToolError):
+            await scene.call("use_tool", READ, identity=run)
+
+
+async def _leave_workspace(scene: Scene) -> None:
+    """Ben leaves the workspace but keeps his account, as the member sync finds out."""
+    tenant = scene.turns.tenant.id
+    async with scene.sessions.begin() as session:
+        await replace_members(
+            session,
+            tenant_id=tenant,
+            members={"u-ana": True},
+            workspace_name="w",
+            now=datetime.now(UTC),
+        )
+        await requests.forget_left(
+            session, tenant_id=tenant, platform="discord", user_ids=["u-ben"]
+        )
+
+
+async def _lose_share(scene: Scene) -> None:
+    conn = await scene.connection()
+    async with scene.sessions.begin() as session:
+        (share,) = [
+            s
+            for s in await store.list_shares(session, tenant_id=conn.tenant_id)
+            if s.person_id == scene.turns.ben.id
+        ]
+        assert await store.drop_share(session, tenant_id=conn.tenant_id, share_id=share.id)
+
+
+@pytest.mark.parametrize(
+    ("loss", "told"),
+    [(_leave_workspace, "u-ana"), (_lose_share, "u-ben")],
+    ids=["left_the_workspace", "share_lost"],
+)
+async def test_a_routine_that_lost_its_owner_s_yes_is_told_once_to_who_can_help(
+    scene: Scene, loss: Callable[[Scene], Awaitable[None]], told: str
+) -> None:
+    """Claim 5: once the owner is erased or has left, the admins hear which routine lost which
+    connection, once; when only the share ended, its owner hears it, and the run still cannot
+    use the connection."""
+    routine, _ = await _owned_by_ben(scene)
+    await loss(scene)
+    await _runs_without_its_yes(scene, routine)
+    message = "🔐 Weekly report cannot use Tracker any more"
+    assert await _told(scene) == [(told, message)]
+    await _runs_without_its_yes(scene, routine)
+    assert await _told(scene) == [], "nobody is told twice"
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

@@ -12,7 +12,8 @@
   every connection they reach there. Each connection has a sign-in kind, and tools and skills that wait for an admin.
   Each tool has a level only an admin sets: no access, ask first or full access. An agent can be shared the same way. It is never given a
   connection: it reaches what the person it works for reaches, also in their workflows, watches
-  and routines and in the context asked for before each message. In a room it uses only what
+  and routines and in the context asked for before each message. A routine, watch or workflow
+  asks its owner once for each connection it uses, and they stop it on its page. In a room it uses only what
   everyone there has. Where people from outside read, only what an admin opened to them works. A
   setting per agent (`agent_connections`) says whether it uses people's connections: On, Ask
   first or Blocked. An isolated agent uses connections too, with six tools for them and no other
