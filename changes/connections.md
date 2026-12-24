@@ -8,7 +8,8 @@
   coding tool once, with one address shown in chat and on the Connections tab, and use
   every connection they reach there. Each connection has a sign-in kind, a changes
   setting (reads only, ask first, allowed), and tools and skills that wait for an
-  admin's review. An agent can be given one, and shared the same way. A setting per agent
+  admin's review. An agent can be given one, and shared the same way. What it was given
+  also serves its workflows, watches and the context asked for before each message. A setting per agent
   (`agent_connections`) says whether it uses people's connections: On, Ask first or
   Blocked. An agent uses them for the person it answers, and each change waits for that
   person's press on a card. In chat, so does managing connections, such as adding,
