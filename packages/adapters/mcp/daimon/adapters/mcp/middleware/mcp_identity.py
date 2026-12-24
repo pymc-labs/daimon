@@ -45,6 +45,9 @@ from daimon.adapters.mcp.middleware.held_tools import (
     narrow_to_held_tools,
     report_held_refusal,
 )
+from daimon.adapters.mcp.middleware.isolated_tools import DENIAL_REASON as ISOLATED_DENIAL
+from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL as ISOLATED_REFUSAL
+from daimon.adapters.mcp.middleware.isolated_tools import isolated_tools
 from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
 from daimon.adapters.mcp.middleware.own_tool_set import (
     narrow_to_own_tool_set,
@@ -61,7 +64,7 @@ from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
-from daimon.core.mcp_auth import ACTION_STEP_CLAIM, HOST_BUILTINS_CLAIM
+from daimon.core.mcp_auth import ACTION_STEP_CLAIM, HOST_BUILTINS_CLAIM, ISOLATED_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
     capture_tool_call,
@@ -93,6 +96,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionm
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
+    from daimon.adapters.mcp.middleware.isolated_tools import IsolationCheck
 
 #: Audit reason for a call a held credential made to a tool off the allowlist.
 HELD_DENIAL_REASON = "held_tool_not_allowed"
@@ -225,6 +229,7 @@ class IdentityMiddleware(Middleware):
         self._monitoring_tasks: set[asyncio.Task[None]] = set()
         self._monitoring_slots = asyncio.Semaphore(2)
         self._host_call_gate: HostCallGate | None = None
+        self._isolation_check: IsolationCheck | None = None
 
     async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
         if context.method not in {"tools/call", "tools/list"}:
@@ -625,6 +630,11 @@ class IdentityMiddleware(Middleware):
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
             action_step=action_step,
+            isolated=agent_id is None
+            and not action_step
+            and await self._is_isolated(
+                context, _token.claims if _token else {}, tenant_id, chat_agent_id
+            ),
             **_token_fields(_token.claims if _token else {}),
         )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)
@@ -669,6 +679,8 @@ class IdentityMiddleware(Middleware):
                 raise ToolError(text)
         # Each enable appends a rule to session state, which must be this
         # request's alone: StripSessionIdMiddleware (server.py) sees to it.
+        if identity.isolated:
+            return await self._resolve_isolated(context, call_next, identity)
         if identity.hold is not None or identity.foreign_home_id is not None:
             # A principal marked foreign is narrowed even on an unheld credential:
             # it has no channel to be held to, so channel tools refuse it.
@@ -733,6 +745,26 @@ class IdentityMiddleware(Middleware):
         """Set once the runtime exists; the middleware is built before it."""
         self._host_call_gate = gate
 
+    def attach_isolation_check(self, check: IsolationCheck) -> None:
+        """Set once the runtime exists, as the gate is."""
+        self._isolation_check = check
+
+    async def _is_isolated(
+        self,
+        context: MiddlewareContext,
+        claims: Mapping[str, object],
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID | None,
+    ) -> bool:
+        """Whether the credential's agent is isolated: its claim says so, or the agent does."""
+        if claims.get(ISOLATED_CLAIM) is not None:
+            return True  # any value: the claim only ever takes tools away
+        if agent_id is None or context.method not in _AUTHORITY_METHODS:
+            return False
+        return self._isolation_check is not None and await self._isolation_check(
+            tenant_id, agent_id
+        )
+
     def _require_host_call_gate(self) -> HostCallGate:
         if self._host_call_gate is None:
             # No gate wired (tests, partial servers): refuse as before, never run.
@@ -783,6 +815,26 @@ class IdentityMiddleware(Middleware):
         await narrow_to_held_tools(fastmcp_ctx)
         if not identity.daimon_builtins:
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
+        return await self._dispatch_for_backend(context, call_next, identity)
+
+    async def _resolve_isolated(
+        self, context: MiddlewareContext, call_next: CallNext, identity: AuthIdentity
+    ) -> object:
+        """Show an isolated agent only `isolated_tools`, and refuse any other call. As for a
+        held identity, all is hidden first, so a tool added later is closed by default."""
+        fastmcp_ctx = context.fastmcp_context
+        assert fastmcp_ctx is not None  # checked by _resolve_request
+        allowed = isolated_tools(identity)
+        if (
+            context.method == "tools/call"
+            and str(getattr(context.message, "name", "")) not in allowed
+        ):
+            record_denial(ISOLATED_DENIAL)
+            raise ToolError(ISOLATED_REFUSAL)
+        await disable_components(fastmcp_ctx, match_all=True)
+        await enable_components(fastmcp_ctx, names=set(allowed), components={"tool"})
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)

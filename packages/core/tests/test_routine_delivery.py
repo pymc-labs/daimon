@@ -162,9 +162,9 @@ def test_routine_controls_say_only_that_some_connections_may_work() -> None:
     for held in (False, True):
         text = render_routine_controls(row, platform="discord", connects=True, held=held)
         assert RUN_CONNECTIONS_HINT in text, "the agent learns that some may work"
-    for absent in ({}, {"connects": True, "daimon_tools": False}):
-        text = render_routine_controls(row, platform="discord", **absent)
-        assert "onnection" not in text, f"no line where the tools cannot run: {absent}"
+    assert "onnection" not in render_routine_controls(row, platform="discord")
+    isolated = render_routine_controls(row, platform="discord", connects=True, daimon_tools=False)
+    assert "what_can_i_use" in isolated and "call_tool" not in isolated, "by the tools it has"
 
 
 @pytest.mark.parametrize(

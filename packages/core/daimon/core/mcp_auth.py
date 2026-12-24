@@ -258,6 +258,7 @@ def mint_jwt(
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
     host_builtins: bool = False,
+    isolated: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -284,6 +285,7 @@ def mint_jwt(
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
     - ``host_builtins`` signs `HOST_BUILTINS_CLAIM`, as on a provider turn's credential.
+    - ``isolated`` signs `ISOLATED_CLAIM`, as on a provider turn's credential.
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -341,6 +343,8 @@ def mint_jwt(
         claims["anthropic_disabled"] = True
     if host_builtins:
         claims[HOST_BUILTINS_CLAIM] = True
+    if isolated:
+        claims[ISOLATED_CLAIM] = True
     if is_admin:
         claims["is_admin"] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
@@ -604,6 +608,7 @@ async def mint_chat_mcp_token(
     eval_item_id: uuid.UUID | None = None,
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
+    isolated: bool = False,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -614,7 +619,7 @@ async def mint_chat_mcp_token(
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
     They also sign ``host_builtins`` and an agent step's ``workflow_execution``, as
-    `mint_agent_mcp_token` does for a provider turn.
+    `mint_agent_mcp_token` does for a provider turn. ``isolated`` is signed for any caller.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -662,6 +667,7 @@ async def mint_chat_mcp_token(
         chat_agent_id=agent_id,
         anthropic_disabled=anthropic_disabled,
         host_builtins=host_builtins,
+        isolated=isolated,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,
@@ -701,6 +707,7 @@ async def mint_agent_mcp_token(
     eval_item_id: uuid.UUID | None = None,
     workflow_execution: WorkflowExecution | None = None,
     action_step: bool = False,
+    isolated: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -752,7 +759,8 @@ async def mint_agent_mcp_token(
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
     credential does, so the server and relay apply that step's decider and claims;
     ``action_step`` marks its execution as an Action step's own-tool call
-    (`ACTION_STEP_CLAIM`). Nothing else may carry any of them.
+    (`ACTION_STEP_CLAIM`). ``isolated`` signs `ISOLATED_CLAIM`: an isolated agent's turn.
+    Nothing else may carry any of them.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -774,6 +782,7 @@ async def mint_agent_mcp_token(
         or slack_turn_context_id is not None
         or seal_ids
         or host_builtins
+        or isolated
         or workflow_execution is not None
     ) and surface != "provider_turn":
         raise ValueError("only a provider-turn credential carries turn flags")
@@ -817,6 +826,8 @@ async def mint_agent_mcp_token(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if host_builtins:
         claims[HOST_BUILTINS_CLAIM] = True
+    if isolated:
+        claims[ISOLATED_CLAIM] = True
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
@@ -856,6 +867,9 @@ def provider_hold_refusal(row: McpTokenRow, claim: object) -> str | None:
 #: A provider turn's signed leave to run host built-ins (web_fetch, memory) unattended:
 #: only where `ENTRY_POINT_POLICY` allows built-ins (`turn.run`).
 HOST_BUILTINS_CLAIM = "host_builtins"
+#: An isolated agent's credential: of Daimon's tools the server lists and runs only those
+#: that use connections, and the agent's own memory (`SessionToolset.isolated_tools`).
+ISOLATED_CLAIM = "daimon_isolated"
 #: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
 #: it may call only that step's tool, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
@@ -892,6 +906,8 @@ def registered_agent_claims_match(
             expected.add(SEAL_CLAIM)
         if claims.get(HOST_BUILTINS_CLAIM) is True:
             expected.add(HOST_BUILTINS_CLAIM)
+        if claims.get(ISOLATED_CLAIM) is True:
+            expected.add(ISOLATED_CLAIM)
         # An agent step's run and lane grant: both or neither.
         if isinstance(claims.get("workflow_run_id"), str):
             expected |= {"workflow_run_id", "execution_id"}

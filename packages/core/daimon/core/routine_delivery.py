@@ -331,8 +331,8 @@ def render_routine_controls(
     workspace on the web, as a chat turn's controls do; a `held` fire, into a channel shared
     with another organisation, gets none. `knows` (`routine_knows`) adds the Knows Daimon hint,
     left out of a held fire and of an agent without Daimon's tools (`daimon_tools`) as well
-    (`controls_hint`). `connects` (`routine_connects`) adds the one about connections in the
-    same fires.
+    (`controls_hint`). `connects` (`routine_connects`) adds the one about connections in every
+    fire.
     """
     target = delivery_target(row, platform=platform)
     controls: dict[str, object] = {

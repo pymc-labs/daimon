@@ -1142,11 +1142,15 @@ async def test_showing_a_connection_reaches_its_server_only_as_a_use_would(scene
         assert await _refusal(scene, name, sent) == YOUR_OWN
 
 
-async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(scene: Scene) -> None:
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(
+    scene: Scene, isolated: bool
+) -> None:
     """Claim 10: the setting is read for every call, so an open conversation loses it too."""
     origin = await scene.turns.turn()
     await scene.allow()
-    assert await scene.call("use_tool", READ) == "ran list_issues", "before"
+    agent = scene.identity(isolated=isolated)
+    assert await scene.call("use_tool", READ, identity=agent) == "ran list_issues", "before"
     await scene.turns.feature("agent_connections", "off")
     calls: dict[str, dict[str, Any]] = {
         "what_can_i_use": {},
@@ -1159,8 +1163,22 @@ async def test_a_blocked_agent_can_do_nothing_in_a_session_it_already_has(scene:
     }
     for name, sent in calls.items():
         with pytest.raises(ToolError, match=rule.OFF):
-            await scene.call(name, sent)
+            await scene.call(name, sent, identity=agent)
     assert scene.server.called == ["list_issues"], "nothing after"
+
+
+async def test_an_isolated_agent_uses_what_needs_no_question(scene: Scene) -> None:
+    """It has no tool to ask with, so it is never told to ask: what is shared works, and the
+    asker's own connections wait for a yes it cannot get. Any other agent is told to ask."""
+    await scene.turns.turn()
+    boxed = scene.identity(isolated=True)
+    assert connection_use.CANNOT_ASK in await scene.call("what_can_i_use", identity=boxed)
+    assert rule.ASK_FIRST in await scene.call("what_can_i_use")
+    with pytest.raises(ToolError, match=connection_use.CANNOT_ASK):
+        await scene.call("use_tool", READ, identity=boxed)
+    assert scene.server.called == []
+    await scene.allow()
+    assert await scene.call("use_tool", READ, identity=boxed) == "ran list_issues"
 
 
 # --- Tool safety on the tool behind the call ------------------------------------------

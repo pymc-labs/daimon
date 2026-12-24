@@ -2283,6 +2283,7 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
         {"type": "file", "file_id": "file_bundle_001", "mount_path": "/bundle.tar.gz"}
     ], f"the mounted resource must be exactly the bundle file, absolute path; got {body!r}"
     assert "vault_ids" not in body, "an isolated bundle session must never carry a vault_ids key"
+    assert "daimon-mcp" not in str(body), "nor Daimon's server, which other chats get"
 
 
 def _boundary_send_response(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:

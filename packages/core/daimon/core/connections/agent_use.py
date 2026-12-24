@@ -19,6 +19,8 @@ from datetime import datetime
 from typing import Final, Literal, Protocol
 
 import structlog
+from cryptography.fernet import InvalidToken
+from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
@@ -277,8 +279,11 @@ async def _page_room(session: AsyncSession, origin: TurnOriginRow) -> RoomKind |
     page_id = await web_chat.page_of(session, thread_key=origin.thread_id)
     if page_id is None:
         return None
-    page = await artifact_pages.get(session, page_id, tenant_id=origin.tenant_id)
-    outside = page is None or await artifact_pages.visible_outside_workspace(session, page)
+    try:
+        page = await artifact_pages.get(session, page_id, tenant_id=origin.tenant_id)
+        outside = page is None or await artifact_pages.visible_outside_workspace(session, page)
+    except (ArtifactError, InvalidToken):  # a public page's link that no key opens any more
+        outside = True
     return "outsiders" if outside else "open"
 
 

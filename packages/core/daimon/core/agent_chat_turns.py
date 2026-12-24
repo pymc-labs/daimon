@@ -280,12 +280,7 @@ async def _connections(deps: TurnDeps, request: DriveRequest) -> str:
     from daimon.core.connections.turn_line import agent_chat_line  # imports this module
 
     admission, caller = request.admission, request.caller
-    if (
-        deps.settings is None
-        or admission.hold is not None
-        or not admission.toolset.daimon_tools
-        or isolated_chat(admission)
-    ):
+    if deps.settings is None or admission.hold is not None or isolated_chat(admission):
         return ""
     channel = caller.channel_id
     return await agent_chat_line(

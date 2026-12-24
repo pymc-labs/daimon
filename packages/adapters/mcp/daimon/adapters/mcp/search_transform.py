@@ -153,6 +153,9 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if auth.isolated:
+            # The visibility filter leaves the few it has (`isolated_tools`): nothing to search.
+            return tools
         if (step := await self._step_names(auth)) is not None:
             return await self._enabled_by_name(tools, step)
         if auth.daimon_tools is not None:

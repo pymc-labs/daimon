@@ -181,8 +181,12 @@ class TemplateMCPCredential:
         # A step's credential also lists its step tools by name (`search_transform`).
         if step is not None:
             expected = expected | step_tools_for(admission.hold)
+        toolset = admission.toolset
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
-        hidden = admission.toolset.hidden_daimon_tools
+        hidden = toolset.hidden_daimon_tools
+        if not toolset.daimon_tools:
+            # An isolated agent's allowlist holds these alone, whatever the server lists.
+            expected = expected & toolset.isolated_tools
         now = request.now()
         ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
@@ -208,6 +212,7 @@ class TemplateMCPCredential:
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
                 workflow_execution=step,
+                isolated=not toolset.daimon_tools,
             )
         self._minted = token, token_jti(token)
         try:
@@ -222,6 +227,8 @@ class TemplateMCPCredential:
                 chat_execution=True,
             )
             listed = await list_mcp_tools(own, token) - hidden
+            if not toolset.daimon_tools:
+                listed = listed & toolset.isolated_tools
             if listed != expected - hidden:
                 import structlog
 

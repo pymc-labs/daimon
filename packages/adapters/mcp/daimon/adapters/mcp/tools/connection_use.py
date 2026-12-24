@@ -11,7 +11,7 @@ that ended.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
@@ -47,6 +47,10 @@ NOT_SHARED = (
     "Everyone who talks to an agent reads its skills, so only a skill of a connection that is "
     "shared can be added. Ask an admin to share the connection."
 )
+CANNOT_ASK = (
+    "This agent is isolated, so it cannot ask to use more of their connections. "
+    "Another agent can, in a conversation with them."
+)
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
 
 
@@ -78,18 +82,20 @@ async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Aski
     return runtime.connections, asking
 
 
-async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
+async def _use(deps: CallDeps, asking: Asking, *, isolated: bool) -> AgentUse:
     now = deps.upstream.clock()
     use = await agent_use(deps.upstream.sessions, deps.settings, asking.turn, now=now)
     if not isinstance(use, AgentUse):
         raise ToolError(use.text)
+    if isolated and use.closed == ASK_FIRST:
+        return replace(use, closed=CANNOT_ASK)
     return use
 
 
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
-    use = await _use(deps, asking)
+    use = await _use(deps, asking, isolated=auth.isolated)
     policy, listed = runtime.settings.tool_safety, None
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
@@ -122,7 +128,7 @@ async def copy_connection_skill(
     deps, asking = await _asks(runtime, auth)
     if asking.turn.agent_id != agent_id:
         raise ToolError(ANOTHER_AGENT)
-    reach = (await _use(deps, asking)).find(connection)
+    reach = (await _use(deps, asking, isolated=auth.isolated)).find(connection)
     if not isinstance(reach, Reach):
         raise ToolError(reach.text)
     if reach.own_account or not reach.shares:
@@ -174,7 +180,7 @@ async def use_my_connections_impl(
         return await allow_routine(
             runtime, auth, deps, asking, connection=connection, routine=routine
         )
-    use = await _use(deps, asking)
+    use = await _use(deps, asking, isolated=auth.isolated)
     if (closed := use.closed) not in (None, ASK_FIRST):
         raise ToolError(closed or UNCHECKED)
     if closed is not None:

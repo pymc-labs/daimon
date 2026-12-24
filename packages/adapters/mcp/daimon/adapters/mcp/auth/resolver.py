@@ -118,6 +118,8 @@ class AuthIdentity:
     # An Action step's own-tool call (`mcp_auth.ACTION_STEP_CLAIM`): the run-as person with
     # no admin standing, calling only that step's tool (`capability_gate.step_refusal`).
     action_step: bool = False
+    # An isolated agent's: its claim (`mcp_auth.ISOLATED_CLAIM`), or the agent as it is now.
+    isolated: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (

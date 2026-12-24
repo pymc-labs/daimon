@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Protocol
 
+from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.connections import calls
 from daimon.core.connections.agent_use import UNKNOWN, Named, pick
 from daimon.core.connections.calls import CallDeps, Caller, Result
@@ -34,9 +35,7 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-CONNECTION_TOOLS: Final = frozenset(
-    {"what_can_i_use", "find_tools", "use_tool", "make_change", "read_skill", "read_knowledge"}
-)
+CONNECTION_TOOLS: Final = CONNECTION_USE_TOOLS
 READS: Final = ToolAnnotations(readOnlyHint=True)
 CHANGES: Final = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
 
