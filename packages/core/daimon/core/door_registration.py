@@ -17,7 +17,8 @@ then these answer it, and nothing else needs them:
 - its record and credential: the `declared_receivers`, `receiver_vault_id`, `receiver_only` and
   `door_mount` of a `SessionSnapshot`, and the receiver slots of `mcp_vault`. First make a session
   that still records `declared_receivers` update, or its next turn calls an address that is gone;
-- the setting `agents` of a data server, in `registration_digest` too.
+- the setting `agents` of a data server, in `registration_digest` too, once
+  `connections.move.keep_data_servers` has kept the server for those agents.
 """
 
 from __future__ import annotations

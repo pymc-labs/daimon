@@ -115,23 +115,21 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
 def without_removed_server_fields(servers: object) -> object:
     """A server list minus removed entry fields, logged once for the list by server name.
 
-    Their values are never read: true and false behave the same. `agents` beside `connection` is
-    logged and kept: `connections.move` reads it once, to share the server with who could ask
-    those agents, and nothing decides by it after that. On a company data server (`door`) it is
-    logged and kept too, as part of what an approval in flight was given for."""
+    Their values are never read: true and false behave the same. `agents` beside `connection` or
+    `door` is logged and kept: `connections.move` reads it once, to keep the server for who could
+    ask those agents, and nothing decides by it after that."""
     if not isinstance(servers, list):
         return servers
     kept: list[object] = []
     found: dict[str, list[str]] = {}
     shared: list[str] = []
-    doors: list[str] = []
     for raw in cast("list[object]", servers):
         entry: object = raw
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
             if "door" in fields:
                 if fields.get("agents"):
-                    doors.append(str(fields.get("name")))
+                    shared.append(str(fields.get("name")))
                 kept.append(entry)
                 continue
             if fields.get("connection") and fields.get("agents"):
@@ -155,14 +153,6 @@ def without_removed_server_fields(servers: object) -> object:
             fields=dict.fromkeys(shared, ["agents"]),
             hint="People reach a connection by its shares, not by these agents. Keep the list "
             "until `daimon connections move` has run.",
-        )
-    if doors:
-        log.warning(
-            "settings.removed_variable_ignored",
-            variable="DAIMON_MCP_IDENTITY__SERVERS",
-            fields=dict.fromkeys(doors, ["agents"]),
-            hint="The list no longer counts. A person's Space, the agent's own setting and the "
-            "room decide who can use a company data server. Delete it.",
         )
     return kept
 
