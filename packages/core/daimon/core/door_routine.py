@@ -16,6 +16,10 @@ from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_STEP_ARGUMENTS,
+    REFUSE_STEP_AUTHOR,
+    REFUSE_STEP_GUESTS,
+    REFUSE_STEP_TOOL,
     REFUSE_STEP_WRITE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_COMPANY_EMAIL,
@@ -63,6 +67,7 @@ from daimon.core.door_private import (
 )
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
+    RoomReadScope,
     current_read_policy,
     room_read_document,
     room_read_scope,
@@ -852,9 +857,7 @@ async def _decide_unattended_room(
             raise ReadRefused("access", proof.message)
         return proof, expires_at, facts
 
-    async with read_only_snapshot(sessions) as db:
-        now = await database_clock(db)
-        proof, _, _ = await room_proof(db, now)
+    async def scope_for(db: AsyncSession, proof: CallerProof) -> RoomReadScope:
         scope = await room_read_scope(
             db,
             proof=proof,
@@ -864,9 +867,26 @@ async def _decide_unattended_room(
             live=live,
             test_run=step is not None and step.test,
         )
-    if isinstance(scope, CallerRefused):
-        reason = "unavailable" if scope.message == REFUSE_DISCORD_ACCESS_UNAVAILABLE else "access"
-        raise ReadRefused(reason, scope.message)
+        if isinstance(scope, CallerRefused):
+            lost = scope.message == REFUSE_DISCORD_ACCESS_UNAVAILABLE
+            raise ReadRefused("unavailable" if lost else "access", scope.message)
+        return scope
+
+    async with read_only_snapshot(sessions) as db:
+        now = await database_clock(db)
+        proof, _, _ = await room_proof(db, now)
+        scope = await scope_for(db, proof)
+        if step is not None and step.author != credential.account_id:
+            # A step's author reads its output, so they must be allowed what it reads.
+            place = replace(proof.call_place, asker_user_id=step.author_id)
+            try:
+                theirs = await scope_for(db, replace(proof, call_place=place))
+            except ReadRefused as refusal:
+                if refusal.reason == "unavailable":
+                    raise
+                raise ReadRefused("access", REFUSE_STEP_AUTHOR) from None
+            if theirs.space != scope.space:
+                raise ReadRefused("access", REFUSE_STEP_AUTHOR)
     if exact is not None:
         assert step is not None
         if not scope.all_readers_internal or not await step_may_write(

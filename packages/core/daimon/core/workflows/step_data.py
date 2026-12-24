@@ -21,8 +21,12 @@ from daimon.core.door_selection import (
 )
 from daimon.core.fire.subject import Subject
 from daimon.core.mcp_auth import SessionCredential
-from daimon.core.stores import workflow_runs
+from daimon.core.stores import workflow_runs, workflows
+from daimon.core.stores.identity import find_platform_principal, platform_external_ids
 from daimon.core.stores.lead_intake import workflow_execution_expiry
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workflow_runs import RunRow
+from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.turn.unattended_capabilities import ServerTool
 from daimon.core.workflows.action_step import created_so_far, step_scopes
 from daimon.core.workflows.agent_step import lane_writes, tools_of
@@ -52,6 +56,10 @@ class RunningStep:
     session_id: str
     subject: Subject
     expires_at: datetime
+    #: Who wrote its instructions: who published the version, or last saved the draft a test
+    #: run tests. Their account and member id, None when gone or unknown.
+    author: uuid.UUID | None = None
+    author_id: str | None = None
 
     @property
     def test(self) -> bool:
@@ -61,7 +69,8 @@ class RunningStep:
     def identity(self) -> tuple[object, ...]:
         """What must not change between deciding a call and sending it."""
         run = self.work.run
-        return self.attempt_id, self.session_id, run.mode, run.version, self.subject
+        author = self.author, self.author_id
+        return self.attempt_id, self.session_id, run.mode, run.version, self.subject, *author
 
     def change(self, tool: str, digest: str) -> StepChange:
         run, step = self.work.run, self.work.step
@@ -118,7 +127,46 @@ async def running_step(
         or bound.at is None
     ):
         return None
-    return RunningStep(work, work.node, attempt_id, attempt.session_id, bound.subject, expires_at)
+    author, author_id = await _author(db, tenant_id, work.run, bound.workflow)
+    return RunningStep(
+        work,
+        work.node,
+        attempt_id,
+        attempt.session_id,
+        bound.subject,
+        expires_at,
+        author,
+        author_id,
+    )
+
+
+async def _author(
+    db: AsyncSession, tenant_id: uuid.UUID, run: RunRow, workflow: WorkflowRow
+) -> tuple[uuid.UUID | None, str | None]:
+    """Nobody for a test run whose draft has changed since: who wrote what it runs is lost."""
+    tested = (run.test_options or {}).get("spec") if run.mode == "test" else None
+    if tested is not None and tested == workflow.draft_spec:
+        account = workflow.draft_updated_by_account_id
+    else:
+        version = await workflows.get_version(
+            db, tenant_id=tenant_id, workflow_id=workflow.id, number=run.version
+        )
+        account = None
+        if version is not None and tested in (None, version.spec):
+            account = version.published_by_account_id
+    tenant = await get_tenant(db, tenant_id)
+    if account is None or tenant is None:
+        return account, None
+    platform = tenant.platform
+    ids = await platform_external_ids(
+        db, tenant_id=tenant_id, platform=platform, account_ids=[account]
+    )
+    member = await find_platform_principal(
+        db, tenant_id=tenant_id, platform=platform, external_id=ids.get(account, "")
+    )
+    if member is None or member.foreign_home_id is not None:
+        return account, None
+    return account, member.external_id
 
 
 def at_live_place(subject: Subject, live: LiveGuild) -> Subject:

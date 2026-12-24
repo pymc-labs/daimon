@@ -74,7 +74,7 @@ from daimon.core.workflows.spec import (
     slug,
     spec_hash,
 )
-from daimon.core.workflows.taint import Catalog
+from daimon.core.workflows.taint import Catalog, data_tools, named_tools
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
@@ -432,6 +432,7 @@ async def publish_checks(
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
         warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
+        warnings += await _data_warnings(session, homed, spec, catalog)
         home = place.workflow.home_channel_id
         if (
             block := await spend_block(
@@ -587,6 +588,26 @@ async def _admission_refusals(
         why = why or "it can't run there as you. Ask an admin."
         found.append(Refusal(reason, f"Step {node_id}: {why}", node_id))
     return found
+
+
+async def _data_warnings(
+    session: AsyncSession, workflow: WorkflowRow, spec: Spec, catalog: Catalog
+) -> list[Refusal]:
+    """A shared workflow's step that uses company data shows it to all who can open its runs."""
+    known = data_tools(catalog).keys()
+    steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
+    using = [
+        k
+        for k, n in steps.items()
+        if isinstance(n, AgentNode) and not known.isdisjoint(named_tools(n))
+    ]
+    if not using or not (
+        workflow.visibility == "shared"
+        or await store.list_access(session, tenant_id=workflow.tenant_id, workflow_id=workflow.id)
+    ):
+        return []
+    message = "Everyone who can open this workflow can see the company data this step reads."
+    return [Refusal("data_shown", message, k) for k in using]
 
 
 async def _lost_warnings(
