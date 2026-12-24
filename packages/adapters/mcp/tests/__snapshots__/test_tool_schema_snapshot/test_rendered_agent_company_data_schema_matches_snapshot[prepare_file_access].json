@@ -1,0 +1,29 @@
+{
+  "description": [
+    "Ask the person to let you read the outline of and edit one Google file for 30 minutes.",
+    "Pass the file's id. It gives you the file's title and owner, and changes nothing."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "file": {
+        "type": "string"
+      },
+      "server": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "required": [
+      "file"
+    ],
+    "type": "object"
+  }
+}

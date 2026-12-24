@@ -42,6 +42,7 @@ from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
@@ -52,6 +53,8 @@ from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
+from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -59,6 +62,7 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.errors import DaimonError
 from daimon.core.observability import redact_text
 from daimon.core.place_decision import room_facts_for
+from daimon.core.signed_contents import SIGNED_ROOM_TYPES
 from daimon.core.spaces import (
     CARRIED_KEYS,
     HELD_PATH,
@@ -68,10 +72,10 @@ from daimon.core.spaces import (
     Call,
     SpacesDocument,
     SpaceSpec,
+    SpacesSnapshot,
     _same,  # pyright: ignore[reportPrivateUsage]
     canonical_policy_sha256,
     carried_added_or_changed,
-    decide,
     load_yaml_spaces_doc,
     spaces_of,
     with_stored_carried,
@@ -291,8 +295,6 @@ def _describe(sp: SpaceSpec) -> str:
         else "no pinned room, so it holds each other room whose viewers all hold its roles"
     )
     parts += [_many(len(getattr(sp, key)), key) for key in _HOLDS if getattr(sp, key)]
-    if sp.agent:
-        parts.append(f"the agent {sp.agent}")
     return ", ".join(parts)
 
 
@@ -467,8 +469,8 @@ def _repo_problems(
 
 def _kept_for_agent(names: _Names, room: str, agent: str, space: str) -> str:
     return (
-        f'{names.room(room)} is kept for the agent "{agent}". Unpin that agent from the '
-        f'room, or leave the room out of the Space "{space}".'
+        f'{names.room(room)} is kept for the agent "{agent}". Unpin the agent, '
+        f'apply, then pin it again: it will answer there with what the Space "{space}" gives.'
     )
 
 
@@ -559,42 +561,6 @@ def _pin_drift(
     return lines
 
 
-def _two_pins(
-    after: Mapping[str, SpaceSpec],
-    before: Mapping[str, SpaceSpec],
-    pins: Mapping[str, space_store.Pin],
-    agents: Mapping[str, str],
-    default_agent: str | None,
-    names: _Names,
-) -> tuple[list[str], list[str]]:
-    """Rooms pinned to a named Space and to an agent other than the default. The Space's
-    pin wins (migration `0263_named_space_pins_stay`), so the agent pin is quietly
-    overruled there; a person should choose. Rooms the file pins are conflicts; rooms only
-    pinned now, which apply unpins, are listed apart. A room kept in an agent's room set is
-    already a refusal."""
-    want = {room: sp.name for sp in after.values() for room in sp.rooms}
-    now = {room: sp.name for sp in before.values() for room in sp.rooms}
-    now |= {room: pin.label for room, pin in pins.items() if pin.kind == "space"}
-    conflicts: list[str] = []
-    leaving: list[str] = []
-    for room in sorted({*want, *now}):
-        agent = agents.get(room)
-        pin = pins.get(room)
-        if not space_store.competing_pin(agent, default_agent, pin.kind if pin else None):
-            continue
-        if room in want:
-            conflicts.append(
-                f'{names.room(room)} is pinned to the Space "{want[room]}" and to the agent '
-                f'"{agent}". Unpin the agent from the room, or leave the room out of the Space.'
-            )
-        else:
-            leaving.append(
-                f'{names.room(room)} is pinned to the Space "{now[room]}" and to the agent '
-                f'"{agent}". The file does not pin it to a Space, so apply leaves the agent.'
-            )
-    return conflicts, leaving
-
-
 @dataclass(frozen=True)
 class _Plan:
     """What `apply` would write for one Spaces file, read in one moment."""
@@ -616,11 +582,7 @@ class _Plan:
     checked: bool
     """Whether the Discord facts were fresh enough to check the rooms and roles."""
     drift: list[str]
-    conflicts: list[str]
-    """Rooms the file pins to a named Space that an agent other than the default is pinned
-    to as well: a person decides which. Live apply refuses them."""
-    leaving: list[str]
-    """Rooms pinned to a named Space now, and to such an agent, that the file unpins."""
+    agent_notices: list[str]
     stale: str | None
     """Why preparing the workspace must be checked again, when it must."""
     rooms: dict[str, tuple[str, ...]]
@@ -646,11 +608,10 @@ class _Plan:
     def warnings(self) -> list[str]:
         """What live apply refuses and `--stage-only` stores anyway."""
         if self.checked:
-            return self.missing + self.conflicts
+            return self.missing
         return [
             "The rooms and roles the file names could not be checked: Daimon holds no fresh "
             "Discord facts for this workspace.",
-            *self.conflicts,
         ]
 
     def today(self) -> TenantAccessPolicy:
@@ -689,7 +650,6 @@ async def _plan(
     doc: Mapping[str, object],
     raw: StoredRawFacts | None,
     now: datetime,
-    default_agent: str | None,
 ) -> _Plan:
     repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
     current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
@@ -715,15 +675,6 @@ async def _plan(
     problems += _everyone_problems(after, guild) + carried_problems
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
-    default_agent = space_store.pin_default(status, default_agent)
-    conflicts, leaving = _two_pins(
-        after,
-        before,
-        pins,
-        await space_store.agent_pins(session, tenant_id=tenant_id),
-        default_agent,
-        names,
-    )
     return _Plan(
         tenant_id,
         base,
@@ -738,8 +689,12 @@ async def _plan(
         missing,
         facts_checked,
         _pin_drift(before, after, pins, names),
-        conflicts,
-        leaving,
+        [
+            f'The Space "{sp.name}" names the agent "{sp.agent}". '
+            "That key chooses nothing: the room's agent pin decides who answers."
+            for sp in after.values()
+            if sp.agent is not None
+        ],
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
@@ -761,7 +716,7 @@ _Have = frozenset[_Item] | None
 """What a person reaches at a place; None when Daimon cannot decide it."""
 
 NOT_COMPARED: Final = (
-    "Not compared here: which tool keys and sign-ins a person uses and a Space's agent. "
+    "Not compared here: which tool keys and sign-ins a person uses. "
     "Those depend on where preparing the workspace puts each key and "
     "on each person's own sign-ins, which this check does not evaluate."
 )
@@ -868,6 +823,7 @@ def _askers(raw: StoredRawFacts, now: datetime) -> dict[str, str]:
 class _Room:
     room: str
     viewers: int
+    data_server: str
     changes: list[tuple[int, _Change]]
     """Each distinct change, with how many of the room's viewers it is for."""
 
@@ -914,53 +870,105 @@ async def _audience_facts(
     return _AudienceFacts(hold, room_facts, public_threads, usable)
 
 
-def _facts(
-    raw: StoredRawFacts, now: datetime, policy: TenantAccessPolicy, audience: _AudienceFacts
-) -> dict[str, Any]:
-    return {
-        **raw.snapshot(now),
-        "policy": policy.model_dump(mode="json"),
-        "audience_hold": audience.hold,
-        "room_facts": audience.room_facts,
-        "public_threads": audience.public_threads,
-    }
-
-
 def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _AudienceFacts) -> _Reaches:
     """What each person reaches today and once Spaces are On, in each room they view and in
     their own place, compared item by item."""
-    today = _facts(raw, now, plan.today(), audience)
-    then = _facts(raw, now, plan.policy, audience)
+    next_progress = monotonic() + 10
 
-    def change(call: Call) -> _Change:
+    def progress(message: str) -> None:
+        nonlocal next_progress
+        now = monotonic()
+        if now >= next_progress:
+            typer.echo(message, err=True)
+            next_progress = now + 10
+
+    snapshot = SpacesSnapshot(
+        {
+            **raw.snapshot(now),
+            "audience_hold": audience.hold,
+            "room_facts": audience.room_facts,
+            "public_threads": audience.public_threads,
+        }
+    )
+    proposed = plan.policy.model_dump(mode="json")
+    today = snapshot.with_policy(plan.today().model_dump(mode="json"))
+    then = snapshot.with_policy(proposed)
+    specs = spaces_of(proposed)
+    facts = raw.facts
+    room_facts = compute_room_facts(
+        guild_id=facts.guild_id,
+        members=(
+            AudienceMember(
+                m.id,
+                frozenset(m.role_ids),
+                m.is_bot,
+                m.id == facts.owner_id,
+                m.timed_out_until is not None and m.timed_out_until > now,
+            )
+            for m in facts.members
+        ),
+        role_permissions=facts.roles,
+        channels=[
+            AudienceChannel(
+                c.id,
+                c.type,
+                c.name,
+                c.parent_id,
+                tuple(
+                    DiscordOverwrite(o.target_id, o.target_type, o.allow, o.deny)
+                    for o in c.overwrites
+                ),
+            )
+            for c in facts.channels
+        ],
+        internal_role_ids=plan.policy.internal_role_ids,
+        team_role_ids=plan.policy.team_role_ids,
+        team_room_ids=plan.policy.team_room_ids,
+    )
+
+    def change(call: Call, found: Audience) -> _Change:
         return _Change(
-            _have(decide(today, call), audience.usable),
-            _have(decide(then, call), audience.usable),
+            _have(today(call), audience.usable),
+            _have(found, audience.usable),
             audience.usable,
         )
 
     askers = _askers(raw, now)
     kinds: dict[str, list[_Kind]] = {person: [] for person in askers}
     rooms: list[_Room] = []
-    for c in raw.facts.channels:
-        if c.type in _NOT_ROOMS:
-            continue
-        readers = decide(today, Call(HELD_PATH, None, channel=c.id)).readers
+    channels = [c for c in raw.facts.channels if c.type not in _NOT_ROOMS]
+    for i, c in enumerate(channels, 1):
+        message = f"Checking room {i} of {len(channels)}."
+        readers = today(Call(HELD_PATH, None, channel=c.id)).readers
         by: dict[str | None, list[str]] = {}
         for reader in readers:
             by.setdefault(askers.get(reader, reader), []).append(reader)
         counts: dict[_Change, int] = {}
+        placements: list[Audience] = []
         for asker, group in (by or {None: []}).items():
-            found = change(Call(HELD_PATH, asker, channel=c.id))
+            progress(message)
+            call = Call(HELD_PATH, asker, channel=c.id)
+            placement = then(call)
+            placements.append(placement)
+            found = change(call, placement)
             counts[found] = counts.get(found, 0) + len(group)
             for person in group:
                 kinds.setdefault(person, []).append(found.kind)
-        rooms.append(_Room(c.id, len(readers), [(n, ch) for ch, n in counts.items()]))
+        fit = _data_server_fit(
+            placements,
+            specs,
+            signed_room=c.type in SIGNED_ROOM_TYPES,
+            excluded=c.id in plan.policy.excluded_room_ids,
+            contained=room_facts[c.id].contained if c.id in room_facts else True,
+        )
+        rooms.append(_Room(c.id, len(readers), fit, [(n, ch) for ch, n in counts.items()]))
     asked: dict[str, _Change] = {}
     private: dict[str, _Change] = {}
-    for person, asker in askers.items():
+    for i, (person, asker) in enumerate(askers.items(), 1):
+        progress(f"Checking personal access for person {i} of {len(askers)}.")
         if asker not in asked:
-            asked[asker] = change(Call(_DM_PATH, asker))
+            call = Call(_DM_PATH, asker)
+            asked[asker] = change(call, then(call))
         private[person] = asked[asker]
         kinds[person].append(private[person].kind)
     people: dict[str, _Kind] = {
@@ -970,6 +978,38 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
         for person, mine in kinds.items()
     }
     return _Reaches(rooms, private, people)
+
+
+def _data_server_fit(
+    placements: list[Audience],
+    specs: Mapping[str, SpaceSpec],
+    *,
+    signed_room: bool,
+    excluded: bool,
+    contained: bool,
+) -> str:
+    """Summarize fit after applying the draft to the current Discord facts."""
+    if not specs:
+        return "no named Space is configured"
+    if not signed_room:
+        return "unsupported room type"
+    if excluded:
+        return "excluded room"
+    if not placements[0].readers:
+        return "no human viewers"
+    if contained:
+        return "contained room"
+    opened = {name for found in placements for name in found.spaces if name in specs}
+    if not opened:
+        return placements[0].reason
+    attached = {name for name in opened if specs[name].mcp_servers}
+    if not attached:
+        return "no data server is attached"
+    if any(found.fits and attached.intersection(found.spaces) for found in placements):
+        return "fits"
+    if any(not specs[name].pinned for name in attached):
+        return "every viewer must be a staff member of a Space without pinned rooms"
+    return "a staff member of the Space must ask"
 
 
 _KIND_WORDS: Final[Mapping[_Kind, str]] = {
@@ -1032,6 +1072,10 @@ def _reach_lines(found: _Reaches, plan: _Plan, audience: _AudienceFacts, full: b
             if change.kind != "same"
         ]
         lines += _capped(said, full)
+    lines.append("Data server fit after applying this file:")
+    lines += _capped(
+        [f"{names.room(r.room)} | data server: {r.data_server}" for r in found.rooms], full
+    )
     groups: dict[_Change, list[str]] = {}
     for person, change in found.private.items():
         if change.kind != "same":
@@ -1107,6 +1151,8 @@ def _summary(plan: _Plan, found: _Reaches | None) -> list[str]:
         lines.append("- Who would reach more or less: not known (see below).")
     else:
         lines.append(f"- Rooms: {_tally([r.kind for r in found.rooms])}.")
+        fitting = sum(room.data_server == "fits" for room in found.rooms)
+        lines.append(f"- Data server fit: {fitting} fit, {len(found.rooms) - fitting} do not fit.")
         lines.append(
             "- People, across the rooms they view and their private place: "
             f"{_tally(list(found.people.values()))}."
@@ -1120,19 +1166,18 @@ async def spaces_check(
     console: Console,
     selector: TenantSelector | None,
     path: Path,
-    default_agent: str | None,
     full: bool = False,
 ) -> int:
     """Print what `apply` would change for the file at `path`; change nothing. Totals and
     refusals first, then a few examples of each list (all of them with `full`). The exit
-    code: `REFUSES` when the apply command it prints would be refused, else 0.
-    `default_agent` is the deployment's default agent, which a room may name freely."""
+    code: `REFUSES` when the apply command it prints would be refused, else 0."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
     now = datetime.now(UTC)
     async with sessions() as session:
-        plan = await _plan(session, tenant_id, doc, raw, now, default_agent)
+        plan = await _plan(session, tenant_id, doc, raw, now)
+        agent_pins = await space_store.agent_pins(session, tenant_id=tenant_id)
         audience = await _audience_facts(session, tenant_id, now)
     found = _reaches(raw, now, plan, audience) if raw is not None and raw.usable(now) else None
     refuses = bool(plan.problems) or (plan.on and bool(plan.warnings))
@@ -1155,6 +1200,8 @@ async def spaces_check(
             *[f"- {w}" for w in plan.warnings],
             "",
         ]
+    if plan.agent_notices:
+        lines += [*plan.agent_notices, ""]
     if plan.stale:
         lines += [f"Preparing this workspace for Spaces must be checked again: {plan.stale}.", ""]
     lines += [
@@ -1170,12 +1217,15 @@ async def spaces_check(
             *_capped(plan.drift, full),
             "",
         ]
-    if plan.leaving:
-        lines += [
-            "Rooms the file unpins from a Space that an agent is pinned to as well:",
-            *_capped(plan.leaving, full),
-            "",
-        ]
+    answering_agents = [
+        f'{plan.names.room(room)} is pinned to the Space "{name}"; '
+        f'the agent "{agent}" answers there.'
+        for name, rooms in plan.rooms.items()
+        for room in rooms
+        if (agent := agent_pins.get(room)) is not None
+    ]
+    if answering_agents:
+        lines += [*answering_agents, ""]
     if found is None:
         lines += [*_no_facts(plan.tenant_id), ""]
     else:
@@ -1286,14 +1336,15 @@ async def spaces_apply(
     why: str | None,
     approved_by: str | None,
     os_user: str,
-    default_agent: str | None,
 ) -> int:
     """Write the Spaces of the file at `path` as the next settings revision; that number."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
     async with policy_write_transaction(sessions, tenant_id=tenant_id) as session:
-        plan = await _plan(session, tenant_id, doc, raw, datetime.now(UTC), default_agent)
+        plan = await _plan(session, tenant_id, doc, raw, datetime.now(UTC))
+        if plan.agent_notices:
+            console.file.write("\n".join(plan.agent_notices) + "\n")
         why, approved_by = why or plan.why, approved_by or plan.approved_by
         refusal = _refusal(plan, base=base, stage_only=stage_only, why=why, approved_by=approved_by)
         if refusal is not None:
@@ -1594,7 +1645,6 @@ def spaces_check_command(
                 console=console,
                 selector=_selector(ctx, tenant, guild),
                 path=path,
-                default_agent=rt.deployment_default.agent_name,
                 full=full,
             )
 
@@ -1630,7 +1680,6 @@ def spaces_apply_command(
                 why=why,
                 approved_by=approved_by,
                 os_user=settings.cli.local_user,
-                default_agent=rt.deployment_default.agent_name,
             )
 
     run_cli(run(), console=console)

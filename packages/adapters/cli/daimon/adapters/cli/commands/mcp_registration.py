@@ -37,15 +37,27 @@ from daimon.core.erasure_wire import erasure_request_id
 from daimon.core.mcp_server_url import valid_door_url
 from daimon.core.stores.erasure_work import ErasureWorkRow
 from daimon.core.tool_safety import is_daimon_server
+from daimon.core.tool_titles import TITLE_MAX_CHARS
 from daimon_door import JsonValue, strict_json
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 from typer.core import TyperCommand
 
 _FILE_READ = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards."
-_TOOLS = "Invalid tools. List each tool once with read, write or needs_a_person."
+_FILE_SHAPE = (
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+)
+_TOOLS = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS = "Invalid cannot_undo. List each irreversible write once."
+_FROM_APPS = (
+    "Invalid from_apps. When you give it, or list a file_edit, classify every change: a write or "
+    "needs_a_person as everyday, sensitive or chat_only, and a file_edit as file. A read may be "
+    "file or facts."
+)
+_TITLES = (
+    "Invalid titles. Name a listed tool and give it at most "
+    f"{TITLE_MAX_CHARS} Latin letters, digits and plain punctuation."
+)
 _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
     "Invalid deployment choices. Check the required fields and remove unsupported fields."
@@ -110,6 +122,8 @@ class ToolDifferences:
     kinds: tuple[str, ...]
     warnings: tuple[str, ...]
     cards: tuple[str, ...]
+    app_uses: tuple[str, ...]
+    titles: tuple[str, ...]
     order_changed: bool
 
 
@@ -167,7 +181,11 @@ def read_reviewed(data: bytes) -> DoorSettings:
     except ValueError:
         raise InvalidInput(_FILE_READ) from None
     required = {"tools", "cannot_undo"}
-    if not isinstance(value, dict) or not required <= value.keys() <= required | {"cards"}:
+    if not isinstance(value, dict) or not required <= value.keys() <= required | {
+        "cards",
+        "from_apps",
+        "titles",
+    }:
         raise InvalidInput(_FILE_SHAPE)
     try:
         return DoorSettings.model_validate(value)
@@ -177,8 +195,12 @@ def read_reviewed(data: bytes) -> DoorSettings:
             raise InvalidInput(_TOOLS) from None
         if location[:1] == ("cannot_undo",):
             raise InvalidInput(_WARNINGS) from None
+        if location[:1] == ("titles",):
+            raise InvalidInput(_TITLES) from None
         if refusal := card_refusal(error):
             raise InvalidInput(refusal) from None
+        if location[:1] in ((), ("from_apps",)):
+            raise InvalidInput(_FROM_APPS) from None
         raise
 
 
@@ -246,7 +268,7 @@ def compose_entry(
     door = {
         "tools": [[name, kind] for name, kind in reviewed.tools],
         "cannot_undo": sorted(reviewed.cannot_undo),
-        **reviewed.model_dump(mode="json", include={"cards"}),
+        **reviewed.model_dump(mode="json", include={"cards", "from_apps", "titles"}),
         **{key: True for key, value in choices.items() if value is True},
     }
     element: dict[str, JsonValue] = {**outer, "door": cast("JsonValue", door)}
@@ -399,6 +421,20 @@ def registration_differences(
                 if reviewed.cards.get(name) != configured.cards.get(name)
             )
         ),
+        app_uses=tuple(
+            sorted(
+                name
+                for name in reviewed.from_apps.keys() | configured.from_apps.keys()
+                if reviewed.from_apps.get(name) != configured.from_apps.get(name)
+            )
+        ),
+        titles=tuple(
+            sorted(
+                name
+                for name in reviewed.titles.keys() | configured.titles.keys()
+                if reviewed.titles.get(name) != configured.titles.get(name)
+            )
+        ),
         order_changed=(expected.keys() == actual.keys() and tuple(expected) != tuple(actual)),
     )
 
@@ -462,6 +498,7 @@ def _entry_explanation(target: DoorServer, registration: DoorRegistration) -> st
     reads = sum(kind == "read" for _, kind in declared.tools)
     writes = sum(kind == "write" for _, kind in declared.tools)
     restricted = sum(kind == "needs_a_person" for _, kind in declared.tools)
+    edits = sum(kind == "file_edit" for _, kind in declared.tools)
     warnings = len(declared.cannot_undo)
     counts = " ".join(
         (
@@ -471,6 +508,8 @@ def _entry_explanation(target: DoorServer, registration: DoorRegistration) -> st
             "1 always needs a person."
             if restricted == 1
             else f"{restricted} always need a person.",
+            *(["1 edits a file you allow for 30 minutes."] if edits == 1 else []),
+            *([f"{edits} edit files you allow for 30 minutes."] if edits > 1 else []),
         )
     )
     status = {True: "on", False: "off"}
@@ -501,12 +540,14 @@ def _check_report(
         or differences.kinds
         or differences.warnings
         or differences.cards
+        or differences.app_uses
+        or differences.titles
         or differences.order_changed
     ):
         count = "1 tool" if len(reviewed.tools) == 1 else f"{len(reviewed.tools)} tools"
         return (
             f"Checked {count} against the reviewed file. "
-            "All names, kinds, order, warnings and cards match.\n"
+            "All names, kinds, order, warnings, cards, app uses and titles match.\n"
             f"Registration digest: {registration.digest}\n"
             f"{_OTHER_RECEIVERS}\n"
             f"{_OFFLINE_LIMIT}",
@@ -535,6 +576,8 @@ def _check_report(
         f"Changed kinds: {safe_names(differences.kinds)}\n"
         f"Changed warnings: {safe_names(differences.warnings)}\n"
         f"Changed cards: {safe_names(differences.cards)}\n"
+        f"Changed app uses: {safe_names(differences.app_uses)}\n"
+        f"Changed titles: {safe_names(differences.titles)}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n"
         f"{_OFFLINE_LIMIT}",

@@ -6,12 +6,12 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from daimon.core._models import AgentMcpCredential, WriteProof
 from daimon.core.caller_proof import (
-    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
@@ -27,21 +27,28 @@ from daimon.core.stores import mux_state
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
-from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon_door import digest
 from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
-from .test_door_decision import SECRET, SESSION_PATH, ReadSetup
+from .test_door_decision import (
+    DECLARATION_SKEW,
+    SECRET,
+    SESSION_PATH,
+    ReadSetup,
+    skewed_declaration,
+)
 from .test_door_decision import read_setup as read_setup
 from .test_signed_evidence import (
     ASKER,
     GENERAL,
     GUILD,
     OTHER,
+    TEAM,
     THREAD,
     _at,
+    _set_spaces,
     _set_tool,
     _stored_change,
 )
@@ -136,7 +143,6 @@ async def build_issuer(
             input={"name": "First"},
         ),
         "turn_ends_at": asyncio.get_running_loop().time() + 90,
-        "requester": KnownName("Garden"),
     }
 
 
@@ -146,6 +152,25 @@ async def _rows(setup: ReadSetup) -> list[WriteProofRow]:
             select(WriteProof).where(WriteProof.tenant_id == setup.room.tenant_id)
         )
         return [WriteProofRow.model_validate(row) for row in rows]
+
+
+def test_write_subject_refuses_a_file_edit(issuer):
+    from daimon.core.door_execution import ExecutionRefused, ReadPin
+    from daimon.core.door_issue import write_subject
+
+    (server,) = issuer["settings"].mcp_identity.doors
+    door = server.door.model_copy(update={"tools": (("revise", "file_edit"),)})
+    server = server.model_copy(update={"door": door})
+    with pytest.raises(ExecutionRefused, match="^invalid$"):
+        write_subject(
+            ReadPin(execution=Mock(), stamp=Mock()),
+            Mock(),
+            issuer["registration"],
+            server,
+            GUILD,
+            "revise",
+            prepare_arguments("tools", "revise", {"file": "1AbC"}),
+        )
 
 
 async def test_issue_stores_the_exact_write_and_replays_without_a_card(read_setup, issuer):
@@ -204,6 +229,90 @@ async def test_issue_stores_the_exact_write_and_replays_without_a_card(read_setu
     assert isinstance(replay, IssuedApproval)
     assert replay.row == row and replay.approval is None
     assert await _rows(read_setup) == [row]
+
+
+_GUEST_ROLE = "710000000000000091"
+
+
+async def _place_write_room(setup, *, pinned: bool) -> None:
+    await _set_spaces(
+        setup.room,
+        {
+            "north": {
+                "member_roles": [TEAM],
+                "guest_roles": [_GUEST_ROLE] if pinned else [],
+                "rooms": [GENERAL] if pinned else [],
+                "mcp_servers": ["tools"],
+            }
+        },
+        team_room_ids=(GENERAL,) if pinned else (),
+    )
+
+
+async def _invite_write_guest(setup) -> None:
+    setup.discord.server.roles[int(_GUEST_ROLE)] = 0
+    setup.discord.member(OTHER)["roles"] = [_GUEST_ROLE]
+    setup.discord.channel(GENERAL)["permission_overwrites"].append(
+        {
+            "id": OTHER,
+            "type": 1,
+            "allow": str(DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY),
+            "deny": "0",
+        }
+    )
+    await mark_material_change(setup.sessions, setup.room.tenant_id)
+
+
+@pytest.mark.parametrize("case", ["staff", "post", "later page", "press"])
+async def test_card_pages_and_press_need_a_staff_room(read_setup, issuer, case):
+    from daimon.core.door_issue import IssuedApproval, WriteAuthorityRefused, issue_approval
+    from daimon.core.stores import write_proofs as proof
+
+    await _place_write_room(read_setup, pinned=case != "staff")
+    if case == "post":
+        await _invite_write_guest(read_setup)
+    read_setup.queue()
+    result = await issue_approval(read_setup.sessions, **issuer)
+    if case == "post":
+        assert isinstance(result, Refusal)
+        assert not await _rows(read_setup)
+        return
+    assert isinstance(result, IssuedApproval) and result.apply_live is not None
+    row_id = result.row.id
+    if case == "later page":
+        read_setup.queue()
+        fragment = await result.apply_live(
+            lambda compare: proof.Post(row_id, 0, "333", False, compare=compare)
+        )
+        assert fragment.outcome is proof.Outcome.FRAGMENT_RECORDED
+        await _invite_write_guest(read_setup)
+        read_setup.queue()
+        with pytest.raises(WriteAuthorityRefused, match="^policy_denied$"):
+            await result.apply_live(lambda compare: proof.BeforePost(row_id, 1, compare=compare))
+        (stored,) = await _rows(read_setup)
+        assert not stored.card.posted and stored.card.message_ids == ("333",)
+        return
+    for event, expected in (
+        (lambda compare: proof.Post(row_id, 0, "333", True, compare=compare), proof.Outcome.POSTED),
+        (lambda compare: proof.EnableAck(row_id, compare=compare), proof.Outcome.ENABLED),
+    ):
+        read_setup.queue()
+        assert (await result.apply_live(event)).outcome is expected
+
+    def press(compare):
+        return proof.Press(
+            row_id, ASKER, GUILD, THREAD, "333", True, proof.Answer.APPROVE, compare=compare
+        )
+
+    if case == "press":
+        await _invite_write_guest(read_setup)
+        read_setup.queue()
+        with pytest.raises(WriteAuthorityRefused, match="^policy_denied$"):
+            await result.apply_live(press)
+        assert (await _rows(read_setup))[0].status == "pending"
+        return
+    read_setup.queue()
+    assert (await result.apply_live(press)).outcome is proof.Outcome.ANSWERED
 
 
 @pytest.mark.parametrize("case", ["permission", "seals", "memory"])
@@ -337,7 +446,7 @@ async def test_a_failed_access_check_asks_the_person_to_try_again(
         deadline=asyncio.get_running_loop().time() + 10,
     )
     assert isinstance(refused, Refusal)
-    assert refused.title == REFUSE_DISCORD_ACCESS_UNAVAILABLE
+    assert refused.title == REFUSE_WRITE_RETRY
 
 
 @pytest.mark.parametrize(
@@ -349,6 +458,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
     import httpx
     from anthropic import APIStatusError
     from daimon.core import mcp_vault
+    from daimon.core.door_execution import identify_read
     from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
 
     async def fail(*args, **kwargs):
@@ -360,10 +470,12 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
 
     monkeypatch.setattr(mcp_vault, "mounted_room_credential", fail)
     credential = issuer["credential"]
+    async with read_setup.sessions() as db:
+        pin, _ = await identify_read(db, facts=credential)
     (declaration,) = issuer["settings"].mcp_identity.doors
     result = await decide_room_write(
         issuer["call"],
-        host=RoomWriteHost(issuer["discord"], issuer["requester"], wait),
+        host=RoomWriteHost(issuer["discord"], wait),
         settings=issuer["settings"],
         registration=issuer["registration"],
         declaration=declaration,
@@ -374,7 +486,7 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
             account_id=str(credential.account_id),
             authorization_id="approval",
         ),
-        pin=credential,
+        pin=pin.execution,
         asker_user_id=ASKER,
         owner=issuer["owner"],
         snapshot=read_setup.snapshot,
@@ -383,6 +495,80 @@ async def test_only_a_temporary_credential_failure_asks_to_try_again(
         clock=read_setup.clock.now,
     )
     assert not result.allow and result.deny_message == message
+
+
+@pytest.mark.parametrize("promoted", [False, True], ids=["changed-card", "read-becomes-write"])
+async def test_room_write_pause_uses_the_changed_declaration(
+    read_setup, issuer, monkeypatch, promoted
+):
+    from daimon.core import door_decision, mcp_vault
+    from daimon.core.turn.approvals import RoomWriteHost, decide_room_write
+    from daimon.core.turn.posture import ToolConfirmationResult
+
+    from .test_door_decision import _dispatch, _refused, changed_declaration
+
+    pin = (await _dispatch(read_setup, door_decision)).pin.execution
+    settings = skewed_declaration(issuer["settings"], "card-words")
+    tool = "read" if promoted else "revise"
+    if promoted:
+        (declaration,) = settings.mcp_identity.doors
+        door = declaration.door.model_dump(mode="json")
+        door["tools"][0] = ["read", "write"]
+        door["cards"]["read"] = door["cards"]["revise"]
+        settings = changed_declaration(settings, door=door)
+    (registration,) = eligible_door_registrations(settings)
+    assert registration.digest != read_setup.snapshot.declared_receivers[0].digest
+    (declaration,) = settings.mcp_identity.doors
+    if promoted:
+        await _refused(
+            read_setup, door_decision, "access", settings=settings, registration=registration
+        )
+
+    credential = issuer["credential"]
+    mounted = []
+
+    async def mounted_credential(client, **options):
+        mounted.append(options["url"])
+        read_setup.queue()
+        return credential
+
+    waited = []
+    answer = ToolConfirmationResult(allow=False, deny_message="Answered the card.")
+
+    async def wait(issued, live_declaration, stopped):
+        assert isinstance(issued.approval, ThreadApproval)
+        assert live_declaration == declaration
+        waited.append(issued.row)
+        return answer
+
+    monkeypatch.setattr(mcp_vault, "mounted_room_credential", mounted_credential)
+    await _set_tool(read_setup.room, f"tools/{tool}", "ask")
+    result = await decide_room_write(
+        issuer["call"].model_copy(update={"tool_name": tool}),
+        host=RoomWriteHost(issuer["discord"], wait),
+        settings=settings,
+        registration=registration,
+        declaration=declaration,
+        sessions=read_setup.sessions,
+        client=issuer["client"],
+        scope=resource_scope(
+            tenant_id=str(credential.tenant_id),
+            account_id=str(credential.account_id),
+            authorization_id="approval",
+        ),
+        pin=pin,
+        asker_user_id=ASKER,
+        owner=issuer["owner"],
+        snapshot=read_setup.snapshot,
+        stopped=asyncio.Event(),
+        turn_ends_at=issuer["turn_ends_at"],
+        clock=read_setup.clock.now,
+    )
+    assert result == answer
+    assert mounted == [read_setup.snapshot.declared_receivers[0].local_url]
+    (row,) = waited
+    assert await _rows(read_setup) == [row]
+    assert row.evidence.attachment.registration_digest == registration.digest
 
 
 async def test_guest_visibility_refuses_with_a_reason_and_no_values(read_setup, issuer):
@@ -426,14 +612,10 @@ async def test_deny_wins_over_ask(read_setup, issuer, denial):
     ]
 
 
-@pytest.mark.parametrize("case", ["missing-name", "unlabelled-argument"])
-async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer, case):
+async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer):
     from daimon.core.door_issue import issue_approval
 
-    if case == "missing-name":
-        issuer["requester"] = None
-    else:
-        issuer["call"] = issuer["call"].model_copy(update={"input": {"unlabelled": "example"}})
+    issuer["call"] = issuer["call"].model_copy(update={"input": {"unlabelled": "example"}})
     with capture_logs() as logs:
         result = await issue_approval(read_setup.sessions, **issuer)
     assert isinstance(result, Refusal)
@@ -441,36 +623,6 @@ async def test_unshowable_card_leaves_no_pending_row(read_setup, issuer, case):
     assert [entry["reason"] for entry in logs if entry["event"] == "door.approval_refused"] == [
         "card_unshowable"
     ]
-
-
-@pytest.mark.parametrize(
-    ("requester", "cached", "expected"),
-    [
-        (KnownName("Fresh Name"), None, "Fresh Name"),
-        (KnownName("Fresh Name"), KnownName("Old Name"), "Fresh Name"),
-        (KnownName("\u200b", "Fresh Handle"), KnownName("Old Name"), "Fresh Handle"),
-        (None, KnownName("Stored Name"), "Stored Name"),
-    ],
-)
-async def test_issue_uses_current_requester_with_cache_fallback(
-    read_setup, issuer, requester, cached, expected
-):
-    from daimon.core.door_issue import IssuedApproval, issue_approval
-
-    if cached is not None:
-        async with read_setup.sessions.begin() as writer:
-            await upsert_user_names(
-                writer,
-                tenant_id=read_setup.room.tenant_id,
-                platform="discord",
-                names={ASKER: cached},
-            )
-    read_setup.queue()
-    result = await issue_approval(read_setup.sessions, **(issuer | {"requester": requester}))
-    assert isinstance(result, IssuedApproval)
-    assert isinstance(result.approval, ThreadApproval)
-    (line,) = [line for line in result.approval.card.lines if line.label == "Requester"]
-    assert line.value.rows == (f"┃ {expected}",)
 
 
 @pytest.mark.parametrize(("case", "reason"), [("connection", "changed"), ("read-only", "access")])
@@ -503,9 +655,9 @@ async def test_issue_requires_the_installed_write_without_connection_conflict(
     ]
 
 
-@pytest.mark.parametrize("ends", [False, True], ids=["shorten-timeout", "ends-during-read"])
+@pytest.mark.parametrize("bound", ["turn", "credential", "ends-during-read"])
 async def test_issue_measures_turn_time_left_after_provider_read(
-    read_setup, issuer, monkeypatch, ends
+    read_setup, issuer, monkeypatch, bound
 ):
     from daimon.core.door_issue import IssuedApproval, issue_approval
 
@@ -513,17 +665,19 @@ async def test_issue_measures_turn_time_left_after_provider_read(
     now = loop.time()
     monkeypatch.setattr(loop, "time", lambda: now)
     issuer["turn_ends_at"] = now + 10
+    if bound == "credential":
+        issuer["credential"] = replace(issuer["credential"], expires_at=_at(8))
 
     async def advance(request):
         nonlocal now
         if request.url.path == SESSION_PATH:
-            now += 11 if ends else 4
+            now += 11 if bound == "ends-during-read" else 4
 
     read_setup.interleave = advance
     read_setup.queue()
     with capture_logs() as logs:
         result = await issue_approval(read_setup.sessions, **issuer)
-    if ends:
+    if bound == "ends-during-read":
         assert isinstance(result, Refusal)
         assert [entry["reason"] for entry in logs if entry["event"] == "door.approval_refused"] == [
             "expired"
@@ -531,7 +685,9 @@ async def test_issue_measures_turn_time_left_after_provider_read(
         assert await _rows(read_setup) == []
     else:
         assert isinstance(result, IssuedApproval)
-        assert result.row.expires_at == _at(9)
+        expected = issuer["credential"].expires_at if bound == "credential" else _at(9)
+        assert result.row.expires_at == expected
+        assert result.hold_until == expected
 
 
 async def test_renewed_credential_cannot_reuse_the_original_approval(read_setup, issuer):
@@ -652,6 +808,8 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     from daimon.core.stores import write_proofs
 
     issuer["call"].input["name"] = 1
+    if case in {"success", "guest"}:
+        await _place_write_room(read_setup, pinned=case == "guest")
     read_setup.queue()
     result = await issue_approval(read_setup.sessions, **issuer)
     assert isinstance(result, IssuedApproval)
@@ -685,16 +843,7 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     elif case == "denied":
         await _set_tool(read_setup.room, "tools/revise", "deny")
     elif case == "guest":
-        read_setup.discord.member(OTHER)["roles"] = []
-        read_setup.discord.channel(GENERAL)["permission_overwrites"].append(
-            {
-                "id": OTHER,
-                "type": 1,
-                "allow": str(DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY),
-                "deny": "0",
-            }
-        )
-        await mark_material_change(read_setup.sessions, read_setup.room.tenant_id)
+        await _invite_write_guest(read_setup)
     elif case == "permission":
         await _stored_change(read_setup.room, agent_rules={"reader": {"runs_in": []}})
     elif case == "seals":
@@ -742,6 +891,49 @@ async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
     await settle_write(read_setup.sessions, claimed.row, resolution)
     assert (await _rows(read_setup))[0].status == ("done" if case == "success" else "unconfirmed")
     assert isinstance(await claim(), Refusal)
+
+
+@pytest.mark.parametrize("case", DECLARATION_SKEW)
+async def test_write_claim_follows_the_live_declaration(read_setup, issuer, case):
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_send import ClaimedWrite, claim_write
+
+    settings = skewed_declaration(issuer["settings"], case)
+    (registration,) = eligible_door_registrations(settings)
+    assert registration.digest != read_setup.snapshot.declared_receivers[0].digest
+
+    # For allowed changes, issue the card under the live declaration with the old
+    # installation. For removal, the card was approved before the agent lost access.
+    if case != "remove-agent":
+        issuer.update(settings=settings, registration=registration)
+    read_setup.queue()
+    approval = await issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(approval, IssuedApproval)
+    await approve_write(read_setup, approval.row)
+
+    if case != "remove-agent":
+        read_setup.queue()
+    with capture_logs() as logs:
+        claim = await claim_write(
+            read_setup.sessions,
+            settings=settings,
+            discord=issuer["discord"],
+            client=issuer["client"],
+            credential=issuer["credential"],
+            registration=registration,
+            tool="revise",
+            arguments=prepare_arguments("tools", "revise", issuer["call"].input),
+            deadline=asyncio.get_running_loop().time() + 60,
+        )
+    if case == "remove-agent":
+        assert isinstance(claim, Refusal)
+        assert any(
+            row["event"] == "door.write_refused" and row["reason"] == "access" for row in logs
+        )
+        assert (await _rows(read_setup))[0].claimed_at is None
+    else:
+        assert isinstance(claim, ClaimedWrite)
+        assert claim.row.id == approval.row.id
 
 
 async def test_claim_dispatch_uses_the_lease_renewed_during_the_provider_read(read_setup, issuer):

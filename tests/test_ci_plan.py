@@ -1,13 +1,19 @@
 """scripts/ci/plan.py: which CI jobs a change runs and what a staging deploy refreshes."""
 
 import ast
+import fnmatch
 import functools
 import importlib.util
+import io
 import itertools
 import json
 import os
+import re
 import shlex
 import subprocess
+import sys
+import tokenize
+import tomllib
 from pathlib import Path
 from typing import Any, cast
 
@@ -58,6 +64,8 @@ def _ci() -> dict[str, Any]:
         ("packages/core/daimon/core/_models.py", "migrations"),
         ("alembic.ini", "migrations"),
         ("tests/test_ci_plan.py", "repo"),
+        ("scripts/check_probe_line.py", "repo"),
+        ("scripts/nightly_probes.py", "repo"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
@@ -70,6 +78,9 @@ def _ci() -> dict[str, Any]:
         ("apps/harness/README.md", "tooling"),
         (".gitignore", "tooling"),
         ("LICENSE", "prose"),
+        ("README.md", "prose"),
+        ("AGENTS.md", "repo"),
+        ("CONTRIBUTING.md", "repo"),
         ("apps/report-host/src/report_host/app.py", "report-host"),
         ("apps/compute-session/src/compute_session/server.py", "compute-session"),
         ("apps/compute-session/README.md", "tooling"),
@@ -77,6 +88,11 @@ def _ci() -> dict[str, Any]:
         ("uv.lock", "all"),
         (".github/workflows/ci.yml", "all"),
         ("scripts/ci/plan.py", "all"),
+        ("scripts/lint_anti_patterns.sh", "repo"),
+        ("scripts/check_test_patches.py", "repo"),
+        ("scripts/never_patch.txt", "repo"),
+        ("scripts/ci/tests_ran.py", "repo"),
+        ("scripts/ci/tests_changed.py", "repo"),
         ("newfile", "all"),
     ],
 )
@@ -193,7 +209,7 @@ _DOOR_SUITES = {"door", "door-standalone", "core", "mcp", "lint"}
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"image-daimon"}),
+        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"discord", "image-daimon"}),
         ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", _DOOR_SUITES),
         ("docs/examples/fastmcp_server.py", _DOOR_SUITES),
     ],
@@ -220,7 +236,9 @@ def test_jobs_match_ci_yml() -> None:
     selected = {
         "changes",
         "conventions",
+        "tests-changed",
         "journeys-offline",
+        "tests-ran",
         "docker-publish-candidate",
         "staging-quiet",
         "deploy-gcp",
@@ -685,3 +703,458 @@ def test_every_test_folder_has_a_destination() -> None:
     assert not unrun, f"no CI job runs {unrun}"
     named = sorted(p for p in _NOT_IN_CI if p not in units or _run(p, destinations))
     assert not named, f"named as not run, but gone or run: {named}"
+
+
+#: Test files no pytest run in ci.yml reaches, and why. Tests marked `contract` are
+#: contract.yml's, which a person starts.
+_FILES_NOT_IN_CI: dict[str, str] = {
+    "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py": (
+        "a script, not pytest: the lint job runs it"
+    ),
+    "tests/judge/test_manual.py": "replays recorded transcripts through a paid judge, by hand",
+    "tests/platform_contract/test_platform_validators.py": (
+        "sends payloads to the real Slack and Discord with QA bot tokens, by hand"
+    ),
+}
+
+
+def _decorator(node: ast.expr) -> ast.expr:
+    return node.func if isinstance(node, ast.Call) else node
+
+
+def _marks(node: ast.expr) -> set[str]:
+    """Read the mark itself, leaving decorator arguments to pytest."""
+    if isinstance(node, ast.List | ast.Tuple):
+        return set().union(*(_marks(item) for item in node.elts))
+    mark = _decorator(node)
+    if (
+        isinstance(mark, ast.Attribute)
+        and isinstance(mark.value, ast.Attribute)
+        and mark.value.attr == "mark"
+    ):
+        return {mark.attr}
+    return set()
+
+
+def _scope_marks(body: list[ast.stmt]) -> set[str]:
+    marks: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if node.value is not None and any(
+            isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets
+        ):
+            marks = _marks(node.value)
+    return marks
+
+
+def _is_fixture(node: ast.expr) -> bool:
+    decorator = _decorator(node)
+    if isinstance(decorator, ast.Name):
+        return decorator.id == "fixture"
+    return isinstance(decorator, ast.Attribute) and decorator.attr == "fixture"
+
+
+def _test_marks(body: list[ast.stmt], inherited: set[str]) -> list[set[str]]:
+    return [
+        inherited.union(*(_marks(d) for d in node.decorator_list))
+        for node in body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test")
+        and not any(_is_fixture(d) for d in node.decorator_list)
+    ]
+
+
+@functools.cache
+def _deselected_marks() -> set[str]:
+    """The marks the default pytest options leave out, bar `contract`: contract.yml runs those."""
+    options = tomllib.loads((_ROOT / "pyproject.toml").read_text())
+    addopts = options["tool"]["pytest"]["ini_options"]["addopts"]
+    return set(re.findall(r"\bnot (\w+)", addopts)) - {"contract"}
+
+
+def _why_not_run(path: str, text: str, destinations: set[str], slow: set[str]) -> str | None:
+    """Why no CI job runs a test of this file; None when one does."""
+    unlisted = None if _run(path, destinations) else "no ci.yml job names its folder"
+    if "pytestmark" not in text and _has_undecorated_test(text):
+        return unlisted
+
+    hidden = _deselected_marks() - ({"slow"} if _run(path, slow) else set())
+    tree = ast.parse(text)
+    whole = _scope_marks(tree.body)
+    tests = _test_marks(tree.body, whole)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            class_marks = whole.union(
+                _scope_marks(node.body), *(_marks(d) for d in node.decorator_list)
+            )
+            tests.extend(_test_marks(node.body, class_marks))
+    if not tests:
+        return "holds no test"
+    if unlisted:
+        return unlisted
+    if all(marks & hidden for marks in tests):
+        return _DESELECTED
+    return None
+
+
+def _has_undecorated_test(text: str) -> bool:
+    """Fast path for a top-level test with no decorators."""
+    decorated = False
+    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+    for token in tokens:
+        if token.start[1] != 0:
+            continue
+        word = token.string
+        if word == "async":
+            word = next(tokens).string
+        if word == "def":
+            if next(tokens).string.startswith("test") and not decorated:
+                return True
+            decorated = False
+        elif word == "class":
+            decorated = False
+        elif word == "@":
+            decorated = True
+    return False
+
+
+def _slow_targets(jobs: dict[str, Any]) -> set[str]:
+    return {
+        Path(target).as_posix()
+        for job in jobs.values()
+        for step in job.get("steps", [])
+        for command in pytest_runs(step.get("run", ""))
+        if _selects_slow(command)
+        for target in pytest_targets(command)
+    }
+
+
+def _selects_slow(command: str) -> bool:
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        # The pytest fragment can end with the closing quote of a shell script.
+        words = shlex.split(command.rstrip().removesuffix("'").removesuffix('"'))
+    return any(word in {"-mslow", "-m=slow"} for word in words) or any(
+        option == "-m" and value.strip() == "slow" for option, value in itertools.pairwise(words)
+    )
+
+
+_DESELECTED = "every test has a mark the default options leave out, and no ci.yml run asks for it"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            '@pytest.mark.parametrize("n", [1, pytest.param(100, marks=pytest.mark.slow)])\n'
+            "def test_sizes(n): ...",
+            None,
+            id="parameter-mark",
+        ),
+        pytest.param(
+            "@pytest.mark.slow()\nclass TestGroup:\n    async def test_case(self): ...",
+            _DESELECTED,
+            id="class-mark",
+        ),
+        pytest.param(
+            "pytestmark: list[pytest.MarkDecorator] = [pytest.mark.slow]\ndef test_case(): ...",
+            _DESELECTED,
+            id="annotated-list",
+        ),
+        pytest.param(
+            "pytestmark: pytest.MarkDecorator = pytest.mark.slow\ndef test_case(): ...",
+            _DESELECTED,
+            id="annotated-single",
+        ),
+        pytest.param(
+            "@pytest.fixture()\ndef test_client(): ...\n@pytest.mark.slow\ndef test_actual(): ...",
+            _DESELECTED,
+            id="fixture",
+        ),
+        pytest.param(
+            "@pytest.mark.slow\ndef test_actual():\n    def test_helper(): ...",
+            _DESELECTED,
+            id="nested-helper",
+        ),
+        pytest.param(
+            "class Helper:\n    def test_helper(self): ...\n"
+            "@pytest.mark.slow\ndef test_actual(): ...",
+            _DESELECTED,
+            id="non-test-class",
+        ),
+        pytest.param("# def test_old(): ...", "holds no test", id="comment-only"),
+        pytest.param('"""\ndef test_example(): ...\n"""', "holds no test", id="docstring-only"),
+    ],
+)
+def test_why_not_run_uses_collected_functions_and_their_marks(
+    source: str, expected: str | None
+) -> None:
+    assert _why_not_run("tests/unit/test_sample.py", source, {"tests/unit"}, set()) == expected
+
+
+@pytest.mark.parametrize("option", ["-m 'slow'", '-m "slow"', "-mslow", "-m=slow"])
+def test_slow_target_understands_shell_spellings(option: str) -> None:
+    jobs = {"tests": {"steps": [{"run": f"uv run pytest {option} tests/unit"}]}}
+    assert _slow_targets(jobs) == {"tests/unit"}
+
+
+def test_a_slow_run_of_a_folder_covers_its_files() -> None:
+    path = "tests/unit/test_sample.py"
+    source = "pytestmark = pytest.mark.slow\ndef test_case(): ..."
+    assert _why_not_run(path, source, {"tests"}, {"tests/unit"}) is None
+
+
+def test_lint_job_runs_the_artifact_self_test() -> None:
+    path = "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py"
+    assert path in _FILES_NOT_IN_CI
+    assert any(path in step.get("run", "").split() for step in _ci()["lint"]["steps"])
+
+
+def test_every_test_file_is_run_or_named() -> None:
+    """The folder test above cannot see an empty file or one whose tests are all deselected.
+    Delete the file, name it in a run, or name it above with its reason."""
+    listed = subprocess.run(
+        ["git", "-C", str(_ROOT), "ls-files", "-co", "--exclude-standard", "*test_*.py"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    files = {p for p in listed if Path(p).name.startswith("test_") and (_ROOT / p).is_file()}
+    slow = _slow_targets(_ci())
+    destinations = _destinations()
+    unrun = {
+        path: why
+        for path in sorted(files - set(_FILES_NOT_IN_CI))
+        if (why := _why_not_run(path, (_ROOT / path).read_text(), destinations, slow))
+    }
+    assert not unrun, "no CI job runs these:\n" + "\n".join(f"{p}: {w}" for p, w in unrun.items())
+    named = sorted(
+        path
+        for path in _FILES_NOT_IN_CI
+        if path not in files
+        or not _why_not_run(path, (_ROOT / path).read_text(), destinations, slow)
+    )
+    assert not named, f"named as not run, but gone or run: {named}"
+
+
+_ran_spec = importlib.util.spec_from_file_location("tests_ran", _ROOT / "scripts/ci/tests_ran.py")
+assert _ran_spec and _ran_spec.loader
+tests_ran = importlib.util.module_from_spec(_ran_spec)
+_ran_spec.loader.exec_module(tests_ran)
+
+
+def test_the_final_check_waits_for_every_job_that_reports_tests() -> None:
+    jobs = _ci()
+    reporting = {
+        name
+        for name, job in jobs.items()
+        for step in job.get("steps", [])
+        if str(step.get("with", {}).get("name", "")).endswith("-junit")
+    }
+    assert set(jobs["tests-ran"]["needs"]) == {"changes"} | reporting
+    assert jobs["tests-ran"]["if"] == "${{ !cancelled() }}"
+    assert "tests-ran" not in jobs["deploy-gcp"]["needs"]
+
+
+def test_junit_uploads_require_a_fresh_report_on_reruns() -> None:
+    uploads = [
+        step["with"]
+        for job in _ci().values()
+        for step in job.get("steps", [])
+        if str(step.get("with", {}).get("name", "")).endswith("-junit")
+    ]
+    assert uploads
+    assert [
+        upload["name"]
+        for upload in uploads
+        if upload.get("overwrite") is not True or upload.get("if-no-files-found") != "error"
+    ] == []
+
+
+def test_each_ci_pytest_run_uploads_its_own_report() -> None:
+    for name, job in _ci().items():
+        steps = job.get("steps", [])
+        paths = [
+            step["with"]["path"]
+            for step in steps
+            if str(step.get("with", {}).get("name", "")).endswith("-junit")
+        ]
+        reports = set()
+        for step in steps:
+            for command in pytest_runs(step.get("run", "")):
+                found = re.search(r"--junitxml=([^'\n]+?\.xml)", command)
+                assert found, (name, command)
+                report = Path(found[1]).name
+                assert report not in reports, (name, report)
+                suite = re.fullmatch(r"matrix\.suite == '([\w-]+)'", step.get("if", ""))
+                assert any(
+                    fnmatch.fnmatchcase(
+                        report, path.replace("${{ matrix.suite }}", suite[1]) if suite else path
+                    )
+                    for path in paths
+                ), (name, report)
+                reports.add(report)
+        if name == "door-standalone":
+            assert "door-standalone-unicode.xml" in reports
+
+
+def _junit(root: Path, reports: dict[str, tuple[int, int]]) -> Path:
+    # Synthetic pytest XML. The artifact name identifies the suite or shard.
+    for name, (tests, skipped) in reports.items():
+        folder = root / f"{name}-junit"
+        folder.mkdir()
+        (folder / f"{name}.xml").write_text(
+            f'<testsuites><testsuite tests="{tests}" skipped="{skipped}"/></testsuites>'
+        )
+    return root
+
+
+@pytest.mark.parametrize(
+    ("paths", "results", "reports", "expected"),
+    [
+        (["README.md"], {}, {"door": (9, 0)}, []),
+        (["README.md"], {}, {"door": (9, 9)}, ["door was selected and ran no test"]),
+        (["README.md"], {}, {"door": (1, 2)}, ["door was selected and ran no test"]),
+        (["README.md"], {}, {}, ["door was selected and ran no test"]),
+        (["README.md"], {"pytest-light": "cancelled"}, {"door": (9, 0)},
+         ["pytest-light was selected and ended cancelled"]),
+        (["README.md"], {"pytest-db": "skipped"}, {"door": (9, 0)}, []),
+        (["README.md"], {"changes": "failure"}, {},
+         ["changes ended failure, so nobody knows which tests were needed"]),
+        (["packages/core/tests/test_x.py"], {}, None, []),
+        (["packages/core/tests/test_x.py"], {}, {"core-shard-0": (0, 0)}, []),
+        (["packages/core/tests/test_x.py"], {}, {"core-shard-0": (0, 0), "core-shard-1": (0, 0)},
+         ["core was selected and ran no test"]),
+        (["packages/core/tests/test_x.py"], {}, {"mux-standalone": (4, 4)},
+         ["mux-standalone was selected and ran no test"]),
+    ],
+    ids=["docs-only", "all-skipped", "negative-count", "no-report", "cancelled", "not-selected", "changes-failed", "everything",
+         "one-empty-part", "every-part-empty", "standalone"],
+)  # fmt: skip
+def test_selected_tests_must_succeed_and_run(
+    tmp_path: Path,
+    paths: list[str],
+    results: dict[str, str],
+    reports: dict[str, tuple[int, int]] | None,
+    expected: list[str],
+) -> None:
+    needs: dict[str, Any] = {name: {"result": "success"} for name in _ci()["tests-ran"]["needs"]}
+    needs["changes"]["outputs"] = plan.plan_tests(paths)
+    needs |= {name: {"result": result} for name, result in results.items()}
+    full = {
+        "core-shard-0": (3, 1), "core-shard-1": (5, 0), "mcp-shard-0": (1, 0), "slack-shard-0": (1, 0),
+        "teams-shard-0": (1, 0), "web-shard-0": (1, 0), "parity-shard-0": (1, 0),
+        "simulated-shard-0": (1, 0), "recorded-shard-0": (1, 0), "discord-shard-1": (1, 0),
+        "staging-config-enabled": (1, 0), "journeys-mux": (1, 0), "mux": (1, 0),
+        "mux-standalone": (1, 0), "compute-session": (1, 0), "door": (1, 0),
+        "image-smoke": (1, 0),
+    }  # fmt: skip
+    given = (reports or {}) if paths == ["README.md"] else full | (reports or {})
+    counts, errors = tests_ran.ran(_junit(tmp_path, given))
+    assert errors == [
+        f"{name}-junit/{name}.xml ran no test"
+        for name, (tests, skipped) in sorted(given.items())
+        if tests <= skipped and "-shard-" not in name
+    ]
+    assert tests_ran.problems(needs, counts) == expected
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["several-artifacts", "lone-artifact"])
+@pytest.mark.parametrize("skipped", [0, 2], ids=["ran", "all-skipped"])
+def test_reports_in_one_artifact_count_toward_the_same_suite(
+    tmp_path: Path, flat: bool, skipped: int
+) -> None:
+    folder = tmp_path if flat else tmp_path / "report-host-junit"
+    folder.mkdir(exist_ok=True)
+    (folder / "report-host.xml").write_text('<testsuite tests="4" skipped="1"/>')
+    browser = folder / "report-host-browser.xml"
+    browser.write_text(f'<testsuite tests="2" skipped="{skipped}"/>')
+    counts, errors = tests_ran.ran(tmp_path)
+    assert counts == {"report-host": 5 - skipped}
+    assert errors == ([f"{browser.relative_to(tmp_path)} ran no test"] if skipped else [])
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["several-artifacts", "lone-artifact"])
+def test_door_unicode_report_counts_toward_standalone(tmp_path: Path, flat: bool) -> None:
+    folder = tmp_path if flat else tmp_path / "door-standalone-junit"
+    folder.mkdir(exist_ok=True)
+    (folder / "door-standalone.xml").write_text('<testsuite tests="4" skipped="1"/>')
+    (folder / "door-standalone-unicode.xml").write_text('<testsuite tests="18" skipped="0"/>')
+    counts, errors = tests_ran.ran(tmp_path)
+    assert counts == {"door-standalone": 21}
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("with_report", "lines"),
+    [(False, ["no tests selected"]), (True, ["door: 8", "8 tests ran"])],
+    ids=["nothing-selected", "lone-door-artifact"],
+)
+def test_tests_ran_cli_reports_totals_in_the_job_summary(
+    tmp_path: Path, with_report: bool, lines: list[str]
+) -> None:
+    # The downloader writes a lone artifact directly to the target directory.
+    outputs = {"suites": "[]", "jobs": "[]"}
+    if with_report:
+        (tmp_path / "door.xml").write_text('<testsuite tests="9" skipped="1"/>')
+        outputs = plan.plan_tests(["README.md"])
+    summary = tmp_path / "summary.md"
+    summary.write_text("Earlier summary\n")
+    needs = {
+        "changes": {"result": "success", "outputs": outputs},
+        "pytest-light": {"result": "success" if with_report else "skipped"},
+    }
+    result = subprocess.run(
+        [sys.executable, str(_ROOT / "scripts/ci/tests_ran.py"), str(tmp_path)],
+        env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == lines
+    assert summary.read_text().splitlines() == ["Earlier summary", *(f"- {line}" for line in lines)]
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        "<testsuites><testsuite",
+        "",
+        '<testsuites><testsuite tests="3"/><testsuite tests="invalid"/></testsuites>',
+    ],
+    ids=["truncated", "empty", "non-numeric"],
+)
+def test_tests_ran_cli_reports_bad_xml_alongside_other_findings(tmp_path: Path, xml: str) -> None:
+    # Synthetic reports, including a bad file that sorts before the valid one.
+    (tmp_path / "bad.xml").write_text(xml)
+    (tmp_path / "door.xml").write_text('<testsuite tests="9" skipped="1"/>')
+    summary = tmp_path / "summary.md"
+    needs = {
+        "changes": {
+            "result": "success",
+            "outputs": {"jobs": '["pytest-light", "pytest-db"]', "suites": '["door", "core"]'},
+        },
+        "pytest-light": {"result": "success"},
+        "pytest-db": {"result": "skipped"},
+    }
+    result = subprocess.run(
+        [sys.executable, str(_ROOT / "scripts/ci/tests_ran.py"), str(tmp_path)],
+        env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stderr == ""
+    assert result.stdout.splitlines()[:2] == ["door: 8", "8 tests ran"]
+    for finding in ("bad.xml", "pytest-db was selected and ended skipped"):
+        assert any(
+            line.startswith("::error ") and finding in line for line in result.stdout.splitlines()
+        )
+        assert finding in summary.read_text()

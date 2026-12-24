@@ -20,23 +20,15 @@ from typing import Any
 import httpx
 import structlog
 from cryptography.fernet import MultiFernet
+from daimon.adapters.mcp.company_data_changes import ChangeDesk
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
-from daimon.adapters.mcp.hub.personal import (
-    BindableHubOAuthProxy,
-    HubPlatform,
-    PersonalBinding,
-    PersonalOAuth,
-    PersonalProvider,
-    PersonalResource,
-    Sessions,
-    configured_root,
-    personal_resource,
-)
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
 from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.adapters.mcp.tools.hub import register_hub_tools
 from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
@@ -45,14 +37,12 @@ from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import Platform
-from daimon_door import digest
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import AuthProvider
 from fastmcp.server.auth.oauth_proxy import OAuthProxy
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from key_value.aio.protocols import AsyncKeyValue
-from key_value.aio.wrappers.prefix_collections import PrefixCollectionsWrapper
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -87,38 +77,51 @@ class HubPagesMiddleware(Middleware):
         return tools
 
 
+_CHANGES = (
+    " An answer can carry changes to company data that wait for the person. Nothing has changed "
+    "until the person confirms one; each says how. The tools for a change take its request, not a "
+    "daimon_id."
+)
+
+
 def build_hub_app(
     *,
     platform: Platform,
     runtime: McpRuntime,
     auth: AuthProvider,
     billing_config: BillingConfig | None,
+    desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> FastMCP:
+    if platform != "discord":
+        desk = None
+        files = None
     mcp = FastMCP(
         name=f"daimon-{platform}",
         auth=auth,
         instructions=(
             "Every daimon reachable here belongs to a chat space. "
             "Call list_daimons first; every other tool takes a daimon_id from that list."
+            + (_CHANGES if desk is not None else "")
         ),
     )
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
-    register_hub_tools(mcp, runtime, billing_config=billing_config)
+    register_hub_tools(mcp, runtime, billing_config=billing_config, desk=desk, files=files)
     return mcp
 
 
 def _platform_provider(
     *,
     settings: Settings,
-    sessionmaker: Sessions,
+    sessionmaker: async_sessionmaker[AsyncSession],
     storage: AsyncKeyValue,
     signing_key: bytes,
     app_root_url: str,
-    platform: HubPlatform,
+    platform: Platform,
     http_client: httpx.AsyncClient | None = None,
-) -> BindableHubOAuthProxy:
+) -> OAuthProxy:
     hub = settings.hub
     if platform == "slack":
         provider_type = SlackHubProvider
@@ -127,7 +130,7 @@ def _platform_provider(
         provider_type = DaimonDiscordProvider
         client_id, secret = hub.discord_client_id, hub.discord_client_secret
     if client_id is None or secret is None:
-        raise RuntimeError("personal OAuth assembly mismatch")
+        raise RuntimeError(f"{platform} hub sign-in is not configured")
     return provider_type(
         client_id=client_id,
         client_secret=secret.get_secret_value(),
@@ -143,12 +146,12 @@ def _platform_provider(
 def _providers(
     *,
     settings: Settings,
-    sessionmaker: Sessions,
+    sessionmaker: async_sessionmaker[AsyncSession],
     hub_kv: AsyncKeyValue,
     signing_key: bytes,
     app_root_url: str,
 ) -> list[tuple[Platform, AuthProvider]]:
-    configured: tuple[tuple[HubPlatform, bool], ...] = (
+    configured: tuple[tuple[Platform, bool], ...] = (
         ("slack", settings.hub.slack_configured),
         ("discord", settings.hub.discord_configured),
     )
@@ -169,66 +172,6 @@ def _providers(
     ]
 
 
-def build_personal_oauth(
-    *,
-    settings: Settings,
-    sessionmaker: Sessions,
-    hub_kv: AsyncKeyValue,
-    signing_key: bytes,
-    app_root_url: str,
-    platform: HubPlatform,
-    ordinary: OAuthProxy,
-    http_client: httpx.AsyncClient,
-    resources: Sequence[PersonalResource],
-) -> PersonalOAuth:
-    root = configured_root(app_root_url, platform)
-    ordinary.get_routes(mcp_path=HUB_MCP_PATH)
-    if (
-        ordinary.jwt_issuer.issuer != f"{root}/{platform}"
-        or ordinary.jwt_issuer.audience != f"{root}/{platform}{HUB_MCP_PATH}"
-    ):
-        raise RuntimeError("personal OAuth assembly mismatch")
-
-    seen: set[str] = set()
-    for resource in resources:
-        if resource != personal_resource(root, platform, resource.workspace_id, resource.server):
-            raise ValueError("invalid personal resource")
-        if resource.url in seen:
-            raise ValueError("duplicate personal resource")
-        seen.add(resource.url)
-
-    providers: list[PersonalProvider] = []
-    for resource in resources:
-        storage = PrefixCollectionsWrapper(
-            hub_kv_for(hub_kv, platform=platform), prefix=digest(resource.url)
-        )
-        proxy = _platform_provider(
-            settings=settings,
-            sessionmaker=sessionmaker,
-            storage=storage,
-            signing_key=signing_key,
-            app_root_url=root,
-            platform=platform,
-            http_client=http_client,
-        )
-        proxy.bind_personal(PersonalBinding(resource, ordinary, sessionmaker))
-        routes = proxy.get_routes(mcp_path=resource.mcp_path)
-        discovery = proxy.get_well_known_routes(mcp_path=resource.mcp_path)
-        if (
-            proxy.jwt_issuer.audience != resource.url
-            or proxy.jwt_issuer.issuer != ordinary.jwt_issuer.issuer
-        ):
-            raise RuntimeError("personal OAuth assembly mismatch")
-        routes = [route for route in routes if not route.path.startswith("/.well-known/")]
-        routes.extend(
-            route
-            for route in discovery
-            if route.path.startswith("/.well-known/oauth-protected-resource")
-        )
-        providers.append(PersonalProvider(resource, proxy, storage, tuple(routes)))
-    return PersonalOAuth(platform=platform, ordinary=ordinary, providers=providers)
-
-
 def mount_hub_apps(
     app: Starlette,
     *,
@@ -237,6 +180,8 @@ def mount_hub_apps(
     sessionmaker: async_sessionmaker[AsyncSession],
     billing_config: BillingConfig | None,
     fernet: MultiFernet | None,
+    desk: ChangeDesk | None = None,
+    files: FileDesk | None = None,
 ) -> list[str]:
     """Mount configured hub apps on ``app``. Returns the platforms mounted."""
     hub = settings.hub
@@ -271,12 +216,19 @@ def mount_hub_apps(
         app_root_url=app_root_url,
     ):
         mcp = build_hub_app(
-            platform=platform, runtime=runtime, auth=provider, billing_config=billing_config
+            platform=platform,
+            runtime=runtime,
+            auth=provider,
+            billing_config=billing_config,
+            desk=desk,
+            files=files,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):
-            app.router.routes.append(route)
-        app.router.routes.append(Mount(f"/{platform}", app=sub_app))
+            # This address names no platform, so it would answer for whichever mounted first.
+            if route.path != "/.well-known/openid-configuration":
+                app.router.routes.append(route)
+        app.router.routes.append(Mount(f"/{platform}", app=StampArrival(sub_app)))
         sub_apps.append(sub_app)
         mounted.append(platform)
         log.info(

@@ -5,14 +5,17 @@ from __future__ import annotations
 import dataclasses
 from typing import Literal
 
+import pytest
 from daimon.adapters.discord.embed import (
     ANSWER_CHUNK_LIMIT,
     CONTENT_LIMIT,
     SUMMARY_LINE_MAX,
+    CardLineLook,
     EmbedEvent,
     EmbedState,
     TurnPhase,
     card_content,
+    card_lines,
     embed_fields,
     is_working_content,
     summary_line,
@@ -20,6 +23,7 @@ from daimon.adapters.discord.embed import (
     update,
     update_activity,
     with_summary,
+    without_summary_line,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
 
@@ -161,8 +165,8 @@ class TestToEmbedData:
             "**Working on it…**\n"
             "> Reading the logs\n"
             "> Checking \\*the\\* logs\n"
-            "**Plan**\n`☑️ Read`\n"
-            "**Details**\n`🔍 Reading a file`\n"
+            "**Plan**\n-# ☑️ Read\n"
+            "**Details**\n-# 🔍 Reading a file\n"
             "-# 1m 5s\u2003\u2003Opus 5.5"
         ), "the embed's parts, in order, as message text"
         assert is_working_content(content)
@@ -185,7 +189,7 @@ class TestToEmbedData:
         data = to_embed_data(state, now=165.0)
         assert data.title == "Working on it…"
         assert data.description == "> Checking \\*the\\* logs"
-        assert data.details == "`☑️ Ran a command`\n`🔍 Reading a file`"
+        assert data.details == "-# ☑️ Ran a command\n-# 🔍 Reading a file"
 
     def test_in_progress_quotes_the_last_three_draft_lines_oldest_first(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
@@ -210,32 +214,96 @@ class TestToEmbedData:
         assert lines[0] == "**Working on it…**" and lines[-1].startswith("-# 1s")
         assert is_working_content(content)
 
-    def test_the_drafts_lead_then_the_plan_and_details_fields_in_code(self) -> None:
+    def test_the_drafts_lead_then_the_plan_and_details_as_small_grey_lines(self) -> None:
         state = dataclasses.replace(
             update(_make_state(phase=TurnPhase.THINKING), EmbedEvent(kind="message", label="one")),
-            plan_lines=("☑️ 2 done", "⏳ Fit *model*", "\u2007\u2007\u2007+1 more"),
+            plan_lines=("☑️ 2 done", "⏳ Fit *model*", "☐ Report", "+1 more"),
             tool_lines=("🔍 Reading a file",),
         )
         data = to_embed_data(state, now=1.0)
         assert data.description == "> one", "the description holds only the latest updates"
         assert embed_fields(data) == [
-            ("Plan", "`☑️ 2 done`\n`⏳ Fit *model*`\n`\u2007\u2007\u2007+1 more`"),
-            ("Details", "`🔍 Reading a file`"),
-        ], "the plan field comes before Details, each line inline code like the tool lines"
+            ("Plan", "-# ☑️ 2 done\n-# ⏳ Fit \\*model\\*\n-# ☐ Report\n-# \\+1 more"),
+            ("Details", "-# 🔍 Reading a file"),
+        ], "the plan comes before Details, each line small and grey like the tool lines"
 
     def test_a_worst_case_plan_fits_an_embed_field(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
         state = dataclasses.replace(state, plan_lines=("☑️ " + "`" * 60 + "…",) * 6)
         plan = to_embed_data(state, now=1.0).plan
         assert plan is not None and len(plan) <= 1024, "Discord caps a field value at 1,024"
-        assert plan.count("`") == 12, "a backtick in a step cannot break out of its code"
+        assert plan.count("\\`") == plan.count("`") == 360, "every backtick is escaped"
 
-    def test_tool_line_markdown_stays_in_inline_code(self) -> None:
+    @pytest.mark.parametrize(
+        ("line", "drawn"),
+        [
+            ("🔍 Search *issue* <#123>", r"🔍 Search \*issue\* \<\#123\>"),
+            ("🔍 [x](https://e.example)", r"🔍 \[x\]\(https\://e.example\)"),
+            ("⏳ Check :warning: at 10:30", r"⏳ Check \:warning: at 10:30"),
+            ("🔍 __a__ ~~b~~ ||c|| `d`", r"🔍 \_\_a\_\_ \~\~b\~\~ \|\|c\|\| \`d\`"),
+            ("🔍 <@1> <@&2> <:x:3> @here", "🔍 \\<@1\\> \\<@&2\\> \\<\\:x:3\\> @\u200bhere"),
+            ("1. one", r"1\. one"),
+            ("- one", r"\- one"),
+            ("# one", r"\# one"),
+            ("+3 earlier", r"\+3 earlier"),
+        ],
+    )
+    def test_no_name_can_become_markup_a_mention_or_a_link(self, line: str, drawn: str) -> None:
         state = dataclasses.replace(
-            _make_state(phase=TurnPhase.TOOL_RUNNING),
-            tool_lines=("🔍 Search *issue* <#123>",),
+            _make_state(phase=TurnPhase.TOOL_RUNNING), tool_lines=(line,), plan_lines=(line,)
         )
-        assert to_embed_data(state).details == "`🔍 Search *issue* <#123>`"
+        data = to_embed_data(state)
+        assert data.details == data.plan == f"-# {drawn}"
+
+    def test_the_longest_plan_and_tool_lines_all_fit_under_the_headline(self) -> None:
+        """Six and six at the longest length core gives, and at worst every character escaped."""
+        plan = tuple("☑️ " + "p" * 60 + "…" for _ in range(6))
+        tools = tuple("⏳ " + "t" * 47 + "… (" + "s" * 20 + ")" for _ in range(6))
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.TOOL_RUNNING, started_at=100.0),
+            model_label="m" * 200,
+            plan_lines=plan,
+            tool_lines=tools,
+        )
+        content = card_content(to_embed_data(state, now=3700.0))
+        assert len(content) <= CONTENT_LIMIT
+        assert content.count("\n-# ☑️") == content.count("\n-# ⏳") == 6, "no line gave way"
+        assert "`" not in content, "no code styling"
+        assert is_working_content(content)
+
+        worst = dataclasses.replace(
+            state,
+            plan_lines=tuple("☑️ " + "*" * 60 + "…" for _ in range(6)),
+            tool_lines=tuple("⏳ " + "*" * 47 + "… (" + "s" * 20 + ")" for _ in range(6)),
+        )
+        content = card_content(to_embed_data(worst, now=3700.0))
+        assert len(content) <= CONTENT_LIMIT
+        assert content.count("\n-# ☑️") == content.count("\n-# ⏳") == 6, "still none gave way"
+
+    @pytest.mark.parametrize(
+        ("look", "drawn"),
+        [
+            ("small", "-# ☑️ Read \\*a\\* file\n-# ☐ Next"),
+            ("plain", "☑️ Read \\*a\\* file\n☐ Next"),
+            ("block", "```\n☑️ Read *a* file\n☐ Next\n```"),
+        ],
+    )
+    def test_each_look_draws_the_same_lines_and_reads_as_a_working_card(
+        self, look: CardLineLook, drawn: str
+    ) -> None:
+        assert card_lines(("☑️ Read *a* file", "☐ Next"), look=look) == drawn
+        assert is_working_content(f"**Working on it…**\n**Plan**\n{drawn}\n-# 5s")
+
+    def test_a_card_drawn_in_code_before_this_look_is_still_a_working_card(self) -> None:
+        """Cards already posted when a new version starts must still be found and closed."""
+        assert is_working_content("**Working on it…**\n**Details**\n`🔍 Reading a file`\n-# 5s")
+
+    def test_a_tool_line_that_ends_like_a_time_is_not_the_summary_line(self) -> None:
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.TOOL_RUNNING), tool_lines=("⏳ Wait 5s",)
+        )
+        content = card_content(to_embed_data(state))
+        assert without_summary_line(content) == content
 
     def test_footer_none_on_non_terminal(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)

@@ -4,7 +4,7 @@ The shell half of `session_compat`: that module decides *what* has to change,
 this one performs it against the API and reports the configuration the session
 runs afterwards. Nothing here decides anything — the op list is the decision.
 
-Two failure shapes are deliberately not exceptions:
+Three failure shapes the caller must act on:
 
 - `SessionBusy` — MA refuses `sessions.update` while the session is running
   ("Cannot update agent while session is running"). That is a wait, not a
@@ -14,6 +14,10 @@ Two failure shapes are deliberately not exceptions:
   against a session whose secrets just vanished, but it carries the snapshot
   the caller must persist: with `env_sha256` cleared, the next bind's decision
   is another `ReplaceEnvFile` that only has to add.
+- `RelayVaultMissing` — the agent has a signed-identity server this session holds
+  no credential for and can never gain one, because MA fixes a session's vaults
+  at create. It IS an exception, raised before any op runs: the caller replaces
+  the session, whose successor mounts a relay vault.
 
 Every other API failure propagates; the caller turns it into a preparation
 failure that leaves the old session live and untouched.
@@ -63,6 +67,7 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_restricted_receiver_credentials,
 )
+from daimon.core.receiver_offer_history import record_receiver_offers
 from daimon.core.session_compat import (
     ChangeReason,
     RemirrorVaultCredentials,
@@ -103,7 +108,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-__all__ = ["AppliedOps", "EnvMountLost", "SessionBusy", "apply_update_ops"]
+__all__ = [
+    "AppliedOps",
+    "EnvMountLost",
+    "RelayVaultMissing",
+    "SessionBusy",
+    "apply_update_ops",
+]
 
 _ENV_MOUNT_PATH = ".env"
 _RUNNING_MARKER = "while session is running"
@@ -136,6 +147,17 @@ class EnvMountLost(DaimonError):
     def __init__(self, *, snapshot: SessionSnapshot, session_id: str) -> None:
         super().__init__(f"the .env resource for session {session_id} could not be remounted")
         self.snapshot = snapshot
+        self.session_id = session_id
+
+
+class RelayVaultMissing(Exception):
+    """The agent's signed servers need a vault this session was created without.
+
+    Not a `DaimonError`: it asks for a new session, and is no failure to report.
+    """
+
+    def __init__(self, *, session_id: str) -> None:
+        super().__init__(f"session {session_id} mounts no vault for the agent's signed servers")
         self.session_id = session_id
 
 
@@ -298,6 +320,7 @@ async def apply_update_ops(
     chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
     scoped_vault: str | None = None
+    prune_receiver_offers = partial(record_receiver_offers, agent=agent)
 
     if recorded.github_transport == "router":
         # A refresh point for the router record, like the vault refresh below.
@@ -306,15 +329,21 @@ async def apply_update_ops(
     # Shared workspaces must never acquire a caller's MCP identity. App mode
     # can mount both a caller and a repository vault; refresh every actual slot
     # rather than relying on undocumented provider credential precedence.
+    relay_urls = (
+        identity_relay_urls(
+            (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
+        )
+        if shared_owner is None and mcp.public_url is not None and mcp.jwt_secret is not None
+        else ()
+    )
+    if relay_urls and snapshot.vault_id is None:
+        raise RelayVaultMissing(session_id=session_id)
     if (
         shared_owner is None
         and snapshot.vault_id is not None
         and mcp.public_url is not None
         and mcp.jwt_secret is not None
     ):
-        relay_urls = identity_relay_urls(
-            (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
-        )
         mounted_vaults = (snapshot.vault_id,)
         # Discover ordinary relay vaults from the live session. A receiver
         # installation records its own vault and original addresses.
@@ -356,7 +385,7 @@ async def apply_update_ops(
                     item.local_url for item in recorded.declared_receivers
                 ),
             }
-        await refresh_mounted_mcp_vaults(
+        reachable = await refresh_mounted_mcp_vaults(
             anthropic,
             vault_ids=mounted_vaults,
             account_id=account_id,
@@ -370,6 +399,8 @@ async def apply_update_ops(
             hold=hold,
             **receiver,
         )
+        if not reachable.issuperset(relay_urls):
+            raise RelayVaultMissing(session_id=session_id)
 
     for op in ops:
         match op:
@@ -435,11 +466,12 @@ async def apply_update_ops(
                 # The update replaces both arrays, so an installed receiver is sent again.
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
-                if recorded.receiver_bindings and settings is not None:
+                trimmed: set[str] = set()
+                if recorded.receiver_bindings and isinstance(settings, Settings):
                     from daimon.core.door_comparison import installed_door_pairs
                     from daimon.core.door_selection import report_receiver_name_conflict
 
-                    pairs = installed_door_pairs(
+                    pairs, trimmed = installed_door_pairs(
                         settings,
                         recorded,
                         agent,
@@ -479,24 +511,19 @@ async def apply_update_ops(
                         "mcp_servers_sha256": hash_mcp_servers(servers),
                     }
                 )
-                kept = {server.name for server, _ in pairs}
-                dropped = {
-                    (slot.name, slot.digest)
-                    for slot in recorded.receiver_bindings
-                    if slot.name not in kept
+                kept = {
+                    server.name: {config.name for config in toolset.configs}
+                    for server, toolset in pairs
                 }
-                if dropped:
-                    # A dropped receiver can be offered again when its configuration returns.
-                    snapshot = snapshot.model_copy(
+                declared = tuple(
+                    item.model_copy(
                         update={
-                            "receiver_offered": tuple(
-                                marker
-                                for marker in snapshot.receiver_offered
-                                if marker[:2] not in dropped
-                            )
+                            "writes": tuple(name for name in item.writes if name in kept[item.name])
                         }
                     )
-                declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
+                    for item in recorded.declared_receivers
+                    if item.name in kept
+                )
                 if scoped_vault is not None and promotes_receiver:
                     assert mcp.public_url is not None and mcp.jwt_secret is not None
                     assert chat_session_id is not None
@@ -519,6 +546,9 @@ async def apply_update_ops(
                     snapshot = snapshot.model_copy(
                         update={
                             "declared_receivers": declared,
+                            "receiver_tools_after_refresh": {
+                                name: tuple(sorted(tool_names)) for name, tool_names in kept.items()
+                            },
                             "receiver_vault_id": (
                                 recorded.receiver_vault_id
                                 if declared or snapshot.receiver_only
@@ -526,6 +556,13 @@ async def apply_update_ops(
                             ),
                         }
                     )
+                invalidated_offers = {
+                    (slot.name, slot.digest)
+                    for slot in recorded.receiver_bindings
+                    if slot.name in trimmed or slot.name not in kept
+                }
+                # A rollback can offer removed tools again.
+                snapshot = prune_receiver_offers(snapshot, invalidated=invalidated_offers)
                 applied.extend(("tools", "mcp_servers"))
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):

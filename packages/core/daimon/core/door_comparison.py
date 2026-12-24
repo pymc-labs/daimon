@@ -47,6 +47,7 @@ from daimon.core.door_selection import (
     door_pair,
     door_pair_present,
     installed_door_choice,
+    relays_allow_receivers,
     saved_agent_matches,
 )
 from daimon.core.ma_metadata_keys import (
@@ -55,13 +56,15 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.permissions import limiting_ids_at
-from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
     MaTool,
     SessionSnapshot,
+    hash_mcp_servers,
+    hash_tools,
 )
 from daimon.core.signed_evidence import SignedEvidence
 from daimon.core.stores.domain import (
@@ -96,17 +99,36 @@ def _known_seals(value: object) -> TypeGuard[tuple[str, ...]]:
     return all(_seal_id(item) for item in items) and len(set(items)) == len(items)
 
 
-def _slot_matches(
-    slot: DeclaredReceiver,
+def _installed_door_binding(
+    settings: Settings,
+    snapshot: SessionSnapshot,
     registration: DoorRegistration,
-    declaration: DoorServer,
-) -> bool:
-    return (
-        slot.digest == registration.digest
-        and slot.local_url == registration.local_url
-        and slot.channel_scoped is False
-        and declaration.channel_scoped is False
-    )
+) -> tuple[DoorRegistration, DeclaredReceiver] | None:
+    root = settings.mcp.public_url
+    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+        return None
+    registration = registration.for_session(str(root))
+    declaration = door_declaration(settings, registration)
+    if declaration is None or declaration.channel_scoped is not False:
+        return None
+    for slot in snapshot.receiver_bindings:
+        if (
+            slot.name == registration.name
+            and slot.local_url == registration.local_url
+            and slot.channel_scoped is False
+        ):
+            return registration, slot
+    return None
+
+
+def installed_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> DoorRegistration | None:
+    """Resolve the live declaration at the receiver address installed in this session."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    return binding[0] if binding is not None else None
 
 
 def recorded_door_registration(
@@ -114,18 +136,12 @@ def recorded_door_registration(
     snapshot: SessionSnapshot,
     registration: DoorRegistration,
 ) -> DoorRegistration | None:
-    """Resolve the live address from the exact receiver binding recorded at creation."""
-    root = settings.mcp.public_url
-    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+    """Match the recorded offer when deciding whether to keep or replace an installation."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    if binding is None:
         return None
-    registration = registration.for_session(str(root))
-    declaration = door_declaration(settings, registration)
-    if declaration is not None and any(
-        slot.name == registration.name and _slot_matches(slot, registration, declaration)
-        for slot in snapshot.receiver_bindings
-    ):
-        return registration
-    return None
+    installed, slot = binding
+    return installed if slot.digest == installed.digest else None
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:
@@ -150,7 +166,8 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
                 for value in (
                     row.ma_session_id,
                     row.ma_agent_id,
-                    row.channel_id,
+                    # A private chat's session row has no channel, only its `dm:` scope.
+                    row.thread_id if row.thread_id.startswith("dm:") else row.channel_id,
                     row.thread_id,
                     place.channel_id,
                     snapshot.ma_agent_id,
@@ -298,6 +315,13 @@ def effective_session_matches(
     if snapshot is None or type(snapshot.agent_version) is not int:
         return False
     try:
+        if pin.private:
+            _effective_arrays(session)
+            return (
+                type(session.resources) is list
+                and pin.agent_name == snapshot.agent_name
+                and private_session_matches(session, private_pin(execution), execution.mapping)
+            )
         if not {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set:
             return False
         agent = session.agent
@@ -326,6 +350,11 @@ def effective_session_matches(
         return False
 
 
+def private_pin(execution: ExecutionFacts) -> PrivateReadPin:
+    pin = execution.pin
+    return PrivateReadPin(pin.origin_id, pin.grant, execution.lease, pin.message_id)
+
+
 def private_session_matches(
     session: BetaManagedAgentsSession, pin: PrivateReadPin, mapping: ThreadSessionRow
 ) -> bool:
@@ -352,18 +381,66 @@ def private_session_matches(
     )
 
 
-def _installed_choice(
+def _private_session(session: BetaManagedAgentsSession) -> bool:
+    """Which cards the session could have been offered. This grants nothing."""
+    metadata = session.metadata
+    return (
+        _string_metadata(metadata)
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and session_kind_for_thread(metadata.get(MA_METADATA_KEY_PRIVATE_DM, "")) == "private"
+    )
+
+
+def installed_session_door_choice(
     session: BetaManagedAgentsSession,
     declaration: DoorServer,
     registration: DoorRegistration,
-    tool_name: str,
+    tool_name: str | None = None,
 ) -> DoorChoice | None:
+    """Read the tools the provider session still holds under this declaration."""
     try:
         servers, tools = _effective_arrays(session)
     except ValueError:
         return None
     return installed_door_choice(
-        registration, declaration, servers=servers, tools=tools, tool_name=tool_name
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
+        private=_private_session(session),
+    )
+
+
+def session_tools_match_snapshot(
+    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
+) -> bool:
+    """Check that the provider shows the tool arrays last sent to it."""
+    try:
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return False
+    names = {slot.name for slot in snapshot.receiver_bindings}
+    if snapshot.receiver_tools_after_refresh:
+        receiver_tools = {
+            tool.mcp_server_name: tuple(sorted(config.name for config in tool.configs))
+            for tool in tools
+            if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name in names
+        }
+        if receiver_tools != snapshot.receiver_tools_after_refresh:
+            return False
+    return (
+        hash_mcp_servers([server for server in servers if server.name not in names])
+        == snapshot.mcp_servers_sha256
+        and hash_tools(
+            [
+                tool
+                for tool in tools
+                if not isinstance(tool, BetaManagedAgentsMCPToolset)
+                or tool.mcp_server_name not in names
+            ]
+        )
+        == snapshot.tools_sha256
     )
 
 
@@ -373,7 +450,7 @@ def installed_read_present(
     registration: DoorRegistration,
     tool_name: str,
 ) -> bool:
-    choice = _installed_choice(session, declaration, registration, tool_name)
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
     return choice is not None and tool_name in choice.reads
 
 
@@ -383,7 +460,7 @@ def installed_write_present(
     registration: DoorRegistration,
     tool_name: str,
 ) -> bool:
-    choice = _installed_choice(session, declaration, registration, tool_name)
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
     return choice is not None and tool_name in choice.writes
 
 
@@ -498,10 +575,8 @@ def relay_scope_clear(
             return False
         saved_servers, _ = agent_arrays(saved)
         servers, _ = _effective_arrays(session)
-        return not agent_has_identity_relay(
-            (server.url for server in (*saved_servers, *servers)),
-            public_url=str(settings.mcp.public_url),
-            unscoped=settings.mcp_identity.unscoped_names,
+        return relays_allow_receivers(
+            settings, (server.url for server in (*saved_servers, *servers))
         )
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False
@@ -516,40 +591,42 @@ def installed_door_pairs(
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     on_name_conflict: Callable[[str], None] | None = None,
-) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
+) -> tuple[
+    tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...],
+    set[str],
+]:
     """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
 
-    Each is exactly what the session has now, and only while its recorded slot still
-    matches the current registration. A server the agent has under that name or address
-    takes its place. Nothing is ever installed here.
+    Keep the installed tools still permitted by the live declaration and report
+    which kept receivers lost tools. An ordinary server with the same name or
+    address takes the receiver's place.
     """
     if snapshot.door_mount is not None or not snapshot.receiver_bindings:
-        return ()
+        return (), set()
     try:
         live_servers, live_tools = _effective_arrays(session)
     except ValueError:
-        return ()
-    slots = {slot.name: slot for slot in snapshot.receiver_bindings}
-    offered = {
-        tool.mcp_server_name: tool.configs[0].name
-        for tool in live_tools
-        if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.configs
-    }
+        return (), set()
     kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
+    trimmed: set[str] = set()
+    installed_counts = {
+        tool.mcp_server_name: len(tool.configs)
+        for tool in live_tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset)
+    }
     for candidate in eligible_door_registrations(settings):
-        registration = recorded_door_registration(settings, snapshot, candidate)
+        registration = installed_door_registration(settings, snapshot, candidate)
         if registration is None:
             continue
-        tool_name = offered.get(registration.name)
         declaration = door_declaration(settings, registration)
-        if (
-            tool_name is None
-            or declaration is None
-            or snapshot.agent_name not in declaration.agents
-        ):
+        if declaration is None or snapshot.agent_name not in declaration.agents:
             continue
         choice = installed_door_choice(
-            registration, declaration, servers=live_servers, tools=live_tools, tool_name=tool_name
+            registration,
+            declaration,
+            servers=live_servers,
+            tools=live_tools,
+            private=_private_session(session),
         )
         if choice is not None and not door_conflicts(
             registration,
@@ -560,9 +637,12 @@ def installed_door_pairs(
             on_name_conflict=on_name_conflict,
         ):
             kept.append(door_pair(choice))
-    if dropped := sorted(slots.keys() - {server.name for server, _ in kept}):
+            if len(choice.names) < installed_counts[registration.name]:
+                trimmed.add(registration.name)
+    recorded_names = {slot.name for slot in snapshot.receiver_bindings}
+    if dropped := sorted(recorded_names - {server.name for server, _ in kept}):
         log.info("session.door_dropped", receivers=dropped)
-    return tuple(kept)
+    return tuple(kept), trimmed
 
 
 def seals_match(
@@ -602,10 +682,8 @@ def room_is_narrow(evidence: SignedEvidence) -> bool:
         evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
     )
     rule = policy.automatic_channel_rules.get(evidence.parent_id)
-    return (
-        evidence.room_claim == "narrow"
-        or (rule is not None and rule.readers == "inside")
-        or (rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing))
+    return (rule is not None and rule.readers == "inside") or (
+        rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing)
     )
 
 
@@ -716,6 +794,6 @@ def read_document_for(evidence: SignedEvidence) -> Document:
             evidence.policy_rev,
             spaces=(member_space(evidence.space_name, evidence.settings_json),),
             history=History(history.rooms, history.closed_threads, history.open_threads, "closed"),
-            all_readers_internal=True,
+            all_readers_internal=evidence.all_readers_internal,
         ),
     )

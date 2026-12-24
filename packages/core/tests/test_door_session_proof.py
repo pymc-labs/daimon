@@ -11,11 +11,11 @@ import pytest
 from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import listed_session_tools
+from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS, listed_session_tools
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
 from daimon.core.turn_hold import TurnHold
-from sqlalchemy import update
+from sqlalchemy import event, update
 
 from .conftest import origin_clock as origin_clock
 from .test_door_decision import (
@@ -23,11 +23,12 @@ from .test_door_decision import (
     _at,
     _dispatch,
     _document_bytes,
+    _open_north,
     _refused,
 )
 from .test_door_decision import api as api
 from .test_door_decision import read_setup as read_setup
-from .test_signed_evidence import GENERAL
+from .test_signed_evidence import GENERAL, _set_spaces, _set_tool
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -189,15 +190,8 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     read_setup, stored_kind, claim, private
 ):
     setup = read_setup
-    personal = (
-        "google_mail_find",
-        "google_mail_labels",
-        "google_mail_settings",
-        "google_calendar_events",
-        "google_calendar_event",
-        "google_calendar_free_busy",
-        "google_tasks_read",
-    )
+    await _open_north(setup, {"integrations": ["google"]})
+    personal = sorted(PERSONAL_GOOGLE_TOOLS - {"google_mail_draft"})
     declaration = setup.request["settings"].mcp_identity.doors[0]
     declaration = declaration.model_copy(
         update={
@@ -235,10 +229,12 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     assert (
         await listed_session_tools(
             setup.sessions,
+            settings=setup.request["settings"],
             declaration=declaration,
             credential=credential,
             registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
+            clock=setup.clock.now,
         )
         == expected
     )
@@ -246,23 +242,127 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
     assert (
         await listed_session_tools(
             setup.sessions,
+            settings=setup.request["settings"],
             declaration=declaration,
             credential=credential,
             registration=setup.request["registration"],
             policy=setup.request["settings"].tool_safety,
+            clock=setup.clock.now,
         )
         == expected
     )
     assert not setup.script.requests and setup.discord.bot_reads == 0
 
 
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    "place", ["member", "unreadable", "stale", "non-member", "agent-deny", "old-agent"]
+)
+async def test_a_private_chat_lists_its_draft_its_file_edits_and_its_asked_writes(
+    read_setup, place
+):
+    from .test_door_decision import changed_declaration
+    from .test_door_selection import REVISE
+
+    setup = read_setup
+    door = {
+        "tools": [
+            ["read", "read"],
+            ["google_mail_draft", "write"],
+            ["revise", "write"],
+            ["doc_edit", "file_edit"],
+        ],
+        "cards": {"revise": REVISE | {"private": True}},
+        "from_apps": {"doc_edit": "file", "google_mail_draft": "chat_only", "revise": "chat_only"},
+        "personal_claims": True,
+    }
+    settings = changed_declaration(setup.request["settings"], door=door)
+
+    (registration,) = eligible_door_registrations(settings)
+    await _open_north(setup, {"integrations": ["google"]})
+    if place == "non-member":
+        await _set_spaces(
+            setup.room, {"north": {"member_roles": ["9876"], "mcp_servers": {"tools": {}}}}
+        )
+    elif place == "stale":
+        from daimon.core.stores.spaces import named_space_id
+
+        await _set_tool(
+            setup.room,
+            "tools/*",
+            "deny",
+            space=named_space_id(setup.room.tenant_id, "north"),
+            url=registration.local_url,
+        )
+    elif place == "old-agent":
+        _use(setup, agent_id=uuid4())
+    elif place == "agent-deny":
+        for name in ("google_mail_draft", "doc_edit", "revise"):
+            await _set_tool(
+                setup.room,
+                f"tools/{name}",
+                "deny",
+                agent=setup.mapping.ma_agent_id,
+                url=registration.local_url,
+            )
+
+    def refuse_place_read(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.startswith("SET LOCAL statement_timeout"):
+            raise ConnectionError("The database could not read the place")
+
+    engine = setup.engine.sync_engine
+    if place == "unreadable":
+        event.listen(engine, "before_cursor_execute", refuse_place_read)
+    try:
+        tools = await listed_session_tools(
+            setup.sessions,
+            settings=settings,
+            declaration=settings.mcp_identity.doors[0],
+            credential=setup.request["token"],
+            registration=registration,
+            policy=settings.tool_safety,
+            clock=lambda: (
+                setup.clock.now() + (timedelta(days=1) if place == "stale" else timedelta())
+            ),
+        )
+    finally:
+        if place == "unreadable":
+            event.remove(engine, "before_cursor_execute", refuse_place_read)
+    assert tools == (
+        ("read", "google_mail_draft", "doc_edit", "revise")
+        if place == "member"
+        else ("read", "google_mail_draft", "doc_edit")
+        if place == "stale"
+        else ("read",)
+    )
+
+
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
-@pytest.mark.parametrize("case", ["room", "held", "routine", "observer", "denied", "old_session"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "room",
+        "guest",
+        "unpinned",
+        "held",
+        "routine",
+        "observer",
+        "denied",
+        "old_session",
+        "removed-write",
+    ],
+)
 async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, case):
     from daimon.core.tool_safety import ToolSafetyPolicy
 
-    from .test_door_issue import build_issuer
+    from .test_door_issue import _GUEST_ROLE, _place_write_room, build_issuer
+    from .test_door_room import _guest_view
 
+    if case in ("guest", "unpinned"):
+        await _place_write_room(read_setup, pinned=case == "guest")
+    if case == "guest":
+        room = _guest_view(read_setup.room, role=_GUEST_ROLE)
+        await room.publish(room.raw, room.rows)
     issuer = await build_issuer(read_setup)
     credential = issuer["credential"]
     if case == "held":
@@ -278,16 +378,25 @@ async def test_a_room_catalogue_only_lists_installed_public_writes(read_setup, c
         )
         await read_setup.change_mapping(effective_config=snapshot.model_dump(mode="json"))
     settings = issuer["settings"]
+    if case == "removed-write":
+        from .test_door_decision import changed_declaration
+
+        settings = changed_declaration(
+            settings, door={"tools": [["read", "read"], ["summary", "read"]]}
+        )
     (declaration,) = settings.mcp_identity.doors
     policy = (
         ToolSafetyPolicy(denied=("tools/revise",)) if case == "denied" else settings.tool_safety
     )
     tools = await listed_session_tools(
         read_setup.sessions,
+        settings=settings,
         declaration=declaration,
         credential=credential,
-        registration=issuer["registration"],
+        registration=eligible_door_registrations(settings)[0],
         policy=policy,
         clock=read_setup.clock.now,
     )
-    assert tools == (("read", "summary", "revise") if case == "room" else ("read", "summary"))
+    assert tools == (
+        ("read", "summary", "revise") if case in ("room", "unpinned") else ("read", "summary")
+    )

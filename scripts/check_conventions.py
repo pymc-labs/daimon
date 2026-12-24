@@ -1,6 +1,6 @@
 """The `conventions` CI job: fail on any breach of the delivery-flow rules.
 
-Checks the pull request's merge result against its base (CLAUDE.md "Changelog",
+Checks the pull request's merge result against its base (AGENTS.md "Changelog",
 "Migrations", "Documentation"; CONTRIBUTING.md). Every failure says what broke,
 why the rule exists, how to fix it and which section to read on latest main.
 The fragment, chain and marker checks are the existing scripts, run as they are.
@@ -10,6 +10,7 @@ stdlib-only. Run: python3 scripts/check_conventions.py [--base REF | --staged]
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess
@@ -38,7 +39,7 @@ class Rule:
     what: str
     why: str
     fix: str
-    read: str  # "CLAUDE.md" or "CONTRIBUTING.md", then the section
+    read: str  # "AGENTS.md" or "CONTRIBUTING.md", then the section
 
     def text(self, detail: str = "") -> str:
         doc, _, section = self.read.partition(" ")
@@ -57,7 +58,7 @@ RULES = {
         "restore it (git checkout <base> -- CHANGELOG.md) and put the entry in "
         "changes/<topic>.md as one '- **Bold lead.**' paragraph; only "
         "`scripts/changelog.py fold` edits CHANGELOG.md, deleting the fragments it folds.",
-        'CLAUDE.md "Changelog"',
+        'AGENTS.md "Changelog"',
     ),
     "generated-page": Rule(
         "A generated docs page is committed.",
@@ -65,7 +66,14 @@ RULES = {
         "and conflicts between branches.",
         "git rm --cached {path}; it is gitignored. Change the setting description, "
         "tool docstring or feature registry instead.",
-        'CLAUDE.md "Documentation"',
+        'AGENTS.md "Documentation"',
+    ),
+    "agent-rules-copy": Rule(
+        "CLAUDE.md is not the symlink to AGENTS.md.",
+        "coding agents load different file names, so a second copy means some of them "
+        "follow old rules.",
+        "move your text into AGENTS.md, then: ln -sfn AGENTS.md CLAUDE.md && git add CLAUDE.md",
+        'AGENTS.md "Working in this repo"',
     ),
     "snapshot-ambr": Rule(
         "An .ambr snapshot is committed under the MCP tests.",
@@ -84,13 +92,19 @@ RULES = {
         "packages/core/tests/test_orm_import_contract.py enforces it with no list to edit.",
         'CONTRIBUTING.md "Repo tour"',
     ),
+    "agent-creation-lock": Rule(
+        "Product code calls agent_name_lock outside an approved function.",
+        "direct callers can bypass the shared transaction and creation cleanup.",
+        "use agent_lifecycle.agent_creation for create and copy or reuse a lifecycle operation.",
+        'AGENTS.md "One rule, every path"',
+    ),
     "migration-edit": Rule(
         "A migration that is on the base branch is edited, renamed or deleted.",
         "deployed databases already ran it, so changing it makes the chain diverge from "
         "what production applied.",
         "restore it (git checkout <base> -- {path}); fix forward with a new migration "
         "and run scripts/rechain_migrations.py.",
-        'CLAUDE.md "Migrations"',
+        'AGENTS.md "Migrations"',
     ),
     "changelog-fragment": Rule(
         "A changelog fragment in changes/ is malformed.",
@@ -98,16 +112,16 @@ RULES = {
         "malformed one corrupts the release notes.",
         "make it one '- **Bold lead.**' paragraph, no blank lines, wrapped lines "
         "indented two spaces, ending in a newline; re-run: python3 scripts/changelog.py check",
-        'CLAUDE.md "Changelog"',
+        'AGENTS.md "Changelog"',
     ),
     "migration-chain": Rule(
-        "The migration chain or head.txt is stale or broken.",
+        "The migration chain, head.txt, or hashes.txt is stale or broken.",
         "migrations form one linear chain and head.txt names its head, so two branches "
         "that add one conflict in git instead of breaking main at deploy.",
         "merge main, run scripts/rechain_migrations.py (add --base upstream/main from a "
-        "fork) and commit the result; if head.txt conflicts take main's copy, finish the "
-        "merge, then run it.",
-        'CLAUDE.md "Migrations"',
+        "fork) and commit the result. If head.txt or hashes.txt conflicts, take main's "
+        "copy, finish the merge, then run it.",
+        'AGENTS.md "Migrations"',
     ),
     "migration-markers": Rule(
         "A migration misdeclares its 'downgrade:' or 'schema:' marker.",
@@ -116,7 +130,7 @@ RULES = {
         "(contract).",
         "set both docstring lines to the true value (alembic writes TODO-declare "
         "placeholders); re-run: python3 scripts/lint_migrations.py",
-        'CLAUDE.md "Migrations"',
+        'AGENTS.md "Migrations"',
     ),
 }
 
@@ -218,6 +232,57 @@ def check_diff(root: Path, args: list[str] | None) -> list[Violation]:
     return found
 
 
+_CORE = "packages/core/daimon/core/"
+_AGENT_NAME_LOCK_EXCEPTIONS = {
+    ("agent_convert.py", "convert_agent_to_daimon"),  # Resumes a move to a Daimon record.
+    ("agent_convert.py", "convert_agent_to_anthropic"),  # Resumes a move to a provider record.
+    ("channel_copies.py", "archive_channel_copy"),  # Serializes archival with name reuse.
+    ("channel_rules.py", "set_agent_rule"),  # Rechecks identity before changing its rule.
+}
+
+
+def _check_agent_creation(root: Path, tracked: list[str]) -> list[Violation]:
+    found: list[Violation] = []
+    for path in tracked:
+        product = path.startswith("apps/") or (path.startswith("packages/") and "/daimon/" in path)
+        if not product or "/tests/" in path or not path.endswith(".py"):
+            continue
+        if path in {_CORE + "agent_ownership.py", _CORE + "agent_lifecycle.py"}:
+            continue
+        file = root / path
+        if not file.is_file() or b"agent_name_lock" not in (source := file.read_bytes()):
+            continue
+        tree = ast.parse(source, filename=path)
+        names = {"agent_name_lock"} | {
+            alias.asname
+            for alias in ast.walk(tree)
+            if isinstance(alias, ast.alias) and alias.name == "agent_name_lock" and alias.asname
+        }
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            target = call.func
+            if not (
+                (isinstance(target, ast.Name) and target.id in names)
+                or (isinstance(target, ast.Attribute) and target.attr == "agent_name_lock")
+            ):
+                continue
+            owner = parents.get(call)
+            while owner is not None and not isinstance(
+                owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ):
+                owner = parents.get(owner)
+            if (
+                isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and parents.get(owner) is tree
+                and (path.removeprefix(_CORE), owner.name) in _AGENT_NAME_LOCK_EXCEPTIONS
+            ):
+                continue
+            found.append(Violation("agent-creation-lock", path, f"line {call.lineno}"))
+    return found
+
+
 def check_tree(root: Path) -> list[Violation]:
     tracked = _git("ls-files", root=root).splitlines()
     found = [Violation("generated-page", p) for p in tracked if p in GENERATED]
@@ -226,6 +291,10 @@ def check_tree(root: Path) -> list[Violation]:
         for p in tracked
         if p.startswith("packages/adapters/mcp/") and p.endswith(".ambr")
     ]
+    if "AGENTS.md" in tracked:
+        entry = _git("ls-files", "-s", "--", "CLAUDE.md", root=root)
+        if not entry.startswith("120000 ") or _git("show", ":CLAUDE.md", root=root) != "AGENTS.md":
+            found.append(Violation("agent-rules-copy", "CLAUDE.md"))
     config = tomllib.loads((root / "pyproject.toml").read_text())
     contracts = config.get("tool", {}).get("importlinter", {}).get("contracts", [])
     found += [
@@ -233,7 +302,7 @@ def check_tree(root: Path) -> list[Violation]:
         for c in contracts
         if "daimon.core._models" in c.get("forbidden_modules", [])
     ]
-    return found
+    return found + _check_agent_creation(root, tracked)
 
 
 def _locate(root: Path, output: str, default: str) -> str:

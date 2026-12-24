@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -127,7 +127,11 @@ class TurnObservation:
     progress_plans: bool = field(default=False, kw_only=True)
     """Progress plans resolved on for this turn: its card draws the agent's plan."""
     tool_server_names: bool = field(default=True, kw_only=True)
-    """Whether tool lines name the MCP server a tool belongs to."""
+    """Whether tool lines for untitled tools include their MCP server name."""
+    tool_titles: Mapping[str, Mapping[str, str]] = field(
+        default_factory=dict[str, Mapping[str, str]], kw_only=True
+    )
+    """Each attached server's reviewed tool titles, by server name then tool name."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""
@@ -161,21 +165,6 @@ class TurnObservation:
     _samples: dict[tuple[str, str], UsageSample] = field(
         default_factory=lambda: dict[tuple[str, str], UsageSample]()
     )
-
-    def check_root_usage(self, root_turn_id: str, values: tuple[UsageObservation, ...]) -> None:
-        """Validate a delegated batch before its transaction, without capture."""
-        existing = tuple(sample.usage for sample in self._samples.values())
-        for value in (*existing, *values):
-            if (
-                not accounting_mode_for(value.session.provider).settles_natively
-                or value.session.tenant_id != str(self.tenant_id)
-                or (self.session_id is not None and value.session.id != self.session_id)
-                or value.turn_id != root_turn_id
-            ):
-                raise ValueError("root usage differs from the active outcome attribution")
-        for value in values:
-            existing = replace_observation(existing, value)
-        disjoint_observations(existing)
 
     def note_usage(
         self,
@@ -504,9 +493,15 @@ def observe_turn(
 
 
 def tool_server_names_shown() -> bool:
-    """Whether the running turn's tool lines name the MCP server (unless a setting hides it)."""
+    """Whether the running turn's tool lines can include MCP server names."""
     observation = current_outcome.get()
     return observation is None or observation.tool_server_names
+
+
+def server_tool_title(server: str, tool: str) -> str | None:
+    """The title the running turn knows for ``server``'s ``tool``."""
+    observation = current_outcome.get()
+    return None if observation is None else observation.tool_titles.get(server, {}).get(tool)
 
 
 def finish_with_error(exc: BaseException) -> None:

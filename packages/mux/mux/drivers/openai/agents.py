@@ -119,11 +119,7 @@ def agent_spec(raw: Object, context: Context | None = None) -> AgentSpec:
                 or MCPConnection(
                     name=text(tool["server_label"]),
                     url=text(transport["server_url"]),
-                    tool_policy={
-                        key: tool[key]
-                        for key in ("allowed_tools", "required")
-                        if tool.get(key) is not None
-                    },
+                    tool_policy=mcp_auth.tool_policy(tool),
                 )
             )
         elif kind == "function":

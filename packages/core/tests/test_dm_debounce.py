@@ -100,7 +100,8 @@ async def _first_turn_at(clock: StoppedClock, burst: DmBurst[str]) -> float:
     first: list[float] = []
 
     async def during(group: list[str]) -> None:
-        first.append(clock.now() - started)
+        # The clock starts at the machine's uptime, so a difference is not exact.
+        first.append(round(clock.now() - started, 6))
         burst.stop()  # the rest is answered at once
 
     answering = asyncio.create_task(burst.answer(0.3, _Turns().react, _Turns(during).answer))

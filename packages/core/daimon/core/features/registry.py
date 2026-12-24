@@ -374,7 +374,6 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
 
 
 _KEPT = "A conversation keeps what it started with until /new."
-_FIXED_ON: Final[Mapping[str, str]] = {_GEMINI: "on", _OPENAI: "on"}
 _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
     FeatureSpec(
         key="platform_prompt",
@@ -476,11 +475,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         tiers=TIERS,
         binds="session_identity",
-        doc=(
-            "The agent's memory shared by everyone who talks to it. "
-            f"{_KEPT} Always on for Gemini and OpenAI agents."
-        ),
-        backend_fixed=_FIXED_ON,
+        doc=f"The agent's memory shared by everyone who talks to it. {_KEPT}",
         platforms=EVERY_PLATFORM,
         requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -750,7 +745,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _shown(
         "tool_server_names",
         "Tool server names",
-        "Tool lines on the working card name the connected server each tool belongs to.",
+        "Tool lines on the working card include the connected server name for untitled tools.",
         tiers=("workspace", "agent"),
         default="on",
         page="features.md#tool-server-names",

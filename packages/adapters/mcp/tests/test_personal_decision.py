@@ -11,37 +11,25 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 from daimon.adapters.mcp.door_transport import DoorRequest, buffer_door_reply
-from daimon.adapters.mcp.hub.identity import HubIdentity
-from daimon.adapters.mcp.hub.personal import current_personal_login
-from daimon.adapters.mcp.personal_auth import PersonalAccountVerifier
 from daimon.core import door_execution, personal_access
 from daimon.core.door_registration import personal_registration
-from daimon.core.hub_identity import HubTenant
-from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.mcp_auth import (
-    mint_agent_mcp_token,
-    mint_cli_mcp_token,
-    mint_personal_read_key,
-)
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import INITIALIZE_BODY, PROTOCOL_VERSION
-from daimon.core.stores import mcp_tokens, mux_state
-from daimon.core.stores.agent_owners import set_owner
+from daimon.core.stores import mux_state
 from daimon.core.stores.discord_admission_kv import mark_material_change
-from daimon.core.stores.domain import PersonalKeyOwner
-from daimon.core.stores.identity import personal_key_owner
 from daimon.core.stores.mux_erasure import lock_for_erasure, mark_erased
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon_door import Document
 from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
-from starlette.responses import Response
 from structlog.testing import capture_logs
 
 from packages.core.tests import test_personal_access as private
@@ -70,7 +58,6 @@ from packages.core.tests.test_signed_evidence import sessions as sessions
 
 _SECRET = b"example-personal-decision-material-32-bytes"
 _MODULE = "daimon.adapters.mcp.personal_decision"
-_FAMILIES = ("key", "cli", "hub")
 
 
 def _api():
@@ -107,37 +94,25 @@ def _discovery(method):
     return DoorRequest(body, PROTOCOL_VERSION)
 
 
-class Hub:
-    def __init__(self, room, identity):
-        self.room = room
-        self.identity = identity
-        self.expiry = _at(600)
-        self.calls = []
-        self.failure = None
-
-    async def authenticate(self, resource, token):
-        self.calls.append((resource, token))
-        if self.failure is not None:
-            return self.failure
-        tenant = HubTenant(
-            tenant_id=self.identity.tenant_id,
-            account_id=self.identity.account_id,
-            workspace_id=GUILD,
-            workspace_name="Example",
-        )
-        claims = HubIdentity(platform="discord", platform_user_id=ASKER, tenants=(tenant,))
-        async with self.room.sessions() as db:
-            login = await current_personal_login(db, resource, claims)
-        return login if login is not None else Response(status_code=403)
-
-    def access_expiry(self, resource, token):
-        assert self.calls[-1] == (resource, token)
-        return self.expiry
+def _driver(room, identity, monkeypatch, expires_at=None):
+    """The signed-in person behind an agent chat; `agent-a` is the agent that calls."""
+    api = _api()
+    found = SimpleNamespace(managed_session_id="example-session")
+    monkeypatch.setattr(api, "find_agent_chat_session", AsyncMock(return_value=found))
+    monkeypatch.setattr(api, "driver_signed_in", AsyncMock(return_value=True))
+    return api.AgentChatDriver(
+        room.tenant_id,
+        identity.account_id,
+        ASKER,
+        derive_agent_uuid(tenant_id=room.tenant_id, ma_agent_id="agent-a"),
+        "example-grant",
+        _at(600) if expires_at is None else expires_at,
+    )
 
 
 @pytest.fixture
 def build(certified_room, pinned_identity, monkeypatch):
-    async def create(family="key"):
+    async def create(expires_at=None):
         api = _api()
         room = certified_room
         identity = pinned_identity
@@ -145,38 +120,8 @@ def build(certified_room, pinned_identity, monkeypatch):
         settings = request.settings
         discord = DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
-        entrance = PersonalAccountVerifier(
-            secret=_SECRET,
-            sessionmaker=room.sessions,
-            client=None,
-        )
-        token = "synthetic-hub-access"
-        key = None
-        if family == "key":
-            await private._web_person(room, identity.account_id)
-            async with room.sessions.begin() as writer:
-                await _clock(writer, 0)
-                owner = await personal_key_owner(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    account_id=identity.account_id,
-                )
-                assert isinstance(owner, PersonalKeyOwner)
-                key = await mint_personal_read_key(writer, settings=settings, owner=owner)
-                token = key.token
-        elif family == "cli":
-            async with room.sessions.begin() as writer:
-                token = await mint_cli_mcp_token(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    account_id=identity.account_id,
-                    secret=_SECRET,
-                    now=_at(0),
-                    ttl_days=1,
-                )
-        else:
-            assert family == "hub"
-            entrance = Hub(room, identity)
+        entrance = _driver(room, identity, monkeypatch, expires_at)
+        token = "synthetic-session-token"
 
         engine = room.sessions.kw["bind"].sync_engine
         pool = engine.pool
@@ -216,7 +161,6 @@ def build(certified_room, pinned_identity, monkeypatch):
             identity=identity,
             request=request,
             options=options,
-            key=key,
             engine=engine,
             pool=pool,
             seen=seen,
@@ -234,6 +178,23 @@ async def _refused(case, reason, **changes):
     assert refused.value.reason == reason
     assert case.pool.checkedout() == 1, "the decision leaked a reserved connection"
     return refused.value
+
+
+@pytest.mark.parametrize(
+    "expires_at", [datetime(2026, 1, 1), "invalid"], ids=["naive", "malformed"]
+)
+async def test_agent_chat_driver_refuses_an_invalid_expiry(build, monkeypatch, expires_at):
+    case = await build("hub")
+    driver = case.api.AgentChatDriver(
+        case.identity.tenant_id,
+        case.identity.account_id,
+        case.identity.platform_user_id,
+        uuid4(),
+        "chat-grant",
+        cast(datetime, expires_at),
+    )
+    monkeypatch.setattr(case.api.AgentChatDriver, "confirm", AsyncMock(return_value=True))
+    await _refused(case, "invalid", entrance=driver)
 
 
 async def _at_barrier(case, patch, module, name, action, *, before=False):
@@ -278,9 +239,8 @@ async def _row_conflicts(room, statement, **params):
         await writer.rollback()
 
 
-@pytest.mark.parametrize("family", _FAMILIES)
-async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, family):
-    case = await build(family)
+async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch):
+    case = await build()
     identity = case.identity
     room = case.room
     locks = []
@@ -307,18 +267,6 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
         async with room.sessions() as writer:
             assert not await _try_erasure_lock(writer, identity.account_id)
             assert not await _try_erasure_lock(writer, identity.principal_id)
-        if family == "key":
-            await _row_conflicts(
-                room,
-                "SELECT id FROM web_people WHERE id=:id FOR UPDATE NOWAIT",
-                id=case.key.facts.owner.person_id,
-            )
-        if family != "hub":
-            await _row_conflicts(
-                room,
-                "SELECT jti FROM mcp_tokens WHERE account_id=:id FOR UPDATE NOWAIT",
-                id=identity.account_id,
-            )
         await _row_conflicts(
             room,
             "SELECT id FROM accounts WHERE id=:id FOR KEY SHARE NOWAIT",
@@ -353,10 +301,6 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
         event.remove(case.engine, "before_cursor_execute", trace)
 
     expected = [("tenants", "share"), ("platform_principals", "share")]
-    if family == "key":
-        expected.append(("web_people", "share"))
-    if family != "hub":
-        expected.append(("mcp_tokens", "share"))
     expected.extend(
         [
             ("accounts", "update"),
@@ -372,8 +316,7 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
     assert case.seen == [("agent-a",)]
     assert case.pool.checkedout() == 1
     assert case.options["token"] not in repr(first)
-    if family == "hub":
-        assert len(case.options["entrance"].calls) == 1
+    case.api.driver_signed_in.assert_awaited_once()
     async with room.sessions.begin() as writer:
         values = {
             "account_id": identity.account_id,
@@ -460,18 +403,27 @@ async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
         assert first.admitted == request
 
 
-@pytest.mark.parametrize("fault", ["write", "person", "absent", "deny", "ask", "effect"])
+@pytest.mark.parametrize(
+    "fault", ["write", "person", "file", "facts", "absent", "deny", "ask", "effect"]
+)
 async def test_personal_tool_refusal(build, fault):
     case = await build()
     name = "summary"
     expected = -32000
-    if fault in ("write", "person"):
+    if fault in ("write", "person", "file", "facts"):
+        reads_a_file = fault in ("file", "facts")
         kind = "write" if fault == "write" else "needs_a_person"
+        door = {"tools": [["summary", "read"], ["edit", kind]]}
+        if reads_a_file:
+            # Only a Daimon conversation can work on a file, once the person opened it there. The
+            # list leaves such a read out, and naming it must not run it either.
+            expected = -32003
+            door = {"tools": [["summary", "read"]], "from_apps": {"summary": fault}}
         receiver = _personal_receiver(
             "tools",
             "https://receiver.example/mcp",
             workspace=f"discord:{GUILD}",
-            door={"personal_claims": True, "tools": [["summary", "read"], ["edit", kind]]},
+            door={"personal_claims": True} | door,
         )
         settings = _personal_registration_settings([receiver])
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
@@ -483,8 +435,8 @@ async def test_personal_tool_refusal(build, fault):
             workspace_id=GUILD,
             server="tools",
         )
-        name = "edit"
-        expected = -32003
+        if not reads_a_file:
+            name, expected = "edit", -32003
     elif fault == "absent":
         name = "missing"
         expected = -32003
@@ -497,7 +449,9 @@ async def test_personal_tool_refusal(build, fault):
     assert refusal.detail["id"] == "09"
     error = refusal.detail["error"]
     assert error["code"] == expected
-    if expected == -32003:
+    if fault in ("file", "facts"):
+        assert error["data"] == {"changed": False} and "from a Daimon conversation" in str(error)
+    elif expected == -32003:
         assert error["data"]["changed"] is False
         code = "not_set_up" if fault == "absent" else "change_needs_chat"
         assert error["data"]["code"] == code
@@ -565,14 +519,23 @@ async def test_live_discord_private_admission(
     case,
     reason,
 ):
+    from daimon.core import discord_admission
     from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
     from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import discord_admission_kv
     from daimon.testing.db import statements
 
     from packages.adapters.discord.tests.audience_fakes import rest_member
     from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
 
     api = _api()
+    # This test checks who is admitted. Give its real database transactions and
+    # fake Discord scan their own budgets instead of using the service's latency limits.
+    monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_SCAN_S", 60.0)
+    monkeypatch.setattr(discord_admission, "_CLAIM_TTL", timedelta(seconds=70))
+    monkeypatch.setattr(api, "FACTS_WAIT_S", 60.0)
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
@@ -602,8 +565,6 @@ async def test_live_discord_private_admission(
         request = replace(request, deployment_default=DeploymentDefault())
         await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
     if case in ("observation-invalidated", "observation-expired"):
-        from daimon.core.stores import discord_admission_kv
-
         now = _at(3)
 
         async def db_now(session):
@@ -666,7 +627,9 @@ async def test_live_discord_private_admission(
             "UPDATE discord_audience_state SET fresh_until=NULL WHERE tenant_id=:tenant"
         )
 
-    async with _live_decision(room, request, discord, Hub(room, identity)) as decide:
+    async with _live_decision(
+        room, request, discord, _driver(room, identity, monkeypatch)
+    ) as decide:
         with statements(engine) as sql:
             if reason is None:
                 decision = await decide()
@@ -766,7 +729,7 @@ async def test_live_discord_personal_requires_the_member_load_before_reading(
     discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
     asked = []
-    hub = Hub(room, pinned_identity)
+    hub = _driver(room, pinned_identity, monkeypatch)
     async with _live_decision(room, request, discord, hub, asked) as decide:
         with pytest.raises(_api().PersonalRefused) as refused:
             await decide()
@@ -783,11 +746,10 @@ async def test_live_discord_personal_late_scan_is_logged_once(
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
-    class SlowHub(Hub):
-        async def authenticate(self, resource, token):
-            nonlocal now
-            now += 1
-            return await super().authenticate(resource, token)
+    async def slow(*args, **kwargs):
+        nonlocal now
+        now += 1
+        return True
 
     scans = []
 
@@ -798,7 +760,8 @@ async def test_live_discord_personal_late_scan_is_logged_once(
         await asyncio.Event().wait()
 
     discord.server.hooks["members"] = hang
-    hub = SlowHub(room, pinned_identity)
+    hub = _driver(room, pinned_identity, monkeypatch)
+    monkeypatch.setattr(_api(), "driver_signed_in", slow)
     async with _live_decision(room, request, discord, hub) as decide:
         with capture_logs() as logs:
             with pytest.raises(_api().PersonalRefused) as refused:
@@ -837,7 +800,7 @@ async def test_live_discord_personal_factory(
         )
         decide = partial(
             app.state.decide_personal,
-            entrance=Hub(room, pinned_identity),
+            entrance=_driver(room, pinned_identity, monkeypatch),
             token="synthetic-hub-access",
             target=request.registration,
             admitted=_call(),
@@ -855,7 +818,7 @@ async def test_live_discord_personal_factory(
 
 @pytest.mark.parametrize("result", ["dispatch", "relink", "budget"])
 async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
-    case = await build("cli")
+    case = await build()
     api = case.api
     room = case.room
     first = await case.decide()
@@ -899,153 +862,71 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
 @pytest.mark.parametrize(
     ("fault", "expected"),
     [
-        ("coding", "coding"),
-        ("setup", "setup"),
-        ("suspended", "suspended"),
-        ("link", "link"),
+        ("not-signed-in", "driver"),
+        ("another-agent", "connection"),
+        ("another-user", "membership"),
+        ("suspended", "membership"),
+        ("link", "membership"),
         ("spaces", "spaces_off"),
-        ("hub-url", "connection"),
-        ("resource", "membership"),
-        ("expiry", "invalid"),
+        ("naive-expiry", "invalid"),
         ("expired", "invalid"),
         ("protocol", "unavailable"),
         ("body", "unavailable"),
         ("tuple", "unavailable"),
-        ("challenge", "hub"),
-        ("cli-user", "membership"),
         ("document", "unavailable"),
         ("agents", "membership"),
-        ("invalid", "invalid"),
     ],
 )
 async def test_personal_dispatch_refusal(build, monkeypatch, fault, expected):
-    family = "cli" if fault == "cli-user" else "key"
-    if fault in ("hub-url", "resource", "expiry", "expired", "challenge"):
-        family = "hub"
-    case = await build(family)
-    api = case.api
-    options = case.options
-    room = case.room
-    hub = options["entrance"]
-    response = Response(status_code=401, headers={"WWW-Authenticate": "Bearer example"})
-    if fault == "coding":
-        agent_id = uuid4()
-        async with room.sessions.begin() as writer:
-            await set_owner(
-                writer,
-                tenant_id=room.tenant_id,
-                agent_id=agent_id,
-                owner_account_id=case.identity.account_id,
-                source="admin_assigned",
-            )
-            options["token"] = await mint_agent_mcp_token(
-                writer,
-                tenant_id=room.tenant_id,
-                account_id=case.identity.account_id,
-                agent_id=agent_id,
-                label="example",
-                secret=_SECRET,
-                now=_at(0),
-                ttl_days=1,
-            )
-    elif fault == "setup":
-        options["settings"].mcp.jwt_secret = None
+    case = await build({"naive-expiry": datetime(2026, 1, 1), "expired": _at(5)}.get(fault))
+    api, options, room = case.api, case.options, case.room
+    driver = options["entrance"]
+    if fault == "not-signed-in":
+        api.driver_signed_in.return_value = False
+    elif fault == "another-agent":
+        options["entrance"] = replace(driver, agent_id=uuid4())
+    elif fault == "another-user":
+        options["entrance"] = replace(driver, platform_user_id="99")
     elif fault == "suspended":
+        await private._web_person(room, case.identity.account_id)
         await room.write(
-            "UPDATE web_people SET status='suspended' WHERE id=:id",
-            id=case.key.facts.owner.person_id,
+            "UPDATE web_people SET status='suspended' WHERE account_id=:id",
+            id=case.identity.account_id,
         )
     elif fault == "link":
         await room.write(
-            "DELETE FROM platform_principals WHERE id=:id",
-            id=case.identity.principal_id,
+            "DELETE FROM platform_principals WHERE id=:id", id=case.identity.principal_id
         )
     elif fault == "spaces":
         await room.write(
             "UPDATE feature_values SET value='off' WHERE tenant_id=:tenant AND key='spaces'"
         )
-    elif fault == "hub-url":
-        options["target"] = replace(options["target"], hub_url=None)
-    elif fault == "resource":
-        authenticate = hub.authenticate
-
-        async def wrong_resource(resource, token):
-            login = await authenticate(resource, token)
-            return replace(login, resource=replace(resource, url="https://other.example/mcp"))
-
-        monkeypatch.setattr(hub, "authenticate", wrong_resource)
-    elif fault == "expiry":
-        hub.expiry = datetime(2026, 1, 1)
-    elif fault == "expired":
-        hub.expiry = _at(5)
     elif fault == "protocol":
         options["admitted"] = replace(_call(), protocol="unsupported")
     elif fault == "body":
         options["admitted"] = DoorRequest({"jsonrpc": "2.0"}, PROTOCOL_VERSION)
     elif fault == "tuple":
         options["admitted"].body["params"]["arguments"]["items"] = (1, 2)
-    elif fault == "challenge":
-        hub.failure = response
-    elif fault == "cli-user":
-        inspect = api.inspect_account_credential
-
-        async def wrong_user(*args, **kwargs):
-            credential = await inspect(*args, **kwargs)
-            return replace(credential, platform_user_id="99")
-
-        monkeypatch.setattr(api, "inspect_account_credential", wrong_user)
     elif fault == "document":
         monkeypatch.setattr(api, "personal_read_document", lambda evidence: "invalid")
     elif fault == "agents":
         case.agents.clear()
-    else:
-        options["token"] = "invalid"
 
-    refusal = await _refused(case, expected)
-    if fault == "challenge":
-        assert refusal.detail is response
-    if fault == "hub-url":
-        assert not hub.calls
-    protected = ("spaces", "expired", "document", "agents")
-    assert len(case.seen) == int(fault in protected)
+    await _refused(case, expected)
+    listed = ("another-agent", "spaces", "expired", "document", "agents")
+    assert len(case.seen) == int(fault in listed)
 
 
-@pytest.mark.parametrize(
-    ("fault", "expected"),
-    [
-        ("key", "invalid"),
-        ("cli", "invalid"),
-        ("suspended", "suspended"),
-        ("person", "link"),
-        ("ambiguous", "link"),
-        ("member", "membership"),
-        ("marker", "membership"),
-    ],
-)
-async def test_personal_credential_race(build, monkeypatch, fault, expected):
-    case = await build("cli" if fault == "cli" else "key")
+@pytest.mark.parametrize("fault", ["ambiguous", "member", "marker"])
+async def test_personal_credential_race(build, monkeypatch, fault):
+    case = await build()
     room = case.room
     identity = case.identity
     listing = case.api.list_agents_by_tenants
 
     async def interleave(*args, **kwargs):
         agents = await listing(*args, **kwargs)
-        if fault in ("key", "cli"):
-            await room.write(
-                "UPDATE mcp_tokens SET revoked_at=now() WHERE account_id=:account",
-                account=identity.account_id,
-            )
-        elif fault == "suspended":
-            await room.write(
-                "UPDATE web_people SET status='suspended' WHERE id=:id",
-                id=case.key.facts.owner.person_id,
-            )
-        elif fault == "person":
-            await room.write(
-                "DELETE FROM web_people WHERE id=:id",
-                id=case.key.facts.owner.person_id,
-            )
-        elif fault == "ambiguous":
+        if fault == "ambiguous":
             await room.write(
                 "INSERT INTO platform_principals "
                 "(id, tenant_id, account_id, platform, external_id) "
@@ -1064,16 +945,12 @@ async def test_personal_credential_race(build, monkeypatch, fault, expected):
         return agents
 
     monkeypatch.setattr(case.api, "list_agents_by_tenants", interleave)
-    identity_lock = AsyncMock(wraps=door_execution.lock_personal_identity)
-    monkeypatch.setattr(door_execution, "lock_personal_identity", identity_lock)
-    await _refused(case, expected)
+    await _refused(case, "membership")
     assert len(case.seen) == 1
-    identity_lock.assert_not_awaited()
 
 
-@pytest.mark.parametrize("family", _FAMILIES)
-async def test_personal_registration_precedes_reservation(build, monkeypatch, family):
-    case = await build(family)
+async def test_personal_registration_precedes_reservation(build, monkeypatch):
+    case = await build()
     api = case.api
     settings = case.options["settings"]
     target = case.options["target"]
@@ -1103,58 +980,13 @@ async def test_personal_registration_precedes_reservation(build, monkeypatch, fa
     assert len(case.seen) == 1
 
 
-async def _credential_operation(case, family, field=None):
-    if family == "hub":
-
-        async def hub(locked):
-            return await locked.lock_hub(_at(600))
-
-        return hub
-
-    options = case.options
-    facts = await case.api.inspect_account_credential(
-        case.room.sessions,
-        settings=options["settings"],
-        verifier=options["entrance"],
-        token=options["token"],
-    )
-    assert not isinstance(facts, str)
-    if family == "key":
-        if field == "tenant_id":
-            tenant = derive_tenant_uuid(platform="discord", workspace_id="99")
-            assert tenant != facts.owner.tenant_id
-            owner = facts.owner.model_copy(update={"tenant_id": tenant, "workspace_id": "99"})
-            facts = replace(facts, owner=owner)
-        elif field is not None:
-            value = "slack" if field == "platform" else "99"
-            if field.endswith("_id") and field not in ("workspace_id", "platform_user_id"):
-                value = uuid4()
-            owner = facts.owner.model_copy(update={field: value})
-            facts = replace(facts, owner=owner)
-
-        async def key(locked):
-            return await locked.lock_key(options["settings"], options["token"], facts)
-
-        return key
-
-    row = facts.row
-    user = facts.platform_user_id
-    if field == "platform_user_id":
-        user = "99"
-    elif field is not None:
-        row = row.model_copy(update={field: uuid4()})
-
-    async def cli(locked):
-        return await locked.lock_cli(row, facts.signed_expiry, user)
-
-    return cli
-
-
-@pytest.mark.parametrize("family", _FAMILIES)
 @pytest.mark.parametrize("misuse", ["child", "repeated", "late", "retired"])
-async def test_personal_credential_operation_has_one_owner(build, monkeypatch, family, misuse):
-    case = await build(family)
-    operate = await _credential_operation(case, family)
+async def test_personal_credential_operation_has_one_owner(build, monkeypatch, misuse):
+    case = await build()
+
+    async def operate(locked):
+        return await locked.lock_hub(_at(600))
+
     room, identity = case.room, case.identity
     refused = door_execution.ExecutionRefused
 
@@ -1194,30 +1026,6 @@ async def test_personal_credential_operation_has_one_owner(build, monkeypatch, f
     assert isinstance(await case.decide(), case.api.PersonalDecision)
 
 
-@pytest.mark.parametrize(
-    ("family", "field"),
-    [
-        ("key", "tenant_id"),
-        ("key", "account_id"),
-        ("key", "principal_id"),
-        ("key", "platform_user_id"),
-        ("key", "platform"),
-        ("key", "workspace_id"),
-        ("cli", "tenant_id"),
-        ("cli", "account_id"),
-        ("cli", "platform_user_id"),
-    ],
-)
-async def test_personal_credential_rejects_mismatched_owner(build, family, field):
-    case = await build(family)
-    operate = await _credential_operation(case, family, field)
-    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
-        async with private._locked(case.room, case.identity) as locked:
-            await operate(locked)
-            pytest.fail("a credential for another identity passed the ownership guard")
-    assert case.pool.checkedout() == 1
-
-
 async def test_personal_confirmation_observes_competing_writer(build, monkeypatch):
     case = await build()
     await private._email(case.room, case.identity)
@@ -1248,17 +1056,14 @@ async def test_personal_confirmation_observes_competing_writer(build, monkeypatc
 
 @pytest.mark.parametrize(
     "stage",
-    ["provider", "key", "cli", "hub", "identity", "snapshot", "confirmation", "commit", "sleep"],
+    ["provider", "clock", "identity", "snapshot", "confirmation", "commit", "sleep"],
 )
 async def test_personal_cancellation(build, monkeypatch, stage):
-    family = stage if stage in _FAMILIES else "key"
-    case = await build(family)
+    case = await build()
     api = case.api
     sites = {
         "provider": (api, "list_agents_by_tenants"),
-        "key": (mcp_tokens, "lock_personal_key"),
-        "cli": (door_execution, "lock_personal_cli_key"),
-        "hub": (mux_state, "database_clock"),
+        "clock": (mux_state, "database_clock"),
         "identity": (door_execution, "lock_personal_identity"),
         "snapshot": (personal_access, "calculate_personal_evidence"),
         "confirmation": (personal_access, "observe_personal_confirmation"),
@@ -1296,18 +1101,17 @@ async def test_personal_cancellation(build, monkeypatch, stage):
 
 @pytest.mark.parametrize(
     "fault",
-    ["provider", "database", "commit", "defect", "identity", "inspect", "lock", "argument"],
+    ["provider", "database", "commit", "defect", "identity", "argument"],
 )
 async def test_personal_failed_observation(build, monkeypatch, fault):
     case = await build()
     api = case.api
     calls = []
-    defects = ("argument", "inspect", "lock")
     bug = ArgumentError("invalid query")
 
     async def failure(*args, **kwargs):
         calls.append(fault)
-        if fault in defects:
+        if fault == "argument":
             raise bug
         if fault in ("database", "identity"):
             raise DisconnectionError("database unavailable")
@@ -1329,13 +1133,9 @@ async def test_personal_failed_observation(build, monkeypatch, fault):
             patch.setattr(personal_access, "observe_personal_confirmation", failure)
         elif fault == "identity":
             patch.setattr(api, "personal_identity", failure)
-        elif fault == "inspect":
-            patch.setattr(mcp_tokens, "read_personal_key", failure)
-        elif fault == "lock":
-            patch.setattr(mcp_tokens, "lock_personal_key", failure)
         else:
             patch.setattr(api, "list_agents_by_tenants", failure)
-        if fault in defects:
+        if fault == "argument":
             with pytest.raises(ArgumentError) as caught:
                 await case.decide()
             assert caught.value is bug
@@ -1366,10 +1166,8 @@ async def test_personal_failed_observation(build, monkeypatch, fault):
     ],
 )
 async def test_personal_deadline_expires_during_cleanup(build, monkeypatch, stage):
-    case = await build("hub")
+    case = await build(_at(12))
     api = case.api
-    hub = case.options["entrance"]
-    hub.expiry = _at(12)
     real_now = door_execution._credential_now
     real_clock = mux_state.database_clock
     real_confirm = personal_access.observe_personal_confirmation
@@ -1456,7 +1254,7 @@ async def test_personal_deadline_expires_during_cleanup(build, monkeypatch, stag
             assert samples == []
             assert events == ["rollback"]
         elif stage == "confirm":
-            assert samples[0][1] == hub.expiry
+            assert samples[0][1] == _at(12)
             assert events == ["rollback"]
         elif stage.endswith("before"):
             assert events == ["rollback"]

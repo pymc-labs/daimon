@@ -911,8 +911,13 @@ RAW_AUDIENCE_READS: dict[str, tuple[int, str]] = {
         "Admission waits first, in the same function (`wait_for_usable_facts` with the turn's "
         "shared budget, its typing callback and its timing marks).",
     ),
+    "packages/core/daimon/core/dm_access.py::private_turn_hold_refusal": (
+        1,
+        "Reauthorization waits with its turn budget. Approval reads once under its locks "
+        "and refuses when source facts are unknown.",
+    ),
     "packages/core/daimon/core/turn/admission.py::_tightened_hold": (
-        2,
+        1,
         "`reauthorize` waits first with what is left of the turn's shared budget.",
     ),
     "packages/core/daimon/core/signed_room.py::_room_in_one_snapshot": (

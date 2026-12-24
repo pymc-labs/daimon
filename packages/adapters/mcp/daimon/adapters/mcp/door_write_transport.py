@@ -9,7 +9,7 @@ import selectors
 import socket
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
 from typing import Protocol, cast
 
@@ -53,6 +53,10 @@ class WriteSuppressed(RuntimeError):
 
 class WriteUnconfirmed(RuntimeError):
     """The first send was attempted and no complete answer is available."""
+
+
+type SendGuard = Callable[[float], AbstractAsyncContextManager[None]]
+"""Entered on a ready connection, just before the first byte; it refuses by raising."""
 
 
 class _Driver(Protocol):
@@ -446,6 +450,14 @@ async def _response(tls: ssl.SSLSocket, deadline: float) -> tuple[int, str, bool
     return status, media, session, body
 
 
+def _proof_guard(
+    engine: AsyncEngine,
+    claim: WriteProofRow,
+    before_send: Callable[[AsyncSession], Awaitable[None]],
+) -> SendGuard:
+    return lambda deadline: _guard(engine, claim, deadline, before_send)
+
+
 async def exchange_write(
     *,
     engine: AsyncEngine,
@@ -459,14 +471,8 @@ async def exchange_write(
     consume: Callable[[], bool],
     before_send: Callable[[AsyncSession], Awaitable[None]],
 ) -> tuple[int, str, bool, bytes]:
-    """Attempt one prepared request. The caller owns the original single-use right."""
-    attempted = False
+    """Send one approval pressed on a card, its proof row locked while the first bytes leave."""
     try:
-        if not math.isfinite(dispatch_deadline) or not math.isfinite(request_deadline):
-            raise ValueError(_INVALID)
-        io_deadline = min(request_deadline, _now() + _IO_SECONDS)
-        first_deadline = min(dispatch_deadline, io_deadline)
-        _check(first_deadline)
         server = DoorServer.model_validate(server.model_dump())
         attachment = claim.evidence.attachment
         if (
@@ -477,7 +483,41 @@ async def exchange_write(
             or attachment.registration_digest != registration_digest(server)
         ):
             raise ValueError(_INVALID)
+    except Exception:
+        raise WriteSuppressed("write not sent") from None
+    return await exchange_guarded(
+        server=server,
+        token=token,
+        protocol=protocol,
+        body=body,
+        dispatch_deadline=dispatch_deadline,
+        request_deadline=request_deadline,
+        consume=consume,
+        guard=_proof_guard(engine, claim, before_send),
+    )
 
+
+async def exchange_guarded(
+    *,
+    server: DoorServer,
+    token: str,
+    protocol: str,
+    body: bytes,
+    dispatch_deadline: float,
+    request_deadline: float,
+    consume: Callable[[], bool],
+    guard: SendGuard,
+    io_seconds: float = _IO_SECONDS,
+) -> tuple[int, str, bool, bytes]:
+    """Attempt one prepared request. The caller owns the original single-use right."""
+    attempted = False
+    try:
+        if not all(map(math.isfinite, (dispatch_deadline, request_deadline, io_seconds))):
+            raise ValueError(_INVALID)
+        io_deadline = min(request_deadline, _now() + io_seconds)
+        first_deadline = min(dispatch_deadline, io_deadline)
+        _check(first_deadline)
+        server = DoorServer.model_validate(server.model_dump())
         host, port, frame = _frame(server, token, protocol, body)
         first = memoryview(frame)[:_FIRST_SEND]
         trust = ssl.create_default_context()
@@ -503,7 +543,7 @@ async def exchange_write(
                 if tls.selected_alpn_protocol() not in (None, "http/1.1"):
                     raise ValueError(_INVALID)
                 fd = tls.fileno()
-                async with _guard(engine, claim, first_deadline, before_send):
+                async with guard(first_deadline):
                     if not _writable(tls, fd):
                         raise ValueError(_INVALID)
                     _check(first_deadline)

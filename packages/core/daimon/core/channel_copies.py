@@ -50,6 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
+
 ArchiveRefusal = Literal[
     "admin_required",
     "sealed_channel",

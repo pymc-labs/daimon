@@ -12,16 +12,17 @@ from daimon.adapters.mcp.door_transport import (
     CatalogueUnreadable,
     DoorRequest,
     buffer_door_reply,
+    parse_door_body,
     public_door_answer,
 )
 from daimon.core.chat_history import DISCORD as WORKSPACE_PLATFORM
 from daimon.core.config import DoorServer, DoorSettings
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon_door import Document, Person, PersonalCaller, Placed, Read
 from starlette.requests import Request
 
 PATH = f"/personal/{WORKSPACE_PLATFORM}/mcp-identity/19/records"
-ORDINARY_PATH = "/mcp-identity/records"
 WORKSPACE = f"{WORKSPACE_PLATFORM}:19"
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
 PING = b'{"jsonrpc":"2.0","id":9,"method":"ping"}'
@@ -43,10 +44,7 @@ DECLARATION = DoorSettings(
     tools=(("summary", "read"), ("rewrite", "write"), ("publish", "needs_a_person"))
 )
 READ_DECLARATION = DoorSettings(tools=(("summary", "read"),))
-AUTH = (b"authorization", b"Bearer example")
 VERSION = (b"mcp-protocol-version", b"2025-11-25")
-BAD_VERSION = (b"mcp-protocol-version", b"unsupported")
-OVERFLOW = (b" " * 1_048_576, b" ")
 UNREADABLE = CatalogueUnreadable()
 
 
@@ -75,6 +73,13 @@ def _request(chunks, *, path=PATH, method="POST", root="", raw_path=None, query=
     return Request(scope, receive), reads
 
 
+async def _parse(request):
+    admitted = await parse_door_body(request)
+    if isinstance(admitted, BufferedDoorReply):
+        return admitted
+    return DoorRequest(admitted.body, request.headers.get("mcp-protocol-version", PROTOCOL_VERSION))
+
+
 def _registration(declaration):
     return DoorServer(
         name="records",
@@ -86,7 +91,7 @@ def _registration(declaration):
     )
 
 
-async def _exchange(declaration, request, response, *, document=None):
+async def _exchange(declaration, request, response, *, document=None, app_changes=()):
     registration = _registration(declaration)
     signer = IdentitySigner(
         generate_signing_key(), door_names=frozenset({"records"}), doors=(registration,)
@@ -108,238 +113,17 @@ async def _exchange(declaration, request, response, *, document=None):
         NOW,
         document,
         transport=httpx.MockTransport(respond),
+        app_changes=app_changes,
     )
 
 
-async def _listing(declaration, result):
+async def _listing(declaration, result, app_changes=()):
     return await _exchange(
         declaration,
         DoorRequest(LIST, "2025-06-18"),
         httpx.Response(200, json={"jsonrpc": "2.0", "id": 9, "result": result}),
+        app_changes=app_changes,
     )
-
-
-@pytest.mark.parametrize(
-    ("path", "raw_path", "root", "method", "query", "accepted"),
-    [
-        pytest.param(PATH, PATH.encode(), "", "POST", b"", True, id="without-prefix"),
-        pytest.param(
-            "/prefix" + PATH,
-            b"/prefix" + PATH.encode(),
-            "/prefix",
-            "POST",
-            b"",
-            True,
-            id="prefix-present",
-        ),
-        pytest.param(PATH, PATH.encode(), "/prefix", "POST", b"", True, id="prefix-stripped"),
-        pytest.param(PATH, None, "", "POST", b"", False, id="missing-raw-path"),
-        pytest.param(
-            PATH,
-            PATH.replace("/19/", "/19%2F").encode(),
-            "",
-            "POST",
-            b"",
-            False,
-            id="encoded-separator",
-        ),
-        pytest.param(
-            PATH,
-            PATH.replace("/records", "/%72ecords").encode(),
-            "",
-            "POST",
-            b"",
-            False,
-            id="encoded-alias",
-        ),
-        pytest.param(
-            PATH.upper(),
-            PATH.upper().encode(),
-            "",
-            "POST",
-            b"",
-            False,
-            id="alternate-case",
-        ),
-        pytest.param(
-            PATH + "/",
-            PATH.encode() + b"/",
-            "",
-            "POST",
-            b"",
-            False,
-            id="trailing-slash",
-        ),
-        pytest.param(
-            PATH.replace("/19/", "/19//"),
-            PATH.replace("/19/", "/19//").encode(),
-            "",
-            "POST",
-            b"",
-            False,
-            id="empty-segment",
-        ),
-        pytest.param(PATH, PATH.encode(), "", "POST", b"value=1", False, id="query"),
-        pytest.param(PATH, PATH.encode(), "", "GET", b"", False, id="wrong-method"),
-        pytest.param(
-            "/other" + PATH,
-            b"/other" + PATH.encode(),
-            "/prefix",
-            "POST",
-            b"",
-            False,
-            id="wrong-prefix",
-        ),
-    ],
-)
-async def test_personal_request_requires_its_exact_raw_path(
-    path, raw_path, root, method, query, accepted
-):
-    request, reads = _request(
-        (PING,),
-        path=path,
-        raw_path=raw_path,
-        root=root,
-        method=method,
-        query=query,
-        headers=() if accepted else (AUTH, AUTH, BAD_VERSION),
-    )
-
-    assert personal_protocol.canonical_personal_post(request, path=PATH) is accepted
-    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
-    if accepted:
-        assert admitted == DoorRequest({"jsonrpc": "2.0", "id": 9, "method": "ping"}, "2025-06-18")
-        assert reads == [len(PING)]
-    else:
-        assert admitted == BufferedDoorReply(400)
-        assert reads == []
-
-
-@pytest.mark.parametrize(
-    ("headers", "chunks", "personal", "personal_reads"),
-    [
-        pytest.param(
-            (AUTH, (b"Authorization", b"Bearer example"), BAD_VERSION),
-            OVERFLOW,
-            401,
-            [],
-            id="duplicate-auth-before-version-and-overflow",
-        ),
-        pytest.param(
-            (VERSION, (b"MCP-Protocol-Version", b"2025-11-25")),
-            OVERFLOW,
-            400,
-            [],
-            id="duplicate-version-before-overflow",
-        ),
-        pytest.param(
-            (BAD_VERSION,),
-            (b"{",),
-            400,
-            [],
-            id="unsupported-version-before-json",
-        ),
-        pytest.param(
-            (VERSION,),
-            OVERFLOW,
-            413,
-            [1_048_576, 1],
-            id="streamed-overflow",
-        ),
-        pytest.param(
-            (VERSION,),
-            (PING[:16], PING[16:]),
-            "2025-11-25",
-            [16, len(PING) - 16],
-            id="chunked-request",
-        ),
-        pytest.param(
-            ((b"MCP-Protocol-Version", b"2025-11-25"),),
-            (PING,),
-            "2025-11-25",
-            [len(PING)],
-            id="header-name-case",
-        ),
-        pytest.param(
-            (AUTH, AUTH),
-            (PING,),
-            401,
-            [],
-            id="identical-bearers",
-        ),
-        pytest.param(
-            (VERSION, VERSION),
-            (PING,),
-            400,
-            [],
-            id="identical-versions",
-        ),
-        pytest.param(
-            ((b"authorization", b"invalid"),),
-            (PING,),
-            "2025-06-18",
-            [len(PING)],
-            id="single-bearer-left-to-authenticator",
-        ),
-        pytest.param((), (b"{",), 400, [1], id="malformed-json"),
-        pytest.param((), (b"{", None), 400, [1, "disconnect"], id="disconnect"),
-        pytest.param((), (b"[" + PING + b"]",), 400, [len(PING) + 2], id="batch"),
-        pytest.param(
-            (),
-            (b'{"jsonrpc":"2.0","id":9,"method":"ping","method":"tools/list"}',),
-            400,
-            [62],
-            id="duplicate-member",
-        ),
-        pytest.param(
-            (),
-            (b'{"jsonrpc":"2.0","id":true,"method":"ping"}',),
-            400,
-            [43],
-            id="boolean-id",
-        ),
-        pytest.param(
-            (),
-            (b'{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"cursor":"more"}}',),
-            400,
-            [73],
-            id="cursor",
-        ),
-        pytest.param(
-            (),
-            (
-                b'{"jsonrpc":"2.0","id":9,"method":"ping","params":{"_meta":{"identity":"example"}}}',
-            ),
-            "2025-06-18",
-            [82],
-            id="protocol-metadata",
-        ),
-        pytest.param(
-            (),
-            (
-                b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"summary","audience":"example"}}',
-            ),
-            400,
-            [95],
-            id="caller-audience",
-        ),
-        pytest.param(
-            (),
-            (b'{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}',),
-            400,
-            [61],
-            id="request-id-on-notification",
-        ),
-    ],
-)
-async def test_personal_request_uses_a_bounded_envelope(headers, chunks, personal, personal_reads):
-    personal_request, observed_personal = _request(chunks, raw_path=PATH.encode(), headers=headers)
-    reply = await personal_protocol.parse_personal_request(personal_request, path=PATH)
-    if isinstance(personal, str):
-        assert reply == DoorRequest({"jsonrpc": "2.0", "id": 9, "method": "ping"}, personal)
-    else:
-        assert reply == BufferedDoorReply(personal)
-    assert observed_personal == personal_reads
 
 
 @pytest.mark.parametrize(
@@ -353,9 +137,9 @@ async def test_personal_request_uses_a_bounded_envelope(headers, chunks, persona
             id="complete-with-write",
         ),
         pytest.param(
-            DECLARATION, {"tools": [READ, APPROVAL_WRITE]}, 200, False, id="missing-reviewed-write"
+            DECLARATION, {"tools": [READ, APPROVAL_WRITE]}, 200, True, id="missing-reviewed-write"
         ),
-        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, False, id="unreviewed-write"),
+        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, True, id="unreviewed-write"),
         pytest.param(
             DECLARATION,
             {"tools": [READ, WRITE, APPROVAL_WRITE, WRITE]},
@@ -373,7 +157,7 @@ async def test_personal_request_uses_a_bounded_envelope(headers, chunks, persona
         pytest.param(DECLARATION, {}, 502, False, id="missing-list"),
     ],
 )
-async def test_personal_catalogue_requires_the_reviewed_name_set(
+async def test_personal_catalogue_requires_one_whole_unambiguous_list(
     declaration, result, status, agrees
 ):
     reply = await _listing(declaration, result)
@@ -491,6 +275,22 @@ async def test_personal_catalogue_never_guesses_a_read(
                 permitted_reads=("summary",),
             )
     assert personal_protocol.catalogue_agrees(declaration, reply.catalogue) is (agrees is True)
+
+
+async def test_personal_listing_shows_only_the_tools_both_sides_know():
+    declaration = DoorSettings(
+        tools=(("summary", "read"), ("later", "read"), ("rewrite", "write"), ("newer", "write"))
+    )
+    unknown = {"name": "unreviewed", "inputSchema": {"type": "object"}}
+    change = WRITE | {"inputSchema": {"type": "object"}}
+    reply = await _listing(declaration, {"tools": [READ, change, unknown]}, ("rewrite", "newer"))
+    assert personal_protocol.public_personal_answer(
+        DoorRequest(LIST, "2025-06-18"),
+        reply,
+        declaration=declaration,
+        permitted_reads=("summary", "later"),
+        permitted_changes=("rewrite", "newer"),
+    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ, change]}}
 
 
 async def test_personal_listing_contains_only_effective_reviewed_reads():
@@ -677,9 +477,30 @@ BUSINESS_ROW = {
             id="resource-link",
         ),
         pytest.param(
-            {"result": {"isError": True, "content": [{"type": "text", "text": "private-error"}]}},
-            None,
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Not in this run."}],
+                    "structuredContent": {"note": "private-note"},
+                }
+            },
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Not in this run."}],
+                }
+            },
             id="unsuccessful-result",
+        ),
+        pytest.param(
+            {
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "image", "data": "AQ==", "mimeType": "image/png"}],
+                }
+            },
+            None,
+            id="unsuccessful-result-with-an-image",
         ),
         pytest.param(
             {"error": {"code": -32000, "message": "private-error", "data": {"private": True}}},
@@ -690,7 +511,7 @@ BUSINESS_ROW = {
 )
 async def test_personal_projection_never_returns_private_receiver_material(answer_fields, expected):
     request, _ = _request((TOOL_CALL,), raw_path=PATH.encode())
-    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    admitted = await _parse(request)
     assert isinstance(admitted, DoorRequest)
     assert admitted.body["params"] == {"name": "summary", "arguments": BUSINESS}
     document = Document(
@@ -754,7 +575,7 @@ async def test_personal_protocol_preserves_the_request_id_and_empty_ack(request_
         expected = {"jsonrpc": "2.0", "id": request_id, "result": {}}
     request, _ = _request((body,), raw_path=PATH.encode())
 
-    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    admitted = await _parse(request)
     assert isinstance(admitted, DoorRequest)
     reply = await _exchange(DECLARATION, admitted, upstream)
     public = personal_protocol.public_personal_answer(
@@ -811,7 +632,7 @@ async def test_personal_handshake_forwards_only_protocol_fields(base, params, ex
     raw = json.dumps(original).encode()
     chunks = (raw[:12], raw[12:])
     request, reads = _request(chunks, raw_path=PATH.encode(), headers=(VERSION,))
-    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    admitted = await _parse(request)
     assert reads == [12, len(raw) - 12]
     assert admitted == DoorRequest(expected, "2025-11-25")
 
@@ -836,7 +657,7 @@ async def test_personal_handshake_forwards_only_protocol_fields(base, params, ex
 async def test_personal_initialize_requires_valid_parameters(params):
     raw = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params}).encode()
     request, reads = _request((raw,), raw_path=PATH.encode())
-    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    admitted = await _parse(request)
     assert admitted == BufferedDoorReply(400)
     assert reads == [len(raw)]
 

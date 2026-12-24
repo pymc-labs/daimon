@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from anthropic.types import RawMessageStreamEvent
 from daimon.adapters.discord.card import (
+    TURN_RESTARTED_TITLE,
     LiveCardView,
     card_edit,
     card_view,
@@ -69,6 +70,7 @@ from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRME
 from daimon.core.channel_budget import balance_footer
 from daimon.core.cost_footer import cost_footer_shown
 from daimon.core.features.model_input import ANSWER_MESSAGES
+from daimon.core.message_split import UnbreakableTextError
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import tag_opt_outs
@@ -82,6 +84,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, ended_label, render_termination_notice
 from daimon.core.turn.output import OutputGate, output_authorization, replaceable_output
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
     ToolUseBlock,
@@ -174,6 +177,14 @@ def _pure_tool_markup(text: str) -> bool:
     return bool(text)
 
 
+@dataclasses.dataclass(frozen=True)
+class _TerminalWrite:
+    """Keep the original edit's authorization when reasserting the card."""
+
+    edit: EditFn
+    kwargs: dict[str, Any]
+
+
 class _CardWriteSequencer:
     """Serialize progress and track terminal races across a recovery handover."""
 
@@ -183,7 +194,7 @@ class _CardWriteSequencer:
         self.card_ids: set[int] = set()
         self.locks: dict[int, asyncio.Lock] = {}
         self.inflight: dict[int, set[object]] = {}
-        self.terminal: dict[int, dict[str, Any]] = {}
+        self.terminal: dict[int, _TerminalWrite] = {}
         self.terminal_version: dict[int, int] = {}
         self.terminal_tokens: dict[object, tuple[int, int, int]] = {}
         self.terminal_ready: set[int] = set()
@@ -213,7 +224,13 @@ class _CardWriteSequencer:
         return self.locks.setdefault(self.key(message), asyncio.Lock())
 
     def begin(
-        self, message: discord.Message, *, epoch: int, terminal: bool, kwargs: dict[str, Any]
+        self,
+        message: discord.Message,
+        *,
+        epoch: int,
+        terminal: bool,
+        edit: EditFn,
+        kwargs: dict[str, Any],
     ) -> object | None:
         message_id = self.key(message)
         if epoch != self.epoch:
@@ -224,7 +241,7 @@ class _CardWriteSequencer:
             if "embed" in render:
                 embed = render.pop("embed")
                 render["embeds"] = [embed] if embed is not None else []
-            self.terminal[message_id] = render
+            self.terminal[message_id] = _TerminalWrite(edit, render)
             self.terminal_version[message_id] = self.terminal_version.get(message_id, 0) + 1
             self.terminal_ready.discard(message_id)
             token = object()
@@ -289,7 +306,7 @@ class _CardWriteSequencer:
         self.repair_task = asyncio.create_task(
             self._repair(
                 message,
-                dict(self.terminal[message_id]),
+                self.terminal[message_id],
                 self.epoch,
                 self.terminal_version[message_id],
             ),
@@ -299,12 +316,15 @@ class _CardWriteSequencer:
         owner._terminal_reassert_task = self.repair_task  # pyright: ignore[reportPrivateUsage]
 
     async def _repair(
-        self, message: discord.Message, kwargs: dict[str, Any], epoch: int, version: int
+        self,
+        message: discord.Message,
+        write: _TerminalWrite,
+        epoch: int,
+        version: int,
     ) -> None:
         try:
             if epoch == self.epoch and version == self.terminal_version.get(self.key(message)):
-                edit = self.owner._urgent_edit or self.owner._edit  # pyright: ignore[reportPrivateUsage]
-                await edit(message, _allow_replacement=False, **kwargs)
+                await write.edit(message, _allow_replacement=False, **write.kwargs)
         except Exception:
             log.warning("turn.terminal_card_reassert_failed", exc_info=True)
         finally:
@@ -392,27 +412,25 @@ def _as_delivered(sent: object, shown: str, body: str) -> str:
     return body
 
 
-def _split_with_name_prefix(
-    text: str, agent_name: str, *, limit: int = ANSWER_CHUNK_LIMIT
-) -> list[str]:
-    """Keep the fallback sender label attached to the first answer chunk."""
-    prefix = fallback_name_prefix(agent_name, "")
-    chunks = split_for_discord_safe(text, limit=limit - len(prefix))
-    chunks[0] = prefix + chunks[0]
-    return chunks
-
-
 def _split_answer(
-    text: str, agent_name: str, *, name_prefix: bool, limit: int = ANSWER_CHUNK_LIMIT
+    text: str,
+    agent_name: str,
+    *,
+    name_prefix: bool,
+    limit: int = ANSWER_CHUNK_LIMIT,
+    keep_table_links: bool = False,
 ) -> list[str]:
     """An answer in chunks of at most ``limit``, which leaves room for what ends it.
 
     `ANSWER_CHUNK_LIMIT` leaves room for the summary line; a stopped answer's
     chunks leave room for the stop's own lines as well.
     """
-    if name_prefix:
-        return _split_with_name_prefix(text, agent_name, limit=limit)
-    return split_for_discord_safe(text, limit=limit)
+    prefix = fallback_name_prefix(agent_name, "") if name_prefix else ""
+    chunks = split_for_discord_safe(
+        text, limit=limit - len(prefix), keep_table_links=keep_table_links
+    )
+    chunks[0] = prefix + chunks[0]
+    return chunks
 
 
 _BLOCK_START = re.compile(r"\||```|#|>|[-*+] |\d+[.)] ")
@@ -835,7 +853,34 @@ class DiscordTurnLifecycle(OutputGate):
             return
         await self._edit_message(self._message_ref, **kwargs)
 
-    async def end_card(self, text: str) -> None:
+    def close_after_restart(self) -> None:
+        """Retire a posted private progress card within the drain's retained edits budget."""
+        if self._message_ref is None or self.ended:
+            return
+        self.on_render_stopped()
+        if self._cancel_view is not None:
+            self._cancel_view.stop()
+
+        async def close() -> None:
+            try:
+                # Write immediately. Keep the close retained until any late
+                # progress write has had a chance to queue its retained repair.
+                await self.end_card(
+                    "Check what was done before you ask again.",
+                    title=TURN_RESTARTED_TITLE,
+                    settle_progress=False,
+                )
+                await self._progress_settled.wait()
+            except Exception:
+                log.warning(
+                    "turn.restart_card_close_failed", turn_id=str(self._turn_id), exc_info=True
+                )
+
+        _retain_card_task(asyncio.create_task(close(), name="discord.restart_card_close"))
+
+    async def end_card(
+        self, text: str, *, title: str | None = None, settle_progress: bool = True
+    ) -> None:
         """Finish a card from the adapter's outer exception/ceiling boundary.
 
         `text` is Daimon's own fixed error copy, never the agent's, so the edit skips the
@@ -844,13 +889,14 @@ class DiscordTurnLifecycle(OutputGate):
         later calls a restart. The edit only replaces what the card showed.
         """
         try:
-            await self._settle_progress()
+            if settle_progress:
+                await self._settle_progress()
             self._terminal = True
             if self._thread_stopped():
                 return
             await self._edit_message(
                 self._message_ref,
-                **card_edit(notice_card(text)),
+                **card_edit(notice_card(text, title=title)),
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
@@ -877,6 +923,11 @@ class DiscordTurnLifecycle(OutputGate):
         original_message = message
         card_write = self._card_writes.key(message) in self._card_writes.card_ids
         terminal = terminal_override or (self._terminal and not progress)
+        edit = self._edit
+        if notice:
+            edit = self._notice_edit
+        elif terminal and self._urgent_edit is not None:
+            edit = self._urgent_edit
         token: object | None = None
         applied = False
         write_id = str(uuid.uuid4()) if card_write else None
@@ -889,7 +940,7 @@ class DiscordTurnLifecycle(OutputGate):
         }
         if card_write:
             token = self._card_writes.begin(
-                message, epoch=self._card_epoch, terminal=terminal, kwargs=kwargs
+                message, epoch=self._card_epoch, terminal=terminal, edit=edit, kwargs=kwargs
             )
             if token is None:
                 log.info("turn.card_write_dropped", reason="sealed_or_stale", **fields)
@@ -915,6 +966,7 @@ class DiscordTurnLifecycle(OutputGate):
                     log.info("turn.card_write_dispatched", **fields)
                     result = await self._perform_edit_message(
                         message,
+                        edit=edit,
                         progress=progress,
                         recover_missing=recover_missing,
                         missing_is_error=missing_is_error,
@@ -932,12 +984,11 @@ class DiscordTurnLifecycle(OutputGate):
                         try:
                             succeeded = await self._perform_edit_message(
                                 message,
+                                edit=edit,
                                 progress=progress,
                                 recover_missing=recover_missing,
                                 missing_is_error=missing_is_error,
-                                urgent=True,
                                 terminal_token=terminal_token,
-                                notice=notice,
                                 **kwargs,
                             )
                             if card_write:
@@ -983,6 +1034,7 @@ class DiscordTurnLifecycle(OutputGate):
                     return task.result()
                 result = await self._perform_edit_message(
                     message,
+                    edit=edit,
                     progress=progress,
                     recover_missing=recover_missing,
                     missing_is_error=missing_is_error,
@@ -1014,24 +1066,16 @@ class DiscordTurnLifecycle(OutputGate):
         self,
         message: discord.Message,
         *,
+        edit: EditFn,
         progress: bool,
         recover_missing: bool,
         missing_is_error: bool,
-        urgent: bool = False,
         terminal_token: object | None = None,
-        notice: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> bool:
         if self._thread_stopped():
             log.info("turn.card_write_dropped", reason="thread_stopped", turn_id=str(self._turn_id))
             return False
-        edit = (
-            self._notice_edit
-            if notice
-            else (self._urgent_edit or self._edit)
-            if urgent
-            else self._edit
-        )
         may_outlive_terminal = progress or not self._terminal
 
         def stale_replacement() -> bool:
@@ -1213,9 +1257,9 @@ class DiscordTurnLifecycle(OutputGate):
 
     def _handover_write_done(self, task: asyncio.Task[None]) -> None:
         self._progress_edits.discard(task)
+        self._card_writes.queue_repair()
         if not self._progress_edits:
             self._progress_settled.set()
-        self._card_writes.queue_repair()
 
     async def _edit_progress(
         self,
@@ -1244,9 +1288,9 @@ class DiscordTurnLifecycle(OutputGate):
             assert task is not None
             self._progress_edits.discard(task)
             last_edit = not self._progress_edits
+            self._card_writes.queue_repair()
             if last_edit:
                 self._progress_settled.set()
-            self._card_writes.queue_repair()
             repair = self._card_writes.repair_task
             if last_edit and repair is not None:
                 await asyncio.wait({repair}, timeout=_REPAIR_EDIT_S)
@@ -1399,8 +1443,8 @@ class DiscordTurnLifecycle(OutputGate):
         if not self._post_pre_tool_text:
             return  # `_deliver_success` folds them into the answer
         async with self._sealed_lock:
-            for index, text in extract_sealed_responses(
-                state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS
+            for index, original in extract_sealed_responses(
+                state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS, display=False
             ):
                 if index in self._persisted_sealed_indices:
                     continue
@@ -1412,8 +1456,12 @@ class DiscordTurnLifecycle(OutputGate):
                     await self.audience_latch.check()
                 self._persisted_sealed_indices.add(index)
                 previous = self._last_sealed_text
-                self._last_sealed_text = text.strip()
-                if _pure_tool_markup(text) or text.strip() == previous:
+                self._last_sealed_text = original.strip()
+                if self._last_sealed_text == previous:
+                    log.warning("turn.sealed_response_suppressed", block_index=index)
+                    continue
+                text = display_reply_links(original)
+                if _pure_tool_markup(text):
                     log.warning("turn.sealed_response_suppressed", block_index=index)
                     continue
                 use_name_prefix = (
@@ -1651,13 +1699,19 @@ class DiscordTurnLifecycle(OutputGate):
             response_text, table_files = await render_discord_tables(
                 response_text, enabled=self._render_tables
             )
-        chunks = split(response_text, name_prefix=use_name_prefix)
+        try:
+            chunks = split(
+                response_text, name_prefix=use_name_prefix, keep_table_links=bool(table_files)
+            )
+        except UnbreakableTextError:
+            chunks = []
 
         # Table links can expand a short source beyond the remaining budget.
-        if len(chunks) > remaining:
+        if not chunks or len(chunks) > remaining:
             self._log_output_limit()
             for file in table_files:
                 file.close()
+                file.fp.close()  # discord.File leaves caller-owned buffers open.
             table_files = []
             overflow_files = [self._overflow_file(original_response_text)]
             chunks = [collapsed_notice]
@@ -1762,7 +1816,8 @@ class DiscordTurnLifecycle(OutputGate):
         # the edit leaves them, and its file items point at them again.
         render: dict[str, Any]
         if self._summary_on_card:
-            kept = self._card_writes.terminal.get(self._card_writes.key(message), {})
+            write = self._card_writes.terminal.get(self._card_writes.key(message))
+            kept = write.kwargs if write is not None else {}
             files: list[discord.ui.Item[Any]] = [
                 discord.ui.File(f"attachment://{name}") for name in self._summary_files
             ]

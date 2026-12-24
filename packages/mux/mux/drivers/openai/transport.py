@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Collection, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import IO, Literal, Protocol, cast
 from urllib.parse import quote
 
@@ -79,6 +80,12 @@ def error_category(code: object) -> ProviderErrorCategory:
     return NATIVE_ERROR_CATEGORIES.get(code, "upstream") if isinstance(code, str) else "upstream"
 
 
+# The MCP secrets of the flow in progress. An error is masked with them before anything
+# else: a token pattern or the length limit could cut a secret into a piece too short to
+# recognise afterwards.
+_flow_secrets: ContextVar[frozenset[str]] = ContextVar("openai_mcp_secrets", default=frozenset())
+
+
 def _native_error_details(error: APIStatusError) -> dict[str, str | None]:
     """Bounded diagnostics; raw bodies, bearer values and URLs never become facts."""
     body = error.body
@@ -89,7 +96,7 @@ def _native_error_details(error: APIStatusError) -> dict[str, str | None]:
     if not isinstance(candidate, dict):
         return {}
     raw = cast(dict[str, object], candidate)
-    secrets: set[str] = set()
+    secrets = set(_flow_secrets.get())
     try:
         request = error.response.request
         for name, value in request.headers.items():
@@ -141,16 +148,20 @@ def suppress_mcp_error_details(secrets: Collection[str] | None) -> Iterator[None
     """MCP errors can echo credentials from an earlier vault request: mask this
     flow's MCP secrets (and fragments) in the native fields. A flow on an existing
     vault (rotation, turns, deletes) can't know every bearer it held: None keeps none."""
+    known = _flow_secrets.get() | frozenset(secrets or ())
+    active = _flow_secrets.set(known)
     try:
         yield
     except ProviderError as error:
         if secrets is None:
             error.native_message = error.native_error_code = error.native_param = None
         else:
-            error.native_message = _redact(error.native_message, secrets)
-            error.native_error_code = _redact(error.native_error_code, secrets, identifier=True)
-            error.native_param = _redact(error.native_param, secrets, identifier=True)
+            error.native_message = _redact(error.native_message, known)
+            error.native_error_code = _redact(error.native_error_code, known, identifier=True)
+            error.native_param = _redact(error.native_param, known, identifier=True)
         raise
+    finally:
+        _flow_secrets.reset(active)
 
 
 def _retry_after(error: APIStatusError) -> float | None:

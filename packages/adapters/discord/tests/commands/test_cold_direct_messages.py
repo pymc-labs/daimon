@@ -15,7 +15,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.document_versions import SweepOwner
-from daimon.core import direct_messages as core_direct_messages
+from daimon.core import dm_access
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy
@@ -1163,7 +1163,7 @@ async def test_unknown_membership_refuses_a_write_once_the_source_is_sealed(
         budget_channel_id=None,
     )
     card = await _card_from_turn(cog, message(102), reply, admission)
-    monkeypatch.setattr(core_direct_messages, "_source_is_sealed", lambda policy, row: True)
+    monkeypatch.setattr(dm_access, "source_is_sealed", lambda policy, row: True)
     fetch.return_value = Membership()
     with pytest.raises(AdmissionDenied):
         await card.check_output()

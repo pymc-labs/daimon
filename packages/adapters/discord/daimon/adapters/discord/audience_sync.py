@@ -139,6 +139,7 @@ MAX_READS = 4
 #: The longest the switch read before a publish waits; past it, that publish writes no raw
 #: facts and the room facts go ahead.
 SWITCH_WAIT_S = 2.0
+SWITCH_RETRY_S = 2.0
 
 #: Gateway events that may change who sees a room. Thread events are not here: they only
 #: ask for a reconcile (the bot's thread handlers), since a thread's facts are its parent's.
@@ -294,6 +295,13 @@ def watch_gateway(
 
 
 @dataclass
+class _Read:
+    snapshot: GuildSnapshot
+    started: datetime
+    raw_since: int
+
+
+@dataclass
 class _Slot:
     """A server's one reconcile task."""
 
@@ -303,10 +311,20 @@ class _Slot:
     """The task has captured the epoch and change count below and started its read."""
     read_epoch: int = 0
     read_changes: int = 0
-    again: bool = False
-    """A change came after the read started: read once more when it ends."""
+    again: float | None = None
+    """Delay for an ordinary request queued behind the current task."""
     published: bool = False
     """Whether the last run published."""
+    switch_retry_s: float | None = None
+    switch_waiting: bool = False
+    retry_read: _Read | None = None
+
+    def stop_switch_retry(self) -> None:
+        self.switch_retry_s = None
+        self.retry_read = None
+        if self.switch_waiting and self.task is not None:
+            self.published = False
+            self.task.cancel()
 
 
 class AudienceSync:
@@ -335,6 +353,7 @@ class AudienceSync:
         self._fresh_for = timedelta(seconds=fresh_for_s)
         self._renew_every_s = renew_every_s
         self._debounce_s = debounce_s
+        self._reconcile_every_s = reconcile_every_s
         self._reconcile_every = timedelta(seconds=reconcile_every_s)
         self._reconcile_limit = timedelta(seconds=reconcile_limit_s)
         self._db_wait_s = db_wait_s
@@ -464,6 +483,9 @@ class AudienceSync:
         compared with a read; if not, that read is blocked."""
         key = _key(event, data) if event in UPDATE_EVENTS else None
         slot = self._slots.get(tenant_id)
+        if slot is not None:
+            # Even events that leave the room rule unchanged can change the raw facts.
+            slot.retry_read = None
         if slot is None or not slot.reading:
             return key is not None
         seen = self._seen.setdefault(tenant_id, _Seen())
@@ -512,7 +534,10 @@ class AudienceSync:
             self._shadow.lose_all("disconnect")
         running = [slot.task for slot in self._slots.values() if slot.task is not None]
         for slot in self._slots.values():
-            slot.again = False
+            slot.again = None
+            slot.published = False
+            slot.switch_retry_s = None
+            slot.retry_read = None
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
@@ -533,12 +558,13 @@ class AudienceSync:
         """Ask for a fresh read of the server and wait for it. Whether it published."""
         if not self._connected:
             return False
+        epoch = self._epoch
         tenant_id = tenant_of(guild.id)
         self._request(guild, fresh=True)
         slot = self._slots[tenant_id]
-        while slot.task is not None:
+        while epoch == self._epoch and slot.task is not None and not slot.switch_waiting:
             await asyncio.wait({slot.task})
-        return slot.published
+        return epoch == self._epoch and slot.published
 
     async def settle(self) -> None:
         """Wait for every reconcile, closing write and unknown mark. For tests and shutdown."""
@@ -584,6 +610,9 @@ class AudienceSync:
             if roles is None:
                 continue  # unreadable: its facts stand to their limit; the next tick retries
             if not roles[0]:
+                slot = self._slots.get(tenant_id)
+                if slot is not None:
+                    slot.stop_switch_retry()
                 if tenant_id in self._tracked or tenant_id in self._published:
                     self._invalidate(tenant_id, guild_id=guild.id, cause="no_internal_roles")
                 self._tracked.discard(tenant_id)
@@ -654,17 +683,32 @@ class AudienceSync:
             slot = self._slots[tenant_id] = _Slot(guild)
         slot.guild = guild
         if slot.task is not None:
+            if slot.switch_waiting:
+                # Ordinary work keeps its own timing even during a long switch backoff.
+                slot.retry_read = None
+                slot.published = False
+                slot.switch_waiting = False
+                slot.again = delay
+                slot.task.cancel()
+                return
             crossed = (slot.read_epoch, slot.read_changes) != (
                 self._epoch,
                 self._changes[tenant_id],
             )
+            if fresh or crossed:
+                slot.retry_read = None
             if slot.reading and (fresh or crossed):
-                slot.again = True
+                slot.again = 0.0
             return
         self._start(tenant_id, slot, delay)
 
-    def _start(self, tenant_id: uuid.UUID, slot: _Slot, delay: float) -> None:
+    def _start(
+        self, tenant_id: uuid.UUID, slot: _Slot, delay: float, *, switch_retry: bool = False
+    ) -> None:
         slot.reading = False
+        slot.switch_waiting = switch_retry
+        if not switch_retry:
+            slot.published = False
         slot.task = task = asyncio.create_task(
             self._run_slot(slot, delay), name="discord.audience_reconcile"
         )
@@ -675,27 +719,40 @@ class AudienceSync:
             return
         slot.task = None
         slot.reading = False
+        slot.switch_waiting = False
         if not done.cancelled() and (err := done.exception()) is not None:
             log.error("discord.audience.reconcile_crashed", err_type=type(err).__name__)
-        if slot.again:
-            slot.again = False
-            self._start(tenant_id, slot, 0.0)
+        if not self._connected:
+            return
+        if slot.again is not None:
+            delay, slot.again = slot.again, None
+            self._start(tenant_id, slot, delay)
+        elif slot.switch_retry_s is not None and not slot.guild.unavailable:
+            delay = slot.switch_retry_s
+            slot.switch_retry_s = min(delay * 2, self._reconcile_every_s)
+            self._start(tenant_id, slot, delay, switch_retry=True)
 
     async def _run_slot(self, slot: _Slot, delay: float) -> None:
-        slot.published = False
         if delay:
             await asyncio.sleep(delay)
+        slot.switch_waiting = False
+        slot.published = False
         async with self._reads:
             tenant_id = tenant_of(slot.guild.id)
+            read, slot.retry_read = slot.retry_read, None
+            if read is not None and (
+                not self._current(tenant_id, slot.read_epoch, slot.read_changes)
+                or self._clock() - read.started >= self._reconcile_every
+            ):
+                read = None
             slot.read_epoch, slot.read_changes = self._epoch, self._changes[tenant_id]
             self._seen[tenant_id] = _Seen()
             slot.reading = True
-            slot.published = await self._reconcile_once(
-                slot.guild, epoch=slot.read_epoch, changes=slot.read_changes
-            )
+            slot.published = await self._reconcile_once(slot, tenant_id, read)
 
-    async def _reconcile_once(self, guild: discord.Guild, *, epoch: int, changes: int) -> bool:
-        tenant_id = tenant_of(guild.id)
+    async def _reconcile_once(self, slot: _Slot, tenant_id: uuid.UUID, read: _Read | None) -> bool:
+        guild = slot.guild
+        reused = read is not None
         if guild.unavailable:
             return False
         if self._reader is None:
@@ -703,22 +760,36 @@ class AudienceSync:
                 "discord.audience.reconcile_failed", guild_id=str(guild.id), why="no_reader"
             )
             return False
-        started = self._clock()
-        raw_since = self._raw_count  # changes up to here are in what the read states
-        try:
-            snapshot = await self._reader.read(guild.id, now=started)
-        except ReadFailed as err:
-            log.warning("discord.audience.reconcile_failed", guild_id=str(guild.id), why=err.reason)
-            return False
-        return await self._publish(
-            guild,
-            tenant_id,
-            snapshot,
-            epoch=epoch,
-            changes=changes,
-            started=started,
-            raw_since=raw_since,
+        if read is None:
+            started = self._clock()
+            raw_since = self._raw_count  # changes up to here are in what the read states
+            try:
+                read = _Read(await self._reader.read(guild.id, now=started), started, raw_since)
+            except ReadFailed as err:
+                log.warning(
+                    "discord.audience.reconcile_failed", guild_id=str(guild.id), why=err.reason
+                )
+                return False
+        raw = await self._raw_wanted(tenant_id)
+        if raw is None:
+            if slot.switch_retry_s is None:
+                slot.switch_retry_s = min(SWITCH_RETRY_S, self._reconcile_every_s)
+        elif not raw:
+            slot.stop_switch_retry()  # Off needs no raw publish.
+
+        already_published = reused and raw is None and tenant_id in self._published
+        published = not already_published and await self._publish(
+            slot, guild, tenant_id, read, raw=bool(raw)
         )
+        if (
+            raw is None
+            and (published or already_published)
+            and slot.again is None
+            and self._current(tenant_id, slot.read_epoch, slot.read_changes)
+            and not self._seen[tenant_id].events
+        ):
+            slot.retry_read = read
+        return published
 
     # --- the database -----------------------------------------------------------------
 
@@ -758,14 +829,12 @@ class AudienceSync:
 
     async def _publish(
         self,
+        slot: _Slot,
         guild: discord.Guild,
         tenant_id: uuid.UUID,
-        snapshot: GuildSnapshot,
+        read: _Read,
         *,
-        epoch: int,
-        changes: int,
-        started: datetime,
-        raw_since: int = 0,
+        raw: bool,
     ) -> bool:
         """Write the read's facts, unless a change crossed it, it is too old or the
         policy moved. Whether a full set was written.
@@ -777,8 +846,9 @@ class AudienceSync:
         right after the commit, and that unknown mark waits on this server's lock and lands
         next (a window of one commit plus one withdrawal write, not closed by a lock across
         processes)."""
+        epoch, changes = slot.read_epoch, slot.read_changes
+        snapshot, started = read.snapshot, read.started
         fresh = AudienceBasis.of(snapshot, own_id=_own_id(guild))
-        raw = await self._raw_wanted(tenant_id)
         try:
             async with self._step(tenant_id) as session:
                 if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
@@ -790,10 +860,12 @@ class AudienceSync:
                     return False
                 tenant = await get_tenant(session, tenant_id)
                 if tenant is None or tenant.archived_at is not None:
+                    slot.stop_switch_retry()
                     return False
                 policy = await load_access_policy(session, tenant_id=tenant_id)
                 roles = _roles_of(policy)
                 if not policy.internal_role_ids:
+                    slot.stop_switch_retry()
                     self._published.pop(tenant_id, None)
                     self._stored.pop(tenant_id, None)
                     await facts_store.retire_facts(session, tenant_id=tenant_id, now=now)
@@ -849,7 +921,7 @@ class AudienceSync:
             self._unknown_due.add(tenant_id)
             self._start_writer(tenant_id)
             return False
-        self._raw_published(tenant_id, wrote=raw, generation=generation, since=raw_since)
+        self._raw_published(tenant_id, wrote=raw, generation=generation, since=read.raw_since)
         # A change during the commit comes after the last check. When the read cannot
         # vouch for it, the facts just committed are older than the change: withdraw them
         # here. An event folded in place withdrew nothing, and one that changed nothing
@@ -873,22 +945,29 @@ class AudienceSync:
             members=len(snapshot.members),
             member_pages=snapshot.member_pages,
             generation=generation,
+            raw_facts=raw,
         )
+        if raw and slot.switch_retry_s is not None:
+            slot.stop_switch_retry()
+            log.info(
+                "discord.audience.switch_recovered", guild_id=str(guild.id), generation=generation
+            )
         if self._shadow is not None:  # never raises or waits: it measures in its own task
             self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
         return True
 
-    async def _raw_wanted(self, tenant_id: uuid.UUID) -> bool:
+    async def _raw_wanted(self, tenant_id: uuid.UUID) -> bool | None:
         """Whether a publish writes raw facts: Spaces is Report only or On. Read in its own
         transaction before the publishing one and bounded by
         `switch_wait_s`, so a slow or failed read never stops or delays the room facts past
-        that bound; it counts as Off for this publish, and the facts already written then
-        read as stale."""
+        that bound. None leaves out raw facts for this publish and asks the slot to retry."""
         try:
             async with asyncio.timeout(self._switch_wait_s), self._sessionmaker() as session:
                 tenant = await get_tenant(session, tenant_id)
-                return tenant is not None and await raw_facts_wanted(
-                    session, tenant_id, tenant.platform
+                return (
+                    tenant is not None
+                    and tenant.archived_at is None
+                    and await raw_facts_wanted(session, tenant_id, tenant.platform)
                 )
         except Exception as err:
             log.warning(
@@ -896,7 +975,7 @@ class AudienceSync:
                 tenant_id=str(tenant_id),
                 err_type=type(err).__name__,
             )
-            return False
+            return None
 
     def _raw_replay(self, tenant_id: uuid.UUID) -> list[RawChange] | None:
         """The single changes of the update events that came during the read being

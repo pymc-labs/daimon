@@ -20,22 +20,15 @@ from daimon.core.stores.domain import TurnOriginRow
 
 REFUSE_PERSONAL_GOOGLE_IN_ROOM = "Ask me in your private chat to use your Gmail, Calendar or Tasks."
 REFUSE_NO_ELIGIBLE_SPACE = "I can’t use this data server here."
-REFUSE_NO_GOOGLE_ATTACHMENT = "Google isn’t available in your Spaces."
 REFUSE_UNVERIFIED_COMPANY_EMAIL = (
     "I couldn’t verify your company Google account. Ask the person who runs Daimon "
     "to check your company email."
 )
-REFUSE_RESTRICTED_STAGING_SUBJECT = "Daimon cannot act as that Google account here."
 REFUSE_UNVERIFIED_PRIVATE_CHAT = "I couldn’t verify your private chat. Please try again."
 REFUSE_UNVERIFIED_ROUTINE_DESTINATION = (
     "I couldn’t verify where this routine reports, so I couldn’t read company data."
 )
 REFUSE_DISCORD_ACCESS_UNAVAILABLE = "I couldn’t check access just now. Please try again shortly."
-REFUSE_UNCONFIRMED_OWNER_DEFINITION = (
-    "This routine’s instructions changed. Review and confirm them here in private before it "
-    "can use your Google account again."
-)
-REFUSE_FOREIGN_RUN_PERSONAL_GOOGLE = "This run can’t use your personal Google account."
 REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE = "I can’t use personal Google data in this run."
 
 
@@ -135,10 +128,14 @@ _UNSUPPORTED_GOOGLE = CallerRefused(
 
 
 def classify_caller(
-    evidence: TurnEvidence | RoutineEvidence | None, *, tool_name: str, now: datetime
+    evidence: TurnEvidence | RoutineEvidence | None,
+    *,
+    tool_name: str,
+    now: datetime,
+    personal_file: bool = False,
 ) -> CallerProof | CallerRefused:
     """Place a live Discord turn or routine using only its own execution evidence."""
-    personal_google = tool_name in PERSONAL_GOOGLE_TOOLS
+    personal_google = personal_file or tool_name in PERSONAL_GOOGLE_TOOLS
     if isinstance(evidence, TurnEvidence):
         return _classify_turn(evidence, personal_google=personal_google, now=now)
     if isinstance(evidence, RoutineEvidence):

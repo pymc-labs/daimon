@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core import agent_editing, agent_lifecycle
+from daimon.core import agent_editing, agent_lifecycle, channel_backend
+from daimon.core._models import AgentBackendRevisionRecord, SelfHostedAgentRecord
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_editing import (
     AgentActor,
@@ -24,14 +25,19 @@ from daimon.core.agent_editing import (
     AgentPatch,
     PlaceEdit,
 )
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject, Surface
 from daimon.core.defaults import reconcile_agents
+from daimon.core.defaults.provisioning import derive_guild_account_uuid
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
@@ -41,7 +47,9 @@ from mux.testing.drivers.anthropic.ma import (
     json_body,
     list_response,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 _ALLOW: dict[str, Any] = {"type": "always_allow"}
 _TOOLSET: Tool = {
@@ -51,9 +59,33 @@ _TOOLSET: Tool = {
 }
 
 
+@pytest.mark.parametrize("event", ["kept", "outcome_unknown"])
+async def test_creation_logs_the_final_agent_name(event: str) -> None:
+    tenant_id = uuid.uuid4()
+    with capture_logs() as logs, pytest.raises((OSError, AgentDiscardFailedError)):
+        async with agent_lifecycle.agent_creation(
+            build_fake_anthropic(MARouter().dispatch),
+            None,
+            tenant_id=tenant_id,
+            name="copy",
+            scope=resource_scope(tenant_id=str(tenant_id)),
+            discard_error=lambda: AgentDiscardFailedError("copy-2"),
+        ) as (creation, _):
+            creation.name = "copy-2"
+            if event == "kept":
+                creation.remember("ag_copy")
+                creation.keep(agent_lifecycle.ChannelCopyUnconfirmed("copy-2"))
+            raise OSError("connection lost")
+
+    [entry] = [entry for entry in logs if entry["event"] == f"create_agent.{event}"]
+    assert entry["agent_name"] == "copy-2"
+
+
 @pytest.mark.parametrize(
     ("surface", "failure", "cleanup_failure"),
     [
+        ("edit", "name", None),
+        ("edit", "create", None),
         ("edit", "features", None),
         ("edit", "owner", None),
         ("edit", "commit", None),
@@ -63,6 +95,7 @@ _TOOLSET: Tool = {
         ("edit", "start", "provider"),
         ("edit", "cancelled_commit", "lock"),
         ("setup", "features", None),
+        ("setup", "owner", "provider"),
         ("setup", "owner", None),
         ("setup", "commit", None),
         ("setup", "cancelled_commit", None),
@@ -70,7 +103,7 @@ _TOOLSET: Tool = {
 )
 async def test_failed_creation_discards_the_provider_record(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     surface: str,
     failure: str,
@@ -85,20 +118,32 @@ async def test_failed_creation_discards_the_provider_record(
     )
     original = asyncio.CancelledError() if failure == "cancelled_commit" else RuntimeError(failure)
     cleanup_error = RuntimeError("cleanup failed")
-    real_lock = agent_editing.agent_name_lock
+    real_lock = agent_lifecycle.agent_name_lock
     lock_count = 0
+    locked = False
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+
+    def checkout(*_args: object) -> None:
+        assert not locked, "creation opened another connection under the name lock"
+
+    event.listen(engine.sync_engine, "checkout", checkout)
 
     @asynccontextmanager
     async def lock(
         factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
     ) -> AsyncIterator[AsyncSession]:
-        nonlocal lock_count
+        nonlocal lock_count, locked
         lock_count += 1
         cleanup = lock_count == 2
         if cleanup and cleanup_failure == "lock":
             raise cleanup_error
         async with real_lock(factory, tenant_id=tenant_id, name=name) as session:
-            yield session
+            locked = True
+            try:
+                yield session
+            finally:
+                locked = False
             if cleanup and cleanup_failure == "commit":
                 raise cleanup_error
             if not cleanup and failure in ("commit", "cancelled_commit"):
@@ -106,43 +151,200 @@ async def test_failed_creation_discards_the_provider_record(
 
     archive = AsyncMock(side_effect=cleanup_error if cleanup_failure == "provider" else None)
     module = agent_editing if surface == "edit" else agent_lifecycle
-    monkeypatch.setattr(agent_editing, "agent_name_lock", lock)
     monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
     monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    if failure == "name":
+        monkeypatch.setattr(agent_editing, "reject_name_taken", AsyncMock(side_effect=original))
+    if failure == "create":
+        monkeypatch.setattr(reconcile_agents, "create_agent", AsyncMock(side_effect=original))
     if failure == "features":
         monkeypatch.setattr(reconcile_agents, "_sync_features", AsyncMock(side_effect=original))
     if failure == "owner":
         monkeypatch.setattr(module, "record_agent_creator", AsyncMock(side_effect=original))
     start = AsyncMock(side_effect=original) if failure == "start" else None
-    expected = (
-        AgentDiscardFailedError
-        if cleanup_failure and isinstance(original, Exception)
-        else type(original)
-    )
-    with pytest.raises(expected) as raised:
-        deps = _deps(router, db_session_factory)
-        spec = AgentSpec(name="new", model="claude-sonnet-4-6")
-        if surface == "edit":
-            await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=True, start=start)
-        else:
-            await agent_lifecycle.create_user_agent(
-                deps.client,
-                deps.session_factory,
-                tenant_id=actor.tenant_id,
-                spec=spec,
-                account_id=actor.account_id,
-                public_url=None,
-                door_names=frozenset(),
-                creator_account_id=actor.account_id,
-                taken_message="taken",
-            )
-    assert lock_count == 2
+    expected: type[BaseException] = type(original)
+    if cleanup_failure and isinstance(original, Exception):
+        expected = AgentDiscardFailedError if surface == "edit" else DaimonError
+    try:
+        with pytest.raises(expected) as raised:
+            deps = _deps(router, committing_sessionmaker)
+            spec = AgentSpec(name="new", model="claude-sonnet-4-6")
+            if surface == "edit":
+                await agent_editing.create_agent(
+                    deps, actor=actor, spec=spec, owner=True, start=start
+                )
+            else:
+                await agent_lifecycle.create_user_agent(
+                    deps.client,
+                    deps.session_factory,
+                    tenant_id=actor.tenant_id,
+                    spec=spec,
+                    account_id=actor.account_id,
+                    public_url=None,
+                    door_names=frozenset(),
+                    creator_account_id=actor.account_id,
+                    taken_message="taken",
+                )
+    finally:
+        event.remove(engine.sync_engine, "checkout", checkout)
+    made_agent = failure not in ("name", "create")
+    assert lock_count == (2 if made_agent else 1)
     assert raised.value is original or raised.value.__cause__ is original
-    if cleanup_failure == "lock":
+    if cleanup_failure and isinstance(original, Exception):
+        assert "new" in str(raised.value)
+    if not made_agent or cleanup_failure == "lock":
         archive.assert_not_awaited()
     else:
         archive.assert_awaited_once()
         assert archive.await_args.args[1] == made.id
+
+
+async def test_cancellation_during_start_survives_failed_archive(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = await _actor(db_session)
+    made = ma_agent(id="ag_new", name="new", tenant_id=actor.tenant_id)
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
+    router.add(
+        "POST", r"/v1/agents", lambda _r, _m: httpx.Response(200, json=made.model_dump(mode="json"))
+    )
+    archive = AsyncMock(side_effect=RuntimeError("archive failed"))
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    starting = asyncio.Event()
+    finish_start = asyncio.Event()
+
+    async def start(agent_id: str) -> None:
+        assert agent_id == made.id
+        starting.set()
+        await finish_start.wait()
+
+    with capture_logs() as logs:
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(
+                agent_editing.create_agent(
+                    _deps(router, committing_sessionmaker),
+                    actor=actor,
+                    spec=AgentSpec(name=made.name, model="claude-sonnet-4-6"),
+                    owner=True,
+                    start=start,
+                )
+            )
+            await starting.wait()
+            task.cancel()
+
+    assert task.cancelled()
+    archive.assert_awaited_once()
+    [failure] = [entry for entry in logs if entry["event"] == "create_agent.discard_failed"]
+    assert failure["log_level"] == "error"
+    assert failure["agent_name"] == made.name
+    assert failure["agent_id"] == made.id
+
+
+async def test_failed_first_backend_write_rolls_back_the_daimon_record(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = await _actor(db_session)
+    tenant = await get_tenant(db_session, actor.tenant_id)
+    await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(actor.tenant_id))
+    await db_session.commit()
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "sk-test")
+    deps = _deps(MARouter(), committing_sessionmaker)
+    deps.client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    record_born_backend = channel_backend.record_born_backend
+
+    async def fail_after_write(*args: Any, **kwargs: Any) -> None:
+        await record_born_backend(*args, **kwargs)
+        raise RuntimeError("backend save failed")
+
+    monkeypatch.setattr(channel_backend, "record_born_backend", fail_after_write)
+    with pytest.raises(RuntimeError, match="backend save failed"):
+        await agent_editing.create_agent(
+            deps, actor=actor, spec=AgentSpec(name="draft", model="gpt-6-astra"), owner=True
+        )
+
+    async with committing_sessionmaker() as session:
+        assert not await session.scalar(
+            select(SelfHostedAgentRecord.id).where(
+                SelfHostedAgentRecord.tenant_id == actor.tenant_id
+            )
+        )
+        assert not await session.scalar(
+            select(AgentBackendRevisionRecord.agent_id).where(
+                AgentBackendRevisionRecord.tenant_id == actor.tenant_id
+            )
+        )
+
+
+@pytest.mark.parametrize("surface", ["setup", "edit"])
+async def test_keyless_create_archives_the_record_after_lost_commit_reply(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    actor = await _actor(db_session)
+    tenant = await get_tenant(db_session, actor.tenant_id)
+    workspace_account_id = derive_guild_account_uuid(tenant.id)
+    await make_account(db_session, tenant=tenant, id=workspace_account_id)
+    await db_session.commit()
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "sk-test")
+    deps = _deps(MARouter(), committing_sessionmaker)
+    deps.client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    spec = AgentSpec(name="draft", model="gpt-6-astra")
+    record = select(SelfHostedAgentRecord).where(
+        SelfHostedAgentRecord.tenant_id == tenant.id, SelfHostedAgentRecord.name == spec.name
+    )
+    real_lock = agent_lifecycle.agent_name_lock
+    lost = RuntimeError("commit reply lost")
+    committed_id: str | None = None
+
+    @asynccontextmanager
+    async def lose_first_commit_reply(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal committed_id
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as locked:
+            yield locked
+        if committed_id is None:
+            async with committing_sessionmaker() as reader:
+                stored = (await reader.scalars(record)).one()
+                assert stored.archived_at is None
+                committed_id = stored.id
+            raise lost
+
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lose_first_commit_reply)
+    with pytest.raises(RuntimeError, match="commit reply lost") as raised:
+        if surface == "setup":
+            await agent_lifecycle.create_blank_agent(
+                deps.client,
+                tenant_id=tenant.id,
+                name=spec.name,
+                system=None,
+                model="gpt-6-astra",
+                account_id=workspace_account_id,
+                public_url=None,
+                sessionmaker=committing_sessionmaker,
+                creator_account_id=actor.account_id,
+            )
+        else:
+            # An authorized edit can create for the workspace without claiming ownership.
+            await agent_editing.create_agent(
+                deps,
+                actor=dataclasses.replace(actor, account_id=uuid.uuid4()),
+                spec=spec,
+                owner=False,
+            )
+
+    assert raised.value is lost
+    async with committing_sessionmaker() as reader:
+        stored = (await reader.scalars(record)).one()
+        assert stored.id == committed_id
+        assert stored.archived_at is not None
 
 
 def test_with_builtin_turns_one_tool_on_and_keeps_the_rest() -> None:

@@ -44,7 +44,7 @@ from daimon.core.door_private import (
     private_document_person,
     private_read_document,
     private_read_scope,
-    require_private_reader,
+    require_live_private_reader,
 )
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
@@ -55,14 +55,15 @@ from daimon.core.door_room import (
 )
 from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
-    PERSONAL_GOOGLE_TOOLS,
     declared_door_choice,
     door_conflicts,
     door_connections,
     eligible_agent_doors,
     operator_permits_door_read,
+    personal_google,
     saved_agent_matches,
 )
+from daimon.core.permissions import limiting_ids_at
 from daimon.core.place_decision import Operation
 from daimon.core.signed_evidence import EvidenceRefused, confirm_signed_evidence
 from daimon.core.stores import mux_state
@@ -89,14 +90,24 @@ class HostedCredential:
 
 
 async def _classify(
-    db: AsyncSession, pin: HostedReadPin, credential: HostedCredential, tool: str
+    db: AsyncSession,
+    pin: HostedReadPin,
+    credential: HostedCredential,
+    tool: str,
+    *,
+    personal_file: bool = False,
 ) -> CallerProof:
     evidence = await live_turn_evidence(
         db,
         turn=SessionTurn(pin.origin, granted=True),
         credential=credential,
     )
-    proof = classify_caller(evidence, tool_name=tool, now=await mux_state.database_clock(db))
+    proof = classify_caller(
+        evidence,
+        tool_name=tool,
+        now=await mux_state.database_clock(db),
+        personal_file=personal_file,
+    )
     if isinstance(proof, CallerRefused):
         raise ReadRefused("access", proof.message)
     return proof
@@ -110,21 +121,22 @@ async def _offered_reads(
     pin: HostedReadPin,
     saved: BetaManagedAgentsAgent,
     credential: HostedCredential,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], str | None]:
     origin = pin.origin
-    if (
-        settings.mcp.public_url is None
-        or not saved_agent_matches(
-            saved,
-            tenant_id=origin.tenant_id,
-            ma_agent_id=origin.responder_ma_agent_id,
-            agent_name=origin.responder_name,
-            provider=pin.binding.provider,
-        )
-        or (registration, declaration)
-        not in eligible_agent_doors(settings, saved, provider=pin.binding.provider)
+    if settings.mcp.public_url is None:
+        return (), "public_url_missing"
+    if not saved_agent_matches(
+        saved,
+        tenant_id=origin.tenant_id,
+        ma_agent_id=origin.responder_ma_agent_id,
+        agent_name=origin.responder_name,
+        provider=pin.binding.provider,
     ):
-        return ()
+        return (), "saved_agent_mismatch"
+    if (registration, declaration) not in eligible_agent_doors(
+        settings, saved, provider=pin.binding.provider
+    ):
+        return (), "receiver_not_offered"
     connections = await door_connections(
         db, tenant_id=origin.tenant_id, agent_id=credential.agent_id, account_id=origin.account_id
     )
@@ -137,8 +149,9 @@ async def _offered_reads(
         other_receiver_urls=(registration.for_session(str(settings.mcp.public_url)).local_url,),
         normalize_name=native_server_name if pin.binding.provider == INLINE_REUSE.provider else str,
     ):
-        return ()
-    return declared_door_choice(registration, declaration).reads
+        return (), "receiver_conflict"
+    reads = declared_door_choice(registration, declaration, private=True, hosted=True).reads
+    return reads, None if reads else "no_declared_reads"
 
 
 async def listed_hosted_reads(
@@ -149,22 +162,29 @@ async def listed_hosted_reads(
     registration: DoorRegistration,
     credential: HostedCredential,
     saved: BetaManagedAgentsAgent,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], str | None]:
     async with read_only_snapshot(sessions) as db:
         pin = await identify_hosted_read(db, credential=credential)
         await _classify(db, pin, credential, "")
-        reads = await _offered_reads(
+        reads, refusal = await _offered_reads(
             db, settings, declaration, registration, pin, saved, credential
         )
+    if refusal is not None:
+        return (), refusal
     private = pin.lease.slot.thread.thread_id.startswith("dm:")
-    return tuple(
+    eligible = tuple(
+        name for name in reads if private or not personal_google(declaration.door, name)
+    )
+    if not eligible:
+        return (), "private_reads_only"
+    permitted = tuple(
         name
-        for name in reads
-        if (private or name not in PERSONAL_GOOGLE_TOOLS)
-        and operator_permits_door_read(
+        for name in eligible
+        if operator_permits_door_read(
             settings.tool_safety, server=declaration.name, tool=name, arguments=None
         )
     )
+    return permitted, None if permitted else "read_policy_denied"
 
 
 async def decide_hosted_read(
@@ -196,16 +216,18 @@ async def decide_hosted_read(
         ):
             raise ReadRefused("access")
 
+        personal_file = declaration.door.from_apps.get(tool_name) == "file"
         async with read_decision_io(), read_only_snapshot(sessions) as db:
             pin = await identify_hosted_read(db, credential=credential)
-            if tool_name not in await _offered_reads(
+            offered, _ = await _offered_reads(
                 db, settings, declaration, registration, pin, saved, credential
-            ):
+            )
+            if tool_name not in offered:
                 raise ReadRefused("access")
-            proof = await _classify(db, pin, credential, tool_name)
+            proof = await _classify(db, pin, credential, tool_name, personal_file=personal_file)
 
         origin = pin.origin
-        personal = tool_name in PERSONAL_GOOGLE_TOOLS
+        personal = personal_google(declaration.door, tool_name)
         agent = build_agent_ref(saved.name, saved.metadata, origin.responder_name)
         async with read_decision_io():
             scope: PrivateReadScope | RoomReadScope | CallerRefused
@@ -279,16 +301,21 @@ async def decide_hosted_read(
                     )
                     if person != scope.person:
                         raise ReadRefused("changed")
-                    require_private_reader(
+                    await require_live_private_reader(
+                        db,
+                        settings,
                         policy,
                         scope=scope,
                         origin=origin,
                         agent=agent,
-                        cold_dm=conversation.is_cold,
+                        conversation=conversation,
                     )
                 else:
                     await _confirm_room(db, pin, scope, agent)
-                if await _classify(db, pin, credential, tool_name) != proof:
+                if (
+                    await _classify(db, pin, credential, tool_name, personal_file=personal_file)
+                    != proof
+                ):
                     raise ReadRefused("changed")
                 if loop.time() >= deadline:
                     raise ReadRefused("expired")
@@ -319,6 +346,10 @@ async def _confirm_room(
     if isinstance(evidence, EvidenceRefused):
         if evidence.reason == "unavailable":
             raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+        raise ReadRefused("access")
+    if limiting_ids_at(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    ):
         raise ReadRefused("access")
     if room_is_narrow(evidence) and pin.origin.memory_read_only is not True:
         raise ReadRefused("access")

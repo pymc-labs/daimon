@@ -143,6 +143,11 @@ class PropagateResult(BaseModel):
     outcomes: list[PropagateOutcome]
 
 
+def answering_agent_pin(mode: str, agent_name: str | None) -> str | None:
+    """The configured agent answers only in agent mode."""
+    return (agent_name or None) if mode == "agent" else None
+
+
 def pick_agent(
     channel: ChannelConfigRow | None,
     tenant: TenantConfigRow | None,
@@ -160,8 +165,8 @@ def pick_agent(
         (tenant, "tenant"),
     )
     for row, tier in tiers:
-        if row is not None and row.mode == "agent" and row.agent_name:
-            return row.agent_name, tier
+        if row is not None and (agent_name := answering_agent_pin(row.mode, row.agent_name)):
+            return agent_name, tier
     if default.agent_name:
         return default.agent_name, "deployment"
     return None, None

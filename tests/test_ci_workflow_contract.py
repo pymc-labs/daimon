@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts import canary
+
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 _ROOT = _WORKFLOWS.parents[1]
 
@@ -62,7 +64,7 @@ def _pytest_commands(job: dict[str, Any]) -> list[str]:
     return commands
 
 
-def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
+def test_ci_pytest_commands_collect_top_level_tests() -> None:
     """Expand the paths passed to pytest, so newly added tests remain selected."""
     selected: set[Path] = set()
     for job in _workflow("ci.yml")["jobs"].values():
@@ -81,7 +83,6 @@ def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
 
     expected = {
         *(_ROOT / "tests").glob("test_*.py"),
-        *(_ROOT / "tests/performance").glob("test_*.py"),
     }
     assert expected, "the selection check needs test files to inspect"
     assert expected <= selected, f"CI omits: {sorted(expected - selected)}"
@@ -420,6 +421,24 @@ def test_every_promote_ends_with_a_production_canary_judged_by_the_reply() -> No
         "${{ matrix.environment != 'staging' && '--no-outcomes' || '' }}"
     )
     assert "$NO_OUTCOMES" in run["run"]
+    assert job["permissions"]["actions"] == verify["permissions"]["actions"] == "read"
+    assert job["timeout-minutes"] == "${{ matrix.environment == 'staging' && 45 || 10 }}"
+    assert (
+        run["env"]["GITHUB_TOKEN"] == "${{ matrix.environment == 'staging' && github.token || '' }}"
+    )
+    assert (
+        run["env"]["DEPLOY_REPO"]
+        == "${{ matrix.environment == 'staging' && github.repository || '' }}"
+    )
+    assert '--wait-for-deploys "$DEPLOY_REPO"' in run["run"]
+
+
+def test_canary_deploy_job_names_match_the_workflows() -> None:
+    ci_name = _workflow("ci.yml")["jobs"]["deploy-gcp"]["name"]
+    manual_name = _workflow("deploy.yml")["jobs"]["deploy"]["name"]
+    environment = "${{ inputs.environment }}"
+    assert ci_name == manual_name.replace(environment, "staging") == canary.STAGING_DEPLOY
+    assert manual_name.replace(environment, "production") == canary.PRODUCTION_DEPLOY
 
 
 _DIGEST = {
@@ -1363,3 +1382,44 @@ def test_staging_deploys_wait_out_a_quiet_window() -> None:
     assert jobs["docker-publish-candidate"].get("needs") is None, (
         "the candidate image is not delayed"
     )
+
+
+def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:
+    test = tmp_path / "apps/x/tests/test_shape.py"
+    test.parent.mkdir(parents=True)
+    constructor = "MagicMock"
+    test.write_text(f'fake = {constructor}(id="agent_example")\n')
+    result = subprocess.run(
+        ["bash", str(_ROOT / "scripts/lint_anti_patterns.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "apps/x/tests/test_shape.py:1:" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("title", "accepted"),
+    [
+        ("fix: keep the reply", True),
+        ("feat(core)!: drop it", True),
+        ("chore: bump the vendor-sdks group with 5 updates", True),
+        ("Enforce room access", False),
+        ("feature: add it", False),
+        ("fix(core: add it", False),
+        ("fix: ", False),
+        ("plain\nfix: second line", False),
+        ('"; exit 0; #', False),
+    ],
+)
+def test_the_title_check_accepts_only_conventional_commits(title: str, accepted: bool) -> None:
+    [step] = _workflow("pr-title.yml")["jobs"]["pr-title"]["steps"]
+    # The title reaches the script only as a variable, so it can never run as code.
+    assert step["env"] == {"TITLE": "${{ github.event.pull_request.title }}"}
+    assert "${{" not in step["run"]
+    ran = subprocess.run(
+        ["bash", "-e", "-c", step["run"]], env={"TITLE": title}, capture_output=True, text=True
+    )
+    assert (ran.returncode == 0) is accepted, ran.stdout

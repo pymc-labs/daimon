@@ -125,10 +125,10 @@ async def _all_delivered(
 async def test_a_finish_posts_to_home_pinging_only_who_it_tags(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    message = "Done @everyone, <@104>"
+    message = "Done [report](/workspace/outputs/report.txt) @everyone, <@104>"
     nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": message}}}
     posted = await _delivered(db_session, nodes, monkeypatch)
-    assert posted.content == 'Done @\u200beveryone, <@104>\n-# from the workflow "T"', posted
+    assert posted.content == 'Done report @\u200beveryone, <@104>\n-# from the workflow "T"', posted
     pings = json.loads(posted.payload_json)["allowed_mentions"]
     assert (pings["users"], pings["parse"]) == ([104], []), "only the tagged person is pinged"
 

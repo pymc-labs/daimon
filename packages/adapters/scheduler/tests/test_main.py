@@ -39,6 +39,7 @@ from daimon.adapters.scheduler.main import (
     _refresh_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # MCP token renewal
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # tick and usage-sweep loops
     _settle_promo_credit,  # pyright: ignore[reportPrivateUsage]  # test seam for the promo settlement wrapper
+    _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the token close step
     _sweep_github_issued_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the closed-token prune wrapper
     _sweep_long_jobs,  # pyright: ignore[reportPrivateUsage]  # long-job claim boundary
     _sweep_privacy_deletes,  # pyright: ignore[reportPrivateUsage]  # privacy retry boundary
@@ -69,7 +70,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import promo_codes as promo_store
 from daimon.core.stores.accounts import delete_account
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import RoutineRow, ThreadSessionRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.scoped_config_write import set_fields
@@ -89,6 +90,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 
 # Routine fires collect generated files; skip the real 6 s settle wait.
 pytestmark = pytest.mark.usefixtures("instant_routine_file_settle")
+
+# A hang guard for tests that boot the scheduler, including cold provider SDK imports.
+_SCHEDULER_STARTUP_GUARD_S = 30
 
 
 @pytest.fixture
@@ -626,12 +630,13 @@ async def _refresh_mapped(
         {11: {"contents": "none"}},
     ),
 ) -> tuple[unittest.mock.AsyncMock, unittest.mock.AsyncMock, unittest.mock.AsyncMock]:
-    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read.
-
-    The closing prune read sees the pre-fence listing again.
-    """
-    lister = unittest.mock.AsyncMock(side_effect=[*listed, listed[0]])
+    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read."""
+    lister = unittest.mock.AsyncMock(side_effect=listed)
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={item.mapping.ma_session_id for item in listed[0]}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -816,9 +821,13 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
     await github_issued_tokens.mark_delivered(db_session, token_id=pending.token_id)
     await github_issued_tokens.mark_revoked(db_session, token_id=pending.token_id)
     await db_session.commit()
+    past_failure = (1, datetime.now(UTC) - timedelta(minutes=1))
+    fresh_refresh_state.update({session_id: past_failure, "gone": past_failure})
     async with db_session_factory() as session:
         [discovered] = await github_issued_tokens.list_live_app_sessions(session)
     assert discovered.agent_id == agent_id and discovered.expires_at is None
+    validate = unittest.mock.Mock(wraps=ThreadSessionRow.model_validate)
+    monkeypatch.setattr(ThreadSessionRow, "model_validate", validate)
     rotate = unittest.mock.AsyncMock()
     monkeypatch.setattr("daimon.adapters.scheduler.main.rotate_live_app_tokens", rotate)
     monkeypatch.setattr(
@@ -836,6 +845,8 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_not_awaited()
+    validate.assert_not_called()
+    assert fresh_refresh_state == {session_id: past_failure}
     await db_session.execute(
         text(
             "UPDATE thread_sessions SET active_turn_message_id = 'turn-1', "
@@ -848,6 +859,10 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_awaited_once()
+    # One row in the sweep and one in the fenced re-read. The prune pass
+    # needs only the ID.
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 2
+    validate.reset_mock()
     # Idle again, holding one expired and one live token from two installations:
     # the live one still gets its access check, and narrowed access replaces it.
     await db_session.execute(
@@ -857,6 +872,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         ),
         {"sid": session_id},
     )
+    expiry_by_repo = {}
     for installation_id, repo_id, expires_in in ((2, 12, -1), (3, 13, 30)):
         row = await github_issued_tokens.create_pending(
             db_session,
@@ -873,16 +889,20 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
             db_session, token_id=row.token_id, token="live", fernet=fernet
         )
         await github_issued_tokens.mark_delivered(db_session, token_id=row.token_id)
+        expiry_by_repo[repo_id] = datetime.now(UTC) + timedelta(minutes=expires_in)
         await db_session.execute(
             text("UPDATE github_issued_tokens SET expires_at = :at WHERE token_id = :id"),
-            {"at": datetime.now(UTC) + timedelta(minutes=expires_in), "id": row.token_id},
+            {"at": expiry_by_repo[repo_id], "id": row.token_id},
         )
     await db_session.commit()
     async with db_session_factory() as session:
-        [discovered] = await github_issued_tokens.list_live_app_sessions(session)
-    assert discovered.expires_at is not None and discovered.expires_at < datetime.now(UTC)
-    assert discovered.last_expires_at is not None
-    assert discovered.last_expires_at > datetime.now(UTC)
+        [discovered] = await github_issued_tokens.list_live_app_sessions(
+            session, refresh_at=datetime.now(UTC)
+        )
+    assert discovered.expires_at == expiry_by_repo[12]
+    assert discovered.last_expires_at == expiry_by_repo[13]
+    assert discovered.permissions_by_repo == {12: {"contents": "write"}, 13: {"contents": "write"}}
+    validate.reset_mock()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
         unittest.mock.AsyncMock(return_value=((url,), {12: {"contents": "read"}})),
@@ -891,6 +911,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     assert rotate.await_count == 2
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 4
 
 
 async def test_mapped_refresh_rereads_turn_state_inside_the_fence(
@@ -984,8 +1005,12 @@ async def test_mapped_refresh_reads_the_clock_per_session(
         unittest.mock.AsyncMock(return_value=False),
     )
     rotate = unittest.mock.AsyncMock()
-    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second], []])
+    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second]])
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={"first", "second"}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -1157,7 +1182,7 @@ async def test_refresh_retires_a_session_ma_reports_gone(
     lister, _, _ = await _refresh_mapped(db_session_factory, monkeypatch, [[item]], rotate=rotate)
     assert rotate.await_count == 1
     assert retrieve.await_count == 1
-    assert lister.await_count == 2, "the pre-fence listing and the prune only"
+    lister.assert_awaited_once()  # The prune uses the ID listing.
     retired_refresh_state.clear()
     await _refresh_mapped(db_session_factory, monkeypatch, [[item], [item]], rotate=rotate)
     assert rotate.await_count == 2
@@ -2993,6 +3018,70 @@ async def test_github_token_prune_deletes_closed_rows_and_keeps_live_ones(
     assert remaining == {young_revoked, old_delivered}
 
 
+async def test_github_token_sweep_closes_expired_rows_without_calling_github(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    token_prune_state: dict[str, datetime],
+) -> None:
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    ids: dict[str, uuid.UUID] = {}
+    for name, status, expired_ago in (
+        ("old", "delivered", timedelta(days=8)),
+        ("expired", "delivered", timedelta(hours=2)),
+        ("expired_stored", "stored", timedelta(hours=2)),
+        ("just_expired", "delivered", timedelta(minutes=30)),
+        ("live", "delivered", timedelta(minutes=-30)),
+    ):
+        ids[name] = uuid.uuid4()
+        await db_session.execute(
+            text("""
+            INSERT INTO github_issued_tokens
+                (token_id, tenant_id, agent_id, session_id, installation_id, repo_ids,
+                 permissions, grant_versions, expires_at, status)
+            VALUES (:token_id, :tenant, gen_random_uuid(), 'sesn_expiry', 77, ARRAY[1]::bigint[],
+                    '{}'::jsonb, '{}'::jsonb, :expires_at, :status)
+            """),
+            {
+                "token_id": ids[name],
+                "tenant": tenant.id,
+                "expires_at": now - expired_ago,
+                "status": status,
+            },
+        )
+    await db_session.commit()
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+
+    with (
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.revoke_token",
+            side_effect=AssertionError("called GitHub"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.select_stale_tokens", return_value=[]),
+    ):
+        await _sweep_github_app_tokens(db_session_factory, fernet=fernet)
+
+    async def statuses() -> dict[uuid.UUID, str]:
+        async with db_session_factory() as session:
+            rows = await session.execute(text("SELECT token_id, status FROM github_issued_tokens"))
+            return {row.token_id: row.status for row in rows}
+
+    assert await statuses() == {
+        ids["old"]: "revoked",
+        ids["expired"]: "revoked",
+        ids["expired_stored"]: "revoked",
+        ids["just_expired"]: "delivered",
+        ids["live"]: "delivered",
+    }
+    async with db_session_factory() as session:
+        audited = await session.scalar(text("SELECT count(*) FROM security_audit_events"))
+    assert audited == 0, "closing an expired token writes no audit row"
+
+    await _sweep_github_issued_tokens(db_session_factory)
+    assert ids["old"] not in await statuses(), "a closed row goes 7 days after its expiry"
+    assert ids["expired"] in await statuses()
+
+
 async def test_sweep_retired_turn_card_intents_swallows_sqlalchemy_error(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -4035,7 +4124,7 @@ async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
             ),
         )
 
-    async with asyncio.timeout(4):
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
         exit_code = await scheduler.run(
             ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
         )
@@ -5814,8 +5903,7 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
         monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
 
         async def run(*argv, engine=db_nullpool_engine, client=None):
-            # Normal --once also runs the other database sweeps on fresh connections.
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
                 return await scheduler_main.run(
                     list(argv),
                     _anthropic_factory=client or _receiver_test_provider,
@@ -6077,7 +6165,7 @@ async def test_receiver_loop_retries_only_after_the_existing_pause(receiver_star
 
     monkeypatch.setattr(asyncio, "wait_for", controlled_wait)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
         process = tasks.create_task(startup.run())
         await paused.wait()
         assert requests == [_RECEIVER_BODY], "the second exchange must wait for the pause"
@@ -6144,7 +6232,7 @@ async def test_slow_receiver_does_not_delay_other_scheduler_work(
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
         process = tasks.create_task(startup.run())
         for name in waited_for if usage else waited_for[:-1]:
             await observed[name].wait()
@@ -6661,7 +6749,10 @@ async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatc
                         client=track_provider,
                     )
             elif failure == "cancel":
-                async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+                async with (
+                    asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S),
+                    asyncio.TaskGroup() as tasks,
+                ):
                     task = tasks.create_task(startup.run())
                     await in_flight.wait()
                     task.cancel()

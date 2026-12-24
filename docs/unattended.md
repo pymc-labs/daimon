@@ -149,9 +149,15 @@ Agent chat and the hub drive only sessions that agent chat created. They
 cannot continue, cancel or archive a platform conversation, even for the same
 account and agent.
 
+In a [coding-tool conversation that can read company data](plugin.md#what-a-login-gets-you),
+the agent's shared memory is read-only. Once the agent reads company data, it can only
+use Daimon's read tools for the rest of that conversation. Start a new conversation for
+other work, or ask in a Daimon chat.
+
 To wait for a turn, call `await_turn`. It returns when the agent says something,
-when the turn ends, or after about four minutes, so the caller polls nothing.
-One call per return carries a long job to its end.
+when the turn ends, or after a time limit, so the caller polls nothing.
+The limit is about 45 seconds for someone signed in from a coding tool, and
+about four minutes with an agent key. One call per return carries a long job to its end.
 
 Reading a session with `get_session` or `list_events` never answers a tool
 call. If the service restarts while an agent-chat turn waits on one,

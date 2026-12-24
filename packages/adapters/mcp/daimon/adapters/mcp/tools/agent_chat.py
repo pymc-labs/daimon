@@ -141,7 +141,9 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SOURCE_RELEASE_AT,
     MA_METADATA_KEY_SOURCE_RELEASE_URL,
     MA_METADATA_KEY_SPEC_HASH,
+    private_person_stamp,
 )
+from daimon.core.door_registration import agent_reads_company_data
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
@@ -165,6 +167,7 @@ from daimon.core.session_ports_compat import archive_session_record
 from daimon.core.session_seal import child_seal_ids, seal_ids
 from daimon.core.session_snapshot import (
     canonical_json,
+    private_chat_shared_memory_read_only,
 )
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -354,12 +357,26 @@ class AskResult(BaseModel):
     handle: str
     message: str
     chart_urls: tuple[ChartUrl, ...] = ()
+    # When a finished turn began: the changes it prepared are not older.
+    turn_began: SkipJsonSchema[dt.datetime | None] = Field(default=None, exclude=True, repr=False)
     # Excluded from dumps AND the JSON schema: image blocks travel as MCP
     # content, never inside structured content, and advertising the field
     # would point schema-reading clients at a value that never arrives.
     image_blocks: SkipJsonSchema[tuple[ImageContent, ...]] = Field(
         default=(), exclude=True, repr=False
     )
+
+
+class AskStillRunning(ToolError):
+    """`ask` stopped waiting; the turn goes on under `handle`."""
+
+    def __init__(self, handle: str, seconds: float) -> None:
+        super().__init__(
+            f"Daimon did not finish a reply within "
+            f"{seconds:g} seconds and is still working; wait for it with "
+            f"await_turn and handle {handle}"
+        )
+        self.handle = handle
 
 
 def _ask_tool_result(result: AskResult) -> ToolResult:
@@ -694,7 +711,7 @@ _DESCRIPTIVE_METADATA = frozenset(
 (`daimon_isolated` decides which mounts it gets), so a change to it counts."""
 
 
-def _session_setup(agent: BetaManagedAgentsAgent) -> str:
+def session_setup(agent: BetaManagedAgentsAgent) -> str:
     """What an agent definition gives a session: all of it but its name, description
     and descriptive metadata (`_DESCRIPTIVE_METADATA`)."""
     multiagent = getattr(agent, "multiagent", None)
@@ -722,7 +739,7 @@ async def _refuse_a_changed_agent(
     """Refuse a message to a session started on an agent version since edited.
 
     The edit counts when it changed the agent's model, prompt, skills, MCP
-    servers, tools or session-shaping metadata (`_session_setup`), read from
+    servers, tools or session-shaping metadata (`session_setup`), read from
     the version the session started on and the current one.
 
     The comparison is of the agent's own definition, not of what each
@@ -751,7 +768,7 @@ async def _refuse_a_changed_agent(
         scope=scope,
         records=runtime.session_factory,
     )
-    if _session_setup(started) != _session_setup(agent):
+    if session_setup(started) != session_setup(agent):
         log.info(
             "agent_chat.agent_changed_refused",
             session_id=session.id,
@@ -1039,6 +1056,17 @@ async def _start_turn_impl(
             ma_agent,
             server_setup=True,
         )
+        # Such a conversation is private to its person, as a direct message is.
+        private_id = (
+            private_person_stamp(auth.account_id)
+            if auth.signed_in_person
+            and auth.platform == "discord"
+            and channel_id is None
+            and agent_reads_company_data(
+                runtime.settings, workspace_id=auth.external_id, agent_name=ma_agent.name
+            )
+            else None
+        )
         session = await create_session(
             runtime.client,
             agent=ma_agent,
@@ -1069,6 +1097,10 @@ async def _start_turn_impl(
             origin_channel_id=channel_id,
             origin_seal_ids=seal,
             personal_memory=personal_memory,
+            private_dm_id=private_id,
+            shared_memory_read_only=private_chat_shared_memory_read_only(
+                channel_id=channel_id, private_dm_id=private_id
+            ),
             # Vault, repo-token and env work run first: decide again right
             # before the session exists, so a pin or seal landing meanwhile
             # leaves none.
@@ -1669,6 +1701,8 @@ class TurnNews(BaseModel):
     # The tool call running now and for how long, when one is.
     activity: str | None = None
     chart_urls: tuple[ChartUrl, ...] = ()
+    # When a finished turn began: the changes it prepared are not older.
+    turn_began: SkipJsonSchema[dt.datetime | None] = Field(default=None, exclude=True, repr=False)
     image_blocks: SkipJsonSchema[tuple[ImageContent, ...]] = Field(
         default=(), exclude=True, repr=False
     )
@@ -1975,6 +2009,7 @@ async def _await_turn(
                 status="idle",
                 messages=(*earlier, reply.message),
                 cursor=final_id,
+                turn_began=turn.started_at,
                 chart_urls=reply.chart_urls,
                 image_blocks=reply.image_blocks,
             )
@@ -2032,6 +2067,8 @@ async def _ask_impl(
     recheck: Callable[[], Awaitable[None]] | None = None,
     personal_memory: bool = False,
     on_read: OnRead | None = None,
+    deadline: float | None = None,
+    on_started: Callable[[str], None] | None = None,
 ) -> AskResult:
     """Start a turn (or continue one given ``handle``), wait boundedly for idle, and
     return its final reply.
@@ -2056,13 +2093,18 @@ async def _ask_impl(
             runtime, auth, handle, message, now=now, recheck=recheck
         )
     handle = started["handle"]
+    if on_started is not None:
+        on_started(handle)
     if conversation_of(handle) is not None:
-        return await _ask_chat(runtime, auth, handle, timeout_seconds=timeout_seconds, clock=clock)
+        return await _ask_chat(
+            runtime, auth, handle, timeout_seconds=timeout_seconds, clock=clock, deadline=deadline
+        )
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
     turn_event_id = started["turn_event_id"]
     turn_started_at = dt.datetime.fromisoformat(started["turn_started_at"])
-    deadline = clock() + timeout_seconds
+    if deadline is None:
+        deadline = clock() + timeout_seconds
     feed = feed or TurnFeed(runtime, auth, handle)
     woke: Woke | None = None
     try:
@@ -2145,6 +2187,7 @@ async def _ask_impl(
                     return AskResult(
                         handle=handle,
                         message=delivery.message,
+                        turn_began=turn_started_at,
                         chart_urls=delivery.chart_urls,
                         image_blocks=delivery.image_blocks,
                     )
@@ -2153,11 +2196,7 @@ async def _ask_impl(
             if remaining <= 0:
                 if (observation := current_outcome.get()) is not None:
                     observation.finish(reason=TerminationReason.CEILING)
-                raise ToolError(
-                    f"Daimon did not finish a reply within "
-                    f"{timeout_seconds:g} seconds and is still working; wait for it with "
-                    f"await_turn and handle {handle}"
-                )
+                raise AskStillRunning(handle, timeout_seconds)
             woke = await _wait_for_news(
                 feed, TURN_STOPPED, worker=local_worker(runtime, handle), seconds=remaining
             )
@@ -2394,9 +2433,11 @@ async def _ask_chat(
     *,
     timeout_seconds: float,
     clock: Callable[[], float],
+    deadline: float | None = None,
 ) -> AskResult:
     """`ask`'s wait for a conversation on another provider: its final reply, or an error."""
-    deadline = clock() + timeout_seconds
+    if deadline is None:
+        deadline = clock() + timeout_seconds
     while True:
         news = await _chat_news(runtime, auth, handle, after=None)
         if news.status != "running":
@@ -2405,11 +2446,7 @@ async def _ask_chat(
             await _require_live_result_access(runtime, auth)
             return _asked(news)
         if clock() >= deadline:
-            raise ToolError(
-                f"Daimon did not finish a reply within "
-                f"{timeout_seconds:g} seconds and is still working; wait for it with "
-                f"await_turn and handle {handle}"
-            )
+            raise AskStillRunning(handle, timeout_seconds)
         await asyncio.sleep(min(1.0, deadline - clock()))
 
 

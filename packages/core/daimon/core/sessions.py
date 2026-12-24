@@ -814,6 +814,7 @@ async def _cleanup_door_attempt(
     app_access: AppSessionAccess | None,
     vault_id: str | None,
     app_chat_jti: uuid.UUID | None,
+    relay_vault_id: str | None,
 ) -> None:
     check_release(session_factory)
 
@@ -860,6 +861,12 @@ async def _cleanup_door_attempt(
             session_factory,
             "relay_vault",
             lambda: archive_vault(anthropic, relay_id, scope=scope),
+        )
+    if relay_vault_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "relay_vault",
+            lambda: archive_vault(anthropic, relay_vault_id, scope=scope),
         )
 
 
@@ -1121,7 +1128,7 @@ async def create_session(
         )
 
     def receiver_eligible(request: DoorRequest) -> bool:
-        from daimon.core.door_selection import is_room_routine
+        from daimon.core.door_selection import is_room_routine, relays_allow_receivers
         from daimon.core.lead_intake_execution import current_intake_execution
         from daimon.core.mcp_auth import current_eval_item
 
@@ -1172,7 +1179,9 @@ async def create_session(
             and not scope.is_legacy_host_authorized
             and scope.tenant_id == str(tenant_id)
             and scope.account_id == str(account_id)
-            and not candidate_relay_urls
+            and relays_allow_receivers(
+                request.settings, (server.url for server in agent.mcp_servers)
+            )
             and current_eval_item.get() is None
         ):
             return False
@@ -1316,6 +1325,65 @@ async def create_session(
                 scope=scope,
             )
 
+        async def make_relay_vault(grant: str | None) -> str | None:
+            if not relay_urls or (caller_vault_id or vault_id) is None or account_id is None:
+                return None
+            # A headless run has no thread session row. A room routine's
+            # temporary session key is used only to install the receiver.
+            session_key = (
+                None if relay_routine_id is not None or requester_is_headless else relay_session_key
+            )
+            assert agent_uuid is not None and session_factory is not None
+            assert mcp_settings is not None and mcp_settings.jwt_secret is not None
+            return await create_relay_vault(
+                anthropic,
+                session_factory=session_factory,
+                account_id=account_id,
+                agent_id=agent_uuid,
+                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                relay_urls=relay_urls,
+                # A DM routine's turn binds its routine beside its session, only with
+                # the exact grant the relay finds the turn by; otherwise today's binding.
+                relay=relay_dm_routine.binding(
+                    agent.name, session_key=relay_session_key, grant=grant
+                )
+                if relay_dm_routine is not None
+                and relay_dm_routine.channel is not None
+                and relay_session_key is not None
+                and grant is not None
+                and relay_routine_id is None
+                else RelayBinding(
+                    agent_name=agent.name,
+                    session_key=session_key,
+                    routine_id=relay_routine_id,
+                    owner=relay_owner,
+                    destination=relay_destination,
+                    grant=grant if session_key is not None else None,
+                    # An agent chat being created: its grant alone, so the relay can find
+                    # its driver for the listing the provider makes before its id is known.
+                    chat_grant=grant
+                    if relay_chat_grant
+                    and agent_chat
+                    and (session_key, relay_routine_id, relay_owner, relay_destination)
+                    == (None, None, None, None)
+                    and relay_dm_channel is None
+                    else None,
+                    # A lane's session: its run and run-as person, never beside a routine.
+                    workflow_run_id=workflow_run_id
+                    if relay_owner is not None and relay_routine_id is None
+                    else None,
+                    dm_channel=relay_dm_channel,
+                    execution=relay_execution
+                    if (relay_routine_id is not None and relay_destination is not None)
+                    or (relay_owner is not None and workflow_run_id is not None)
+                    else None,
+                ),
+                now=dt.datetime.now(dt.UTC),
+                scope=scope,
+                slack_turn_context_id=slack_turn_context_id,
+                hold=hold,
+            )
+
         def capture_app_chat(jti: uuid.UUID) -> None:
             nonlocal app_chat_jti
             app_chat_jti = jti
@@ -1450,57 +1518,8 @@ async def create_session(
                     )
                 )
             )
-            if relay_urls and (caller_vault_id or vault_id) is not None and account_id is not None:
-                assert agent_uuid is not None and session_factory is not None
-                assert mcp_settings is not None and mcp_settings.jwt_secret is not None
-                relay_vault_id = await create_relay_vault(
-                    anthropic,
-                    session_factory=session_factory,
-                    account_id=account_id,
-                    agent_id=agent_uuid,
-                    jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
-                    relay_urls=relay_urls,
-                    # A DM routine's turn binds its routine beside its session, only with
-                    # the exact grant the relay finds the turn by; otherwise today's binding.
-                    relay=relay_dm_routine.binding(
-                        agent.name, session_key=relay_session_key, grant=chat_session_id
-                    )
-                    if relay_dm_routine is not None
-                    and relay_dm_routine.channel is not None
-                    and relay_session_key is not None
-                    and chat_session_id is not None
-                    and relay_routine_id is None
-                    else RelayBinding(
-                        agent_name=agent.name,
-                        session_key=relay_session_key,
-                        routine_id=relay_routine_id,
-                        owner=relay_owner,
-                        destination=relay_destination,
-                        grant=chat_session_id if relay_session_key is not None else None,
-                        # An agent chat being created: its grant alone, so the relay can find
-                        # its driver for the listing the provider makes before its id is known.
-                        chat_grant=chat_session_id
-                        if relay_chat_grant
-                        and agent_chat
-                        and (relay_session_key, relay_routine_id, relay_owner, relay_destination)
-                        == (None, None, None, None)
-                        and relay_dm_channel is None
-                        else None,
-                        # A lane's session: its run and run-as person, never beside a routine.
-                        workflow_run_id=workflow_run_id
-                        if relay_owner is not None and relay_routine_id is None
-                        else None,
-                        dm_channel=relay_dm_channel,
-                        execution=relay_execution
-                        if (relay_routine_id is not None and relay_destination is not None)
-                        or (relay_owner is not None and workflow_run_id is not None)
-                        else None,
-                    ),
-                    now=dt.datetime.now(dt.UTC),
-                    scope=scope,
-                    slack_turn_context_id=slack_turn_context_id,
-                    hold=hold,
-                )
+            if not eligible:
+                relay_vault_id = await make_relay_vault(chat_session_id)
 
             # External MCP servers are attached to the AGENT, so every caller who
             # mentions it gets the toolset — but MA resolves each server's credential
@@ -1807,7 +1826,7 @@ async def create_session(
 
             async def submit_session() -> BetaManagedAgentsSession:
                 nonlocal session_factory, door_attempt, app_access, metadata, agent_argument
-                nonlocal created
+                nonlocal created, relay_vault_id
                 try:
                     if app_mode and vault_id is not None:
                         assert (
@@ -1888,7 +1907,6 @@ async def create_session(
                     )
                     if (
                         eligible
-                        and relay_vault_id is None
                         and caller_vault_id is not None
                         and (execution_vault_id is not None) == (chat_session_id is not None)
                         and len(set(ordinary_vault_ids)) == len(ordinary_vault_ids)
@@ -1926,6 +1944,11 @@ async def create_session(
                             attempt=door_attempt,
                             clock=_door_now,
                             session_kind=session_kind,
+                        )
+
+                    if eligible:
+                        relay_vault_id = await make_relay_vault(
+                            installation.grant if installation is not None else chat_session_id
                         )
 
                     on_receipt: Callable[[SessionReceipt], None] | None = None
@@ -2001,6 +2024,8 @@ async def create_session(
                         if installation.receiver_only:
                             assert installation.receiver_vault_id is not None
                             mounted_vault_ids.insert(0, installation.receiver_vault_id)
+                        if relay_vault_id is not None:
+                            mounted_vault_ids.insert(0, relay_vault_id)
 
                     creator = (
                         functools.partial(create_session_record, on_receipt=on_receipt)
@@ -2184,6 +2209,7 @@ async def create_session(
                             app_access=app_access,
                             vault_id=vault_id,
                             app_chat_jti=app_chat_jti,
+                            relay_vault_id=relay_vault_id,
                         )
                         await finish_door_recovery(session_factory, cleanup)
                         raise

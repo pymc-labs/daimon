@@ -32,7 +32,7 @@ from daimon.adapters.discord.attachments import (
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
 from daimon.adapters.discord.button_message import ButtonMessage
-from daimon.adapters.discord.card import card_edit, card_view, notice_card
+from daimon.adapters.discord.card import TURN_RESTARTED_TITLE, card_edit, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
 from daimon.adapters.discord.context import (
@@ -54,9 +54,11 @@ from daimon.adapters.discord.errors import (
     SETUP_OUT_OF_DATE_NOTICE,
     bound_request_id,
     generate_request_id,
+    log_bg_task_exception,
     render_error,
 )
 from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
+from daimon.adapters.discord.file_edit_card import FileEditCards
 from daimon.adapters.discord.gating import (
     HintCooldown,
     bot_message_answerable,
@@ -159,6 +161,7 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_threa
 from daimon.core.continuity.watch_notices import poll_watch_notices
 from daimon.core.continuity.watch_reports import run_watch_report_poller
 from daimon.core.credential_form_expiry import run_credential_form_expiry_poller
+from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -218,7 +221,6 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
-from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
@@ -587,16 +589,6 @@ async def _resolve_agent_display_name(
     return "the previous agent"
 
 
-def _log_bg_task_exception(task: asyncio.Task[Any]) -> None:
-    """Done-callback: surface escaped background-task exceptions immediately
-    instead of asyncio's GC-time 'Task exception was never retrieved'."""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        log.error("bg_task_failed", task_name=task.get_name(), exc_info=exc)
-
-
 def _build_welcome_card() -> discord.ui.LayoutView:
     """The first message of an install, edited into the ready state. Pure, no I/O."""
     return card_view("Getting ready. This takes a moment.", title="⏳ Setting up…")
@@ -841,9 +833,27 @@ class DaimonBot(commands.Bot):
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()
-        self._room_write_cards = RoomWriteApprovals()
+        self._write_cards_closed = False
+        self._room_write_cards = RoomWriteApprovals(may_edit=self._may_edit_write_cards)
         self._room_write_recovery_started = False
+        self._room_write_recovery_task: asyncio.Task[None] | None = None
         self._room_write_admission = DiscordAdmission(runtime.settings, runtime.sessionmaker)
+        workspace_ids = None
+        if runtime.settings.environment.name:
+            discord_settings = runtime.settings.discord
+            workspace_ids = (
+                tuple(str(guild) for guild in discord_settings.command_guild_ids)
+                if discord_settings is not None
+                else ()
+            )
+        self._file_edit_cards = FileEditCards(
+            self,
+            runtime.sessionmaker,
+            process=str(runtime.owner_key),
+            servers=lambda: runtime.settings.mcp_identity.doors,
+            may_draw=self._may_edit_write_cards,
+            workspace_ids=workspace_ids,
+        )
         self._admission_invalidations = AdmissionInvalidations()
         self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
         self._live_gateway_message = ContextVar[discord.Message | None](
@@ -1005,7 +1015,7 @@ class DaimonBot(commands.Bot):
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
-        task.add_done_callback(_log_bg_task_exception)
+        task.add_done_callback(log_bg_task_exception)
         return task
 
     def _report_shed(self, tenant_id: uuid.UUID, thread_id: int, reason: str) -> None:
@@ -1317,6 +1327,16 @@ class DaimonBot(commands.Bot):
             tasks.discard(current)
         return tasks
 
+    def _stop_write_card_refreshes(self) -> None:
+        self._room_write_cards.stop_refreshes()
+        if self._room_write_recovery_task is not None:
+            self._room_write_recovery_task.cancel()
+
+    async def close(self) -> None:
+        self._write_cards_closed = True
+        self._stop_write_card_refreshes()
+        await super().close()
+
     async def _drain_and_close(self) -> None:
         """Graceful shutdown drain.
 
@@ -1329,7 +1349,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
-        self._room_write_cards.stop_startup_refreshes()
+        self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
         # Pending auto batches are unasked-for turns that have not started;
@@ -1397,6 +1417,9 @@ class DaimonBot(commands.Bot):
         """Arm orphan recovery and load command Cogs before on_ready syncs the tree."""
         self.start_orphan_recovery()
         await self._start_room_write_card_recovery()
+        self._spawn(
+            self._file_edit_cards.watch(should_stop=lambda: self.draining or self.is_closed())
+        )
         if self.wake_poller_enabled:
             self._spawn(
                 run_channel_listing(
@@ -1951,30 +1974,64 @@ class DaimonBot(commands.Bot):
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
 
-    async def _start_room_write_card_recovery(self) -> None:
-        lease = self.runtime.gateway_lease
+    def write_host(self, place: discord.Thread | discord.DMChannel) -> RoomWriteHost:
+        """Ask about a data-server write in the place the requester wrote in."""
+        from daimon.core.config import DoorServer
+        from daimon.core.door_issue import IssuedApproval
+        from daimon.core.turn.posture import ToolConfirmationResult
 
-        def may_edit() -> bool:
-            return (
-                lease is not None
-                and lease.held
-                and not self.runtime.ownership_lost.is_set()
-                and not self.draining
-                and not self.is_closed()
+        async def wait(
+            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
+        ) -> ToolConfirmationResult:
+            assert issued.apply_live is not None
+            return await self._room_write_cards.wait_for_answer(
+                issued,
+                server=server,
+                thread=place,
+                sessions=self.runtime.sessionmaker,
+                apply_live=issued.apply_live,
+                stopped=stopped,
             )
 
-        if self._room_write_recovery_started or not may_edit():
+        return RoomWriteHost(
+            self._room_write_admission,
+            wait,
+            file_edits=self._file_edit_cards if isinstance(place, discord.DMChannel) else None,
+        )
+
+    def _may_edit_write_cards(self) -> bool:
+        lease = self.runtime.gateway_lease
+        return (
+            lease is not None
+            and lease.held
+            and not self.runtime.ownership_lost.is_set()
+            and not self._write_cards_closed
+            and not self.is_closed()
+        )
+
+    async def _start_room_write_card_recovery(self) -> None:
+        if self.draining or self._room_write_recovery_started or not self._may_edit_write_cards():
             return
-        self._room_write_recovery_started = True
-        # Snapshot the card locators before the gateway accepts a turn.
+        discord_settings = self.runtime.settings.discord
+        guild_ids = None
+        if self._non_production:
+            guild_ids = (
+                tuple(str(guild) for guild in discord_settings.command_guild_ids)
+                if discord_settings
+                else ()
+            )
+        # Finish the bounded startup read before editing any cards.
         try:
-            async with asyncio.timeout(2), self.runtime.sessionmaker() as session:
-                rows = await write_proofs.recent_posted_cards(session)
+            async with asyncio.timeout(2), read_only_snapshot(self.runtime.sessionmaker) as session:
+                rows = await write_proofs.recent_posted_cards(session, guild_ids=guild_ids)
         except Exception as error:
             log.warning("door.approval_startup_read_failed", error_type=type(error).__name__)
             return
+        if self.draining or self._room_write_recovery_started or not self._may_edit_write_cards():
+            return
+        self._room_write_recovery_started = True
         if rows:
-            self._spawn(
+            self._room_write_recovery_task = self._spawn(
                 self._room_write_cards.reconcile_startup(
                     [
                         row
@@ -1984,7 +2041,6 @@ class DaimonBot(commands.Bot):
                     ],
                     client=self,
                     servers=self.runtime.settings.mcp_identity.doors,
-                    may_edit=may_edit,
                     sessions=self.runtime.sessionmaker,
                 )
             )
@@ -2102,7 +2158,7 @@ class DaimonBot(commands.Bot):
                             restarted = notice_card(
                                 "This request was interrupted by a restart; reply to retry "
                                 "or @mention Daimon to try again.",
-                                title="Daimon restarted before this request finished.",
+                                title=TURN_RESTARTED_TITLE,
                             )
                             # A single idempotent edit also covers a crash after
                             # Discord accepted it but before the DB commit.
@@ -2562,6 +2618,7 @@ class DaimonBot(commands.Bot):
         # First, so no slower step of the ready holds up the room facts.
         self._audience_sync.connected()
         self._start_audience_renewal()
+        await self._start_room_write_card_recovery()
         await self._retire_orphaned_turns()
         # Every ready: events missed while disconnected are not replayed. Without the
         # members intent there is no list to load.
@@ -3362,7 +3419,7 @@ class DaimonBot(commands.Bot):
         )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Remember the clicker's name for /billing and take a press on a write approval card.
+        """Remember the clicker's name for /billing and take a press on a data change's card.
 
         The command tree handles the rest.
         """
@@ -3374,7 +3431,8 @@ class DaimonBot(commands.Bot):
         remember_guild_channels(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, channels=[interaction.channel]
         )
-        await self._room_write_cards.handle_press(interaction)
+        if not await self._file_edit_cards.handle_press(interaction):
+            await self._room_write_cards.handle_press(interaction)
 
     def _forget_if_edited(self, payload: discord.RawMessageUpdateEvent) -> None:
         """Stop treating a message as original, unless this update proves nobody edited it.
@@ -7194,23 +7252,6 @@ class DaimonBot(commands.Bot):
             mention_check=still_original,
         )
 
-        from daimon.core.config import DoorServer
-        from daimon.core.door_issue import IssuedApproval
-        from daimon.core.turn.posture import ToolConfirmationResult
-
-        async def wait_for_room_write(
-            issued: IssuedApproval, server: DoorServer, stopped: asyncio.Event
-        ) -> ToolConfirmationResult:
-            assert issued.apply_live is not None
-            return await self._room_write_cards.wait_for_answer(
-                issued,
-                server=server,
-                thread=thread,
-                sessions=self.runtime.sessionmaker,
-                apply_live=issued.apply_live,
-                stopped=stopped,
-            )
-
         outcome: RunOutcome | None = None
         archive_after = False
         watch.phase = "running"
@@ -7266,13 +7307,7 @@ class DaimonBot(commands.Bot):
                     ),
                     active_turn_message_id=marked_message_id,
                     room_write=(
-                        RoomWriteHost(
-                            self._room_write_admission,
-                            KnownName(message.author.display_name, message.author.name),
-                            wait_for_room_write,
-                        )
-                        if direct_mention_message_id is not None
-                        else None
+                        self.write_host(thread) if direct_mention_message_id is not None else None
                     ),
                     direct_mention_message_id=origin.direct_mention_message_id,
                     mention_check=still_original,

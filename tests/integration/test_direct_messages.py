@@ -59,6 +59,7 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
+from daimon.testing.turn_router import AGENT_TEXT
 from fastmcp.server.context import Context
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -85,6 +86,7 @@ async def _setup(
     vault_state=None,
     session_state=None,
     id_prefix="ses_dm",
+    agent_text=AGENT_TEXT,
 ):
     """`id_prefix` keeps session ids distinct when one test sets up two fakes.
 
@@ -102,6 +104,7 @@ async def _setup(
         str(tenant.id),
         agent_id="ag_dm",
         env_id="env_dm",
+        agent_text=agent_text,
         fresh_event_ids=True,
         sent_event_bodies=sent,
         stream_hits=streams,
@@ -277,6 +280,15 @@ async def test_dms_are_on_until_a_tenant_turns_them_off(db_session, db_session_f
     assert await dm_enabled(db_session, tenant_id=tenant.id), "on by default"
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
     assert not await dm_enabled(db_session, tenant_id=tenant.id), "off when an admin says so"
+
+
+async def test_dm_reply_shows_the_filename_of_an_unlabeled_image(db_session, db_session_factory):
+    tenant, deps, admission, *_ = await _setup(
+        db_session, db_session_factory, agent_text="![](/workspace/outputs/chart.png)"
+    )
+    route = await _start(tenant, deps, admission)
+
+    assert await _reply(deps, route) == "chart.png"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
@@ -670,16 +682,24 @@ class _HeldStream(httpx.AsyncByteStream):
         yield b""  # pragma: no cover - never reached
 
 
-@pytest.mark.parametrize("interrupt_fails", [False, True], ids=["interrupted", "unconfirmed"])
+@pytest.mark.parametrize(
+    ("interrupt_fails", "hold_first_post"),
+    [(False, False), (True, False), (False, True)],
+    ids=["interrupted", "unconfirmed", "before_first_card"],
+)
 async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
-    db_session, db_schema, monkeypatch, interrupt_fails
+    db_session, db_schema, monkeypatch, interrupt_fails, hold_first_post
 ):
-    """#16: a shutdown cancels a DM whose turn MA is still running. A DM has no
+    """A shutdown cancels a DM whose turn MA is still running. A DM has no
     marker for boot recovery, so its cleanup interrupts the session, or marks
-    the mapping dead when the interrupt is unconfirmed; and a DM queued behind
-    it at cap 1 never starts."""
+    the mapping dead when the interrupt is unconfirmed. Its progress card
+    closes if posted. A DM without a posted card gets the unsent notice."""
     accepted = asyncio.Event()
     real_build_turn_router = build_turn_router
+    real_run = core_direct_messages.run_prepared_turn
+
+    async def render_promptly(*args, **kwargs):
+        return await real_run(*args, render_interval_s=0.01, **kwargs)
 
     def holding_router(*args, **kwargs):
         router = real_build_turn_router(*args, **kwargs)
@@ -708,6 +728,7 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
         return router
 
     monkeypatch.setitem(globals(), "build_turn_router", holding_router)
+    monkeypatch.setattr(core_direct_messages, "run_prepared_turn", render_promptly)
     # Two DMs run concurrently, so they need pooled connections, not the test's one.
     engine = build_test_engine(
         os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=8, max_overflow=0
@@ -715,7 +736,7 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     db_session_factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant, deps, admission, sent, *_ = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
-    settings = MagicMock()
+    settings = mock_settings(dm_debounce_seconds="3", card_timer="on")
     settings.discord.max_concurrent_turns = 1
     settings.turn_queue = TurnQueueSettings()
     runtime = DiscordRuntime(
@@ -739,7 +760,21 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     guild.fetch_member = AsyncMock(return_value=member)
     channel = MagicMock(spec=discord.DMChannel)
     channel.id = "dm-42"
-    channel.send = AsyncMock()
+    progress = MagicMock(spec=discord.Message)
+    progress.id = 100
+    progress.edit = AsyncMock(return_value=progress)
+    posting = asyncio.Event()
+    unsent = "Your message wasn't sent. Please send it again."
+
+    async def show_progress(**kwargs):
+        if _card(kwargs) == unsent:
+            return None
+        posting.set()
+        if hold_first_post:
+            await asyncio.Future()
+        return progress
+
+    channel.send = AsyncMock(side_effect=show_progress)
 
     @asynccontextmanager
     async def typing():
@@ -756,24 +791,67 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
         result.content = "continue"
         return result
 
+    cog = DirectMessageCog(bot)
+    first_message = message(1)
+    first_message.content = "yes"  # An approval reply skips the debounce wait.
+    held_message = message(3)
+    # Separate send recorders for two messages in the same Discord DM.
+    held_message.channel = MagicMock(spec=discord.DMChannel)
+    held_message.channel.id = channel.id
+    held_message.channel.send = AsyncMock()
+    second_message = message(2)
+    second_message.content = "yes"
+    second_message.channel = MagicMock(spec=discord.DMChannel)
+    second_message.channel.id = channel.id
+    second_message.channel.send = AsyncMock()
+    queue_entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def queued_typing():
+        queue_entered.set()
+        yield
+
+    second_message.channel.typing = queued_typing
     with (
         patch.object(bot, "get_guild", return_value=guild),
-        patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0.1),
+        patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0),
     ):
-        first = asyncio.create_task(DirectMessageCog(bot).on_message(message(1)))
-        await asyncio.wait_for(accepted.wait(), timeout=10.0)
-        second = asyncio.create_task(DirectMessageCog(bot).on_message(message(2)))
-        async with asyncio.timeout(5):
-            while not bot.turn_queue.depth():
-                await asyncio.sleep(0.01)
-        assert deps.running_turns.tasks() == {first, second}, "the queued DM is in progress"
-        await asyncio.wait_for(bot._drain_and_close(), timeout=15.0)
-        _, still_running = await asyncio.wait({first, second}, timeout=5.0)
-        for task in still_running:
-            task.cancel()
+        first = asyncio.create_task(cog.on_message(first_message))
+        tasks = [first]
+        try:
+            await asyncio.wait_for(posting.wait(), timeout=5)
+            if not hold_first_post:
+                await asyncio.wait_for(accepted.wait(), timeout=5)
+                assert any(
+                    isinstance(item, discord.ui.Button) and item.label == "Stop"
+                    for item in channel.send.await_args.kwargs["view"].walk_children()
+                )
+            await cog.on_message(held_message)
+            second = asyncio.create_task(DirectMessageCog(bot).on_message(second_message))
+            tasks.append(second)
+            await asyncio.wait_for(queue_entered.wait(), timeout=5)
+            assert bot.turn_queue.depth() == 1
+            assert deps.running_turns.tasks() == {first, second}, "the queued DM is in progress"
+            await asyncio.wait_for(bot._drain_and_close(), timeout=15.0)
+            _, still_running = await asyncio.wait(tasks, timeout=5.0)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     assert not still_running and first.cancelled() and second.cancelled()
     assert bot.turn_queue.in_flight() == 0 and bot.turn_queue.depth() == 0
+    for queued in (second_message,) if hold_first_post else (held_message, second_message):
+        queued.channel.send.assert_awaited_once()
+        assert _card(queued.channel.send.await_args.kwargs) == unsent
+    if hold_first_post:
+        await engine.dispose()
+        progress.edit.assert_not_awaited()
+        assert [_card(call.kwargs) for call in channel.send.await_args_list[1:]] == [unsent]
+        # The notice goes to the first message of the interrupted burst.
+        held_message.channel.send.assert_not_awaited()
+        return
     assert [event["type"] for body in sent for event in body["events"]] == [
         "user.message",
         "user.interrupt",
@@ -798,6 +876,76 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     await engine.dispose()
     assert stored is not None and stored.claimed_at is None, "the claim is released"
     assert stored.recent_message_ids == ["1"], "the queued DM was never claimed"
+    assert progress.edit.await_args is not None, "the progress card must close"
+    closed = progress.edit.await_args.kwargs
+    assert _card(closed) == (
+        "### Daimon restarted before this request finished.\n"
+        "Check what was done before you ask again."
+    )
+    assert not any(isinstance(item, discord.ui.Button) for item in closed["view"].walk_children())
+    channel.send.assert_awaited_once()
+
+
+async def test_discord_drain_notifies_a_private_answer_before_its_first_card(
+    db_session, db_session_factory, monkeypatch
+):
+    tenant, deps, _, sent, *_ = await _setup(db_session, db_session_factory)
+    runtime = DiscordRuntime(
+        settings=mock_settings(),
+        anthropic=deps.anthropic,
+        sessionmaker=db_session_factory,
+        notebook_rate_limiter=MagicMock(),
+        billing_config=None,
+        deployment_default=deps.deployment_default,
+        resolver_cache=deps.resolver_cache,
+        turn_deps=deps,
+    )
+    bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
+    bot.runtime = replace(bot.runtime, turn_deps=deps)
+    bot.close = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0)
+    monkeypatch.setattr("daimon.adapters.discord.bot._DRAIN_CLEANUP_S", 0.1)
+
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.id = 99
+    channel.send = AsyncMock()
+    typing_started = asyncio.Event()
+
+    @asynccontextmanager
+    async def typing():
+        typing_started.set()
+        await asyncio.Future()
+        yield
+
+    channel.typing = typing
+    member = MagicMock(spec=discord.Member)
+    member.id = 42
+    member.create_dm = AsyncMock(return_value=channel)
+    started = AsyncMock()
+    task = asyncio.create_task(
+        DirectMessageCog(bot).start_private_answer(
+            member,
+            request_id=1,
+            tenant_id=tenant.id,
+            agent="test-agent",
+            question="Can you answer privately?",
+            started=started,
+        )
+    )
+    try:
+        await asyncio.wait_for(typing_started.wait(), timeout=2)
+        started.assert_awaited_once()
+        channel.send.assert_awaited_once()
+        await asyncio.wait_for(bot._drain_and_close(), timeout=2)
+        assert task.cancelled()
+        assert [_card(call.kwargs) for call in channel.send.await_args_list[1:]] == [
+            "Your message wasn't sent. Please send it again."
+        ]
+        assert not sent
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("denied", [False, True])

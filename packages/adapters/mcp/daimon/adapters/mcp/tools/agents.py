@@ -62,15 +62,13 @@ from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
     AgentArchiveChanged,
+    AgentDiscardFailedError,
+    agent_creation,
     archive_agent_and_cleanup,
     archive_sealed_refusal,
-    clean_up_failed_creation,
-    discard_created,
 )
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import (
-    agent_name_lock,
-    agent_records_in_transaction,
     lock_agent_names,
     lock_member_copies,
 )
@@ -819,8 +817,6 @@ async def _create_agent_impl(
     backend: tuple[Provider, str] | None = None,
 ) -> AgentInfo:
     """Create `spec`; `backend` (from `_create_model`) starts it on another provider."""
-    from daimon.core.turn.notices import provider_name
-
     if spec.mcp_servers and not may_own(auth):
         _require_admin(auth)
     if spec.skills:
@@ -888,12 +884,7 @@ async def _create_agent_impl(
     except agent_editing.AgentNameTakenError as exc:
         raise ToolError(_name_taken(auth, spec.name)) from exc
     except agent_editing.AgentDiscardFailedError as exc:
-        there = provider_name(backend[0]) if backend is not None else "its provider"
-        raise ToolError(
-            f"{spec.name} couldn't start on {there}, and removing "
-            "it failed too, so it may still exist on Claude. Ask an admin to archive "
-            f"{spec.name}."
-        ) from exc.__cause__
+        raise ToolError(str(exc)) from exc
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
     queue_agent_face(
@@ -983,41 +974,12 @@ async def start_copy_on_source_backend(
     carry: tuple[Provider, str] | None,
     copy_name: str,
     copy_ma_agent_id: str,
-    archive_on_failure: bool = True,
 ) -> str | None:
-    """Start a just-made copy on `carry` (`source_backend_for_copy`), sweep item 3.
-
-    A copy's definition is a Managed Agents record, so without this a copy of a GPT or
-    Gemini agent silently answered (and billed) on Claude. Through the switch's own
-    preview and write (`_start_on_backend`). If it can't start there, the copy is
-    archived (shielded, like create's) and the person is told plainly. Returns what
-    to say about where it runs, or None for a copy of a Claude agent.
-    """
-    from daimon.core.turn.notices import provider_name
-
+    """Start a copy on its source's provider inside the caller's creation guard."""
     if carry is None:
         return None
     backend, model = carry
-    try:
-        return await _start_on_backend(runtime, auth, copy_name, copy_ma_agent_id, backend, model)
-    except BaseException as exc:
-        if not archive_on_failure:
-            raise  # the caller archives it (a channel's copy: `_archive_unused_copy`)
-        removed = await discard_created(
-            runtime.client,
-            runtime.session_factory,
-            copy_ma_agent_id,
-            tenant_id=auth.tenant_id,
-            scope=_edit_actor(auth).scope(),
-            name=copy_name,
-        )
-        if not removed and isinstance(exc, Exception):
-            raise ToolError(
-                f"{copy_name} couldn't start on {provider_name(backend)}, and removing it "
-                "failed too, so it may still exist on Claude. Ask an admin to archive "
-                f"{copy_name}."
-            ) from exc
-        raise
+    return await _start_on_backend(runtime, auth, copy_name, copy_ma_agent_id, backend, model)
 
 
 def _reject_reserved_servers(
@@ -1471,84 +1433,100 @@ async def _fork_agent_impl(
         _require_admin(auth, action=DelegatedAction.AGENT_LIFECYCLE)
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     public_url = runtime.settings.mcp.public_url
-    async with (
-        clean_up_failed_creation(
+    carry: tuple[Provider, str] | None = None
+    started: str | None = None
+
+    async def start(copy_id: str) -> None:
+        nonlocal started
+        started = await start_copy_on_source_backend(
+            runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy_id
+        )
+
+    try:
+        async with agent_creation(
             runtime.client,
             runtime.session_factory,
             tenant_id=auth.tenant_id,
             name=new_name,
             scope=_edit_actor(auth).scope(),
-        ) as creation,
-        agent_name_lock(
-            runtime.session_factory, tenant_id=auth.tenant_id, name=new_name
-        ) as session,
-    ):
-        records = await agent_records_in_transaction(session)
-        locked = replace(runtime, session_factory=records)
-        if new_copy_if_taken:
-            # "Make a copy of yourself" wants a new copy, never an earlier one.
-            picked = await _free_agent_name(locked, auth, new_name)
-            if picked != new_name:
-                # A creator naming `picked` outright locks that name, not ours.
-                await lock_agent_names(session, tenant_id=auth.tenant_id, names=(picked,))
-                new_name = picked
-                creation.name = picked
-        await _reject_guild_name_collision(locked, auth, new_name)
-        source = await resolve_setup_agent(
-            locked, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
-        )
-        # From the turn's credential, never a model-supplied id.
-        answering = (
-            auth.chat_agent_id is not None
-            and auth.agent_id is None
-            and auth.hold is None
-            and derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=source.id)
-            == auth.chat_agent_id
-        )
-        if not auth.is_admin and not answering:
-            _require_admin(auth)  # pyright: ignore[reportPrivateUsage]
-        if not auth.is_admin:
-            # Held through the create: two copies at once never both fit the cap.
-            await lock_member_copies(session, tenant_id=auth.tenant_id, account_id=auth.account_id)
-            await _require_member_copy_room(locked, auth)
-        # Before the copy exists: where it must start (a failed read leaves nothing).
-        carry = await source_backend_for_copy(
-            locked, auth, source_name=source_name, source_ma_agent_id=source.id
-        )
-        try:
-            copy = await copy_agent(
-                runtime.client,
-                records,
-                tenant_id=auth.tenant_id,
-                source=source,
-                new_name=new_name,
-                public_url=str(public_url) if public_url is not None else None,
-                subject=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.AGENT_LIFECYCLE)),
-                default_agent_name=runtime.deployment_default.agent_name,
-                # Whoever made the copy owns it.
-                owner=auth.account_id if may_own(auth) else None,
-                # Made from a conversation: switching it from there hands it that
-                # conversation in the same step (J1, `awaits_its_switch`). A helper
-                # copy works alongside its source, so it records no conversation.
-                extra_metadata=(
-                    {MA_METADATA_KEY_FORKED_FROM: source.id}
-                    | ({} if as_helper else {MA_METADATA_KEY_FORKED_IN: forked_in_value(origin)})
-                )
-                if origin is not None
-                else None,
-                answering=answering,
-                hold=auth.hold,
-                # A member's copy keeps the source's setup an admin's to read.
-                hide_setup=not auth.is_admin,
-                queue_face=False,
-                on_provider_create=creation.remember,
+            discard_error=lambda: AgentDiscardFailedError(new_name),
+            start=start,
+            refusals=(DaimonError, ToolError),
+        ) as (creation, records):
+            assert records is not None
+            locked = replace(runtime, session_factory=records)
+            if new_copy_if_taken:
+                # "Make a copy of yourself" wants a new copy, never an earlier one.
+                picked = await _free_agent_name(locked, auth, new_name)
+                if picked != new_name:
+                    # A creator naming `picked` outright locks that name, not ours.
+                    async with records.begin() as session:
+                        await lock_agent_names(session, tenant_id=auth.tenant_id, names=(picked,))
+                    new_name = picked
+                    creation.name = picked
+            await _reject_guild_name_collision(locked, auth, new_name)
+            source = await resolve_setup_agent(
+                locked, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
             )
-        except DaimonError as exc:
-            raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
-    # Startup reads committed records and can take its own connection.
-    started = await start_copy_on_source_backend(
-        runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy.agent.id
-    )
+            # From the turn's credential, never a model-supplied id.
+            answering = (
+                auth.chat_agent_id is not None
+                and auth.agent_id is None
+                and auth.hold is None
+                and derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=source.id)
+                == auth.chat_agent_id
+            )
+            if not auth.is_admin and not answering:
+                _require_admin(auth)  # pyright: ignore[reportPrivateUsage]
+            if not auth.is_admin:
+                # Held through the create: two copies at once never both fit the cap.
+                async with records.begin() as session:
+                    await lock_member_copies(
+                        session, tenant_id=auth.tenant_id, account_id=auth.account_id
+                    )
+                await _require_member_copy_room(locked, auth)
+            # Before the copy exists: where it must start (a failed read leaves nothing).
+            carry = await source_backend_for_copy(
+                locked, auth, source_name=source_name, source_ma_agent_id=source.id
+            )
+            try:
+                copy = await copy_agent(
+                    runtime.client,
+                    records,
+                    tenant_id=auth.tenant_id,
+                    source=source,
+                    new_name=new_name,
+                    public_url=str(public_url) if public_url is not None else None,
+                    subject=mcp_subject(
+                        auth, is_admin=auth.admin_for(DelegatedAction.AGENT_LIFECYCLE)
+                    ),
+                    default_agent_name=runtime.deployment_default.agent_name,
+                    # Whoever made the copy owns it.
+                    owner=auth.account_id if may_own(auth) else None,
+                    # Made from a conversation: switching it from there hands it that
+                    # conversation in the same step (J1, `awaits_its_switch`). A helper
+                    # copy works alongside its source, so it records no conversation.
+                    extra_metadata=(
+                        {MA_METADATA_KEY_FORKED_FROM: source.id}
+                        | (
+                            {}
+                            if as_helper
+                            else {MA_METADATA_KEY_FORKED_IN: forked_in_value(origin)}
+                        )
+                    )
+                    if origin is not None
+                    else None,
+                    answering=answering,
+                    hold=auth.hold,
+                    # A member's copy keeps the source's setup an admin's to read.
+                    hide_setup=not auth.is_admin,
+                    queue_face=False,
+                    on_provider_create=creation.remember,
+                )
+            except DaimonError as exc:
+                raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
+    except AgentDiscardFailedError as exc:
+        raise ToolError(str(exc)) from exc
     agent_fork.queue_agent_face(
         runtime.session_factory,
         tenant_id=auth.tenant_id,

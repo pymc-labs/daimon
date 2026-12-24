@@ -56,8 +56,8 @@ def model_losses(switched) -> tuple[str, ...]:
     return ("fast_mode",) if switched[4].backend == "openai" else ("effort_setting", "fast_mode")
 
 
-async def _as_record(native, sessions, tenant_id):
-    """`native` converted to a Daimon record born on Gemini, as `convert_agent_to_daimon` does."""
+async def _as_record(native, sessions, tenant_id, provider="gemini"):
+    """`native` converted to a Daimon record, as `convert_agent_to_daimon` does."""
     from daimon.core.defaults.owned import create_owned_record, owned_scope
     from daimon.core.mux_backend import resource_scope
     from daimon.core.mux_compat import source_agent_record
@@ -66,7 +66,7 @@ async def _as_record(native, sessions, tenant_id):
     spec = source_agent_record(native, resource_scope(tenant_id=str(tenant_id))).spec
     record = spec.model_copy(
         update={
-            "model": ModelRef(provider="gemini", id=selectable_models("gemini")[0]),
+            "model": ModelRef(provider=provider, id=selectable_models(provider)[0]),
             "tools": None,
             "skills": None,
             "extensions": None,
@@ -83,6 +83,20 @@ async def switched_request(owned, request):
     backend = params.get("backend", "openai")
     platform = params.get("platform", "slack")
     _, identity, actor, sessions = owned
+    channel_id, thread_id, caller = "channel", "thread", "caller"
+    if params.get("receiver_room"):
+        from ..test_signed_evidence import ASKER, GENERAL, THREAD
+
+        room = request.getfixturevalue("certified_room")
+        identity = identity.model_copy(update={"tenant_id": room.tenant_id})
+        actor = replace(actor, tenant_id=room.tenant_id, account_id=room.caller.person)
+        sessions = room.sessions
+        caller = ASKER
+        if params.get("private"):
+            channel_id = "740000000000000021"
+            thread_id = f"dm:{channel_id}"
+        else:
+            channel_id, thread_id = GENERAL, THREAD
     now = datetime(2026, 10, 14, tzinfo=UTC)
     native = ma_agent(
         tenant_id=identity.tenant_id,
@@ -95,7 +109,9 @@ async def switched_request(owned, request):
         skills=params.get("skills", ()),
     )
     if params.get("record"):
-        native = await _as_record(native, sessions, identity.tenant_id)
+        native = await _as_record(
+            native, sessions, identity.tenant_id, provider=params.get("record_provider", "gemini")
+        )
     environment = ma_environment(tenant_id=identity.tenant_id)
     if "execution_identity" in params:
         from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -132,7 +148,7 @@ async def switched_request(owned, request):
         if "backend_model" in params:  # a picked model, e.g. Argon
             selection = selection.model_copy(update={"model": params["backend_model"]})
         revision = ConfigRevision.create(
-            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id="channel"),
+            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id=channel_id),
             1,
             selection,
         )
@@ -152,7 +168,7 @@ async def switched_request(owned, request):
                 mcp=McpSettings.model_validate(
                     {
                         "public_url": "https://mcp.invalid/mcp",
-                        "jwt_secret": "offline-caller-presence",
+                        "jwt_secret": "offline-caller-presence-for-tests",
                     }
                 )
                 if params.get("caller_mcp")
@@ -167,8 +183,8 @@ async def switched_request(owned, request):
             ),
             tenant_id=identity.tenant_id,
             platform=platform,
-            external_user_id="caller",
-            thread_id="thread",
+            external_user_id=caller,
+            thread_id=thread_id,
             session_account_id=actor.account_id,
             reuse_existing=True,
             capabilities=DEFAULT_MA_CAPABILITIES,

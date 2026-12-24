@@ -53,13 +53,21 @@ from daimon.core.place_decision import (
     decide_operation,
     rule_for,
 )
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_place
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
 from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import load_access_policy, policy_revision, set_access_policy
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.spaces import (
+    mark_prepared,
+    named_space_id,
+    put_named_spaces,
+    room_set_id,
+    workspace_space_id,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import DatabasePreflight, build_test_engine, statements
@@ -87,6 +95,7 @@ AGENT = "agent_a"
 OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
 #: The switch statements' limit in the tests that reach it: short, so none waits long.
 LIMIT_MS = 45
+PINNED_ROOM = "720000000000000099"
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -161,11 +170,17 @@ def _rules(found: Placed | Unplaced) -> set[tuple[str, str]]:
     return {(r.tool_key, r.rule) for r in found.restrictions}
 
 
-async def _name_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+async def _name_spaces(
+    session: AsyncSession, tenant_id: uuid.UUID, *, servers: tuple[str, ...] = ()
+) -> None:
     """Spaces `north` (the team role, pinned to `GENERAL`) and `south` (another role)."""
     part = from_yaml_spaces(
         {
-            "north": {"member_roles": ["710000000000000001"], "rooms": [GENERAL]},
+            "north": {
+                "member_roles": ["710000000000000001"],
+                "rooms": [GENERAL],
+                "mcp_servers": {server: {} for server in servers},
+            },
             "south": {"member_roles": ["710000000000000002"]},
         }
     )
@@ -652,6 +667,17 @@ async def test_an_agent_s_own_rule_no_space_holds_yet_narrows_everywhere(
         async with committing_sessionmaker.begin() as s:
             await s.execute(text("DELETE FROM spaces WHERE id = :id"), {"id": world.workspace})
             await _name_spaces(s, world.tenant_id)
+            await mark_prepared(s, tenant_id=world.tenant_id, default_agent_name="default", now=NOW)
+            await set_fields(
+                s,
+                tenant_id=world.tenant_id,
+                scope=ChannelScopeRef(tenant_id=world.tenant_id, channel_id=GENERAL),
+                agent_name="researcher",
+            )
+            held = room_set_id(world.tenant_id, "researcher")
+            claimed = _rule(world.tenant_id, None, "tools/archive", "deny")
+            claimed.space_id = held
+            s.add(claimed)
         space = named_space_id(world.tenant_id, "north")
     await _on(
         committing_sessionmaker, world,
@@ -1035,6 +1061,12 @@ async def _receiver_place(
         members = (*members, raw_facts.Member("730000000000000008", (other,)))
     if case == "empty":
         members = ()
+    if case == "unpinned_space":
+        general = next(c for c in channels if c.id == GENERAL)
+        channels = tuple(
+            dataclasses.replace(general, id=SMALL) if c.id == SMALL else c for c in channels
+        )
+        channels = (*channels, dataclasses.replace(general, id=PINNED_ROOM))
     facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
     north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": attached}
     if isinstance(attached, Mapping):
@@ -1049,7 +1081,10 @@ async def _receiver_place(
         **from_yaml_spaces(
             {
                 "north": north,
-                "south": {"member_roles": [other if case == "unpinned_space" else team]},
+                "south": {
+                    "member_roles": [other if case == "unpinned_space" else team],
+                    "rooms": [PINNED_ROOM] if case == "unpinned_space" else [],
+                },
             }
         ),
         "internal_role_ids": [team],
@@ -1063,7 +1098,12 @@ async def _receiver_place(
                 s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
             )
         await put_named_spaces(
-            s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
+            s,
+            tenant_id=world.tenant_id,
+            rooms={
+                "north": tuple(north["rooms"]),
+                "south": (PINNED_ROOM,) if case == "unpinned_space" else (),
+            },
         )
         generation = await audience_facts.publish_facts(
             s, tenant_id=world.tenant_id, rooms={}, now=at, fresh_until=at + timedelta(minutes=3)
@@ -1120,7 +1160,7 @@ async def test_placement_carries_only_the_selected_attachment_settings(
         ("missing_thread", "member", False),
         ("non_internal_viewer", "member", False),
         ("ordinary_room", "member", False),
-        ("unpinned_space", "member", False),
+        ("unpinned_space", "member", True),
     ],
 )
 async def test_public_thread_receiver_requires_positive_space_evidence(
@@ -1136,6 +1176,13 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
         return
     assert type(found) is Placed, found
     assert found.standing == standing and found.all_readers_internal is internal, found
+    assert found.fits is (
+        case
+        in ("member", "non_internal_viewer", "ordinary_room", "missing_thread", "unpinned_space")
+    )
+    assert found.thread_confirmed is (
+        case in ("member", "guest", "non_internal_viewer", "unpinned_space")
+    )
     if case in ("outsider", "empty"):
         assert (found.classification, found.reason, found.spaces) == (
             "outside",
@@ -1145,6 +1192,10 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
     else:
         assert (found.classification, found.reason) == ("space", spaces.IN_SPACE)
         assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
+    if case == "unpinned_space":
+        prefix = f"discord:{FACTS.guild_id}:"
+        assert {prefix + GENERAL, prefix + SMALL} <= set(found.history.rooms)
+        assert prefix + PINNED_ROOM not in found.history.rooms
 
 
 def _receiver_settings(
@@ -1153,6 +1204,7 @@ def _receiver_settings(
     scoped: bool = False,
     personal: bool = False,
     writes: tuple[str, ...] = (),
+    sibling_scoped: bool | None = None,
 ):
     from daimon.core.config import Settings
 
@@ -1188,9 +1240,23 @@ def _receiver_settings(
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": "https://host.example/mcp"},
             "mcp_identity": {
-                "servers": [declaration("reports"), declaration("totals")]
-                if second
-                else [declaration("reports")]
+                "servers": [
+                    declaration("reports"),
+                    *([declaration("totals")] if second else []),
+                    *(
+                        [
+                            {
+                                "name": "other",
+                                "url": "https://service.example/other",
+                                "issuer": "example",
+                                "audience": "other",
+                                "channel_scoped": sibling_scoped,
+                            }
+                        ]
+                        if sibling_scoped is not None
+                        else []
+                    ),
+                ]
             },
         }
     )
@@ -1218,7 +1284,8 @@ def _receiver_settings(
         "stale_registration",
         "wrong_address",
         "local_agent",
-        "signed_sibling",
+        "unscoped_sibling",
+        "scoped_sibling",
         "no_explicit_choice",
     ],
 )
@@ -1232,7 +1299,11 @@ async def test_receiver_selection_requires_attached_member_space(
 
     attached = ("reports", "totals") if case != "unattached" else ()
     caller = await _receiver_place(world, committing_sessionmaker, case, attached=attached)
-    settings = _receiver_settings(second=True, scoped=case == "scoped")
+    settings = _receiver_settings(
+        second=True,
+        scoped=case == "scoped",
+        sibling_scoped={"unscoped_sibling": False, "scoped_sibling": True}.get(case),
+    )
     reports, totals = eligible_door_registrations(settings)
     candidates = (totals, reports, totals)
     if case == "stale_registration":
@@ -1251,7 +1322,7 @@ async def test_receiver_selection_requires_attached_member_space(
                 "url": "https://host.example/mcp-identity/other",
             }
         ]
-        if case == "signed_sibling"
+        if case in {"unscoped_sibling", "scoped_sibling"}
         else [],
     )
     found = await placed_doors(
@@ -1262,7 +1333,9 @@ async def test_receiver_selection_requires_attached_member_space(
         clock=_clock(NOW + timedelta(minutes=4) if case == "stale" else NOW),
     )
     assert tuple(choice.registration.name for choice in found) == (
-        ("reports", "totals") if case == "member" else ()
+        ("reports", "totals")
+        if case in ("member", "unpinned_space", "non_internal_viewer", "unscoped_sibling")
+        else ()
     ), f"selection needs an attached Space and internal readers ({case})"
 
 
@@ -1276,7 +1349,9 @@ async def test_receiver_selection_keeps_only_permitted_declared_reads(
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.testing.ma_models import ma_agent
 
-    caller = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    caller = await _receiver_place(
+        world, committing_sessionmaker, "unpinned_space", attached=("reports",)
+    )
     settings = _receiver_settings()
     (reports,) = eligible_door_registrations(settings)
     space = named_space_id(world.tenant_id, "north")
@@ -1320,6 +1395,7 @@ _BOTH = (("summary",), ("revise",))
 _READ_ONLY = (("summary",), ())
 
 
+@pytest.mark.parametrize("room_case", ["unpinned_space", "non_internal_viewer"])
 @pytest.mark.parametrize(
     ("exact", "wildcard", "denied", "expected"),
     [
@@ -1343,13 +1419,14 @@ async def test_write_selection_requires_human_authority(
     wildcard: str | None,
     denied: tuple[str, ...],
     expected: tuple[tuple[str, ...], tuple[str, ...]] | None,
+    room_case: str,
 ) -> None:
     from daimon.core.door_selection import DoorChoice, DoorRequest, door_pair, placed_doors
 
     from .test_door_selection import REVISE, _settings
 
     writes = [["revise", "write"], ["send_mail", "needs_a_person"], ["submit", "write"]]
-    held = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    held = await _receiver_place(world, committing_sessionmaker, room_case, attached=("reports",))
     assert held.held == GENERAL
     caller = dataclasses.replace(held, held=None)
     policy = ToolSafetyPolicy(
@@ -1389,7 +1466,9 @@ async def test_write_selection_requires_human_authority(
         assert found == in_room == ()
         return
     (choice,) = found
-    assert (choice.reads, choice.writes) == expected
+    assert (choice.reads, choice.writes) == (
+        _READ_ONLY if room_case == "non_internal_viewer" else expected
+    )
     (kept,) = in_room
     assert (kept.reads, kept.writes) == _READ_ONLY, "a session held to a room gets no write"
     server, toolset = door_pair(choice)
@@ -1400,7 +1479,7 @@ async def test_write_selection_requires_human_authority(
         "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
         "configs": [
             {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
-            for name in (*expected[0], *expected[1])
+            for name in (*choice.reads, *choice.writes)
         ],
     }
 

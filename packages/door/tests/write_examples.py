@@ -10,7 +10,8 @@ receiver in another language can replay the same files.
 
 The examples are for a made-up server `acme-records` in the chat workspace `chat:workspace-1`.
 Its one read is `records_search`; its writes are `records_add` and `records_share`, which needs a
-person: only a person asking in chat can approve it, on a card.
+person: only a person asking in chat can approve it, on a card. The examples of one permission for
+one file add `records_edit`, a `file_edit`.
 
 THE KEY BELOW IS FOR TESTS ONLY. It is derived from a public phrase, the same one the erasure
 examples were signed with, so anyone can sign with it. It must never be trusted by a real server.
@@ -49,6 +50,7 @@ WORKSPACE = "chat:workspace-1"
 READS = ["records_search"]
 WRITES = ["records_add", "records_share"]
 NEEDS_A_PERSON = ["records_share"]
+FILE_EDITS = ["records_edit"]
 ISSUED_AT = 1797206400
 VERIFY_AT = ISSUED_AT + 1
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
@@ -165,10 +167,12 @@ def example(
     key: Ed25519PrivateKey = TEST_ONLY_KEY,
     claims: dict[str, Any] | None = None,
     params_change: dict[str, Any] | None = None,
+    personal_writes: list[str] | None = None,
 ) -> dict[str, Any]:
     """One `tools/call` to `/mcp`. `signed` is the document whose hash the token signs (a dict
     is written as its text); `sent` the `daimon/audience` sent, when it is not that text;
-    `params_change` replaces members of the call's `params`."""
+    `params_change` replaces members of the call's `params`; `personal_writes` are the changes
+    this server lets a person's own client make, none when it is absent."""
     signed_text = text(signed) if isinstance(signed, dict) else signed
     payload: dict[str, Any] = {
         "iss": ISSUER,
@@ -202,6 +206,8 @@ def example(
         "reads": READS,
         "writes": WRITES,
         "needs_a_person": NEEDS_A_PERSON,
+        **({"file_edits": FILE_EDITS} if tool in FILE_EDITS else {}),
+        **({} if personal_writes is None else {"personal_writes": personal_writes}),
         "verify_at": VERIFY_AT,
         "claims": payload,
         "document": signed_text,
@@ -311,6 +317,20 @@ def observer(entry: str) -> dict[str, Any]:
 def gate_off(by: str, arguments: str = APPROVED, tool: str = "records_add") -> dict[str, Any]:
     """A write Daimon let run without asking anyone, `by` saying why (CONTRACT section 5)."""
     return {"kind": "gate_off", "by": by, "op": digest(f"{SERVER}\n{tool}\n{arguments}")}
+
+
+PRIVATE = {**DM, "private_coverage": None}
+"""The same place on a write: only a read says what was searched."""
+EDIT = '{"file":"1AbCdEf","revision":"r1","text":"Beta"}'
+"""The arguments of one edit, as the string Daimon signs. No person read them."""
+
+
+def file_grant(
+    arguments: str = EDIT, file: str = "1AbCdEf", until: int = VERIFY_AT + 1800
+) -> dict[str, Any]:
+    """One edit under the permission a person gave for `file` (CONTRACT section 5)."""
+    op = digest(f"{SERVER}\nrecords_edit\n{arguments}")
+    return {"kind": "file_grant", "id": "grant-1", "op": op, "file": file, "until": until}
 
 
 SHARED = '{"record":"launch-plan","to":"partner@example.test"}'
@@ -541,10 +561,9 @@ EXAMPLES = [
         IMPORTED), place=DM)),
     example(64, "personal-read", "a read from the person's own client, in their private place",
         ran("records_search", SEARCH), signed=document(caller=PERSONAL, place=DM)),
-    example(65, "personal-write", "a person's own client carrying a card: it only reads",
-        refused("document", "document_unreadable"), signed=document(caller=PERSONAL,
-        place={**DM, "private_coverage": None},
-        operation=card()), tool="records_add", approved=APPROVED),
+    example(65, "personal-write", "a change from a person's own client to a server that lets "
+        "them make none", refused("approval", "needs_a_card"), signed=document(caller=PERSONAL,
+        place=PRIVATE, operation=card()), tool="records_add", approved=APPROVED),
     example(66, "observer-read", "a workflow's poll reading in a room, naming nobody",
         ran("records_search", SEARCH), signed=document(caller=observer("run"))),
     example(67, "observer-write", "an observer carrying a routine's write: it only reads",
@@ -602,6 +621,39 @@ EXAMPLES = [
     example(84, "invalid-github-id", "a GitHub account number written as a JSON number",
         refused("document", "document_unreadable"), signed=document({**NO_EMAIL,
         "github_id": 456})),
+    example(85, "personal-write-allowed", "a change a person approved in their own client, on a "
+        "server that lets them make this one", ran("records_add", json.loads(APPROVED)),
+        signed=document(caller=PERSONAL, place=PRIVATE, operation=card()), tool="records_add",
+        approved=APPROVED, personal_writes=["records_add"]),
+    example(86, "personal-write-unplaced", "a change from a person's own client with no place",
+        refused("document", "document_unreadable"), signed=document(caller=PERSONAL,
+        place=NO_PLACE, operation=card()), tool="records_add", approved=APPROVED,
+        personal_writes=["records_add"]),
+    example(87, "file-edit", "an edit of the one file a person allowed, from their private chat",
+        ran("records_edit", json.loads(EDIT)), signed=document(IMPORTED, place=PRIVATE,
+        operation=file_grant()), tool="records_edit", approved=EDIT),
+    example(88, "file-edit-personal", "the same edit from the person's own client",
+        ran("records_edit", json.loads(EDIT)), signed=document(caller={**PERSONAL,
+        "person": IMPORTED}, place=PRIVATE, operation=file_grant()), tool="records_edit",
+        approved=EDIT, personal_writes=["records_edit"]),
+    example(89, "file-edit-other-file", "an edit of a file the person did not allow",
+        refused("approval", "other_file"), signed=document(place=PRIVATE,
+        operation=file_grant(file="2XyZ")), tool="records_edit", approved=EDIT),
+    example(90, "file-edit-ended", "an edit after the permission ended",
+        refused("approval", "grant_ended"), signed=document(place=PRIVATE,
+        operation=file_grant(until=VERIFY_AT - 6)), tool="records_edit", approved=EDIT),
+    example(91, "file-edit-too-long", "a permission that lasts longer than 30 minutes",
+        refused("approval", "grant_ended"), signed=document(place=PRIVATE,
+        operation=file_grant(until=VERIFY_AT + 1806)), tool="records_edit", approved=EDIT),
+    example(92, "file-edit-in-a-room", "an edit under a permission, from a room",
+        refused("document", "document_unreadable"), signed=document(operation=file_grant()),
+        tool="records_edit", approved=EDIT),
+    example(93, "file-edit-on-a-card", "an edit tool carrying a card: it takes only a file "
+        "permission", refused("approval", "needs_a_card"), signed=document(place=PRIVATE,
+        operation=card(EDIT, "records_edit")), tool="records_edit", approved=EDIT),
+    example(94, "file-permission-on-a-write", "a file permission on another kind of tool",
+        refused("document", "wrong_operation"), signed=document(place=PRIVATE,
+        operation=file_grant()), tool="records_add", approved=EDIT),
 ]  # fmt: skip
 
 

@@ -20,6 +20,7 @@ import pytest
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.runner import serve_app
 from mux.testing.harness_conformance import CASES, FakeProvider, HarnessTarget, run_conformance
+from mux.testing.harness_conformance.client import HarnessClient
 
 CODEX_BINARY_VARIABLE = "HARNESS_CODEX_BINARY"
 PI_BINARY_VARIABLE = "HARNESS_PI_BINARY"
@@ -185,6 +186,11 @@ def providers_file(path: Path, fake_url: str, style: str) -> None:
     path.write_text(json.dumps({"default": entries[0]["id"], "provider": entries}))
 
 
+async def expire_turn_deadline(client: HarnessClient, turn_id: str) -> None:
+    response = await client.request("POST", f"/test/expire-deadline/{turn_id}")
+    assert response.status_code == 204, response.text
+
+
 @pytest.fixture(scope="module", params=LOOPS)
 def loop(request: pytest.FixtureRequest) -> str:
     """Each model loop gets its own harness, fake model and full run of the cases."""
@@ -240,6 +246,7 @@ async def target(
             model=fake,
             restart=harness.restart,
             timeout_s=30,
+            expire_turn_deadline=expire_turn_deadline,
             **MODEL_NAMES.get(kind, {}),
             **options,
         )

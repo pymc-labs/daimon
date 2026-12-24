@@ -29,8 +29,10 @@ from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportU
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.after_company_data import AFTER_COMPANY_DATA_ALLOWLIST
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
@@ -357,6 +359,7 @@ EXEMPT: dict[str, str] = {
     "get_credits_spend": _READS,
     "get_environment": _READS,
     "get_feedback_summary": _READS,
+    "get_tool_usage": _READS,
     "get_issue": _READS,
     "get_long_job": _READS,
     "get_message": _READS,
@@ -803,3 +806,9 @@ def test_every_other_refusal_and_origin_free_tool_is_swept() -> None:
             f"{name}: a refusal in other words needs its reason in OTHER_REFUSAL"
         )
     assert set(NO_ORIGIN) <= set(SWEPT)
+
+
+def test_a_conversation_that_read_company_data_keeps_only_reads() -> None:
+    """Every tool it may still call is one this file knows as a read, or a pure conversion."""
+    kept = AFTER_COMPANY_DATA_ALLOWLIST.keys() - COMPANY_DATA_TOOLS - {"search_tools", "convert"}
+    assert {name for name in kept if EXEMPT.get(name) != _READS} == set()

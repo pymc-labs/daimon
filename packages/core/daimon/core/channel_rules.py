@@ -16,7 +16,6 @@ the policy lock.
 
 from __future__ import annotations
 
-import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -27,6 +26,12 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelReaders, ChannelWriters, TenantAccessPolicy
 from daimon.core.agent_fork import fork_agent, fork_host_agent
+from daimon.core.agent_identity import queue_agent_face
+from daimon.core.agent_lifecycle import (
+    AgentDiscardFailedError,
+    ChannelCopyUnconfirmed,
+    agent_creation,
+)
 from daimon.core.agent_ownership import agent_name_lock, agent_records_in_transaction
 from daimon.core.agent_pins import agent_aliases, agent_pin_names
 from daimon.core.agent_reach import load_agent_reach
@@ -44,7 +49,6 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.permissions import (
     SEALED_REFUSAL,
@@ -61,7 +65,7 @@ from daimon.core.permissions import (
     with_category_rule,
     with_channel_rule,
 )
-from daimon.core.scope import ChannelConfigRow, ChannelScopeRef, DeploymentDefault, pick_agent
+from daimon.core.scope import DeploymentDefault, pick_agent
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -72,10 +76,10 @@ from daimon.core.stores.access_policy import (
 )
 from daimon.core.stores.channel_changes import WriteHook, record_change, write_channel_default
 from daimon.core.stores.domain import ChangeSurface
-from daimon.core.stores.scoped_config_read import get_scope, list_propagations_for_tenant
+from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
+from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
 from pydantic import JsonValue, ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -151,6 +155,13 @@ def _join_agents(agents: tuple[str, ...]) -> str:
     if len(agents) == 1:
         return agents[0]
     return f"{', '.join(agents[:-1])} and {agents[-1]}"
+
+
+def rule_failure_message(exc: DaimonError, *, unchanged: str = "Nothing was changed.") -> str:
+    """A surviving copy is a change, even when the channel rule could not be saved."""
+    if isinstance(exc, AgentDiscardFailedError):
+        return str(exc)
+    return f"{exc} {unchanged}"
 
 
 def render_rule_refusal(
@@ -667,84 +678,6 @@ async def _record_rule_change(
     )
 
 
-async def _archive_unused_copy(
-    anthropic: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    channel_id: str,
-    name: str,
-    agent_id: str,
-    resource_host: NeutralResourceHost | None = None,
-    named_impossible: bool = False,
-) -> bool:
-    """Archive a copy whose write failed, unless the channel may point at it; True when
-    it was archived.
-
-    A commit can fail after the database applied it, so the channel is read
-    again first; a copy it names, or one when that read fails, is kept and
-    logged. With `named_impossible` (the copy failed before the channel could name it)
-    the read is skipped and it is always archived. A failed archive is logged at
-    error: the caller re-raises the write's own error, or says the copy may remain.
-    """
-    log_fields = {"tenant_id": str(tenant_id), "channel_id": channel_id, "agent_id": agent_id}
-    if not named_impossible:
-        try:
-            async with sessionmaker() as session:
-                scope = await get_scope(
-                    session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=channel_id)
-                )
-        except (SQLAlchemyError, OSError):
-            _log.warning(
-                "channel_rules.copy_kept", reason="unreadable", exc_info=True, **log_fields
-            )
-            return False
-        if isinstance(scope, ChannelConfigRow) and scope.agent_name == name:
-            _log.warning("channel_rules.copy_kept", reason="channel_points_at_it", **log_fields)
-            return False
-    try:
-        if resource_host is None:
-            await archive_agent(
-                anthropic,
-                agent_id,
-                scope=resource_scope(tenant_id=str(tenant_id)),
-                records=sessionmaker,
-            )
-        else:
-            made = await resource_host.find(name)
-            if made is None or made.id != agent_id:
-                return False
-            await resource_host.retire(made.revision.catalog_id)
-    except Exception:
-        # Any failure (not only the provider's): the caller says the copy may remain,
-        # never lets a raw error reach the person.
-        _log.error("channel_rules.copy_archive_failed", exc_info=True, **log_fields)
-        return False
-    return True
-
-
-async def _despite_cancellation[T](work: Awaitable[T]) -> T:
-    """Run `work` to the end even if this task is cancelled meanwhile, then let that
-    cancellation go on. An anyio scope (the MCP server's) re-cancels every await, so
-    the wait is shielded from it; a native one-shot `task.cancel()` is absorbed by
-    `asyncio.shield` and re-raised once `work` is done. One wait, no loop per tick."""
-    import anyio
-
-    task = asyncio.ensure_future(work)
-    cancelled: asyncio.CancelledError | None = None
-    with anyio.CancelScope(shield=True):
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            if task.cancelled():
-                raise
-            cancelled = exc
-            await asyncio.wait({task})
-    if cancelled is not None:
-        raise cancelled
-    return task.result()
-
-
 async def _with_network_warning(
     anthropic: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -808,10 +741,9 @@ async def set_channel_rule(
     copy would answer on Claude.
 
     A copy is made only when `copy` is set, readers become own and the
-    channel has no agent that may be its own, so repeating a request never
-    copies twice; `subject` is who asks for it (`authorize(FORK)`). A copy
-    the locked re-check refuses, or one whose write fails, is archived unless
-    the channel names it (`_archive_unused_copy`).
+    channel has no agent that may be its own. Repeating a saved request
+    reuses the channel's agent. The `subject` asks for the copy (`authorize(FORK)`).
+    Cleanup archives a failed copy before the channel save reaches commit.
     """
     if resource_host is not None and (
         # A native host acts for exactly one account; the caller must name it,
@@ -878,17 +810,81 @@ async def set_channel_rule(
             )
         }
     else:
-        taken = {
-            (row.agent.spec.metadata or {}).get(MA_METADATA_KEY_NAME) or row.agent.spec.name
-            for row in await resource_host.agents()
-        }
+        taken = await resource_host.used_names()
     new_name = copy_name(channel_label, channel_id, taken=taken, ruled=ruled)
     source_agent: _PolicyAgent | None = None
-    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=new_name):
+    native_created: Agent | None = None
+
+    async def finish_copy(copy_id: str) -> None:
+        nonlocal change
+        if start_copy is not None and resource_host is None:
+            if source_agent is None:
+                raise DaimonError(
+                    f"I couldn't read {source}'s model provider, so its copy wasn't kept. "
+                    "Try again in a moment."
+                )
+            await start_copy(source, source_agent.id, new_name, copy_id)
+        async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+            await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
+            await lock_access_policy(session, tenant_id=tenant_id)
+            current = channel_rule(
+                await load_access_policy(session, tenant_id=tenant_id), channel_id
+            )
+            if current.readers == "own":
+                raise StaleChannelValue("access", rule_json(current))
+            await write_channel_default(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                agent_name=new_name,
+                actor_account_id=actor_account_id,
+                surface=surface,
+                set_by_admin=subject.is_admin and not subject.via_agent_key,
+            )
+            change, checked = await _write_rule(
+                anthropic,
+                session,
+                ask,
+                tenant_id=tenant_id,
+                platform=platform,
+                default=default,
+                known={new_name: made.agent},
+                resource_host=resource_host,
+                records=sessionmaker,
+            )
+            if checked is not None and checked.refusal is not None:
+                raise ChannelRuleRefused(checked.refusal, agent_name=new_name)
+            creation.keep(ChannelCopyUnconfirmed(new_name))
+
+    def remember_native(agent: Agent) -> None:
+        nonlocal native_created
+        assert resource_host is not None
+        native_created = agent
+        creation.remember(agent.ref.id, resource_host.scope)
+
+    async def discard_native(
+        records: async_sessionmaker[AsyncSession] | None, agent_id: str
+    ) -> None:
+        assert resource_host is not None and records is not None and native_created is not None
+        assert native_created.ref.id == agent_id
+        await resource_host.with_records(records).discard_copy(new_name, native_created)
+
+    async with agent_creation(
+        anthropic,
+        sessionmaker,
+        tenant_id=tenant_id,
+        name=new_name,
+        scope=resource_scope(tenant_id=str(tenant_id)),
+        discard_error=lambda: AgentDiscardFailedError(new_name),
+        start=finish_copy,
+        discard=discard_native if resource_host is not None else None,
+    ) as (creation, records):
+        assert records is not None
         if resource_host is None:
             # The agent looked up before the lock (`known`) when it's there.
             source_agent = known.get(source) or await find_agent_by_daimon_tag(
-                anthropic, tenant_id=tenant_id, name=source, records=sessionmaker
+                anthropic, tenant_id=tenant_id, name=source, records=records
             )
             if start_copy is None:
                 if source_agent is None:
@@ -899,11 +895,11 @@ async def set_channel_rule(
                         "in a moment. Nothing was changed."
                     )
                 await _refuse_a_copy_off_claude(
-                    sessionmaker, tenant_id=tenant_id, source_name=source, source_agent=source_agent
+                    records, tenant_id=tenant_id, source_name=source, source_agent=source_agent
                 )
             made = await fork_agent(
                 anthropic,
-                sessionmaker,
+                records,
                 tenant_id=tenant_id,
                 source_name=source,
                 new_name=new_name,
@@ -913,83 +909,28 @@ async def set_channel_rule(
                 extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
                 # The channel's copy stands in for the same agent: same owner.
                 owner="source",
+                on_provider_create=creation.remember,
             )
         else:
             made = await fork_host_agent(
-                resource_host,
-                sessionmaker,
+                resource_host.with_records(records),
+                records,
                 source_name=source,
                 new_name=new_name,
                 public_url=public_url,
                 subject=subject,
                 default_agent_name=default.agent_name,
                 extra_metadata={MA_METADATA_KEY_CHANNEL_COPY: channel_id},
+                on_provider_create=remember_native,
             )
 
-        start_failed = False
-        try:
-            if start_copy is not None and resource_host is None:
-                # Before the channel names it: a copy that can't start on its source's
-                # provider is archived below with any other refused copy.
-                start_failed = True
-                if source_agent is None:
-                    raise DaimonError(
-                        f"I couldn't read {source}'s model provider, so its copy wasn't kept. "
-                        "Try again in a moment."
-                    )
-                await start_copy(source, source_agent.id, new_name, made.agent.id)
-                start_failed = False
-            async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-                await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
-                await lock_access_policy(session, tenant_id=tenant_id)
-                await write_channel_default(
-                    session,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    channel_id=channel_id,
-                    agent_name=new_name,
-                    actor_account_id=actor_account_id,
-                    surface=surface,
-                    set_by_admin=subject.is_admin and not subject.via_agent_key,
-                )
-                # The copy is the channel's default now; the rule is checked against the
-                # rule the caller read, which this transaction has not changed.
-                change, found = await _write_rule(
-                    anthropic,
-                    session,
-                    ask,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    default=default,
-                    known={new_name: made.agent},
-                    resource_host=resource_host,
-                    records=sessionmaker,
-                )
-                if found is not None and found.refusal is not None:
-                    raise ChannelRuleRefused(found.refusal, agent_name=new_name)
-        except BaseException as exc:
-            # Re-raised: a copy no channel got, refused or not, must not linger; nor may a
-            # cancellation stop its removal (`_despite_cancellation`).
-            removed = await _despite_cancellation(
-                _archive_unused_copy(
-                    anthropic,
-                    sessionmaker,
-                    tenant_id=tenant_id,
-                    channel_id=channel_id,
-                    name=new_name,
-                    agent_id=made.agent.id,
-                    resource_host=resource_host,
-                    # The channel is named only after the start, so it can't name this one.
-                    named_impossible=start_failed,
-                )
-            )
-            if start_failed and not removed and isinstance(exc, Exception):
-                raise DaimonError(
-                    f"{new_name} couldn't start on its source's model provider, and removing "
-                    "it failed too, so it may still exist on Claude. Ask an admin to archive "
-                    f"{new_name}."
-                ) from exc
-            raise
+    queue_agent_face(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_name=new_name,
+        metadata=made.agent.metadata,
+        default_agent_name=default.agent_name,
+    )
     change = replace(change, copied_from=source, dropped_skills=made.dropped_skills)
     return await _with_network_warning(
         anthropic,
@@ -1309,6 +1250,7 @@ __all__ = [
     "keep_to_own",
     "release_agents_of",
     "render_rule_refusal",
+    "rule_failure_message",
     "resolve_rule",
     "set_agent_rule",
     "set_agent_invoker_roles",

@@ -532,8 +532,3 @@ async def _bind_worker(request, **kwargs):
         worker=request.worker,
         **kwargs,
     )
-
-
-@pytest.fixture(params=[False])
-def clone_source(request):
-    return request.param

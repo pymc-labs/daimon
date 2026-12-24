@@ -128,7 +128,7 @@ from packages.adapters.mcp.tests import test_door_relay as relay
 from packages.adapters.mcp.tests.test_door_relay import wire as wire
 from packages.core.tests.discord_admission import DiscordAPI
 from packages.core.tests.test_agent_mcp_credentials import _SERVER_URL, _record_sign_in
-from packages.core.tests.test_door_decision import MESSAGE
+from packages.core.tests.test_door_decision import MESSAGE, skewed_declaration
 from packages.core.tests.test_session_preparation import (
     _admission,
     _deps,
@@ -258,7 +258,7 @@ class World:
         self.shared_auth = None
         self.while_creating = self.while_running = None
         self.while_routine_running = None
-        self.next_stream = None
+        self.next_stream = self.allowed_call = None
         self.refuse_receivers = False
         self.lose_first_send = False
         self.discovered = []
@@ -280,6 +280,8 @@ class World:
         management=False,
         reads=("read",),
         writes=(),
+        cards=None,
+        file_edits=(),
         other_servers=(),
         dm=False,
         guest=False,
@@ -289,13 +291,19 @@ class World:
         declared_tools = [
             *((name, "read") for name in reads),
             *((name, "write") for name in writes),
+            *((name, "file_edit") for name in file_edits),
         ]
+        from_apps = dict.fromkeys(writes, "chat_only") | dict.fromkeys(
+            ("read", *file_edits), "file"
+        )
         self.settings = relay._settings(
             self.wire.url,
             ca=self.wire.ca,
             workspaces=[f"discord:{workspace}"],
             agents=list(agents),
-            door={"tools": declared_tools},
+            door={"tools": declared_tools}
+            | ({"cards": cards} if cards else {})
+            | ({"from_apps": from_apps, "personal_claims": True} if file_edits else {}),
             other_servers=other_servers,
         )
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))
@@ -410,6 +418,7 @@ class World:
                 if event["type"] == "user.message" and self.while_routine_running is not None:
                     await asyncio.create_task(self.while_routine_running(), context=Context())
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
+                    self.allowed_call = event["tool_use_id"]
                     if self.while_running is not None:
                         await asyncio.create_task(self.while_running(), context=Context())
                     if not self.own_connector_call:
@@ -520,26 +529,66 @@ class World:
                 await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
             yield
 
-    async def ask(self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE):
+    def read_pause_stream(self, call):
+        return session_turn_sse(
+            make_mcp_tool_use(
+                event_id=call,
+                name="read",
+                mcp_server_name="tools",
+                input=relay.CALL["params"]["arguments"],
+            ),
+            make_status_idle(
+                event_id=f"{call}_pause", stop_reason=make_requires_action(event_ids=[call])
+            ),
+            make_agent_message(event_id=f"{call}_answer", text="There are 28."),
+            make_status_idle(event_id=f"{call}_end", stop_reason=make_end_turn()),
+        )
+
+    @asynccontextmanager
+    async def refused_read_pause(self, *, timeout):
+        from daimon.core import session_ports_compat
+
+        retrieve = session_ports_compat.retrieve_session_record
+        reads = 0
+
+        async def evidence(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            if timeout:
+                raise TimeoutError
+            live = await retrieve(*args, **kwargs)
+            return live.model_copy(update={"id": "different-session"})
+
+        before = len(self.wire.calls)
+        with self.monkeypatch.context() as patch, capture_logs() as logs:
+
+            async def fail_evidence():
+                patch.setattr(session_ports_compat, "retrieve_session_record", evidence)
+
+            patch.setattr(self, "while_routine_running", fail_evidence)
+            yield
+        assert reads == 1
+        assert len(self.wire.calls) == before
+        failures = relay._events(logs, "turn.door_pause_unavailable")
+        assert [event["error_type"] for event in failures] == (["TimeoutError"] if timeout else [])
+
+    def read_confirmation(self, call):
+        (answer,) = [
+            event
+            for _, batch in self.transport.state.sent_batches
+            for event in batch
+            if event["type"] == "user.tool_confirmation" and event["tool_use_id"] == call
+        ]
+        return answer
+
+    async def ask(
+        self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE, deny_message=None
+    ):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
         admission = prepared.admission
         call = f"sevt_read_{len(self.transport.state.sent_batches)}"
         self.own_connector_call = own_connector
-        self.transport.state.stream_scripts[prepared.ma_session_id] = [
-            session_turn_sse(
-                make_mcp_tool_use(
-                    event_id=call,
-                    name="read",
-                    mcp_server_name="tools",
-                    input=relay.CALL["params"]["arguments"],
-                ),
-                make_status_idle(
-                    event_id=f"{call}_pause", stop_reason=make_requires_action(event_ids=[call])
-                ),
-                make_agent_message(event_id=f"{call}_answer", text="There are 28."),
-                make_status_idle(event_id=f"{call}_end", stop_reason=make_end_turn()),
-            )
-        ]
+        self.transport.state.stream_scripts[prepared.ma_session_id] = [self.read_pause_stream(call)]
         sent = len(self.transport.state.sent_batches)
 
         async def card(prompt):
@@ -592,6 +641,11 @@ class World:
             for event in batch
             if event["type"] == "user.tool_confirmation"
         ]
+        if deny_message is not None:
+            assert answers == [(call, "deny")]
+            assert self.read_confirmation(call)["deny_message"] == deny_message
+            assert not self.reads and not self.cards
+            return
         assert answers == [(call, "allow")]
         if own_connector:
             assert not self.reads
@@ -629,7 +683,7 @@ class World:
 
 
 @pytest.fixture
-async def world(db_clean, db_committing_engine, monkeypatch, wire):
+async def world(db_clean, db_committing_engine, monkeypatch, wire, room_admission_db_budget):
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     built = World(sessions, monkeypatch, wire)
     try:
@@ -981,6 +1035,20 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     assert len(world.creates) == 1 and not world.credentials
 
 
+READ_PAUSE_REFUSALS = (
+    (True, "The check couldn't be completed just now. Nothing ran. Call the tool again once."),
+    (False, "You can't use this tool here."),
+)
+
+
+@pytest.mark.parametrize(("timeout", "message"), READ_PAUSE_REFUSALS, ids=["timeout", "refused"])
+async def test_room_read_pause_reports_evidence_failure(world, timeout, message):
+    await world.start(management=True)
+    prepared = await world.bind()
+    async with world.refused_read_pause(timeout=timeout):
+        await world.ask(prepared, deny_message=message)
+
+
 async def test_an_old_receiver_mount_is_replaced_once_and_the_next_read_works(world):
     await world.start(management=True)
     old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
@@ -1026,7 +1094,7 @@ async def test_an_old_receiver_mount_is_replaced_once_and_the_next_read_works(wo
 
 
 @pytest.mark.parametrize("interrupt", [False, True], ids=["sign-in", "interrupted"])
-async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interrupt):
+async def test_an_existing_thread_retries_a_refused_receiver_twice(world, interrupt):
     await world.start(management=True)
     admission = world.admission
     tenant_id = world.room.tenant_id
@@ -1094,16 +1162,22 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
                 agent_id=agent_id,
                 requester=ASKER,
             )
+    previous_id = row.id
+    for _ in range(2):
+        retried = await world.bind(admission)
+        assert not retried.reused and retried.mapping_id != previous_id
+        assert not retried.snapshot.receiver_bindings
+        previous_id = retried.mapping_id
     for _ in range(3):
         again = await world.bind(admission)
-        assert again.reused and again.mapping_id == row.id
-    assert len(world.creates) == 2
+        assert again.reused and again.mapping_id == previous_id
+    assert len(world.creates) == 4
     assert row.effective_config.receiver_offered == (
-        ("tools", registration.digest, hash_mcp_servers(agent.mcp_servers)),
+        ("tools", registration.digest, f"{hash_mcp_servers(agent.mcp_servers)}:read"),
     )
     if not interrupt:
         assert again.snapshot.mcp_servers_sha256 != row.effective_config.mcp_servers_sha256
-        # An edit of the agent's own list, unlike signing in, allows one more attempt.
+        # An edit of the agent's own list starts a new offer history.
         extra = agent.mcp_servers[-1].model_copy(
             update={"name": "extra", "url": "https://extra.example/mcp"}
         )
@@ -1112,8 +1186,7 @@ async def test_an_existing_thread_attempts_a_refused_receiver_once(world, interr
         changed = replace(admission, agent=edited)
         successor = await world.bind(changed)
         assert not successor.reused and not successor.snapshot.receiver_bindings
-        assert (await world.bind(changed)).mapping_id == successor.mapping_id
-        assert len(world.creates) == 3
+        assert len(world.creates) == 5
 
 
 @pytest.mark.parametrize("place", ["guest", "outside-space", "unattended"])
@@ -1160,6 +1233,68 @@ async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world)
     again = await world.bind(deps=deps)
     assert again.reused and again.mapping_id == replacement.mapping_id
     assert len(world.creates) == 2
+
+
+async def _older_receiver_with_new_offer(world):
+    await world.start(management=True)
+    old = await world.bind()
+    changed = skewed_declaration(world.settings, "add-agent")
+    (registration,) = eligible_door_registrations(changed)
+    (slot,) = old.snapshot.declared_receivers
+    assert slot.digest != registration.digest
+    offer = (
+        registration.name,
+        registration.digest,
+        hash_mcp_servers(world.admission.agent.mcp_servers),
+    )
+    snapshot = old.snapshot.model_copy(
+        update={"receiver_offered": (*old.snapshot.receiver_offered, offer)}
+    )
+    async with world.sessions.begin() as db:
+        await record_snapshot(
+            db,
+            id=old.mapping_id,
+            snapshot=snapshot,
+            identity_fingerprint=fingerprint_identity(snapshot),
+            mutable_fingerprint=fingerprint_mutable(snapshot),
+        )
+    world.deps = replace(world.deps, settings=changed)
+    world.app = create_mcp_app(
+        settings=changed, sessionmaker=world.sessions, anthropic=world.deps.anthropic
+    )
+    return old, registration
+
+
+async def test_an_already_offered_declaration_keeps_reading_in_the_existing_thread(world):
+    old, _ = await _older_receiver_with_new_offer(world)
+    prepared = await world.bind()
+    assert prepared.reused and prepared.mapping_id == old.mapping_id
+    assert prepared.snapshot.declared_receivers == old.snapshot.declared_receivers
+    await world.ask(prepared)
+    assert len(world.creates) == 1
+
+
+async def test_ordinary_replacement_records_failed_offer_for_newer_declaration(world):
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+
+    old, registration = await _older_receiver_with_new_offer(world)
+    agent = world.admission.agent
+    edited = agent.model_copy(
+        update={"model": agent.model.model_copy(update={"id": "claude-opus-5"})}
+    )
+    _register(world.transport.state, edited)
+    world.refuse_receivers = True
+    with capture_logs() as logs:
+        replacement = await world.bind(replace(world.admission, agent=edited))
+    assert replacement.mapping_id != old.mapping_id
+    assert replacement.continuity.applied == ("model",)
+    assert not replacement.snapshot.receiver_bindings
+    assert len(world.creates) == 3
+    keys = ReceiverOfferKeys(hash_mcp_servers(edited.mcp_servers))
+    retry = (registration.name, registration.digest, f"{keys.retry_prefix}2")
+    assert retry in (await world.stored(replacement)).effective_config.receiver_offered
+    (refused,) = relay._events(logs, "session_preparation.receiver_install_refused")
+    assert refused["session_id"] == replacement.ma_session_id
 
 
 async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(world):
@@ -1280,6 +1415,30 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     refused = {"refresh-failed", "refresh-raised", "timeout"}
     successful = {"read", "stored"}
     reused_thread = case in {"found", "adopted"}
+    expire_refresh = None
+
+    if case == "timeout":
+        loop = asyncio.get_running_loop()
+        call_later = loop.call_later
+        refresh_timeout = 90.0
+        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", refresh_timeout)
+
+        def schedule(delay, callback, *args, context=None):
+            if delay != refresh_timeout:
+                return call_later(delay, callback, *args, context=context)
+            # Hold the clock's timeout callback until the fake Discord request
+            # is blocked, then let asyncio.wait handle the expiry normally.
+            timer = call_later(float("inf"), callback, *args, context=context)
+
+            def expire():
+                timer.cancel()
+                loop.call_soon(callback, *args, context=context)
+
+            nonlocal expire_refresh
+            expire_refresh = expire
+            return timer
+
+        monkeypatch.setattr(loop, "call_later", schedule)
 
     def edit_message():
         bot.dispatch(
@@ -1377,8 +1536,6 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         ),
     )
     world.discord.server.hooks["threads"] = on_discord_thread_list
-    if case == "timeout":
-        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", 0.1)
     tenant_id = world.room.tenant_id
     await set_provision_status(world.sessions, tenant_id=tenant_id, status="ready")
     async with world.sessions.begin() as db:
@@ -1506,14 +1663,15 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             try:
                 state.parse_message_create(event)
                 if blocker is not None:
-                    async with asyncio.timeout(3):
-                        await http.first_post.wait()
+                    await http.first_post.wait()
                     blocker.release()
                 if case in {"stop", "timeout"}:
-                    async with asyncio.timeout(3):
-                        await refresh_entered.wait()
+                    await refresh_entered.wait()
                     another_waiter = asyncio.create_task(bot._audience_sync.reconcile(guild))
-                    if case == "stop":
+                    if case == "timeout":
+                        assert expire_refresh is not None
+                        expire_refresh()
+                    else:
                         (stop_button,) = [
                             item
                             for items in state._view_store._views.values()
@@ -1528,8 +1686,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
                         await stop_button.callback(interaction)
                         interaction.response.edit_message.assert_awaited_once()
                 # The turn must leave the refresh wait with Discord still blocked.
-                async with asyncio.timeout(3):
-                    await asyncio.gather(*bot.tasks)
+                await asyncio.gather(*bot.tasks)
             finally:
                 if blocker is not None:
                     blocker.release()
@@ -1540,8 +1697,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             assert all(row.channel_id != MESSAGE for row in facts)
             assert not another_waiter.done()
             release_refresh.set()
-            async with asyncio.timeout(3):
-                assert await another_waiter
+            assert await another_waiter
             async with world.sessions() as db:
                 facts = await audience_facts.list_channel_facts(db, tenant_id=tenant_id)
             assert any(row.channel_id == MESSAGE and row.public_thread for row in facts)
@@ -2147,7 +2303,7 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
 
     if prior == "refused-draft":
         # The provider refuses the replacement's mount but accepts its ordinary fallback.
-        # The next message must reuse that fallback under the same declaration.
+        # The next message retries the mount under the same declaration.
         assert old is not None
         world.refuse_receivers = True
         first = await reply_in(chat, 1, previous=old.id)
@@ -2156,7 +2312,11 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         assert len(world.creates) == 3
         world.refuse_receivers = False
         second = await reply_in(chat, 2, previous=first.id)
-        assert second.id == first.id and len(world.creates) == 3
+        assert second.predecessor_id == first.id
+        assert second.effective_config.declared_receivers[0].writes == ("google_mail_draft",)
+        assert len(world.creates) == 4
+        third = await reply_in(chat, 3, previous=second.id)
+        assert third.id == second.id and len(world.creates) == 4
         return
 
     if admin_case:
@@ -2305,6 +2465,16 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     assert status == 200
     assert_catalogue(content)
 
+    if prior == "no-draft":
+        for suffix, (timeout, message) in enumerate(READ_PAUSE_REFUSALS, start=7):
+            call = f"sevt_private_read_{suffix}"
+            world.next_stream = world.read_pause_stream(call)
+            async with world.refused_read_pause(timeout=timeout):
+                await reply_in(chat, suffix)
+            confirmation = world.read_confirmation(call)
+            assert confirmation["result"] == "deny"
+            assert confirmation["deny_message"] == message
+
     if admin_case:
         return
 
@@ -2436,6 +2606,37 @@ def _rpc_error(code, message):
     return json.dumps({"jsonrpc": "2.0", "id": relay.CALL["id"], "error": error}).encode()
 
 
+@asynccontextmanager
+async def _stale_discord_facts(world):
+    from sqlalchemy import text
+
+    tenant = {"tenant": world.room.tenant_id}
+    async with world.sessions.begin() as db:
+        fresh_until = await db.scalar(
+            text("SELECT fresh_until FROM discord_audience_state WHERE tenant_id = :tenant"),
+            tenant,
+        )
+        await db.execute(
+            text(
+                "UPDATE discord_audience_state SET fresh_until = now() - interval '1 minute' "
+                "WHERE tenant_id = :tenant"
+            ),
+            tenant,
+        )
+    await mark_material_change(world.sessions, tenant["tenant"])
+    try:
+        yield
+    finally:
+        async with world.sessions.begin() as db:
+            await db.execute(
+                text(
+                    "UPDATE discord_audience_state SET fresh_until = :fresh_until "
+                    "WHERE tenant_id = :tenant"
+                ),
+                tenant | {"fresh_until": fresh_until},
+            )
+
+
 async def _live_dm_draft(world, spaces):
     from daimon.adapters.mcp import door_transport
     from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
@@ -2486,9 +2687,12 @@ async def _live_dm_draft(world, spaces):
         },
     }
     world.wire.replies.append(relay._json_reply(json.dumps(saved).encode()))
-    with capture_logs() as logs:
-        status, content = await call()
+    async with _stale_discord_facts(world):
+        bot_reads = world.discord.bot_reads
+        with capture_logs() as logs:
+            status, content = await call()
     assert status == 200 and json.loads(content) == saved
+    assert world.discord.bot_reads > bot_reads
     assert len(relay._events(logs, "door.write_signed")) == 1
     assert relay._read_events(logs, "door.write_signed") == relay._read_events(
         logs, "door.write_released"
@@ -2552,7 +2756,8 @@ async def _live_dm_draft(world, spaces):
         assert status == 200 and json.loads(content)["result"] == definite
         assert len(world.wire.posts) == before + 1
 
-    await refused(REFUSE_WRITE_NEEDS_PERSON, "another_write")
+    # An attended private write reaches the claim, which finds no approved row.
+    await refused("A person needs to request and confirm this in chat.", "another_write")
     await refused("I can’t use this data server here.", "no_such_tool")
     async with world.sessions() as db:
         pin, _, _ = await identify_private_read(db, credential=credential)
@@ -2599,8 +2804,14 @@ async def _live_dm_draft(world, spaces):
             )
             db.add(rule)
         try:
-            await refused(REFUSE_WRITE_NEEDS_PERSON)
-            assert await listed_draft() is not in_space
+            if action == "deny" and target == draft:
+                async with _stale_discord_facts(world):
+                    bot_reads = world.discord.bot_reads
+                    await refused(REFUSE_WRITE_NEEDS_PERSON)
+                    assert world.discord.bot_reads > bot_reads
+            else:
+                await refused(REFUSE_WRITE_NEEDS_PERSON)
+            assert not await listed_draft()
         finally:
             async with world.sessions.begin() as db:
                 await db.delete(rule)
@@ -2633,6 +2844,8 @@ async def _live_dm_draft(world, spaces):
 
     try:
         await _set_spaces(world.room, {"guest": spaces["guest"]})
+        await refused(REFUSE_NO_ELIGIBLE_SPACE)
+        await _set_spaces(world.room, {"member": spaces["member"] | {"mcp_servers": {}}})
         await refused(REFUSE_NO_ELIGIBLE_SPACE)
     finally:
         await _set_spaces(world.room, spaces)

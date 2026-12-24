@@ -8,7 +8,9 @@ preview branch is compared without the objects main's branch changes.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -26,10 +28,22 @@ from daimon.core._models import Base, WriteProof
 from daimon.testing.db import DatabasePreflight, build_test_engine, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.migrations import load_migration
-from sqlalchemy import JSON, Connection, Text, insert, inspect, select, text, update
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Connection,
+    Text,
+    insert,
+    inspect,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from scripts.rechain_migrations import migration_hash_errors
 
 from .factories.write_proofs import proof_evidence, proof_values
 
@@ -390,6 +404,11 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             "feature_values",
             "discord_signed_evidence",
             "erasure_work",
+            "door_offers",
+            "company_data_changes",
+            "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
         }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}
@@ -577,6 +596,30 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             if c["name"] == "ck_routine_sandbox_history_via"
         ]
         assert all(f"'{name}'" in via["sqltext"] for name in ("mcp", "cli", "edit"))
+    if expected == HEAD:
+        [offer_kind] = [
+            c
+            for c in inspector.get_check_constraints("door_offers")
+            if c["name"] == "ck_door_offers_kind"
+        ]
+        assert all(f"'{name}'" in offer_kind["sqltext"] for name in ("file", "teams"))
+        # `compare_metadata` ignores checks: compare their names and the values they allow.
+        for table in (
+            "company_data_changes",
+            "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
+        ):
+            mapped = {
+                str(c.name): set(re.findall(r"'(\w+)'", str(c.sqltext)))
+                for c in Base.metadata.tables[table].constraints
+                if isinstance(c, CheckConstraint)
+            }
+            stored = {
+                str(c["name"]): set(re.findall(r"'(\w+)'", c["sqltext"]))
+                for c in inspector.get_check_constraints(table)
+            }
+            assert mapped == stored and mapped, table
     # The usage table retains legacy repair columns intentionally absent from
     # the ORM. Compare only the two columns introduced by this chain.
     usage_columns = {c["name"]: c for c in inspector.get_columns("usage_reconcile_progress")}
@@ -584,6 +627,49 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         assert isinstance(usage_columns[name]["type"], Text)
         assert usage_columns[name]["nullable"]
     connection.commit()
+
+
+def _assert_migration_hashes(scripts: Path) -> None:
+    errors = migration_hash_errors(scripts / "hashes.txt")
+    assert not errors, "\n".join(errors)
+
+
+def test_applied_migration_files_are_unchanged() -> None:
+    _assert_migration_hashes(SCRIPTS)
+
+
+@pytest.mark.parametrize(
+    ("name", "contents", "message"),
+    [
+        ("0001_base.py", b"# edited\n", r"Changed or missing: \['0001_base.py'\]"),
+        ("0001_base.py", None, r"Changed or missing: \['0001_base.py'\]"),
+        ("0002_new.py", b"# new\n", r"files without hashes: \['0002_new.py'\]"),
+        ("hashes.txt", b"0" * 64 + b"  0001_base.py\n", "duplicate migration 0001_base.py"),
+    ],
+    ids=["edited", "missing", "unpinned", "duplicate"],
+)
+def test_applied_migration_hashes_reject_drift(
+    tmp_path: Path, name: str, contents: bytes | None, message: str
+) -> None:
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    base = versions / "0001_base.py"
+    base.write_bytes(b"# applied\n")
+    digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    manifest = tmp_path / "hashes.txt"
+    manifest.write_text(f"{digest}  {base.name}\n", encoding="utf-8")
+    _assert_migration_hashes(tmp_path)
+
+    path = versions / name
+    if name == manifest.name and contents is not None:
+        manifest.write_bytes(contents + manifest.read_bytes())
+    elif contents is None:
+        path.unlink()
+    else:
+        path.write_bytes(contents)
+
+    with pytest.raises(AssertionError, match=message):
+        _assert_migration_hashes(tmp_path)
 
 
 def test_authoritative_chain() -> None:

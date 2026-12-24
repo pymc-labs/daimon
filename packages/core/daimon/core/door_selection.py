@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeGuard, cast
 
@@ -19,15 +19,16 @@ from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManag
 from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.call_place import CallPlace
-from daimon.core.config import DoorServer, Settings
+from daimon.core.config import DoorCard, DoorServer, DoorSettings, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_teams import CONNECTED_TEAMS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import PRIVATE_DRAFT as PRIVATE_DRAFT
-from daimon.core.mcp_identity import identity_relay_urls, session_kind_for_thread
+from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
 from daimon.core.mux_compat import list_credentials, retrieve_agent
@@ -37,11 +38,12 @@ from daimon.core.place_decision import (
     Placed,
     PlaceDecision,
     Restriction,
-    Unplaced,
+    Unreadable,
     decide_operation,
     is_receiver_tool_restricted,
     receiver_restriction,
 )
+from daimon.core.relay_scope import scoped_relay_names
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -49,6 +51,7 @@ from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
+from daimon_door import ToolKind, may_run_under_sitting
 from mux.contracts.ids import Scope
 from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
 from pydantic import BaseModel, TypeAdapter
@@ -119,18 +122,67 @@ def routine_read_receivers(
     )
 
 
-def declared_door_choice(registration: DoorRegistration, declaration: DoorServer) -> DoorChoice:
-    """Every operation of this declaration that a session may be offered."""
-    tools, public_card = declaration.door.tools, declaration.door.public_card
+def personal_google(door: DoorSettings, tool: str) -> bool:
+    """Recognize personal Google tools from the entry and the existing names."""
+    return tool in PERSONAL_GOOGLE_TOOLS or door.from_apps.get(tool) in ("file", "facts")
+
+
+def _tool_fits_place(door: DoorSettings, tool: str, *, private: bool) -> bool:
+    return private or not personal_google(door, tool)
+
+
+def _read_shown(door: DoorSettings, tool: str, *, private: bool, hosted: bool = False) -> bool:
+    return (
+        tool != PRIVATE_DRAFT
+        and (tool != CONNECTED_TEAMS or (private and not hosted))
+        and door.from_apps.get(tool) != "facts"
+        and _tool_fits_place(door, tool, private=private)
+    )
+
+
+def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | None:
+    """The words a card for this write may show here. A personal Google write is never a room's,
+    whatever the server's entry says."""
+    if not _tool_fits_place(door, tool, private=private):
+        return None
+    return door.card_in(tool, private=private)
+
+
+def _private_write(tool: str, kind: ToolKind | None) -> bool:
+    return kind == "write" if tool == PRIVATE_DRAFT else may_run_under_sitting(kind)
+
+
+def _write_shown(door: DoorSettings, tool: str, kind: ToolKind, *, private: bool) -> bool:
+    if tool == PRIVATE_DRAFT or may_run_under_sitting(kind):
+        return (tool == PRIVATE_DRAFT or private) and _private_write(tool, kind)
+    return kind != "read" and _card_shown(door, tool, private=private) is not None
+
+
+def declared_door_choice(
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    *,
+    private: bool = False,
+    hosted: bool = False,
+) -> DoorChoice:
+    """Every operation of this declaration that a session in this kind of place may be offered."""
+    door = declaration.door
+    tools = door.tools
     return DoorChoice(
         registration,
-        tuple(name for name, kind in tools if kind == "read" and name != PRIVATE_DRAFT),
         tuple(
             name
             for name, kind in tools
-            if (kind == "write" if name == PRIVATE_DRAFT else kind != "read" and public_card(name))
+            if kind == "read" and _read_shown(door, name, private=private, hosted=hosted)
         ),
+        tuple(name for name, kind in tools if _write_shown(door, name, kind, private=private)),
     )
+
+
+def private_writes(choice: DoorChoice, declaration: DoorServer) -> tuple[str, ...]:
+    """The Gmail draft and edits of one file offered to a live private chat."""
+    kinds = dict(declaration.door.tools)
+    return tuple(name for name in choice.writes if _private_write(name, kinds.get(name)))
 
 
 def write_may_be_asked(
@@ -145,17 +197,18 @@ def write_may_be_asked(
     if tool == PRIVATE_DRAFT:
         return False
     server, door = declaration.name, declaration.door
+    private = _private_person(caller)
     rule = receiver_restriction(restrictions, server=server, tool=tool)
     decision = decide(
         reserved=True,
         verified=declaration.channel_scoped is False,
-        declared=dict(door.tools).get(tool) if door.public_card(tool) else None,
+        declared=(dict(door.tools).get(tool) if _card_shown(door, tool, private=private) else None),
         denied=rule == "deny"
         or operator_denied_key(policy, server_name=server, tool_name=tool) is not None,
         read_only=caller.held is not None,
         explicit_ask=rule == "ask",
         operator_write=False,
-        attended_write=_personal_caller(caller),
+        attended_write=_personal_caller(caller) or private,
         automatic=False,
     )
     return decision is Decision.ASK
@@ -233,7 +286,7 @@ def _installed_pair(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
-    tool_name: str,
+    tool_name: str | None,
 ) -> DoorChoice | None:
     try:
         checked_servers, checked_tools = checked_door_arrays(servers=servers, tools=tools)
@@ -251,17 +304,20 @@ def _installed_pair(
         return None
     (server,) = matching_servers
     (toolset,) = matching_toolsets
-    selected = {config.name for config in toolset.configs}
-    if tool_name not in selected or not selected.issubset(choice.names):
+    configs = sorted(toolset.configs, key=lambda config: config.name)
+    selected = tuple(config.name for config in configs)
+    installed = choice.subset(selected)
+    if not installed.names or (tool_name is not None and tool_name not in installed.names):
         return None
 
-    installed = choice.subset(selected)
-    expected_server, expected_toolset = door_pair(installed)
+    # Generated permissions have the same shape for every tool, including stale names.
+    expected_server, expected_toolset = door_pair(DoorChoice(choice.registration, selected))
+    ordered_toolset = toolset.model_copy(update={"configs": configs})
     if (
         server != expected_server
-        or toolset != expected_toolset
+        or ordered_toolset != expected_toolset
         or _plain(server) != _plain(expected_server)
-        or _plain(toolset) != _plain(expected_toolset)
+        or _plain(ordered_toolset) != _plain(expected_toolset)
     ):
         return None
     return installed
@@ -273,13 +329,17 @@ def installed_door_choice(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
-    tool_name: str,
+    tool_name: str | None = None,
+    private: bool = False,
 ) -> DoorChoice | None:
-    """Recover the enabled subset from one exact generated server and toolset."""
+    """Recover the nonempty intersection of a generated toolset and the live declaration.
+
+    For a call, require its tool to be in that intersection.
+    """
     if declaration.name != registration.name or declaration.channel_scoped is not False:
         return None
     return _installed_pair(
-        declared_door_choice(registration, declaration),
+        declared_door_choice(registration, declaration, private=private),
         servers=servers,
         tools=tools,
         tool_name=tool_name,
@@ -391,6 +451,13 @@ def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> 
     )
 
 
+def relays_allow_receivers(settings: Settings, server_urls: Iterable[str]) -> bool:
+    root = settings.mcp.public_url
+    return root is not None and not scoped_relay_names(
+        server_urls, public_url=str(root), unscoped=settings.mcp_identity.unscoped_names
+    )
+
+
 def eligible_agent_doors(
     settings: Settings,
     agent: BetaManagedAgentsAgent,
@@ -417,7 +484,7 @@ def eligible_agent_doors(
         servers, _ = agent_arrays(agent)
     except ValueError:
         return []
-    if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
+    if not relays_allow_receivers(settings, (server.url for server in servers)):
         return []
     return [
         (registration, declaration)
@@ -484,12 +551,9 @@ async def placed_doors(
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
         if private_listing or room_routine:
-            declared = declared_door_choice(registration, declaration)
-            writes = (
-                (PRIVATE_DRAFT,)
-                if private_listing and request.caller.attended and PRIVATE_DRAFT in declared.writes
-                else ()
-            )
+            private = private_listing and _private_person(request.caller)
+            declared = declared_door_choice(registration, declaration, private=private)
+            writes = declared.writes if private else ()
             if declared.reads or writes:
                 choices.append(DoorChoice(registration, declared.reads, writes))
             continue
@@ -508,7 +572,7 @@ async def placed_doors(
         )
         writes = (
             _room_writes(request.caller, declared, declaration, policy, decision.restrictions)
-            if request.room_writes
+            if request.room_writes and decision.all_readers_internal is True
             else ()
         )
         # A receiver must already be available for reads before offering approvals.
@@ -538,11 +602,27 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
         PRIVATE_DRAFT,
         "google_mail_find",
         "google_mail_labels",
+        "google_mail_read",
         "google_mail_settings",
         "google_calendar_events",
         "google_calendar_event",
         "google_calendar_free_busy",
+        "google_calendar_create",
+        "google_calendar_create_with_guests",
+        "google_calendar_change",
+        "google_calendar_change_with_guests",
         "google_tasks_read",
+        "google_tasks_add",
+        "google_tasks_change",
+        "google_doc_outline",
+        "google_doc_edit",
+        "google_file_facts",
+        "google_file_create",
+        "google_file_copy",
+        "google_sheet_read",
+        "google_sheet_edit",
+        "google_slides_outline",
+        "google_slides_edit",
     }
 )
 
@@ -550,6 +630,7 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
 async def listed_session_tools(
     sessions: async_sessionmaker[AsyncSession],
     *,
+    settings: Settings,
     declaration: DoorServer,
     credential: SessionCredential,
     registration: DoorRegistration,
@@ -557,7 +638,9 @@ async def listed_session_tools(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
-    room: ThreadSessionRow | str | None = None
+    from daimon.core.door_comparison import installed_door_registration
+
+    mapping: ThreadSessionRow | str | None = None
     origin: TurnOriginRow | str = "missing"
     async with read_only_snapshot(sessions) as db:
         thread_id = await thread_id_for_chat_grant(
@@ -566,20 +649,22 @@ async def listed_session_tools(
             account_id=credential.account_id,
             grant=credential.grant,
         )
-        if (
+        kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
+        private = kind == "private" and credential.routine_execution is None
+        room_eligible = (
             credential.session_kind == "room"
             and credential.hold is None
             and credential.routine_execution is None
-            and thread_id is not None
-        ):
-            room = await read_execution_mapping(
+        )
+        if thread_id is not None and (room_eligible or (private and credential.hold is None)):
+            mapping = await read_execution_mapping(
                 db,
                 tenant_id=credential.tenant_id,
                 account_id=credential.account_id,
                 thread_id=thread_id,
                 lock=False,
             )
-            if isinstance(room, ThreadSessionRow):
+            if room_eligible and isinstance(mapping, ThreadSessionRow):
                 origin = await read_execution_origin(
                     db,
                     tenant_id=credential.tenant_id,
@@ -587,23 +672,30 @@ async def listed_session_tools(
                     grant=credential.grant,
                     lock="none",
                 )
-    kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
-    private = kind == "private" and credential.routine_execution is None
     reads = tuple(
         name
         for name, tool_kind in declaration.door.tools
         if tool_kind == "read"
-        and name != PRIVATE_DRAFT
-        and (private or name not in PERSONAL_GOOGLE_TOOLS)
+        and _read_shown(declaration.door, name, private=private)
+        and (name != CONNECTED_TEAMS or credential.hold is None)
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )
 
-    if (
-        private
-        and credential.hold is None
-        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
-        and private_draft_permitted(policy, server=declaration.name)
-    ):
+    choice = declared_door_choice(registration, declaration, private=True)
+    offered = tuple(
+        name
+        for name in private_writes(choice, declaration)
+        if private_write_permitted(policy, server=declaration.name, tool=name)
+    )
+    if private and credential.hold is None and choice.writes:
+        agent_id = ""
+        if isinstance(mapping, ThreadSessionRow) and mapping.ma_agent_id is not None:
+            agent_id = mapping.ma_agent_id
+            if credential.agent_id != derive_agent_uuid(
+                tenant_id=mapping.tenant_id, ma_agent_id=agent_id
+            ):
+                return reads
+        # Before the session row exists, the pause and claim enforce the agent's rules.
         caller = CallPlace(
             credential.tenant_id,
             "turn",
@@ -615,10 +707,19 @@ async def listed_session_tools(
             thread_id,
             attended=True,
         )
-        # Before creation the grant has a derived agent ID. Space rules already apply,
-        # and the provider pause and call check rules for the executing agent too.
-        if await private_draft_place_permits(sessions, caller, registration, agent_id=""):
-            return (*reads, PRIVATE_DRAFT)
+        permitted = [
+            name
+            for name in offered
+            if await private_write_place_permits(
+                sessions, caller, registration, agent_id=agent_id, tool=name, clock=clock
+            )
+            is True
+        ]
+        carded = await _carded_private_writes(
+            sessions, caller, choice, declaration, agent_id=agent_id, policy=policy, clock=clock
+        )
+        return (*reads, *permitted, *carded)
+    room = mapping if room_eligible else None
     if (
         reads
         and isinstance(room, ThreadSessionRow)
@@ -644,13 +745,10 @@ async def listed_session_tools(
         and snapshot.chat_session_id == credential.grant
         and snapshot.mcp_hold is None
         and snapshot.memory_scope is None
+        and installed_door_registration(settings, snapshot, registration) is not None
         and (
             slot := next(
-                (
-                    slot
-                    for slot in snapshot.declared_receivers
-                    if (slot.name, slot.digest) == (registration.name, registration.digest)
-                ),
+                (slot for slot in snapshot.declared_receivers if slot.name == registration.name),
                 None,
             )
         )
@@ -675,7 +773,10 @@ async def listed_session_tools(
             Operation(room.ma_agent_id, registration.name, registration.local_url, listing=True),
             clock=clock,
         )
-        if door_space_allows(placement, registration.name):
+        if (
+            door_space_allows(placement, registration.name)
+            and placement.all_readers_internal is True
+        ):
             return reads + _room_writes(
                 caller,
                 declared_door_choice(registration, declaration).subset(slot.writes),
@@ -686,33 +787,117 @@ async def listed_session_tools(
     return reads
 
 
+async def _carded_private_writes(
+    sessions: async_sessionmaker[AsyncSession],
+    caller: CallPlace,
+    choice: DoorChoice,
+    declaration: DoorServer,
+    *,
+    agent_id: str,
+    policy: ToolSafetyPolicy,
+    clock: Callable[[], dt.datetime],
+) -> tuple[str, ...]:
+    """The carded writes this private chat may ask about. Issue decides each one again."""
+    other_writes = private_writes(choice, declaration)
+    carded = tuple(tool for tool in choice.writes if tool not in other_writes)
+    if not carded or declaration.channel_scoped or not _nonblank(caller.asker_user_id):
+        return ()
+    registration = choice.registration
+    decision = await decide_operation(
+        sessions,
+        caller,
+        Operation(agent_id, registration.name, registration.local_url, listing=True),
+        clock=clock,
+    )
+    if not _private_write_space_allows(decision, registration.name):
+        return ()
+    # The verified private grant can list before its new session row exists. Placement can
+    # read the person's Space rules without the thread ID that live approval requires.
+    return tuple(
+        tool
+        for tool in carded
+        if private_write_permitted(
+            policy, server=declaration.name, tool=tool, restrictions=decision.restrictions
+        )
+    )
+
+
 def private_draft_permitted(
     policy: ToolSafetyPolicy,
     *,
     server: str,
     restrictions: tuple[Restriction, ...] = (),
 ) -> bool:
-    # An explicit write pin requires review, even for the built-in draft permission.
-    return operator_permits_door_read(
-        policy, server=server, tool=PRIVATE_DRAFT, arguments=None
-    ) and not is_receiver_tool_restricted(restrictions, server=server, tool=PRIVATE_DRAFT)
+    return private_write_permitted(
+        policy, server=server, tool=PRIVATE_DRAFT, restrictions=restrictions
+    )
 
 
-async def private_draft_place_permits(
+def private_write_permitted(
+    policy: ToolSafetyPolicy,
+    *,
+    server: str,
+    tool: str,
+    restrictions: tuple[Restriction, ...] = (),
+) -> bool:
+    """A draft has no approval to meet an "ask", so one refuses it. The person's press on the
+    file meets an "ask" for an edit; a deny refuses both."""
+    if tool == PRIVATE_DRAFT:
+        # An explicit write pin requires review, even for the built-in draft permission.
+        return operator_permits_door_read(
+            policy, server=server, tool=tool, arguments=None
+        ) and not is_receiver_tool_restricted(restrictions, server=server, tool=tool)
+    return (
+        operator_denied_key(policy, server_name=server, tool_name=tool) is None
+        and receiver_restriction(restrictions, server=server, tool=tool) != "deny"
+    )
+
+
+async def private_write_place_permits(
     sessions: async_sessionmaker[AsyncSession],
     caller: CallPlace,
     registration: DoorRegistration,
     *,
     agent_id: str,
-) -> bool:
+    tool: str,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+) -> bool | Unreadable:
+    """Keep a failed place read available to the pause checking the write. It is truthy, so
+    compare the answer with True."""
     decision = await decide_operation(
         sessions,
         caller,
-        Operation(agent_id, registration.name, registration.local_url, tool=PRIVATE_DRAFT),
-        clock=lambda: dt.datetime.now(dt.UTC),
+        Operation(agent_id, registration.name, registration.local_url, tool=tool),
+        clock=clock,
     )
-    return isinstance(decision, (Placed, Unplaced)) and not is_receiver_tool_restricted(
-        decision.restrictions, server=registration.name, tool=PRIVATE_DRAFT
+    if isinstance(decision, Unreadable):
+        return decision
+    if not (
+        isinstance(decision, Placed)
+        and decision.classification == "private"
+        and (
+            # The relay checks fresh Discord facts before allowing a draft or file edit.
+            decision.reason == spaces.STALE
+            or _private_write_space_allows(decision, registration.name)
+        )
+    ):
+        return False
+    rule = receiver_restriction(decision.restrictions, server=registration.name, tool=tool)
+    return (
+        rule != "deny"
+        if tool != PRIVATE_DRAFT
+        else not is_receiver_tool_restricted(
+            decision.restrictions, server=registration.name, tool=tool
+        )
+    )
+
+
+def _private_write_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
+    return (
+        isinstance(decision, Placed)
+        and decision.classification == "private"
+        and decision.reason != spaces.STALE
+        and any(server in space.servers for space in decision.spaces)
     )
 
 
@@ -722,7 +907,8 @@ def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]
         isinstance(decision, Placed)
         and decision.classification == "space"
         and decision.standing == "member"
-        and decision.all_readers_internal is True
+        and decision.fits
+        and decision.thread_confirmed
         and len(decision.spaces) == 1
         and decision.spaces[0].name != spaces.WORKSPACE
         and server in decision.spaces[0].servers
@@ -792,6 +978,24 @@ def _personal_caller(caller: CallPlace) -> bool:
         and caller.routine_id is None
         and caller.reach is False
         and caller.held in (None, caller.room_id)
+    )
+
+
+def _private_person(caller: CallPlace) -> bool:
+    """A person's own private chat, attended. A routine that reports there is neither."""
+    return (
+        caller.entry == "turn"
+        and caller.platform == "discord"
+        and caller.kind == "dm"
+        and isinstance(caller.person, uuid.UUID)
+        and _nonblank(caller.asker_user_id)
+        and caller.room_id is None
+        and caller.thread_id is not None
+        and session_kind_for_thread(caller.thread_id) == "private"
+        and caller.public_thread is False
+        and caller.attended is True
+        and caller.routine_id is None
+        and caller.held is None
     )
 
 
@@ -1014,9 +1218,8 @@ async def select_door_mount(
         effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
     except ValueError:
         return ()
-    if identity_relay_urls(
-        (server.url for server in (*admitted_servers, *effective_servers)),
-        public_url=str(public_url),
+    if not relays_allow_receivers(
+        request.settings, (server.url for server in (*admitted_servers, *effective_servers))
     ):
         return ()
 
@@ -1031,13 +1234,22 @@ async def select_door_mount(
             or agent.name not in declaration.agents
         ):
             continue
-        declared = declared_door_choice(registration, declaration)
+        declared = declared_door_choice(
+            registration, declaration, private=_private_catalogue_caller(caller) and caller.attended
+        )
         for choice in choices:
             if (
                 choice.registration != registration
                 or not choice.reads
                 or choice != declared.subset(choice.names)
-                or (choice.writes and (room_routine or caller.held is not None))
+                or (
+                    choice.writes
+                    and (
+                        not caller.attended
+                        or caller.routine_id is not None
+                        or caller.held is not None
+                    )
+                )
             ):
                 continue
             if selected.setdefault(registration.name, choice) != choice:
@@ -1052,7 +1264,7 @@ async def select_door_mount(
         saved_servers, _ = agent_arrays(saved)
     except ValueError:
         return ()
-    if identity_relay_urls((server.url for server in saved_servers), public_url=str(public_url)):
+    if not relays_allow_receivers(request.settings, (server.url for server in saved_servers)):
         return ()
 
     await lock_agent_vault(session, account_id=account_id, agent_id=agent_id)

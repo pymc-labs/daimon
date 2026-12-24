@@ -575,24 +575,6 @@ async def invitation_status(
     return "active", invitation
 
 
-async def latest_pending_invitation(
-    session: AsyncSession, *, tenant_id: uuid.UUID, requester_account_id: uuid.UUID
-) -> Invitation | None:
-    row = await session.scalar(
-        select(GitHubConnectInvitation)
-        .where(
-            GitHubConnectInvitation.tenant_id == tenant_id,
-            GitHubConnectInvitation.requester_account_id == requester_account_id,
-            GitHubConnectInvitation.used_at.is_(None),
-            GitHubConnectInvitation.expires_at > datetime.now(UTC),
-            GitHubConnectInvitation.encrypted_token.is_not(None),
-        )
-        .order_by(GitHubConnectInvitation.expires_at.desc())
-        .limit(1)
-    )
-    return Invitation.model_validate(row) if row is not None else None
-
-
 async def set_invitation_encrypted_token(
     session: AsyncSession, *, token: str, encrypted_token: bytes
 ) -> None:

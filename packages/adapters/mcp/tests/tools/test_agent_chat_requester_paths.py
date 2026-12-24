@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import re
 import uuid
 from collections.abc import Callable
@@ -182,6 +183,7 @@ _DRIVER_STATE = {
 _REPO = _MCP_ROOT.parents[4].parent
 
 
+@functools.cache
 def _source_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """Every function in the non-test Python of packages/ and apps/."""
     found: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
@@ -215,6 +217,7 @@ _DRIVER_STATE_READERS = {
     "unattended_turn",
     "find_agent_chat_session",
     "count_agent_chat_provenance_for_account",
+    "conversation_grant_of",
 }
 #: Writers outside the fence that only clear where a session came from, for an account's
 #: erasure or its tenant's deletion; no send decides from those columns.
@@ -332,6 +335,7 @@ _NAMES_THE_COLUMNS = {
     "packages/core/alembic/versions/0230_agent_chat_signed_in.py": "adds a column",
     "packages/core/alembic/versions/0231_agent_chat_send_count.py": "adds two columns",
     "packages/core/alembic/versions/0232_agent_chat_session_grant.py": "adds three columns",
+    "packages/core/alembic/versions/0291_company_data_read.py": "adds a column",
 }
 
 
@@ -345,6 +349,7 @@ def test_no_other_file_names_the_agent_chat_columns() -> None:
         "agent_chat_grant",
         "agent_chat_channel",
         "agent_chat_account_id",
+        "agent_chat_company_data_read_at",
     )
     naming = sorted(
         str(path.relative_to(_REPO))

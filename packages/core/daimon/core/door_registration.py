@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from daimon.core.config import DoorServer, Settings, SignedIdentityServer, SignedServerName
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    Settings,
+    SignedIdentityServer,
+    SignedServerName,
+)
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint, valid_door_url
@@ -62,11 +68,21 @@ def registration_digest(door: DoorServer) -> str:
     # Erasure is separate from reads. The two read permissions enter
     # only when enabled, so old declarations keep their exact bytes.
     del declared["erasure"]
+    # Titles are words on a progress card: a reworded one must not close approvals in flight.
+    declared.pop("titles", None)
     for key in ("personal_claims", "private_answers"):
         if declared[key] is False:
             del declared[key]
 
     return digest(json.dumps(fields, sort_keys=True, separators=(",", ":")))
+
+
+def door_declaration_digests(identity: McpIdentitySettings) -> list[dict[str, str]]:
+    """Return each declared receiver's digest for startup logs."""
+    return [
+        {"name": door.name, "digest": registration_digest(door)}
+        for door in sorted(identity.doors, key=lambda door: door.name)
+    ]
 
 
 def _ordinary_addresses(
@@ -268,6 +284,22 @@ def _personal_addresses(candidate: PersonalRegistration) -> tuple[str, ...]:
     if candidate.hub_url is None:
         return (candidate.key_url,)
     return candidate.key_url, candidate.hub_url
+
+
+def agent_reads_company_data(
+    settings: Settings, *, workspace_id: str | None, agent_name: str
+) -> bool:
+    """Whether a person asking this agent in this workspace may read company data as
+    themselves: a server that takes personal reads there names the agent."""
+    names = {
+        target.registration.name
+        for target in personal_registrations(settings)
+        if target.workspace_id == workspace_id
+    }
+    return any(
+        door.name in names and agent_name in (door.agents or ())
+        for door in settings.mcp_identity.doors
+    )
 
 
 def personal_registrations(

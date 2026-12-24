@@ -89,6 +89,12 @@ def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
         summary_line(preview.model_copy(update={"watches": PurgePreviewRow(count=2, example=None)}))
         == "1 linked account, 2 routines, 2 page watches, saved settings"
     )
+    changes = {"company_data_changes": PurgePreviewRow(count=2, example=None)}
+    assert "2 company data changes from your app" in summary_line(
+        preview.model_copy(update=changes)
+    )
+    permissions = {"file_grants": PurgePreviewRow(count=2, example=None)}
+    assert "2 permissions to edit a file" in summary_line(preview.model_copy(update=permissions))
     assert summary_line(PurgePreview(**{name: empty for name in values})) == "nothing listed here"
     assert DELETE_PAUSED == (
         "Deleting your account is paused during the event.\n\n"
@@ -1084,6 +1090,9 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "github_user_links": "github_user_links",
         "mcp_tokens": "mcp_tokens",
         "tag_opt_outs": "tag_opt_outs",
+        "door_offers": "door_offers",
+        "company_data_changes": "company_data_changes",
+        "file_grants": "file_grants",
         "dm_picks": "dm_picks",
         "dm_rules": "dm_rules",
         "dm_grant_users": "dm_grant_users",
@@ -1174,6 +1183,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
     """
     # Tables the orchestrator deletes, keyed by why they are in scope.
     purged: dict[str, str] = {
+        "file_grants": "account_id FK -> accounts.id; file_grants.delete_for_account",
         "tag_opt_outs": "account_id PK/FK -> accounts.id; tag_opt_outs.delete_for_account",
         "dm_agent_picks": "account_id FK -> accounts.id; dm_access.delete_picks_for_account",
         "watches": "owner_account_id FK; explicit erasure also deletes evidence and pending wakes",
@@ -1226,6 +1236,8 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             ),
             "accounts.id FKs; workflows.erase_for_account",
         ),
+        "company_data_calls": "account_id FK -> accounts.id, SET NULL: usage counts keep the row",
+        "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
         "workspace_admins": "account_id FK -> accounts.id",
@@ -1697,12 +1709,7 @@ async def test_account_erasure_counts_and_removes_live_revoked_and_expired_perso
             created_at=issued,
             expires_at=issued + timedelta(days=30),
         )
-    await mcp_tokens.revoke_account_personal_key(
-        db_session,
-        tenant_id=tenant.id,
-        account_id=account.id,
-        jti=ids[1],
-    )
+    await mcp_tokens.revoke_mcp_token(db_session, jti=ids[1], now=now)
     await security_audit.append_event(
         db_session,
         tenant_id=tenant.id,

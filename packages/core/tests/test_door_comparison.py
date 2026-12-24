@@ -295,6 +295,22 @@ def _server(name, url):
 
 
 @pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({MA_METADATA_KEY_PRIVATE_DM: "dm:123"}, True),
+        ({MA_METADATA_KEY_PRIVATE_DM: f"routine:{UUID(int=1)}"}, False),
+        ({MA_METADATA_KEY_PRIVATE_DM: "D0123456789"}, False),
+        ({MA_METADATA_KEY_PRIVATE_DM: ""}, False),
+        ({}, False),
+        ({MA_METADATA_KEY_PRIVATE_DM: "dm:123", MA_METADATA_KEY_AGENT_CHAT: "true"}, False),
+    ],
+    ids=["discord-dm", "routine", "slack-dm", "empty", "unstamped", "agent-chat"],
+)
+def test_private_session_requires_a_discord_dm_stamp(metadata, expected):
+    assert door_comparison._private_session(ma_session(metadata=metadata)) is expected
+
+
+@pytest.mark.parametrize(
     ("vaults", "expected"),
     [
         (["relay", "ordinary", "caller"], True),
@@ -659,7 +675,6 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
     for change in (
         {"enabled": False},
         {"permission_policy": {"type": "always_allow"}},
-        {"name": "other"},
     ):
         changed = toolset.model_copy(update={"configs": [read, write.model_copy(update=change)]})
         malformed = _arrays(session, tools=[changed])
@@ -669,6 +684,39 @@ def test_mixed_installation_keeps_the_read_boundary(snapshot):
         assert not door_comparison.installed_read_present(
             malformed, declaration, registration, "summary"
         )
+
+    stale = _with_pairs(DoorChoice(registration, ("summary", "other")))
+    assert door_comparison.installed_read_present(stale, declaration, registration, "summary")
+    assert not door_comparison.installed_write_present(stale, declaration, registration, "revise")
+    assert not door_comparison.installed_read_present(stale, declaration, registration, "other")
+
+
+def test_updating_a_routine_session_trims_only_the_private_card_write(snapshot):
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [["summary", "read"], ["revise", "write"], ["submit", "write"]],
+                "cards": {"revise": REVISE, "submit": REVISE | {"private": True}},
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    registration = registration.for_session(str(settings.mcp.public_url))
+    recorded = snapshot.model_copy(update={"declared_receivers": (_slot(registration),)})
+    session = _with_pairs(
+        DoorChoice(registration, ("summary",), ("revise", "submit")),
+        metadata={MA_METADATA_KEY_PRIVATE_DM: f"routine:{UUID(int=1)}"},
+    )
+    saved = ma_agent(name="reader", tenant_id=TENANT)
+
+    kept, trimmed = door_comparison.installed_door_pairs(
+        settings, recorded, saved, session, servers=(), tools=()
+    )
+
+    ((server, toolset),) = kept
+    assert server.name == registration.name
+    assert [config.name for config in toolset.configs] == ["summary", "revise"]
+    assert trimmed == {registration.name}
 
 
 def test_ordinary_connections_leave_every_competing_entry_visible(choices):
@@ -728,8 +776,16 @@ def test_relay_scope_clear_checks_saved_and_effective_plain_relays(
     scoped_ordinary_settings = _settings(
         additional=(_SIBLING, {**_ORDINARY_RELAY, "channel_scoped": True})
     )
+    receiver = _server("alias", "https://host.example/mcp-identity/reports")
     historical = snapshot.model_copy(update={"door_mount": historical_mount})
     cases = (
+        (
+            settings,
+            snapshot,
+            saved.model_copy(update={"mcp_servers": [receiver]}),
+            effective,
+            False,
+        ),
         (settings, snapshot, saved, effective, True),
         (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, ordinary]), True),
         (settings, snapshot, saved, _arrays(effective, mcp_servers=[*servers, external]), True),
@@ -1082,7 +1138,7 @@ def test_memory_access_respects_room_facts_and_inherited_seals(confirmed_room, s
     for effective, claim, seals, expected in (
         (wide, "team", frozenset({GENERAL, THREAD, f"{GENERAL}:{THREAD}"}), True),
         (wide, "team", frozenset({_PARENT}), False),
-        (wide, "narrow", frozenset({GENERAL}), False),
+        (wide, "narrow", frozenset({GENERAL}), True),
         (
             attach_automatic_rules(
                 policy, {GENERAL: ChannelRule(readers="inside")}, unknown_narrow=False
@@ -1117,14 +1173,19 @@ def test_memory_access_respects_room_facts_and_inherited_seals(confirmed_room, s
         )
 
 
+@pytest.mark.parametrize("internal", [True, False])
 def test_read_document_for_uses_only_confirmed_public_evidence(
-    certified_room: CertifiedRoom, confirmed_room
+    certified_room: CertifiedRoom, confirmed_room, internal
 ):
     from daimon.core.door_comparison import read_document_for
 
     candidate, evidence = confirmed_room
     closed = "discord:700000000000000001:720000000000000099"
-    evidence = replace(evidence, history=replace(evidence.history, closed_threads=(closed,)))
+    evidence = replace(
+        evidence,
+        history=replace(evidence.history, closed_threads=(closed,)),
+        all_readers_internal=internal,
+    )
     expected = Document(
         "tools",
         LiveCaller(Person(str(certified_room.caller.person))),
@@ -1138,7 +1199,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
             history=History(
                 (f"discord:{GUILD}:{GENERAL}",), (closed,), (f"discord:{GUILD}:{THREAD}",), "closed"
             ),
-            all_readers_internal=True,
+            all_readers_internal=internal,
         ),
     )
     result = read_document_for(evidence)
@@ -1152,7 +1213,7 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
     assert result == expected
     assert read_document(encoded) == result
     assert document_text(read_document(encoded)) == encoded
-    assert result.place.all_readers_internal is True
+    assert result.place.all_readers_internal is internal
     assert (
         result.caller.person.email,
         result.caller.person.email_how,

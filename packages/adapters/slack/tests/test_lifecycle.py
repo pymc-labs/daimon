@@ -699,7 +699,9 @@ async def test_a_terminal_success_on_an_adopting_lifecycle_replaces_the_adopted_
         fake_slack_web_client, adopt_status_ts=_ADOPTED_TS
     )
 
-    state = TurnState(content=[TextBlock(kind="text", text="The answer is 42.")])
+    state = TurnState(
+        content=[TextBlock(kind="text", text="The [answer](/workspace/outputs/reply.txt) is 42.")]
+    )
     await lc.on_terminal_success(state)
 
     assert _post_count(fake_slack_web_client) == 0, "a single chunk needs no overflow post"

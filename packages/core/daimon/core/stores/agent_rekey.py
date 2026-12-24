@@ -123,6 +123,10 @@ KEPT: Final[dict[tuple[str, str], str]] = {
         "what a conversation started on; a continue after the move answers that it changed"
     ),
     ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
+    ("door_offers", "agent_id"): "lives 30 minutes; the new agent asks the server again",
+    ("file_grants", "agent_id"): "the person allowed the old agent; the new one asks again",
+    ("company_data_calls", "agent_id"): "history",
+    ("company_data_changes", "agent_id"): "a change that waits is refused; ask again",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
@@ -174,6 +178,7 @@ _NOT_ID_COLUMNS: Final = frozenset(
         ("usage_reconcile_progress", "agent_chat_grant"),
         ("usage_reconcile_progress", "agent_chat_channel"),
         ("usage_reconcile_progress", "agent_chat_account_id"),
+        ("usage_reconcile_progress", "agent_chat_company_data_read_at"),
     }
 )
 

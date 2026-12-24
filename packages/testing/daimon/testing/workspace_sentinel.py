@@ -43,10 +43,10 @@ async def mark_workspace_disposable(client: AsyncAnthropic) -> str:
 
 _NOT_DISPOSABLE_BANNER = """
 ================================================================================
-THIS SUITE DESTROYS THE ENTIRE MANAGED AGENTS WORKSPACE.
+THIS TEST CHANGES MANAGED AGENTS RESOURCES IT DID NOT CREATE.
 
-Every skill, environment and agent reachable from DAIMON_TEST_ANTHROPIC_API_KEY
-is deleted before and after each test module. Only ever point that key at a
+It applies the defaults, which updates and archives skills, environments and agents
+it finds with DAIMON_TEST_ANTHROPIC_API_KEY. Only ever point that key at a
 disposable dev workspace — never at one any real install depends on.
 
 The workspace behind the current key is NOT marked disposable, so nothing was
@@ -60,8 +60,7 @@ touched. If it genuinely is a throwaway workspace, mark it with:
 async def require_disposable_workspace(client: AsyncAnthropic) -> None:
     """Fail the run unless this MA workspace is marked disposable.
 
-    Every contract-test conftest whose cleanup calls
-    `delete_entire_workspace_for_testing` must call this before its first nuke.
+    Every live test that can change what it did not create must call this first.
     It deliberately does NOT create the sentinel: auto-marking would make the
     guard wave through exactly the mistake it exists to catch.
 

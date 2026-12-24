@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -35,7 +35,8 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_d
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
-from daimon_door import ToolKind, validate_tools
+from daimon.core.tool_titles import TITLE_MAX_CHARS
+from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -542,11 +543,15 @@ class HubSettings(BaseModel):
             "http://127.0.0.1:*",
             "https://claude.ai/*",
             "https://claude.com/*",
+            "https://chatgpt.com/connector/oauth/*",
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://vscode.dev/redirect",
         ],
         description=(
-            "Redirect URI patterns an MCP client may register with the hub login "
-            "mounts (wildcards allowed). Defaults cover coding agents on loopback "
-            "and claude.ai; widen only for a client you operate."
+            "Addresses a hub login may send a person back to. Wildcards are allowed. "
+            "An entry with an empty or root path allows every path on that host. "
+            "Defaults cover apps on the person's own computer, Claude, ChatGPT, Cursor in a "
+            "browser and VS Code. Setting this replaces the whole list."
         ),
     )
     jwt_signing_key: SecretStr | None = Field(
@@ -2625,11 +2630,56 @@ def _plain_letter(char: str) -> str | None:
     return next(filter(None, plain), char).casefold()
 
 
+def card_reading(words: str, *, allow_unnamed: bool = False) -> str | None:
+    """Fold card words to comparable letters, keeping word boundaries and punctuation.
+
+    Unnamed and punctuation-like letters have no safe reading for plain values.
+    Declared wording retains its existing comparisons with allow_unnamed.
+    """
+    if words.isascii():
+        return words.lower().translate(_LOOK_ALIKES)
+    # Check before case folding turns long s into s, despite its resemblance to f.
+    if not allow_unnamed and any(" LONG S " in f"{unicodedata.name(char, '')} " for char in words):
+        return None
+
+    plain: list[str] = []
+    for char in words.replace("’", "'").casefold():
+        if char.isalpha():
+            letter = _plain_letter(char)
+            if not allow_unnamed and (
+                letter is None
+                or not letter.isascii()
+                or "CLICK" in unicodedata.name(char, "")
+                # A compatibility spelling can expose embedded punctuation, as in ŀ.
+                or any(
+                    unicodedata.category(part).startswith(("P", "S", "Z", "Lm"))
+                    for part in unicodedata.normalize("NFKD", char)
+                )
+            ):
+                return None
+            plain.append(letter or char)
+        elif not unicodedata.category(char).startswith("M"):
+            # Case folding can decompose a letter, such as a dotted capital I.
+            plain.append(char)
+    return "".join(plain).translate(_LOOK_ALIKES)
+
+
 def _card_readings(words: str) -> set[str]:
     """The letters a person may read: with `{n}` as `1`, and without any number."""
-    plain = "".join(_plain_letter(char) or char for char in words.casefold())
-    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
-    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
+    forms = (words.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", words))
+    return {re.sub(r"[^a-z]", "", card_reading(form, allow_unnamed=True) or "") for form in forms}
+
+
+type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
+"""How one tool works from a person's own app: `everyday` and `sensitive` changes are confirmed
+there, a `file` tool works on one of the person's own files, `facts` names one file for Daimon
+alone, and `chat_only` never runs from an app."""
+_APP_USES: Final[Mapping[str, tuple[AppUse, ...]]] = {
+    "read": ("file", "facts"),
+    "file_edit": ("file",),
+    "write": ("everyday", "sensitive", "chat_only"),
+    "needs_a_person": ("everyday", "sensitive", "chat_only"),
+}
 
 
 class DoorCard(BaseModel):
@@ -2646,13 +2696,16 @@ class DoorCard(BaseModel):
     done: str = Field(max_length=254)
     private: StrictBool
     fields: tuple[tuple[str, str], ...]
+    # Left out of the registration digest while unset, so an old entry keeps its exact bytes.
+    app_note: str = Field(default="", max_length=120, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _unmistakable(self) -> DoorCard:
         if not self.question.endswith("?"):
             raise ValueError("the question must end with ?")
         labels = (label.replace("{n}", "1") for _, label in self.fields)
-        for words in (self.question[:-1], self.button, self.done, *labels):
+        note = (self.app_note,) if self.app_note else ()
+        for words in (self.question[:-1], self.button, self.done, *note, *labels):
             if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
                 raise ValueError(
                     f"{json.dumps(words)} must start with a letter or digit "
@@ -2714,6 +2767,14 @@ class DoorSettings(BaseModel):
     cards: dict[str, DoorCard] = Field(
         default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
     )
+    # Left out of the registration digest while unset, like the cards.
+    from_apps: dict[str, AppUse] = Field(
+        default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
+    )
+    titles: dict[str, str] = Field(
+        default_factory=dict[str, str], exclude_if=lambda titles: not titles
+    )
+    """What a person reads for a tool while it runs; one left out is named from its code."""
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2747,7 +2808,7 @@ class DoorSettings(BaseModel):
         warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         if len(set(warnings)) != len(warnings) or any(
-            declared.get(name) not in ("write", "needs_a_person") for name in warnings
+            not needs_exact_card(declared.get(name)) for name in warnings
         ):
             raise ValueError("invalid door cannot_undo")
         return frozenset(warnings)
@@ -2759,14 +2820,49 @@ class DoorSettings(BaseModel):
     ) -> dict[str, DoorCard]:
         declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
         for name in cards:
-            if declared.get(name) not in ("write", "needs_a_person"):
+            if not needs_exact_card(declared.get(name)):
                 raise ValueError(f"{json.dumps(name)} is not a declared write")
         return cards
+
+    @model_validator(mode="after")
+    def _whole_map(self) -> DoorSettings:
+        """Every change says how it works from a person's own app, or no tool says anything."""
+        declared = dict(self.tools)
+        changes = {name for name, kind in self.tools if is_write(kind)}
+        if (
+            "from_apps" in self.model_fields_set
+            or any(may_run_under_sitting(kind) for _, kind in self.tools)
+        ) and (
+            not changes <= self.from_apps.keys()
+            or any(
+                use not in _APP_USES.get(declared.get(name, ""), ())
+                for name, use in self.from_apps.items()
+            )
+        ):
+            raise ValueError("invalid door from_apps")
+        return self
+
+    @field_validator("titles")
+    @classmethod
+    def _titles_for_tools(cls, titles: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name, title in titles.items():
+            if (
+                name not in declared
+                or len(title) > TITLE_MAX_CHARS
+                or not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in title))
+            ):
+                raise ValueError("invalid door titles")
+        return titles
 
     def public_card(self, tool: str) -> DoorCard | None:
         """The words for a card that anyone in the thread may read."""
         card = self.cards.get(tool)
         return None if card is None or card.private else card
+
+    def card_in(self, tool: str, *, private: bool) -> DoorCard | None:
+        """The words this place may show. Only the asker's own chat may show a private card."""
+        return self.cards.get(tool) if private else self.public_card(tool)
 
 
 def valid_door_workspace(value: object) -> bool:
@@ -2848,6 +2944,10 @@ def _identity_server_item(raw: object) -> object:
             category = "personal_claims"
         elif location[:2] == ("door", "private_answers"):
             category = "private_answers"
+        elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
+            category = "from_apps"
+        elif location[:2] == ("door", "titles"):
+            category = "titles"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
@@ -2862,8 +2962,8 @@ def _identity_server_item(raw: object) -> object:
 class McpIdentitySettings(BaseModel):
     """A signed receiver can declare three choices inside its `door` object
     in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
-    requests, `personal_claims` covers reads from a person's own coding
-    tools, and `private_answers` covers comparison with what the asker
+    requests, `personal_claims` covers reads by an agent that a signed-in
+    person asks from a coding tool, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
     With `erasure` enabled, account deletion records a request for the receiver.
     Removing a linked identity, retiring a workspace or deleting it preserves
@@ -2967,6 +3067,11 @@ class McpIdentitySettings(BaseModel):
         return tuple(server for _, server in self._door_entries)
 
     @property
+    def tool_titles(self) -> dict[str, dict[str, str]]:
+        """Each attached server's reviewed tool titles, by server name."""
+        return {server.name: server.door.titles for server in self.doors if server.door.titles}
+
+    @property
     def door_names(self) -> frozenset[str]:
         return frozenset(server.name for server in self.doors)
 
@@ -3064,11 +3169,12 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_agent_chat_requester(self) -> bool:
         """Whether any server is sent the person behind an agent-chat turn: stamped
-        (`agent_chat_requester`) or signed (every signed server)."""
+        (`agent_chat_requester`), signed (every signed server), or named to a door that
+        takes `personal_claims`."""
         return any(
             server.agent_chat_requester or server.auth == "signed"
             for server in self.ordinary_servers
-        )
+        ) or any(door.door.personal_claims for door in self.doors)
 
     @property
     def needs_signing_key(self) -> bool:
@@ -4023,6 +4129,14 @@ class RetentionSettings(BaseModel):
         default=365,
         ge=0,
         description="Days to keep a channel's last known name after it was last seen.",
+    )
+    company_data_calls_days: int = Field(
+        default=90,
+        ge=0,
+        description=(
+            "Days to keep the record of calls to company-data servers: who called which tool, "
+            "where, and how it ended."
+        ),
     )
     archived_tenants_days: int = Field(
         default=30,

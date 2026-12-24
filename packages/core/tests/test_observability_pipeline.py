@@ -215,13 +215,14 @@ def test_redaction_is_linear_on_adversarial_text(name: str) -> None:
     fixed_width = len(make_text(0))
     repeat_width = len(make_text(1)) - fixed_width
     repeats = (64 * 1024 - fixed_width) // (4 * repeat_width)
-    text_16k = make_text(repeats)
+    # Python 3.12's JSON parser gives up on deep nesting somewhere past 16 KiB, at a fixed cost,
+    # so compare two sizes above that.
     text_32k = make_text(2 * repeats)
     text_64k = make_text(4 * repeats)
 
     growth_limit = 3.5
-    growth = cpu_ratio(text_32k, text_16k, growth_limit)
-    assert growth < growth_limit, f"{name}: 32 KiB took {growth:.2f}x the 16 KiB CPU time"
+    growth = cpu_ratio(text_64k, text_32k, growth_limit)
+    assert growth < growth_limit, f"{name}: 64 KiB took {growth:.2f}x the 32 KiB CPU time"
 
     diagnostic = "ok=1 status: fine "
     harmless = (diagnostic * (len(text_64k) // len(diagnostic) + 1))[: len(text_64k)]

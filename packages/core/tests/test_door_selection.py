@@ -19,6 +19,11 @@ from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_TOOLS,
+    declared_door_choice,
+    write_may_be_asked,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
@@ -356,7 +361,10 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
                     ["summary", "read"],
                     ["google_mail_draft", "write"],
                     ["rewrite", "write"],
-                ]
+                    ["revise", "write"],
+                    ["share", "write"],
+                ],
+                "cards": {"revise": REVISE, "share": REVISE | {"private": True}},
             }
         }
     )
@@ -374,7 +382,22 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
     if choices:
         (choice,) = choices
         assert choice.reads == ("summary",)
-        assert choice.writes == (("google_mail_draft",) if routine_id is None else ())
+        # A write with no card is never offered, and a routine is offered no write.
+        offered = ("google_mail_draft", "revise", "share")
+        assert choice.writes == (offered if routine_id is None else ())
+
+    for provider in ("openai", "gemini"):
+        agent = ma_agent(id="dm_agent_reader", name="reader")
+        agent = agent.model_copy(
+            update={"model": agent.model.model_copy(update={"provider": provider})}
+        )
+        assert not await placed_doors(
+            committing_sessionmaker,
+            DoorRequest(settings, eligible_door_registrations(settings), caller),
+            agent=agent,
+            policy=ToolSafetyPolicy(),
+            clock=_unexpected_io,
+        )
 
 
 @pytest.mark.parametrize(
@@ -889,10 +912,13 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
     assert inspect_pair("submit") is None
     assert inspect_pair("summary", servers=(SERVER, SERVER)) is None
     assert inspect_pair("summary", tools=(installed, installed)) is None
-    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) is None
+    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) == expected
     with_write = {**installed, "configs": [first, {**last, "name": "submit"}]}
     disabled = {**installed, "configs": [{**first, "enabled": False}, last]}
-    assert inspect_pair("summary", tools=(with_write,)) is None
+    assert inspect_pair("summary", tools=(with_write,)) == DoorChoice(registration, ("summary",))
+    dead_always_allowed = deepcopy(with_write)
+    dead_always_allowed["configs"][1]["permission_policy"]["type"] = "always_allow"
+    assert inspect_pair("summary", tools=(dead_always_allowed,)) is None
     assert inspect_pair("summary", tools=(disabled,)) is None
 
 
@@ -939,7 +965,7 @@ async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
     assert installed(mixed, "summary") == choice
     assert installed(TOOLSET) is None
     assert installed(mixed, "submit") is None
-    assert installed({**mixed, "configs": [write, read]}) is None
+    assert installed({**mixed, "configs": [write, read]}) == choice
     assert installed({**mixed, "configs": [read, {**write, "enabled": False}]}) is None
     allowed = {**write, "permission_policy": {"type": "always_allow"}}
     assert installed({**mixed, "configs": [read, allowed]}) is None
@@ -994,11 +1020,19 @@ async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
         ({"scoped": True}, False),
         ({"held": "200"}, False),
         ({"attended": False}, False),
+        ({"dm": True}, True),
+        ({"dm": True, "private": True}, True),
+        ({"dm": True, "private": True, "rule": "deny"}, False),
+        ({"dm": True, "private": True, "held": "200"}, False),
+        ({"dm": True, "private": True, "attended": False}, False),
+        ({"dm": True, "private": True, "routine_id": AGENT}, False),
+        ({"dm": True, "private": True, "entry": "routine"}, False),
+        ({"dm": True, "private": True, "platform": "slack"}, False),
+        ({"dm": True, "private": True, "thread_id": "another-chat"}, False),
     ],
 )
 @pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
 def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
-    from daimon.core.door_selection import write_may_be_asked
     from daimon.core.place_decision import Restriction
 
     tools = [["summary", "read"], ["revise", change.get("kind", "write")], ["submit", "write"]]
@@ -1010,7 +1044,15 @@ def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
         }
     )
     (declaration,) = settings.mcp_identity.doors
-    caller = replace(CALLER, **{k: v for k, v in change.items() if k in ("held", "attended")})
+    place = {}
+    if change.get("dm"):
+        place = {"kind": "dm", "room_id": None, "thread_id": "dm:private", "public_thread": False}
+    place.update(
+        (key, change[key])
+        for key in ("held", "attended", "routine_id", "entry", "platform", "thread_id")
+        if key in change
+    )
+    caller = replace(CALLER, **place)
     options = {k: v for k, v in change.items() if k in ("effects", "denied", "unattended_writes")}
     tool = change.get("tool", "revise")
     rule = change.get("rule")
@@ -1024,6 +1066,36 @@ def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
         )
         is expected
     )
+
+
+@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_TOOLS - {"google_mail_draft"}))
+def test_a_room_never_gets_a_personal_google_write(tool) -> None:
+    """Even when the server's entry says anyone may read its card."""
+    settings = _settings(
+        reports={
+            "door": {"tools": [["summary", "read"], [tool, "write"]], "cards": {tool: REVISE}},
+            "channel_scoped": False,
+        }
+    )
+    (declaration,), (registration,) = (
+        settings.mcp_identity.doors,
+        eligible_door_registrations(settings),
+    )
+    dm = {"kind": "dm", "room_id": None, "thread_id": "dm:private", "public_thread": False}
+    for caller, private in ((CALLER, False), (replace(CALLER, **dm), True)):
+        assert (
+            tool in declared_door_choice(registration, declaration, private=private).writes
+        ) is private
+        assert (
+            write_may_be_asked(
+                declaration,
+                caller=caller,
+                tool=tool,
+                policy=ToolSafetyPolicy(enabled=True),
+                restrictions=(),
+            )
+            is private
+        )
 
 
 def test_spaces_off_is_not_receiver_placement() -> None:
@@ -1052,6 +1124,37 @@ def _selection_inputs(*, settings=None, native_id="ag_test"):
         "hidden": frozenset(),
         "vault_ids": ("execution",),
     }
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private-card", "room-card"])
+async def test_a_routine_in_a_private_chat_mounts_no_write(private):
+    from daimon.core.door_selection import DoorChoice, select_door_mount
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [["summary", "read"], ["revise", "write"]],
+                "cards": {"revise": REVISE | {"private": private}},
+            }
+        }
+    )
+    inputs = _selection_inputs(settings=settings)
+    request = inputs["request"]
+    (registration,) = request.candidates
+    caller = replace(
+        CALLER,
+        kind="dm",
+        room_id=None,
+        thread_id="dm:private",
+        public_thread=False,
+        attended=False,
+        routine_id=AGENT,
+    )
+    inputs["request"] = replace(request, caller=caller)
+    inputs["choices"] = (DoorChoice(registration, ("summary",), ("revise",)),)
+
+    async with build_fake_anthropic(_unexpected_io) as client:
+        assert await select_door_mount(_NoSessions(), client, **inputs) == ()
 
 
 async def _selection_account(
@@ -1117,8 +1220,6 @@ async def _select(session, transport, inputs):
         ("padded-name", "input"),
         ("admitted-version", "input"),
         ("local-admission", "input"),
-        ("effective-relay", "input"),
-        ("admitted-relay", "input"),
         ("absent-account", "account"),
         ("absent-principal", "account"),
         ("wrong-asker", "account"),
@@ -1141,9 +1242,13 @@ async def _select(session, transport, inputs):
         ("stale", "saved"),
         ("bool-version", "saved"),
         ("string-version", "saved"),
-        ("signed-sibling", "saved"),
         ("driver-tenant", "error"),
         ("driver-http", "error"),
+        *(
+            (f"relay-{where}-{kind}", stage if kind != "unscoped" else "complete")
+            for where, stage in (("saved", "saved"), ("admitted", "input"), ("effective", "input"))
+            for kind in ("unscoped", "scoped", "unregistered", "receiver")
+        ),
     ],
 )
 async def test_selection_requires_personal_owner_and_current_saved_agent(
@@ -1151,7 +1256,32 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
 ):
     from daimon.core import door_selection, mux_compat
 
-    inputs = _selection_inputs()
+    sibling = None
+    where = None
+    settings = _settings()
+    if case.startswith("relay-"):
+        _, where, kind = case.split("-")
+        if kind in {"unscoped", "scoped"}:
+            settings = _settings(
+                additional=(
+                    {
+                        "name": "other",
+                        "url": "https://service.example/other",
+                        "issuer": "example",
+                        "audience": "other",
+                        "channel_scoped": kind == "scoped",
+                    },
+                )
+            )
+        name = "reports" if kind == "receiver" else "other"
+        sibling = {**SERVER, "name": "alias", "url": f"https://host.example/mcp-identity/{name}"}
+    inputs = _selection_inputs(settings=settings)
+    if sibling is not None and where in {"admitted", "effective"}:
+        relay_servers = ma_agent(mcp_servers=[sibling]).mcp_servers
+        if where == "effective":
+            inputs["servers"] = relay_servers
+        else:
+            inputs["agent"] = inputs["agent"].model_copy(update={"mcp_servers": relay_servers})
     request = inputs["request"]
     if stage in {"account", "complete"} and case != "absent-account":
         await _selection_account(
@@ -1190,26 +1320,12 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
             }[case]
             inputs["agent"] = inputs["agent"].model_copy(update=update)
             inputs["agent_id"] = derive_agent_uuid(tenant_id=TENANT, ma_agent_id=inputs["agent"].id)
-        case "effective-relay" | "admitted-relay":
-            relay = ma_agent(
-                mcp_servers=[
-                    {**SERVER, "name": "other", "url": "https://host.example/mcp-identity/other"}
-                ]
-            )
-            if case == "effective-relay":
-                inputs["servers"] = relay.mcp_servers
-            else:
-                inputs["agent"] = inputs["agent"].model_copy(
-                    update={"mcp_servers": relay.mcp_servers}
-                )
 
     saved_body = ma_agent_payload(name="reader", tenant_id=TENANT)
     if case == "driver-tenant":
         saved_body["metadata"][MA_METADATA_KEY_TENANT] = str(AGENT)
-    if case == "signed-sibling":
-        saved_body["mcp_servers"] = [
-            {**SERVER, "name": "other", "url": "https://host.example/mcp-identity/other"}
-        ]
+    if where == "saved" and sibling is not None:
+        saved_body["mcp_servers"] = [sibling]
     if case == "missing-stamp":
         del saved_body["metadata"][MA_METADATA_KEY_TENANT]
         saved_body["metadata"]["tenant_id"] = str(TENANT)
@@ -1772,3 +1888,66 @@ async def test_selection_releases_both_locks_on_cancellation(db_committing_engin
     assert await _writer_key_available(db_engine, agent_key)
     assert await _writer_key_available(db_engine, vault_key)
     transport.assert_consumed()
+
+
+def test_a_file_tool_is_personal_and_its_facts_are_for_daimon_alone() -> None:
+    from daimon.core.config import DoorServer
+    from daimon.core.door_registration import DoorRegistration
+    from daimon.core.door_selection import declared_door_choice, personal_google, private_writes
+    from pydantic import AnyHttpUrl
+
+    server = DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": "records",
+            "workspaces": ["discord:19"],
+            "agents": ["item-a"],
+            "channel_scoped": False,
+            "door": {
+                "tools": [
+                    ["report", "read"],
+                    ["file_outline", "read"],
+                    ["file_facts", "read"],
+                    ["file_insert", "file_edit"],
+                    ["note_add", "write"],
+                ],
+                "from_apps": {
+                    "file_outline": "file",
+                    "file_facts": "facts",
+                    "file_insert": "file",
+                    "note_add": "everyday",
+                },
+            },
+        }
+    )
+    registration = DoorRegistration.from_declaration(server, AnyHttpUrl("https://daimon.example"))
+    assert registration is not None
+    room = declared_door_choice(registration, server)
+    assert room.reads == ("report",), "a room cannot list personal file tools"
+    # A room session tries again each turn for a write it was not offered yet.
+    assert room.writes == (), "an edit of one file is for a private chat alone"
+    choice = declared_door_choice(registration, server, private=True)
+    assert choice.reads == ("report", "file_outline"), "no agent is shown the facts"
+    assert choice.writes == ("file_insert",), "a private chat is offered the edit of one file"
+    assert private_writes(choice, server) == choice.writes
+    personal = {name for name, _ in server.door.tools if personal_google(server.door, name)}
+    assert personal == {"file_outline", "file_facts", "file_insert"}, "a plain change is not"
+
+
+@pytest.mark.parametrize(
+    ("policy", "draft", "edit"),
+    [
+        (ToolSafetyPolicy(enabled=True), True, True),
+        (ToolSafetyPolicy(enabled=True, effects={"records": "write"}), False, True),
+        (ToolSafetyPolicy(enabled=True, denied=frozenset({"records"})), False, False),
+    ],
+)
+def test_the_press_on_the_file_meets_an_ask_but_never_a_deny(
+    policy: ToolSafetyPolicy, draft: bool, edit: bool
+) -> None:
+    from daimon.core.door_selection import PRIVATE_DRAFT, private_write_permitted
+
+    assert private_write_permitted(policy, server="records", tool=PRIVATE_DRAFT) is draft
+    assert private_write_permitted(policy, server="records", tool="file_insert") is edit

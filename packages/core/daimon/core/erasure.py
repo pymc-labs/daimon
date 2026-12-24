@@ -31,11 +31,14 @@ from daimon.core.stores import (
     agent_posts,
     artifact_pages,
     away,
+    company_data_changes,
     credential_requests,
     direct_messages,
     dm_access,
     dm_carry_overs,
+    door_offers,
     external_ids,
+    file_grants,
     github_connect,
     github_user_access,
     held_timers,
@@ -759,6 +762,18 @@ ERASABLE: tuple[Erasable, ...] = (
     ),
     by_imported_user("held_timers", held_timers.count_for_users, held_timers.delete_for_users),
     by_account("tag_opt_outs", (tag_opt_outs.count_for_account, tag_opt_outs.delete_for_account)),
+    replace(
+        by_account("door_offers", (door_offers.count_for_account, door_offers.delete_for_account)),
+        tables=("door_offers",),
+    ),
+    by_account(
+        "company_data_changes",
+        (
+            company_data_changes.count_changes_for_account,
+            company_data_changes.delete_changes_for_account,
+        ),
+    ),
+    by_account("file_grants", (file_grants.count_for_account, file_grants.delete_for_account)),
     # The person's agent picks, personal routing rules and listed-grant entries.
     by_account("dm_picks", (dm_access.count_picks_for_account, dm_access.delete_picks_for_account)),
     by_dm_user("dm_rules", dm_access.count_user_rules, dm_access.delete_user_rules),

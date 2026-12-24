@@ -26,7 +26,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
-from daimon.core._models import Account
+from daimon.core._models import Account, WorkflowLane
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.headless_runner import StepTurn
@@ -100,6 +100,7 @@ from daimon.core.workflows.agent_step import (
 )
 from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
+from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import (
@@ -117,6 +118,7 @@ from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_fan_out import spend_caller, spent_caller
@@ -456,6 +458,44 @@ async def test_a_retry_takes_the_files_its_failed_attempt_made(db_session: Async
     collect = (await world.steps(run.id))["collect"]
     assert lane.sessions == [None, "ses_1"], "the retry lists the session its attempt made"
     assert [f["filename"] for f in collect.files] == ["draft.csv"], "and keeps its own file"
+
+
+async def test_redriving_an_archived_lane_opens_a_fresh_agent_session(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(
+        db_session,
+        {
+            "a": {"kind": "agent", "instructions": "Write the report", "next": "finish"},
+            "finish": {"kind": "finish"},
+        },
+        "a",
+    )
+    run = await world.run()
+
+    async def fails(lane: Lane, work: StepWork, message: str) -> Failed:
+        return Failed("fatal", "Stopped before completing the report.")
+
+    lane = Lane(world, [fails, completes({})])
+    await drive(world, run.id, lane)
+    assert (await world.get(run.id)).status == "failed"
+    async with world.sm.begin() as s:
+        assert (
+            await workflow_runs.archive_retryable_lanes(s, tenant_id=world.tenant_id, dry_run=False)
+            == 1
+        )
+        archived = await s.scalar(select(WorkflowLane).where(WorkflowLane.run_id == run.id))
+        assert archived is not None
+        assert (archived.status, archived.session_id) == ("archived", "ses_1")
+
+    redriven = await runs.redrive(
+        world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW
+    )
+    assert not isinstance(redriven, Refusal), redriven
+    await drive(world, run.id, lane)
+    assert lane.sessions == [None, None], "the retried step receives no old session"
+    done = await world.get(run.id)
+    assert done.status == "succeeded", done
 
 
 async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_steps_hold(
