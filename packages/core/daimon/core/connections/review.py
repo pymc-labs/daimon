@@ -5,7 +5,8 @@ Pure, but for the two writers that record what a server lists now. A tool or ski
 named by a digest of what the server says it is, so one that changes after review waits
 for review again and a changed description never runs on an old approval. A server may word
 a tool differently for each person: each wording is reviewed once and kept apart. The
-server's instructions (how to use its tools) are reviewed as one more tool, `INSTRUCTIONS`.
+server's instructions (how to use its tools) are reviewed as one more tool, `INSTRUCTIONS`. Tools
+of a server agents already had are approved as found, once (`connections.move`).
 """
 
 from __future__ import annotations
@@ -14,12 +15,15 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Final
 
 import structlog
+from daimon.core.connections import moved
 from daimon.core.connections.decide import decide_call, decide_read
 from daimon.core.connections.model import Held, Offered, Reach, ToolKind
 from daimon.core.mcp_skills.manifest import SkillEntry
+from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import (
@@ -245,8 +249,48 @@ async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
     return False
 
 
+def kind_found(note: ToolNote, *, hints: bool) -> ToolKind:
+    """What a tool agents already had is approved as. Tool safety took the server's word for a
+    read only where the operator let it (`hints`), so only there do its hints count."""
+    if note.name == INSTRUCTIONS:
+        return "read"
+    return suggested_kind(note.snapshot if hints else {"name": note.name})
+
+
+async def _approve_as_found(
+    session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed], now: datetime
+) -> None:
+    """The first listing of a connection made from a server agents already had
+    (`connections.move`): what they had turned off is off, and until `approve_until` the rest is
+    approved as it is worded now."""
+    until = await store.end_approve_until(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    if until is None:
+        return
+    rows = await moves.list_moves(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    entries = [row.entry for row in rows]
+    hints = bool(entries) and all(moved.said(entry).trusted_hints for entry in entries)
+    for note in tool_notes(listed):
+        off = note.name != INSTRUCTIONS and moved.switched_off(entries, note.name)
+        if not off and now >= until:
+            continue
+        await store.set_tool(
+            session,
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            name=note.name,
+            state="off" if off else "approved",
+            kind=kind_found(note, hints=hints),
+            by=None,
+            now=now,
+        )
+
+
 async def note_listing(
-    session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
+    session: AsyncSession,
+    conn: ConnectionRow,
+    listed: Sequence[Listed],
+    *,
+    now: datetime | None = None,
 ) -> list[str]:
     """Record what the server lists now, and return the names with a new wording (it waits).
     When that brings a new wording and `_asks_admins`, every wording waiting for an admin's
@@ -255,6 +299,8 @@ async def note_listing(
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
+    if conn.approve_until is not None:
+        await _approve_as_found(session, conn, listed, now or datetime.now(UTC))
     if not changed or not await _asks_admins(session, conn):
         return changed
     waiting = {
@@ -262,6 +308,8 @@ async def note_listing(
         for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         if row.state == "waiting"
     }
+    if not waiting:
+        return changed
     await requests.open_request(
         session,
         tenant_id=conn.tenant_id,
