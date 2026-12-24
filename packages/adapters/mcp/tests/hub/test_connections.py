@@ -39,6 +39,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     make_account,
@@ -484,6 +485,40 @@ async def test_a_guest_signed_in_to_the_hub_reaches_nothing_shared_with_everyone
 
     assert (team, outside) == ({"docs__search"}, set()), f"got {team} and {outside}"
     assert refused[1] and hub.server.called == [], "nothing was run for the guest"
+
+
+@pytest.mark.parametrize(
+    ("who", "recorded"), [("member", False), ("guest", True), ("not recorded", None)]
+)
+async def test_a_slack_guest_signed_in_to_the_hub_reaches_nothing_shared_with_everyone(
+    sessionmaker: async_sessionmaker[AsyncSession], who: str, recorded: bool | None
+) -> None:
+    """The hub asks the same rule as chat: the member list must say the person is no guest."""
+    hub = Hub(sessionmaker, Server(["search"]), "slack")
+    ana, person = await _workspace(sessionmaker, "Acme", members=2, platform="slack")
+    conn = await _connect(sessionmaker, ana)
+    await _share(sessionmaker, conn, ana)
+    async with sessionmaker.begin() as session:
+        tenant = await get_tenant(session, ana.tenant_id)
+        account = await get_account(session, person.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            session, platform="slack", external_id="U_PERSON", tenant=tenant, account=account
+        )
+        await upsert_member(
+            session, tenant_id=ana.tenant_id, platform_user_id="U_PERSON", is_admin=False,
+            now=datetime.now(UTC), is_guest=recorded,
+        )  # fmt: skip
+    hub.people |= {"ana": [ana], "person": [person]}
+
+    async with hub.serving():
+        await hub.names("ana")  # a listing records the tools, which an admin then approves
+        await _approve(sessionmaker, conn, "read", "search")
+        seen = _direct(await hub.names("person"))
+        refused = await hub.call("person", "docs__search")
+
+    assert seen == ({"docs__search"} if who == "member" else set()), f"{who}: got {seen}"
+    assert refused[1] is (who != "member"), f"{who}: {refused}"
 
 
 async def test_a_workspace_with_connections_off_offers_and_runs_nothing(
