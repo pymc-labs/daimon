@@ -22,7 +22,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import staged, workflows
+from daimon.adapters.scheduler import server_move, staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -40,6 +40,7 @@ from daimon.core.config import (
     env_admits,
     load_settings,
 )
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -1800,7 +1801,7 @@ async def _run_loops(
     `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
     delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
-    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
+    (`staged.LOOPS`, and the move of agents' servers) runs on its own loop and is cancelled on stop.
     """
     async with (
         _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
@@ -2093,6 +2094,12 @@ async def run(
         normal_clients.push_async_callback(client.close)
         crypto_keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
         push_resync_fernet = build_multifernet(crypto_keys) if crypto_keys else None
+        servers = server_move.ServerMove(
+            build_connection_deps(
+                sessions=sm, client=client, fernet=push_resync_fernet, settings=settings
+            ),
+            due=datetime.now(UTC),
+        )
 
         # Sessions left in the previous Anthropic workspace: read, settled and deleted there.
         legacy_anthropic = await normal_clients.enter_async_context(
@@ -2290,6 +2297,7 @@ async def run(
                     await _sweep_selfhosted_catalogs(sm)
                     for loop in staged.LOOPS:
                         await staged.run_staged_loop(loop, sm, settings)
+                    await server_move.move_servers(servers)
                     await _archive_idle_relay_vaults(client, sm)
                     await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
                     await _refresh_github_app_sessions(
@@ -2423,7 +2431,8 @@ async def run(
                     staged_loops=[
                         functools.partial(staged.run_staged_loop, loop, sm, settings)
                         for loop in staged.LOOPS
-                    ],
+                    ]
+                    + [functools.partial(server_move.move_servers, servers)],
                 )
             except _SchedulerLockLost:
                 return 1
