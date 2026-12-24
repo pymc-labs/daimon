@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react"
+import { cleanup, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
@@ -75,21 +75,26 @@ describe("Connections", () => {
     expect(screen.queryByRole("button", { name: "Use from a coding tool" })).not.toBeInTheDocument()
   })
 
-  it("takes the key for a request from a chat once, and shows a refusal beside it", async () => {
-    const asked = { headline: "Connect Bugs to helper", facts: ["Address: bugs.example.com"], button: "Connect", needs: "key", chat: "c1" }
+  const answers = [{ label: "For everyone here", choice: "everyone" }, { label: "Only for me", choice: "me" }, { label: "Cancel", choice: "cancel" }]
+
+  it("asks for the key after the answer, takes it once, and shows a refusal beside it", async () => {
+    const asked = { headline: "Connect Bugs?", facts: ["bugs.example.com"], buttons: answers, needs: "key", chat: "c1" }
     const at = "/integrations/mcp?request=q1"
     show(["connections.use"], [], list, at, open, [], asked)
     const panel = await screen.findByRole("dialog")
-    expect(await within(panel).findByText("Address: bugs.example.com")).toBeInTheDocument()
+    expect(await within(panel).findByText("bugs.example.com")).toBeInTheDocument()
+    expect(within(panel).queryByLabelText("Key")).not.toBeInTheDocument()
+    await userEvent.click(within(panel).getByRole("button", { name: "Only for me" }))
+    expect(api.post).not.toHaveBeenCalled()
     vi.mocked(api.post).mockRejectedValueOnce(new Error("The server did not take this key."))
     await userEvent.type(within(panel).getByLabelText("Key"), "k-1{Enter}")
     expect(await within(panel).findByRole("alert")).toHaveTextContent("The server did not take this key.")
     vi.mocked(api.post).mockImplementationOnce(async () => {
-      Object.assign(asked, { headline: "Bugs is connected to helper.", facts: [], button: null })
+      Object.assign(asked, { headline: "Bugs is connected for you.", facts: [], buttons: [] })
       return { link: null } as never
     })
     await userEvent.click(within(panel).getByRole("button", { name: "Save key" }))
-    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { key: "k-1" })
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { choice: "me", key: "k-1" })
     expect(await within(panel).findByRole("link", { name: "Back to chat" })).toHaveAttribute("href", "/chat/c1")
     expect(within(panel).queryByLabelText("Key")).not.toBeInTheDocument()
   })
@@ -98,9 +103,24 @@ describe("Connections", () => {
     const tab = { opener: {}, location: { href: "" }, close: vi.fn() }
     vi.spyOn(window, "open").mockReturnValueOnce(tab as never)
     vi.mocked(api.post).mockResolvedValueOnce({ link: "https://daimon.example.com/sign-in" } as never)
-    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], { headline: "Connect Bugs to helper", facts: [], button: "Connect", needs: "sign_in", chat: null })
-    await userEvent.click(await screen.findByRole("button", { name: "Connect" }))
+    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], { headline: "Connect Bugs?", facts: [], buttons: answers, needs: "sign_in", chat: null })
+    await userEvent.click(await screen.findByRole("button", { name: "For everyone here" }))
     expect(tab.location.href).toBe("https://daimon.example.com/sign-in")
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { choice: "everyone" })
+  })
+
+  it("asks for a key alone where there is one answer, and cancels with no key or tab", async () => {
+    const tab = vi.spyOn(window, "open")
+    vi.mocked(api.post).mockResolvedValue({ link: null } as never)
+    const card = { headline: "The shared key for Bugs", facts: [], buttons: [{ label: "Enter it privately", choice: null }], needs: "key", chat: null }
+    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], card)
+    await userEvent.type(await screen.findByLabelText("Key"), "k-2{Enter}")
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { choice: null, key: "k-2" })
+    cleanup()
+    show(["connections.use"], [], list, "/integrations/mcp?request=q2", open, [], { ...card, buttons: answers })
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }))
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q2", { choice: "cancel" })
+    expect(tab).not.toHaveBeenCalled()
   })
 
   it("approves a request from the open connection", async () => {

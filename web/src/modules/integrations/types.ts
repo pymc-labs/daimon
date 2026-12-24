@@ -96,7 +96,9 @@ export type NewConnection = { name: string; url?: string; sign_in: SignIn; signe
 export type ConnectionPatch = { skills?: SkillsMode }
 
 /** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */
-export type Asked = { headline: string; facts: string[]; button: string | null; needs: "key" | "sign_in" | null; chat: string | null }
+/** One answer to a request; `choice` is null where there is only one. */
+export type AskedButton = { label: string; choice: string | null }
+export type Asked = { headline: string; facts: string[]; buttons: AskedButton[]; needs: "key" | "sign_in" | null; chat: string | null }
 
 export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
 /** `GET /audience?q=`: who a share can name. */

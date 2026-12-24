@@ -267,10 +267,11 @@ const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
 const gone = () => HttpResponse.json({ detail: GONE }, { status: 404 })
 const off = () => connectionsMode() === "off" || !entitled()
 
-/** A request the chat asked for: `new` wants nothing, `key` a key; one press settles it. */
+const ANSWERS = [{ label: "For everyone here", choice: "everyone" }, { label: "Only for me", choice: "me" }, { label: "Cancel", choice: "cancel" }]
+/** A request the chat asked for: `new` wants nothing, `key` a key; one answer settles it. */
 const asked: Record<string, Asked> = {
-  new: { headline: "Connect Linear to Daimon", facts: ["Address: mcp.linear.app", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: null, chat: null },
-  key: { headline: "Connect Notion to Daimon", facts: ["Address: mcp.notion.com", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: "key", chat: null },
+  new: { headline: "Connect Linear?", facts: ["mcp.linear.app"], buttons: ANSWERS, needs: null, chat: null },
+  key: { headline: "Connect Notion?", facts: ["mcp.notion.com"], buttons: ANSWERS, needs: "key", chat: null },
 }
 
 export const connectionsHandlers: HttpHandler[] = [
@@ -279,11 +280,14 @@ export const connectionsHandlers: HttpHandler[] = [
     const a = asked[String(params.id)]
     return a ? HttpResponse.json(a) : HttpResponse.json({ detail: "This request is no longer valid." }, { status: 404 })
   }),
-  http.post(`${BASE}/asked/:id`, async ({ params }) => {
+  http.post(`${BASE}/asked/:id`, async ({ params, request }) => {
     await wait(350)
     const a = asked[String(params.id)]
-    if (!a?.button) return invalid("This request is no longer valid.")
-    asked[String(params.id)] = { ...a, headline: `${a.headline.split(" ")[1]} is connected to Daimon.`, facts: [], button: null }
+    if (!a?.buttons.length) return invalid("This request is no longer valid.")
+    const { choice } = (await request.json()) as { choice: string | null }
+    const name = a.headline.slice("Connect ".length, -1)
+    const [headline, facts] = choice === "cancel" ? [`${name} is not connected.`, []] : [`${name} is connected.`, [choice === "me" ? "Connected for you." : "Connected. An admin was asked to share it."]]
+    asked[String(params.id)] = { ...a, headline, facts, buttons: [] }
     return HttpResponse.json({ link: null })
   }),
   http.get(BASE, async () => {
