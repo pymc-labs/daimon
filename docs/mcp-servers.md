@@ -88,14 +88,13 @@ message. Daimon signs and keeps the key outside the agent's sandbox.
 
 See [Data servers in rooms](outside-people.md#data-servers-in-rooms).
 
-A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
-default to `false`. Enabling `erasure` records applicable deletion requests.
-Neither `personal_claims` nor `private_answers` alone authorizes a read.
-
 People reach the server as a [connection](connections.md), never through an agent's own servers.
 The Spaces of the person who asks, the agent's own setting and the room decide who
 uses it. Its entry's `agents` list does not count.
 
+A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
+default to `false`. Enabling `erasure` records applicable deletion requests.
+Neither `personal_claims` nor `private_answers` alone authorizes a read.
 An agent can use a data server alongside its other signed servers when each
 has a registered entry with `channel_scoped: false`. Remove a signed server's
 address from agents before deleting its entry.
