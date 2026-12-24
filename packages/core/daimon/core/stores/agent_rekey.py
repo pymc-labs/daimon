@@ -58,6 +58,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("coding_key_claims", "ma_agent_id"),
         ("compute_sessions", "agent_id"),
         ("connection_consents", "agent_id"),
+        ("connection_run_asks", "agent_id"),
         ("connection_shares", "agent_id"),
         ("connector_tokens", "agent_id"),
         ("context_provider_bindings", "agent_id"),

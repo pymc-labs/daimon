@@ -9,7 +9,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
-from daimon.core._models import ConnectionConsent, ThreadLease, WriteProof
+from daimon.core._models import ConnectionConsent, ConnectionRunAsk, ThreadLease, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import record_agent_creator
@@ -24,6 +24,7 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     agent_owners,
     connection_consents,
+    connection_run_asks,
     connections,
     ops_events,
     routines,
@@ -165,6 +166,10 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
             db_session,
             ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine", docs.id),
         )
+        await connection_run_asks.open_ask(
+            db_session, tenant_id=tenant.id, account_id=person.id, agent_id=agent_id,
+            kind="routine", place_id="routine-1", connection_id=docs.id,
+        )  # fmt: skip
     await db_session.commit()
 
     async with db_session_factory() as session, session.begin():
@@ -172,7 +177,9 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
 
     async with db_session_factory() as session:
         agents = set(await session.scalars(select(ConnectionConsent.agent_id)))
+        asked = set(await session.scalars(select(ConnectionRunAsk.agent_id)))
     assert agents == {"dm_x", "agent_other"}
+    assert asked == agents, "and so does what its page shows"
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(

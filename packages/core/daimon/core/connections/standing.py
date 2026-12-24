@@ -18,7 +18,6 @@ from datetime import datetime
 from typing import Final, Literal, cast
 
 import structlog
-from daimon.core._models import PlatformChannelName
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
@@ -38,8 +37,8 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_run_asks import AskState, RunAskRow, TaskKind
 from daimon.core.stores.domain import RoutineRow, TurnOriginRow
+from daimon.core.stores.platform_names import get_channel_row
 from daimon.core.stores.routines import list_routines_for_tenant
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -354,15 +353,12 @@ async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str
     channel = routine_destination_channel(row)
     if channel is None:
         return "you in a private message"
-    name = await session.scalar(
-        select(PlatformChannelName.name).where(
-            PlatformChannelName.tenant_id == row.tenant_id,
-            PlatformChannelName.platform == platform,
-            PlatformChannelName.channel_id == channel,
-            PlatformChannelName.status == "named",
-        )
+    room = await get_channel_row(
+        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel
     )
-    return f"#{card_words(name, limit=80)}" if name else "its channel"
+    if room is None or room.status != "named":
+        return "its channel"
+    return f"#{card_words(room.name, limit=80)}"
 
 
 __all__ = [

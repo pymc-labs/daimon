@@ -96,6 +96,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         ),
     ),
     "the servers a space or a personal agent's spec declares, not an agent's": (
+        CORE + "connections/access.py",
         CORE + "personal_access.py",
         CORE + "place_decision.py",
         CORE + "spaces.py",
