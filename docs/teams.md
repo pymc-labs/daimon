@@ -311,17 +311,16 @@ The agent can save an edited channel file as a new version with
 `replace_channel_file`. If SharePoint refuses (a locked file, or a
 policy or label that blocks app writes), the agent posts a new file.
 
-### Keys and sign-ins
+### Keys
 
-When an agent needs an API key, `.env` file or MCP token, it posts a card that
+When an agent needs an API key or `.env` file, it posts a card that
 only the asker can open. The secret goes into a Teams dialog, never the chat.
-Paste `.env` contents into the multi-line field. For an MCP sign-in the agent
-sends a private link the same way. Once the value is saved, the card shows the outcome and waiting work resumes.
+Paste `.env` contents into the multi-line field. Once the value is saved, the card shows the outcome and waiting work resumes.
 
 ### Connections
 
-[Connections](connections.md) work through an agent in chat. Outsiders are taken to
-read group chats, shared channels and channels of unknown kind.
+[Connections](connections.md) work through an agent in chat, which asks for a key or a sign-in
+where only you see it. Outsiders are taken to read group chats, shared channels and channels of unknown kind.
 
 ### Microsoft account (optional)
 

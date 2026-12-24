@@ -1,26 +1,18 @@
 # MCP servers
 
-Agent and deployment admins can connect Notion, Linear and other MCP servers and configure
-sign-in where needed.
+People add Notion, Linear and other MCP servers as [connections](connections.md#add-a-connection).
+Connect repos through [GitHub](github.md) instead. Operators set up sign-in and signed servers.
 
-## Connect a server
+## How sign-in works
 
-Ask the agent to connect a server. Only you can open its card. A server admin adds servers to
-shared agents. Anyone can sign in to a server already connected. Connect repos through
-[GitHub](github.md) without a token.
-
-- **Servers that take a bearer token (Linear).** You get a private token form.
-  Daimon checks the token with the server before storing it. Everyone using that agent shares it.
-- **Servers that sign people in through a browser (Notion, Slack, Atlassian).**
-  Follow the sign-in link. Daimon registers an OAuth client or uses yours (see below).
-  Approve in the browser to save the grant in your vault. Each person connects their own account.
+Where a server signs people in through a browser, Daimon registers an OAuth client or uses yours
+(see below), and each person connects their own account.
 
 The sign-in routes are `{origin}/oauth/mcp/start` and
 `{origin}/oauth/mcp/callback`. [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)
 must be reachable from a browser, and
 [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys) must be set. If a
-connection fails, the agent still answers and names the server it could not use.
-Ask it to disconnect the server or connect again.
+sign-in fails, the agent still answers and names the server it could not use.
 
 ## Register a client for servers without dynamic registration
 

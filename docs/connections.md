@@ -1,16 +1,16 @@
 # Connections
 
-A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, which reaches what the person it works for reaches. Admins decide who reaches each connection and what it may do.
+A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, which reaches what the person it works for reaches.
 
-## Turn Connections on
+## Turn Connections off
 
-Connections is off by default. A workspace admin turns it on for the workspace, or an operator for the whole deployment:
+Connections is on by default, on Discord, Slack and Teams. A workspace admin turns it off for the workspace, or an operator for the whole deployment:
 
 ```bash
-daimon features set connections on --tier workspace
+daimon features set connections off --tier workspace
 ```
 
-While it is off, nobody is offered a connection.
+While it is off, nobody is offered a connection, and agents lose the servers that [became connections](self-hosting.md#move-agents-servers-to-connections).
 
 ## Add a connection
 
@@ -51,7 +51,7 @@ Daimon shows a connection's full address only to the person who added it and to 
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere, and it makes no changes there yet.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere, and its changes never run alone: no routine, watch or workflow makes one, whatever `unattended_writes` lists.
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 
@@ -150,8 +150,6 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 <!-- /knowledge -->
 
 Whatever this setting says, a tool set to Ask first shows a card before each use, with the tool, the connection and what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
-
-In a room, it lists and names only what works there.
 
 Company data an operator set up for the agent is also in its conversation as tools of their own.
 

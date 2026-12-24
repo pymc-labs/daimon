@@ -1,4 +1,4 @@
-- **Connections: share an outside server with a team (Discord, off by default).**
+- **Connections: share an outside server with a team (on by default).**
   A connection is an outside server that carries tools, skills and knowledge. Anyone
   adds one in chat or on the web app's Integrations page and tries it alone. In chat,
   Daimon finds out how people sign in, and one card asks who it is for: everyone there, or
@@ -22,14 +22,14 @@
   Daimon's but its own memory's.
   A tool that asks first waits for that person's press on a card. In chat, so does managing connections, such as sharing or
   reviewing one. Daimon records
-  who used which tool, through which agent, and when, never what was sent. Turn it on with
-  `daimon features set connections on --tier workspace`
+  who used which tool, through which agent, and when, never what was sent. Turn it off with
+  `daimon features set connections off --tier workspace`
   ([Connections](docs/connections.md)). An operator makes a signed server a
   connection with `connection` in `DAIMON_MCP_IDENTITY__SERVERS`; a company data server
   is one, and is shared only with Spaces. The credential
   form's check accepts the `connect` and `connection_sign_in` kinds.
   Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
-  Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,
+  Capture the tool catalogues of OpenAI and Gemini agents again,
   and add `use_my_connections` and `make_change` where you pin Daimon's tools by name.
   An agent's tool rules for a connection's tools now count even with tool safety or agent rules off, so rules saved earlier for these tools take effect.
   In the web app the Tool servers tab is now Connections, and the old address opens it. An agent

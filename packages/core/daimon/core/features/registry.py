@@ -1401,7 +1401,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         binds="session_mutable",
         doc="Shared tools, skills and knowledge.",
         authority=_ADMIN,
-        page="connections.md#turn-connections-on",
+        page="connections.md#turn-connections-off",
     ),
     FeatureSpec(
         key="agent_connections",

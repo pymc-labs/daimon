@@ -150,13 +150,12 @@ OpenAI and Gemini memory shows as needing setup.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
-- **Connectors.** The agent's own connectors run through Daimon with a
+- **Servers.** [Connections](connections.md) work as on Claude. A server in the
+  agent's definition, such as `github` or an operator's, runs through Daimon with a
   credential for that reply only, and the provider never sees a sign-in. Each tool keeps the
-  agent's permission. Sign-ins and pasted tokens keep working after a switch,
-  except one made before this release for an agent on Claude, which needs one
-  last Reconnect. `github` reaches the agent's repositories with App tokens for
+  agent's permission. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too.
-  The provider receives what the connectors return, their briefing included;
+  The provider receives what the servers return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so

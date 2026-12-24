@@ -16,7 +16,7 @@ without them.
 Then check these:
 
 - **Encryption keys.** [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys)
-  encrypts agent keys, workspace tokens and MCP tokens. During rotation, list
+  encrypts agent keys, workspace tokens and connections' keys and sign-ins. During rotation, list
   keys newest first, comma-separated (`NEWKEY,OLDKEY`) or as a JSON list.
   Confirm the setup with `docker compose run --rm init "daimon crypto verify"`.
 - **Database connections.** Each process opens up to

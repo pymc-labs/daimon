@@ -124,7 +124,7 @@ the restricted turn instead. The replacement skips the old session's checkpoint
 and uncommitted workspace files, and history supplies the new turn's context.
 
 An agent-chat conversation started from an uploaded bundle runs the agent's own
-definition alone, for its whole life: no vault, keys, connector or MCP server,
+definition alone, for its whole life: no vault, keys, connection or MCP server,
 memory, repository, helper agent or platform, feature or channel skill.
 
 A bundle needs an isolated agent. On a provider other than Claude, the first
@@ -203,8 +203,9 @@ Stored memories stay untouched.
 | Credential | Keyed by | Shared with |
 | --- | --- | --- |
 | Agent keys, mounted as `.env` | tenant, agent | every session of the agent |
-| Token MCP server credentials | tenant, agent | mirrored into every caller's vault |
-| OAuth MCP server grants | account, agent | the person who signed in only; hidden from others unless the agent also holds a shared token for that URL |
+| A [connection's](connections.md) shared key | the connection | nobody; Daimon calls the server for people who have the connection |
+| A sign-in to a connection | account, connection | the person who signed in only |
+| Key or sign-in of a server [not yet moved](self-hosting.md#move-agents-servers-to-connections) | agent, or account and agent | every caller's vault, or the person who signed in only |
 | Daimon MCP vault (call-back JWT) | account, agent | the caller only |
 | Per-agent GitHub PAT | the agent | every session of the agent |
 | GitHub App access | the requester | the caller only |
