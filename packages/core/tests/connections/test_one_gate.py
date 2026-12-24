@@ -458,7 +458,7 @@ SPACE_ROOMS: dict[Where, tuple[str, str]] = {
     "private": ("run", "run"),
     "space": ("run", "run"),
     "guests": ("press", "reads"),
-    "guests, held": ("channel", "reads"),
+    "guests, held": ("channel", "never"),
     "contained": ("channel", "never"),
     "open": ("press", "never"),
     "outsiders": ("channel", "never"),
@@ -470,8 +470,8 @@ SPACE_ROOMS: dict[Where, tuple[str, str]] = {
 async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
     committing_sessionmaker: Sessions, where: Where
 ) -> None:
-    """In a room guests read, the Space's reads work and changes do not; in a contained one
-    nothing does; and no yes and no switch opens it anywhere else."""
+    """In a room guests read, the Space's reads work and changes do not; in one that counts as
+    read from outside nothing does; and no yes and no switch opens it anywhere else."""
     world = await _world(committing_sessionmaker, where)
     ids = {"tenant_id": world.tenant.id}
     for kept, runs in zip((False, True), SPACE_ROOMS[where], strict=True):

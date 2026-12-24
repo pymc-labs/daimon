@@ -186,6 +186,7 @@ def test_a_room_is_a_space_only_where_its_members_alone_read(decision: PlaceDeci
     assert rule.room_of(ROOM, OPEN, decision, {"north": HERE}) == Room("open")
 
 
+RUN = replace(ROOM, entry="routine", attended=False, thread_id=None)
 GUESTS = _placed(all_readers_internal=False, fits=True, thread_confirmed=True)
 
 
@@ -193,19 +194,21 @@ GUESTS = _placed(all_readers_internal=False, fits=True, thread_confirmed=True)
     ("decision", "held", "named"),
     [
         (GUESTS, False, True),
-        (GUESTS, True, True),
+        (GUESTS, True, False),
         (_placed(fits=True, thread_confirmed=True), False, False),
         (replace(GUESTS, room_claim="contained"), True, False),
         (replace(GUESTS, standing="guest"), False, False),
         (replace(GUESTS, fits=False), False, False),
         (replace(GUESTS, thread_confirmed=False), False, False),
+        (replace(GUESTS, thread_confirmed=False, caller=RUN), False, True),
+        (replace(GUESTS, thread_confirmed=False, caller=RUN, fits=False), False, False),
         (replace(GUESTS, spaces=(NORTH, NORTH)), False, False),
         (replace(GUESTS, spaces=(OpenSpace("gone", ()),)), False, False),
         (Unplaced(ROOM, OPERATION, "", False, ()), True, False),
     ],
     ids=[
         "guests read it", "guests read it, held", "members alone", "contained", "a guest asks",
-        "does not fit", "thread not confirmed", "two Spaces", "Space gone", "no place",
+        "does not fit", "thread not confirmed", "a routine", "a routine, does not fit", "two Spaces", "Space gone", "no place",
     ],
 )  # fmt: skip
 def test_a_room_guests_read_names_its_space_apart(
@@ -214,9 +217,9 @@ def test_a_room_guests_read_names_its_space_apart(
     """The Space is in a field of its own, so what everyone else may do there stays the same."""
     audience = _audience(contained=True, known=True) if held else OPEN
     room = rule.room_of(ROOM, audience, decision, {"north": HERE})
-    assert room.guest_space_id == (HERE if named else None)
+    assert room.reading_space_id == (HERE if named else None)
     if named:
-        assert (room.kind, room.space_id) == ("outsiders" if held else "open", None)
+        assert (room.kind, room.space_id) == ("open", None)
 
 
 def test_a_turn_runs_only_for_the_person_of_its_place() -> None:

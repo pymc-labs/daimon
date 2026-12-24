@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, TypeGuard, cast
+from typing import Final, Literal, TypeGuard, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
@@ -61,6 +61,13 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
     BetaManagedAgentsMCPServerURLDefinition
 )
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
+
+
+CallWhere = Literal["private", "hosted", "room", "run", "app", "own_app", "nowhere"]
+"""Where a connection is used: a private chat (`hosted`: with an agent another provider runs), a
+room, a routine's run, a conversation with an agent asked from an app, or a person's own app."""
+ToolFit = Literal["runs", "prepared", "no"]
+"""`prepared`: listed, for its inputs, though only the tools that prepare a change start it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +145,23 @@ def _read_shown(door: DoorSettings, tool: str, *, private: bool, hosted: bool = 
         and door.from_apps.get(tool) != "facts"
         and _tool_fits_place(door, tool, private=private)
     )
+
+
+def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
+    """Whether a declared tool works where a connection is used."""
+    kind, app = dict(door.tools).get(tool), where in ("app", "own_app")
+    if kind is None or where == "nowhere" or (app and not door.personal_claims):
+        return "no"
+    use = door.from_apps.get(tool)
+    if where == "app" and use in ("file", "everyday", "sensitive"):
+        if kind == "read":
+            return "runs"
+        # Without a card there is nothing for the person to confirm.
+        return "prepared" if use == "file" or tool in door.cards else "no"
+    if kind != "read" or (app and use is not None):
+        return "no"
+    private = where in ("private", "hosted") or (app and not personal_google(door, tool))
+    return "runs" if _read_shown(door, tool, private=private, hosted=where == "hosted") else "no"
 
 
 def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | None:
@@ -428,13 +452,13 @@ def report_receiver_name_conflict(
 
 
 def _receiver_declared_for(
-    declaration: DoorServer, *, agent_name: str, workspace: str | None = None
+    declaration: DoorServer, *, agent_name: str | None, workspace: str | None = None
 ) -> bool:
-    """Whether a declared receiver offers reads to this agent in the given workspace."""
+    """Whether a declared receiver offers reads to this agent (None: any) in the workspace."""
     return (
         declaration.channel_scoped is False
         and any(kind == "read" for _, kind in declaration.door.tools)
-        and agent_name in declaration.agents
+        and (agent_name is None or agent_name in declaration.agents)
         and (workspace is None or declaration.workspaces == frozenset({workspace}))
     )
 
@@ -465,8 +489,10 @@ def eligible_agent_doors(
     candidates: Collection[DoorRegistration] | None = None,
     workspace: str | None = None,
     provider: str = MANAGED_AGENTS.provider,
+    any_agent: bool = False,
 ) -> list[tuple[DoorRegistration, DoorServer]]:
-    """The eligible registrations this agent may read, before checking the room."""
+    """The eligible registrations this agent may read, before checking the room. `any_agent` is
+    for a call through a connection, which the declaration's agents do not limit."""
     eligible = eligible_door_registrations(settings)
     declarations = {door.name: door for door in settings.mcp_identity.doors}
     public_url = settings.mcp.public_url
@@ -492,7 +518,7 @@ def eligible_agent_doors(
         if (candidates is None or registration in candidates)
         and _receiver_declared_for(
             declaration := declarations[registration.name],
-            agent_name=agent.name,
+            agent_name=None if any_agent else agent.name,
             workspace=workspace,
         )
     ]

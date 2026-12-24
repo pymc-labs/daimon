@@ -299,18 +299,19 @@ def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
     return space if isinstance(decision, Placed) and decision.all_readers_internal else None
 
 
-def one_guest_space(decision: PlaceDecision) -> OpenSpace | None:
-    """The one named Space of a room that also its guests read, for a member of it; None where
-    the room does not fit the Space, its thread is not confirmed, or it is contained."""
+def one_reading_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space that only reads in this room, for a member of it: its guests read
+    the room too, or a routine posts there, which records nothing about a thread. None where
+    the room does not fit the Space, a turn's thread is not confirmed, or it is contained."""
     space = _one_space(decision)
-    guests = (
+    reading = (
         isinstance(decision, Placed)
         and not decision.all_readers_internal
         and decision.fits
-        and decision.thread_confirmed
+        and (decision.thread_confirmed or decision.caller.entry == "routine")
         and decision.room_claim != "contained"
     )
-    return space if guests else None
+    return space if reading else None
 
 
 def receiver_restriction(

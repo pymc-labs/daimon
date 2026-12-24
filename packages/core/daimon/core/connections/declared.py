@@ -21,6 +21,7 @@ from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentitySe
 from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.door_selection import CallWhere, ToolFit, tool_fit
 from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
@@ -80,6 +81,13 @@ def within(
         return strictest([tool.level, "ask"])
 
     return [tool.model_copy(update={"level": level(tool)}) for tool in tools]
+
+
+def fit(identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: CallWhere) -> ToolFit:
+    """Whether a tool of the connection works where it is used: anywhere, unless the operator
+    describes the server's tools. Listing and calling both ask this."""
+    server = server_of(identity, conn) if conn.signed_server is not None else None
+    return tool_fit(server.door, tool, where) if isinstance(server, DoorServer) else "runs"
 
 
 def _plain(name: str) -> str:
@@ -185,6 +193,7 @@ async def _put(
 __all__ = [
     "add_new",
     "agrees",
+    "fit",
     "looks_declared",
     "refresh",
     "server_of",

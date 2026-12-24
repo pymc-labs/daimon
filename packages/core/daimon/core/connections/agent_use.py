@@ -20,6 +20,7 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from cryptography.fernet import InvalidToken
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
@@ -30,6 +31,7 @@ from daimon.core.connections.model import Person, Reach, Refused, own_account
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
+from daimon.core.door_selection import CallWhere
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
 from daimon.core.host_calls import OWN_TURN, card_behind
@@ -39,8 +41,8 @@ from daimon.core.place_decision import (
     PlaceDecision,
     Unreadable,
     decide_operation,
-    one_guest_space,
     one_internal_space,
+    one_reading_space,
 )
 from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
 from daimon.core.stores import connections as store
@@ -167,6 +169,22 @@ class AgentTurn:
         here = self.page is None and self.place.entry in ("turn", "routine")
         room = self.place.room_id if here else None
         return None if room is None else self._key("channel", room)
+
+    @property
+    def where(self) -> CallWhere:
+        """Where its tools are used, for the tools that do not work everywhere."""
+        place, hosted = self.place, self.agent_id.startswith(DAIMON_ID_PREFIXES)
+        match place.entry, place.kind:
+            case "routine", _ if place.routine_id is not None and not hosted:
+                return "run"
+            case _, "personal" if not hosted:
+                return "app"
+            case "turn", "dm" if place.attended:
+                return "hosted" if hosted else "private"
+            case "turn", "channel" if place.attended:
+                return "room"
+            case _:
+                return "nowhere"
 
     def _key(self, kind: PlaceKind, place_id: str) -> ConsentKey | None:
         if not place_id or (self.person is None and kind != "channel"):
@@ -371,13 +389,13 @@ async def turn_on_record(
 
 @dataclass(frozen=True, slots=True)
 class Room:
-    """Who reads the answer; `space_id` names the Space of a `space` room. `guest_space_id`
-    names the one Space of a room that its guests read too: only a connection kept to its
-    Spaces asks for it, to read there."""
+    """Who reads the answer; `space_id` names the Space of a `space` room. `reading_space_id`
+    names the one Space of a room that its guests read too, or a routine posts in: only a
+    connection kept to its Spaces asks for it, to read there."""
 
     kind: RoomKind
     space_id: uuid.UUID | None = None
-    guest_space_id: uuid.UUID | None = None
+    reading_space_id: uuid.UUID | None = None
 
 
 def room_of(
@@ -396,11 +414,10 @@ def room_of(
         return Room("unreadable")
     if audience.contained and not audience.known:
         return Room("unreadable")
-    guests = one_guest_space(decision)
-    guest_space_id = None if guests is None else named.get(guests.name)
-    if audience.contained or guest_space_id is not None:
-        kind: RoomKind = "outsiders" if audience.contained else "open"
-        return Room(kind, guest_space_id=guest_space_id)
+    if audience.contained:  # nothing is signed for it, whoever of its readers are guests
+        return Room("outsiders")
+    if (reads := one_reading_space(decision)) is not None and reads.name in named:
+        return Room("open", reading_space_id=named[reads.name])
     space = one_internal_space(decision)
     space_id = None if space is None else named.get(space.name)
     return Room("open") if space_id is None else Room("space", space_id)
@@ -421,7 +438,7 @@ def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = F
     for it in this channel. Nothing but the room itself opens one that is kept to its Spaces."""
     answer = ROOM_RULE[who_has(reach, room)][room.kind]
     if reach.connection.kept_to_spaces:
-        return answer == "run" or _guests_read(reach, room)
+        return answer == "run" or _only_reads(reach, room)
     match answer:
         case "run":
             return True
@@ -435,12 +452,12 @@ def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = F
             return False
 
 
-def _guests_read(reach: Reach, room: Room) -> bool:
-    """Whether this is the room of a Space it is kept to, which guests read: it only reads."""
+def _only_reads(reach: Reach, room: Room) -> bool:
+    """Whether this room lets a connection kept to its Spaces read and no more."""
     return (
         reach.connection.kept_to_spaces
-        and room.guest_space_id is not None
-        and any(share.space_id == room.guest_space_id for share in reach.shares)
+        and room.reading_space_id is not None
+        and any(share.space_id == room.reading_space_id for share in reach.shares)
     )
 
 
@@ -546,7 +563,7 @@ async def _read(
     reaches = await reachable(sessions, person, now=now)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
-        replace(reach, reads_only=_guests_read(reach, room))
+        replace(reach, reads_only=_only_reads(reach, room))
         for reach in reaches
         if _runs_here(
             reach,
@@ -559,6 +576,8 @@ async def _read(
             allowed
             or reach.connection.id in yeses.named
             or not asks_first(reach, shared_by_changers=reach.connection.id in theirs)
+            # Nobody can press a card in a person's own app, and what is read stays there.
+            or (reach.connection.kept_to_spaces and turn.where == "app")
         )
     ]
     known = {reach.connection.id for reach in usable}
@@ -689,7 +708,7 @@ async def shown_in(
     here = frozenset(
         reach.connection.id
         for reach in await reachable(sessions, person, now=now)
-        if _runs_here(reach, replace(room, guest_space_id=None))
+        if _runs_here(reach, replace(room, reading_space_id=None))
     )
     if room.kind == "outsiders":
         return here, OUTSIDERS
