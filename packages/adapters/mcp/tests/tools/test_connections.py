@@ -14,7 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
-from daimon.core.config import McpIdentitySettings
+from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
@@ -32,11 +32,12 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 URL = "https://docs.example.com/mcp"
-HUB = "https://daimon.example.com/discord/mcp"
+HUB = "https://daimon.example.com/{platform}/mcp"
 
 
 @dataclass
@@ -279,16 +280,43 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
         await tool.unshare_connection_impl(scene.runtime, scene.admin, people=("998",), **kwargs)
     nobody = _auth(scene.tenant_id, scene.admin.account_id, "1", admin=True)
     object.__setattr__(nobody, "platform_user_id", None)
-    with pytest.raises(ToolError, match="from Discord by a person"):
+    with pytest.raises(ToolError, match="from a chat by a person"):
         await tool.list_connections_impl(scene.runtime, nobody)
 
 
-async def test_the_list_says_where_to_connect(scene: Scene) -> None:
-    assert (await tool.list_connections_impl(scene.runtime, scene.member)).coding_tool is None
-    scene.runtime.connections = replace(scene.runtime.connections, hub_address=HUB)
-    member = await tool.list_connections_impl(scene.runtime, scene.member)
-    assert member.coding_tool is not None and member.coding_tool.address == HUB
-    assert "coding tool" in member.coding_tool.say, "the model is given words to repeat"
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_the_list_says_where_to_connect(scene: Scene, platform: str) -> None:
+    member = replace(scene.member, platform=platform)
+    assert (await tool.list_connections_impl(scene.runtime, member)).coding_tool is None
+    hub = HubSettings(
+        public_url="https://daimon.example.com",  # pyright: ignore[reportArgumentType]
+        discord_client_id="id",
+        discord_client_secret=SecretStr("secret"),
+        slack_client_id="id",
+        slack_client_secret=SecretStr("secret"),
+    )
+    deps = scene.runtime.connections
+    scene.runtime.connections = replace(
+        deps, settings=deps.settings.model_copy(update={"hub": hub})
+    )
+    listed = await tool.list_connections_impl(scene.runtime, member)
+    assert listed.coding_tool is not None
+    assert listed.coding_tool.address == HUB.format(platform=platform), "the platform's own mount"
+    assert "coding tool" in listed.coding_tool.say, "the model is given words to repeat"
+
+
+async def test_the_list_offers_no_address_for_a_platform_without_a_mount(scene: Scene) -> None:
+    hub = HubSettings(
+        public_url="https://daimon.example.com",  # pyright: ignore[reportArgumentType]
+        discord_client_id="id",
+        discord_client_secret=SecretStr("secret"),
+    )
+    deps = scene.runtime.connections
+    scene.runtime.connections = replace(
+        deps, settings=deps.settings.model_copy(update={"hub": hub})
+    )
+    slack = replace(scene.member, platform="slack")
+    assert (await tool.list_connections_impl(scene.runtime, slack)).coding_tool is None
 
 
 async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:

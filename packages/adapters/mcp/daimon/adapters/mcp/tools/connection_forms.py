@@ -256,7 +256,7 @@ async def sign_in_to_connection_impl(
 
 
 def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def add_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         url: Annotated[str, Field(description="The server's public https address.")],
@@ -289,7 +289,7 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             requested_work=requested_work,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def set_connection_key(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         origin_context_id: str,
@@ -310,7 +310,7 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             requested_work=requested_work,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def sign_in_to_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         origin_context_id: str,

@@ -56,6 +56,7 @@ from daimon.adapters.mcp.tools.teams._send import (
 )
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_pins import agent_pin_names
+from daimon.core.agent_servers import servers_of
 from daimon.core.config import PollableTool, load_watches_settings
 from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
@@ -593,6 +594,7 @@ async def _mint_and_post(
                 responder_name=responder_name,
                 mcp_server_url=mcp_server_url,
                 branch=branch,
+                shown=shown,
                 origin=card_place,
             )
         elif auth.platform == "teams":
@@ -867,7 +869,8 @@ async def _request_mcp_oauth_impl(
 async def _watch_server_url(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, server: str
 ) -> tuple[str, BetaManagedAgentsAgent]:
-    """The canonical URL `server` names: an https URL, or a server name on this agent."""
+    """The canonical URL `server` names: an https URL, or a server name on this agent, whether in
+    its definition or given to it as a connection."""
     ma_agent = await retrieve_agent(
         runtime.client,
         origin.responder_ma_agent_id,
@@ -876,10 +879,12 @@ async def _watch_server_url(
     )
     if server.lower().startswith("https://"):
         return ascii_mcp_url(server), ma_agent
-    attached = [item for item in ma_agent.mcp_servers if getattr(item, "name", None) == server]
+    async with runtime.session_factory() as session:
+        held = await servers_of(session, tenant_id=auth.tenant_id, agent=ma_agent)
+    attached = [item for item in held if item.name == server]
     if len(attached) != 1 or server == DAIMON_SERVER_NAME:
         raise ToolError("This agent has no such server. Ask me to list its servers.")
-    return ascii_mcp_url(str(getattr(attached[0], "url", ""))), ma_agent
+    return ascii_mcp_url(attached[0].address), ma_agent
 
 
 def _owner_key_entry(server_url: str) -> PollableTool | None:

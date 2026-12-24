@@ -29,7 +29,7 @@
           }
         ],
         "default": null,
-        "description": "Only this person's Discord id."
+        "description": "Only this person's user id."
       }
     },
     "type": "object"

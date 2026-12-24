@@ -226,8 +226,7 @@ def mount_hub_apps(
             runtime=runtime,
             auth=provider,
             billing_config=billing_config,
-            # Connections are on the Discord hub only.
-            connections=runtime.connections if platform == "discord" else None,
+            connections=runtime.connections,
             desk=desk,
             files=files,
         )
