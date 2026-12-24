@@ -260,13 +260,13 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ] = None,
         requested_work: RequestedWork = None,
     ) -> str:
-        """Connect an MCP server for the person who asks, such as "connect Linear and file this
-        bug". Daimon asks the server which sign-in it wants, so never ask the person: call this
-        at once with the address. In chat it posts one card that only the asker can press. There
-        they choose who it is for, which also lets you use it here, and enter a key or sign in
-        where the server wants it, never in chat. Pass what they want done as requested_work: you
-        go on with it by yourself afterwards. Where a chat shows no card, you get a link for the
-        person."""
+        """Connect or add an MCP server for the person who asks, such as "connect Linear and file
+        this bug" or "add the Linear MCP server with a token". Daimon asks the MCP server which
+        sign-in it wants, so never ask the person: call this at once with the address. In chat it
+        posts one card that only the asker can press. There they choose who it is for, which also
+        lets you use it here, and enter a key or sign in where the server wants it, never in chat.
+        Pass what they want done as requested_work: you go on with it by yourself afterwards. Where
+        a chat shows no card, you get a link for the person."""
         return await add_connection_impl(
             runtime,
             await _auth(ctx),

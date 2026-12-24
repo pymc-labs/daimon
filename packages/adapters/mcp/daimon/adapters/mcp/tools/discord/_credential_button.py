@@ -88,7 +88,6 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     expires_at: datetime,
     responder_name: str,
     branch: str | None = None,
-    mcp_server_url: str | None = None,
     origin: Place | None = None,
     shown: Shown | None = None,
 ) -> str:
@@ -102,9 +101,8 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     can use it, and a model-authored sentence on a public card is the one
     place an injected mention could reach the channel.
 
-    `branch` is required for the two repo kinds and `mcp_server_url` for
-    `mcp` — the card names both — and `build_posted_card` raises for a
-    request that arrives without its own.
+    `branch` is required for the two repo kinds: the card names it, and
+    `build_posted_card` raises for a request that arrives without it.
     """
     requester_id = _require_discord_identity(auth)
     guild_id = _require_guild_id(auth)
@@ -119,7 +117,6 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
         requester_platform_user_id=requester_id,
         expires_at=expires_at,
         token=token,
-        mcp_server_url=mcp_server_url,
         repo=_repo_display(kind, target),
         branch=branch,
         shown=None if shown is None else shown.model_dump(mode="json"),
@@ -181,7 +178,6 @@ async def edit_card_state(
         requester_platform_user_id=row.requester_platform_user_id,
         expires_at=row.expires_at,
         token=row.token,
-        mcp_server_url=row.mcp_server_url,
         outcome=outcome,
         refusal=refusal,
         shown=row.shown,

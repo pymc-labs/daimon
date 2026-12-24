@@ -1,6 +1,6 @@
 {
   "description": [
-    "Run a tool of a connection. It reads, or changes things where an admin gave the tool full access. One that says ask first runs with make_change."
+    "Run a tool of a connection. It reads, or makes changes that an admin lets it make without asking. One that says ask first runs with make_change."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -898,8 +898,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool()
     async def remove_connection(ctx: Context, connection: Handle) -> str:  # pyright: ignore[reportUnusedFunction]
-        """Remove a connection for everyone, with people's sign-ins to it. The person
-        confirms on a card."""
+        """Disconnect a server: remove its connection for everyone, with people's sign-ins to it.
+        The person confirms on a card."""
         return await remove_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()

@@ -1,7 +1,7 @@
 {
   "description": [
-    "Remove a connection for everyone, with people's sign-ins to it. The person",
-    "confirms on a card."
+    "Disconnect a server: remove its connection for everyone, with people's sign-ins to it.",
+    "The person confirms on a card."
   ],
   "parameters": {
     "additionalProperties": false,

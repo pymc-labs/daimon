@@ -2264,7 +2264,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         expected_ma_agent_id: str | None = None,
         origin_context_id: str | None = None,
     ) -> AgentInfo:
-        """Show what an agent can access: attached MCP servers and skills.
+        """Show what an agent can access: the MCP servers and skills on it.
 
         Use ``list_agent_keys`` for stored key names. Configuration does not prove
         the answering session's access. Returns server names/URLs and skills; custom
@@ -2487,7 +2487,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> None:
         """Delete an agent, for example churn-explorer, by archiving it. Admin-only.
 
-        This removes the agent from the tenant pool and clears its channel/workspace
+        The agent leaves the tenant pool, which clears its channel/workspace
         defaults so those channels fall back to the next routing tier."""
         await _archive_agent_impl(
             runtime,

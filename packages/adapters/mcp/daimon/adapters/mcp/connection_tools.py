@@ -56,8 +56,8 @@ _USE_APP: Final = (
     "Run a tool of a connection that only reads. One that changes things runs with make_change."
 )
 _USE_AGENT: Final = (
-    "Run a tool of a connection. It reads, or changes things where an admin gave the tool full "
-    "access. One that says ask first runs with make_change."
+    "Run a tool of a connection. It reads, or makes changes that an admin lets it make without "
+    "asking. One that says ask first runs with make_change."
 )
 _CHANGE_APP: Final = (
     "Run a tool of a connection that changes things. One that only reads runs with use_tool."
