@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -45,13 +46,16 @@ from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
+from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import connection_consents, mux_state
+from daimon.core.routine_approval import revision_now
+from daimon.core.stores import connection_consents, connection_run_asks, mux_state
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import open_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
-from daimon.core.stores.routines import create_routine, list_routines_for_tenant
+from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
@@ -65,6 +69,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.factories import make_routine
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -76,6 +81,7 @@ from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import FERNET, Hub, Server
@@ -481,6 +487,55 @@ async def test_a_press_lets_one_routine_use_one_connection_and_nothing_else(
         assert await connection_consents.held(session, other, now=now) == {}
         here = replace(key, kind="conversation", platform="discord", place_id=DM)
         assert await connection_consents.held(session, here, now=now) == {}, "not this chat"
+
+
+@asynccontextmanager
+async def _routine_run(scene: Scene) -> AsyncIterator[tuple[AuthIdentity, uuid.UUID]]:
+    """A run of Ana's routine, with nobody there."""
+    tenant = scene.turns.tenant
+    async with scene.sessions.begin() as session:
+        made = await make_routine(session, tenant=tenant, created_by_user_id="u-ana")
+        await session.execute(
+            text("UPDATE routines SET destination_kind = 'channel', destination_id = 'C1'")
+        )
+    async with scene.sessions() as session:
+        row = await get_routine(session, made.id, tenant_id=tenant.id)
+        assert row is not None
+        began = await revision_now(session, row)
+    async with routine_execution(scene.sessions, tenant.id, made.id, lifetime_s=60, revision=began):
+        grant = current_intake_execution.get()
+        assert grant is not None
+        yield (
+            scene.turns.auth(routine_id=made.id, execution_id=grant[1], is_chat_execution=True),
+            made.id,
+        )
+
+
+async def test_a_run_that_only_searches_asks_its_owner_for_the_connection_it_looked_for(
+    scene: Scene,
+) -> None:
+    """Claim 3: a search that matches what the run lacks leaves the note a call leaves, for that
+    connection alone; one that matches nothing asks nothing; the agent reads the same either way."""
+    conn = await scene.connection()
+    origin = await scene.turns.turn()  # Ana lists Tracker once, so its tools are known
+    await scene.allow()
+    await scene.call("what_can_i_use")
+    await _ended(scene, origin)
+
+    async def asked(run: uuid.UUID) -> list[tuple[str, object]]:
+        async with scene.sessions() as session:
+            rows = await connection_run_asks.list_for_task(
+                session, kind="routine", place_id=str(run)
+            )
+        return [(row.state, row.connection_id) for row in rows]
+
+    async with _routine_run(scene) as (run, routine):
+        nothing = await scene.call("find_tools", {"query": "weather forecast"}, identity=run)
+        assert await asked(routine) == [], "a search that matches nothing asks nothing"
+        for words in ("check Tracker", "tracker", "list issues"):
+            found = await scene.call("find_tools", {"query": words}, identity=run)
+            assert found == nothing, "the agent reads the same empty answer"
+            assert await asked(routine) == [("pending", conn.id)], f"{words}: one note"
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

@@ -78,16 +78,30 @@ class Source(Named, Protocol):
     async def read_knowledge(self, uri: str) -> str: ...
 
 
+class Lacked(Protocol):
+    """A connection a run would use with its owner's yes, which it does not have. A search that
+    matches it asks the owner; the agent never sees it."""
+
+    async def words(self) -> str:
+        """What a search matches it by."""
+        ...
+
+    async def note(self) -> None:
+        """Leave the note that the owner is to be asked."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class Found:
     """What the caller may use here. `missing` answers a name that is not among `sources`, the
     same for one hidden here and one that does not exist; `empty` is said where there are none,
-    and `notes` end every list, whatever was found."""
+    `notes` end every list, whatever was found, and `lacking` is what a search may ask for."""
 
     sources: Sequence[Source]
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
+    lacking: Sequence[Lacked] = ()
 
 
 Look = Callable[[Context], Awaitable[Found]]
@@ -266,6 +280,7 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None
         index = _BM25Index()
         index.build([f"{' '.join(s.names)} {t.name} {t.description}" for s, t in entries])
         hits = [_described(*entries[i]) for i in index.query(query, _FOUND_AT_MOST)]
+        await _ask_for_matches(found.lacking, query)
         return "\n\n".join([*(hits or ["No tool matches. Try other words."]), *found.notes])
 
     @mcp.tool(annotations=READS, tags=tags)
@@ -306,6 +321,16 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, tags: set[str] | None
         return await _pick(await look(ctx), connection).read_knowledge(uri)
 
 
+async def _ask_for_matches(lacking: Sequence[Lacked], query: str) -> None:
+    """The search's own matching, over what a run lacks: each match leaves its note."""
+    if not lacking:
+        return
+    index = _BM25Index()
+    index.build(list(await asyncio.gather(*(item.words() for item in lacking))))
+    for i in index.query(query, _FOUND_AT_MOST):
+        await lacking[i].note()
+
+
 def _described(source: Source, tool: Offered) -> str:
     return (
         f"{tool.name} on {source.names[0]} ({source.handle}): {_kind(tool)}\n"
@@ -322,6 +347,7 @@ __all__ = [
     "READS",
     "Connection",
     "Found",
+    "Lacked",
     "Look",
     "Source",
     "overview",

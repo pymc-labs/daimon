@@ -18,6 +18,7 @@ from daimon.adapters.mcp.connection_tools import (
     NONE,
     Connection,
     Found,
+    Lacked,
     overview,
     register_connection_tools,
 )
@@ -26,7 +27,7 @@ from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_
 from daimon.adapters.mcp.tools._company_note import agent_note
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
-from daimon.core.connections import standing
+from daimon.core.connections import calls, standing
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import ASK_FIRST, UNCHECKED, AgentUse, agent_use
 from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
@@ -47,6 +48,21 @@ NOT_SHARED = (
     "shared can be added. Ask an admin to share the connection."
 )
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
+
+
+@dataclass(frozen=True, slots=True)
+class _Lacked(Lacked):
+    """A connection the run lacks its owner's yes for."""
+
+    deps: CallDeps
+    caller: ByAgent
+    reach: Reach
+
+    async def words(self) -> str:
+        return await calls.search_words(self.deps, self.reach)
+
+    async def note(self) -> None:
+        await calls.note_search(self.deps, self.caller, self.reach)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -109,6 +125,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         missing=use.missing,
         # In a room or before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.note else NONE,
+        lacking=[_Lacked(deps, caller, reach) for reach in use.lacking],
         notes=tuple(filter(None, [use.note, await agent_note(runtime, auth)])),
     )
 
