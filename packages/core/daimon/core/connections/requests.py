@@ -72,6 +72,7 @@ from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agen
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
+from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
@@ -526,6 +527,53 @@ async def set_skills_mode(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, skills=skills
         )
     return Done("Saved.")
+
+
+NOT_TEAM_WIDE: Final = "Share this connection with everyone here first."
+
+
+async def set_outside(
+    deps: Deps, actor: Actor, connection_id: uuid.UUID, *, outside: bool
+) -> Outcome:
+    """Let people from outside the team use the connection where they read, or stop. Only an
+    admin decides, and only while everyone here has it: it goes off when that share ends.
+    Each try is audited."""
+    async with deps.sessions.begin() as session:
+        conn = await _connection(session, actor, connection_id)
+        if conn is None:
+            return Refused(agents.GONE)
+        team_wide = any(
+            s.audience == "everyone" and s.state == "approved" and s.connection_id == conn.id
+            for s in await store.list_shares(session, tenant_id=conn.tenant_id)
+        )
+        changed = actor.admin and (team_wide or not outside)
+        if changed:
+            await store.set_outside(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id, outside=outside
+            )
+            conn = await _connection(session, actor, connection_id) or conn
+        person = actor.person
+        await append_event(
+            session,
+            tenant_id=conn.tenant_id,
+            account_id=person.account_id,
+            agent_id=None,
+            platform=person.platform,
+            platform_user_id=person.platform_user_id,
+            tool_name=agents.OUTSIDE_AUDIT,
+            operation=agents.OUTSIDE_AUDIT,
+            outcome="allowed" if changed else "denied",
+            reason=("on" if outside else "off")
+            if changed
+            else ("not_team_wide" if actor.admin else "not_admin"),
+            scope=f"connection:{conn.id}",
+        )
+    if not actor.admin:
+        return Refused(ADMIN_ONLY)
+    if not changed:
+        return Refused(NOT_TEAM_WIDE)
+    can = "can now" if outside else "can no longer"
+    return Done(f"People from outside {can} use {conn.name}.", connection=conn)
 
 
 @dataclass(frozen=True, slots=True)
