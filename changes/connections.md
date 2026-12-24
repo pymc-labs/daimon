@@ -1,8 +1,10 @@
 - **Connections: share an outside server with a team (Discord, off by default).**
   A connection is an outside server that carries tools, skills and knowledge. Anyone
-  adds one in chat or on the web app's Integrations page and tries it alone; in
-  chat, a shared-key connection leads straight to its private key form; in the web
-  app's chat, Daimon links the connection's page for the key and sign-in. An admin approves
+  adds one in chat or on the web app's Integrations page and tries it alone. In chat,
+  Daimon finds out how people sign in, and one card connects the server, gives it to the
+  agent, takes the key or the sign-in, and asks an admin where one must approve; the agent
+  then goes on with the work that waited. In the web app's chat a link opens the same
+  request. An admin approves
   each share with named people, a Space or everyone, on a card in chat or in the web
   app, and the first one approves the tools its card names. People add Daimon to their
   coding tool once, with one address shown in chat and on the Connections tab, and use
@@ -11,13 +13,13 @@
   admin's review. An agent can be given one, and shared the same way. A setting per agent
   (`agent_connections`) says whether it uses people's connections: On, Ask first or
   Blocked. An agent uses them for the person it answers, and each change waits for that
-  person's press on a card. In chat, so does managing connections, such as adding,
-  sharing or reviewing one. Daimon records
+  person's press on a card. In chat, so does managing connections, such as sharing or
+  reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
   ([Connections](docs/connections.md)). An operator opens a signed server to
   connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential
-  form's check accepts the `connection_key` and `connection_sign_in` kinds.
+  form's check accepts the `connect` and `connection_sign_in` kinds.
   Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,
   and add `use_my_connections` and `make_change` where you pin Daimon's tools by name.

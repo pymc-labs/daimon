@@ -400,6 +400,13 @@
     "teams": "Connections works on Discord only"
    }
   },
+  "POST /api/integrations/connections/asked/{request_id}": {
+   "tool": "add_connection",
+   "not_on": {
+    "slack": "Connections works on Discord only",
+    "teams": "Connections works on Discord only"
+   }
+  },
   "POST /api/integrations/connections/requests/{request_id}/decision": {
    "tool": "decide_connection_request",
    "not_on": {

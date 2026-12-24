@@ -37,6 +37,11 @@
         ],
         "default": null,
         "description": "This turn's origin_context_id, so its channel counts."
+      },
+      "outside": {
+        "default": false,
+        "description": "Admin only, and only when they ask for it: the agent may also use it in rooms that people from outside read.",
+        "type": "boolean"
       }
     },
     "required": [

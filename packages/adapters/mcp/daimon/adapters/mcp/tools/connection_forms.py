@@ -51,7 +51,7 @@ _KEY_NEXT: Final = (
     "Next, ask me to set its shared key in your own conversation with me: "
     "the key is typed into a private form."
 )
-_YOU_GO_ON: Final = "You go on with their work by yourself after that, so end your turn now."
+_YOU_GO_ON: Final = "You go on with their work by yourself after that, so end your reply now."
 _ASK_AGAIN: Final = "Ask them to write to you here again after that."
 
 RequestedWork = Annotated[

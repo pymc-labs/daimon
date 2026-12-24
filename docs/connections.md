@@ -14,15 +14,23 @@ While it is off, Daimon offers nobody a connection or a connection tool.
 
 ## Add a connection
 
-Anyone in the workspace can add a connection. Ask Daimon in chat, with the server's name and address.
+Anyone in the workspace can add a connection. Ask an agent in chat, with the server's address and what you want done.
+
+Daimon asks the server how people sign in, then posts one card. The card shows the server's name and address, the agent that gets it, who can use it, and the tools when the server lists them without a sign-in. Only the person who asked can press it. The press adds the connection, gives it to the agent, and opens the key form or the sign-in page if the server needs one. The agent then goes on with the work by itself.
+
+Whoever connected it can use every tool at once when they ask the agent. For everyone else, an admin approves the tools on one card. A member who may not change the agent also needs an admin before a shared agent gets the connection. The agent goes on when the admin approves.
+
+If someone already added the address, the card offers that connection to those who may use it. Everyone else learns only that an admin can share it.
+
+A coding tool adds a connection for the person alone, without a card.
 
 <!-- knowledge: web -->
-In the web app, open Integrations, then Connections, and press **Add connection**.
+In the web app, open Integrations, then Connections, press **Add connection** and choose the sign-in. Only there can an admin add a server that Daimon signs calls to.
 <!-- /knowledge -->
 
-In chat, a card asks the person before the agent manages connections: before it adds, changes, removes, shares, reviews or gives one, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves. One press covers one request, with everything it names. Taking a share or an agent's connection back asks nothing. If the connection was replaced after the card was shown, nothing is done.
+In chat, a card asks the person before the agent manages connections: before it changes, removes, shares, reviews or gives one, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves. One press covers one request, with everything it names. Taking a share or an agent's connection back asks nothing. If the connection was replaced after the card was shown, nothing is done.
 
-Choose how people sign in to the server:
+People sign in to a server in one of these ways:
 
 | Sign-in | What it means | Who adds it |
 | --- | --- | --- |
@@ -31,7 +39,7 @@ Choose how people sign in to the server:
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
 | Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and in chat opens that form as soon as a shared-key connection is added. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
@@ -55,7 +63,7 @@ Taking a share back applies at once.
 
 ## Decide what a connection may change
 
-Each connection has one changes setting. It starts at Reads only.
+Each connection has one changes setting. It starts at Reads only, or at Changes ask first when an agent added it.
 
 | Setting | What it allows |
 | --- | --- |
@@ -107,7 +115,7 @@ In the web app, a server admin sets On the same way, and an owner who is an admi
 
 In a conversation the agent looks things up with the access of the person it answers. A task another agent hands over asks that person first, also with On. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
 
-In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room, except where people from outside read. With the person's own sign-in, it also waits where Daimon cannot check who reads. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
+In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room. Where people from outside read, it works only once an admin asks for that when giving the connection. With the person's own sign-in, it also waits where Daimon cannot check who reads. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
 
 Company data an operator set up for the agent is already in its conversation as tools of their own.
 
@@ -140,7 +148,7 @@ Some connections ask each person to sign in with their own account. The first us
 In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
 
 <!-- knowledge: web -->
-In the web app's chat there is no button. Daimon names the connection's page, with a link, and the person presses Sign in or sets the shared key there.
+In the web app's chat there is no card. Daimon gives a link that opens the request on the Connections tab. The person finishes it there, and the chat goes on.
 <!-- /knowledge -->
 
 ## See who used what
