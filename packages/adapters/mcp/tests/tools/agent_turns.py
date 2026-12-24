@@ -38,6 +38,7 @@ class Turns:
     ana: AccountRow
     ben: AccountRow
     router: MARouter = field(repr=False)
+    platform: str = "discord"
 
     @property
     def agent_id(self) -> uuid.UUID:
@@ -49,7 +50,7 @@ class Turns:
             "account_id": account_id or self.ana.id,
             "tenant_id": self.tenant.id,
             "role": Role.USER,
-            "platform": "discord",
+            "platform": self.platform,
             "external_id": self.tenant.external_id,
             "platform_user_id": "u-ana",
             "chat_agent_id": self.agent_id,
@@ -66,7 +67,7 @@ class Turns:
         given: dict[str, Any] = {
             "tenant_id": self.tenant.id,
             "account_id": (asker or self.ana).id,
-            "platform": "discord",
+            "platform": self.platform,
             "parent_channel_id": room,
             "thread_id": DM if dm else "T1",
             "responder_ma_agent_id": AGENT,
@@ -110,15 +111,17 @@ class Turns:
 
 
 async def agent_turns(
-    sessions: async_sessionmaker[AsyncSession], settings: Settings | None = None
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings | None = None,
+    platform: str = "discord",
 ) -> Turns:
     async with sessions.begin() as session:
-        tenant = await make_tenant(session)
+        tenant = await make_tenant(session, platform=platform)
         people: list[AccountRow] = []
         for user in ("u-ana", "u-ben"):
             account = await make_account(session, tenant=tenant)
             await make_platform_principal(
-                session, platform="discord", external_id=user, tenant=tenant, account=account
+                session, platform=platform, external_id=user, tenant=tenant, account=account
             )
             people.append(account)
     agent = ma_agent(id=AGENT, name="Analyst", tenant_id=tenant.id)
@@ -131,4 +134,4 @@ async def agent_turns(
         settings=settings or make_settings(),
         deployment_default=DeploymentDefault(),
     )
-    return Turns(runtime, tenant, people[0], people[1], router)
+    return Turns(runtime, tenant, people[0], people[1], router, platform)

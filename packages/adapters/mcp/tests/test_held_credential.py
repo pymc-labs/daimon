@@ -255,6 +255,10 @@ def _identity_app(
     async def admin_only() -> str:  # pyright: ignore[reportUnusedFunction]
         return "admin"
 
+    @mcp.tool
+    async def what_can_i_use() -> str:  # pyright: ignore[reportUnusedFunction]
+        return "connections"
+
     return mcp.http_app()  # pyright: ignore[reportReturnType]
 
 
@@ -274,6 +278,7 @@ async def test_held_identity_is_never_admin_whatever_the_stored_role(
     assert identity.hold == HOLD
     assert identity.client is True
     assert "admin_only" not in names
+    assert "what_can_i_use" in names, "a held turn on any chat platform keeps the connection tools"
 
 
 # --- allowlist and visibility -------------------------------------------------

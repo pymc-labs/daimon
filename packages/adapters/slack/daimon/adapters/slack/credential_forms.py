@@ -62,6 +62,7 @@ _TITLE_FALLBACK: Final[dict[CredentialRequestKind, str]] = {
     "env": "Add a key",
     "env_file": "Keys from a file",
     "mcp": "Your connection token",
+    "connect": "Shared key",
     "repo": "Your GitHub token",
     "skill_repo": "Your GitHub token",
 }
@@ -141,6 +142,8 @@ def _form_facts(
             "one KEY=VALUE per line",
             "Daimon stores the keys, not a retained copy of your uploaded file",
         )
+    if kind == "connect":
+        return (f"Everyone who uses {target} through Daimon uses this key.",)
     if kind == "mcp":
         return (
             f"for *{agent_name}* → {mcp_server_url or target}",
@@ -191,15 +194,15 @@ def _form_input(kind: CredentialRequestKind) -> dict[str, Any]:
     element: dict[str, Any] = {
         "type": "plain_text_input",
         "action_id": _VALUE_BLOCK,
-        "max_length": 255,
+        "max_length": 3000 if kind == "connect" else 255,
     }
     block: dict[str, Any] = {
         "type": "input",
         "block_id": _VALUE_BLOCK,
-        "label": {"type": "plain_text", "text": "Token"},
+        "label": {"type": "plain_text", "text": "Key" if kind == "connect" else "Token"},
         "element": element,
     }
-    if kind != "mcp":
+    if kind not in ("mcp", "connect"):
         element["placeholder"] = {"type": "plain_text", "text": "github_pat_…"}
         block["hint"] = {
             "type": "plain_text",

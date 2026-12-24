@@ -126,11 +126,18 @@ def _settings() -> Settings:
 
 
 async def _workspace(
-    sm: async_sessionmaker[AsyncSession], name: str, *, on: bool = True, members: int = 1
+    sm: async_sessionmaker[AsyncSession],
+    name: str,
+    *,
+    on: bool = True,
+    members: int = 1,
+    platform: str = "discord",
 ) -> list[HubTenant]:
     """A workspace with `members` people, the first of whom adds its connections."""
     async with sm.begin() as session:
-        tenant = await make_tenant(session, workspace_id=f"g-{uuid.uuid4().hex[:8]}")
+        tenant = await make_tenant(
+            session, platform=platform, workspace_id=f"g-{uuid.uuid4().hex[:8]}"
+        )
         accounts = [await make_account(session, tenant=tenant) for _ in range(members)]
         if on:
             await set_feature_value(
@@ -234,10 +241,13 @@ def connection_deps(
 
 
 class Hub:
-    """The Discord hub app, spoken to over HTTP as a coding tool does."""
+    """A chat platform's hub app, spoken to over HTTP as a coding tool does."""
 
-    def __init__(self, sm: async_sessionmaker[AsyncSession], server: Server) -> None:
+    def __init__(
+        self, sm: async_sessionmaker[AsyncSession], server: Server, platform: str = "discord"
+    ) -> None:
         self.sm = sm
+        self.platform = platform
         self.server = server
         self.people: dict[str, Sequence[HubTenant]] = {}
         self.now = 0.0
@@ -249,7 +259,7 @@ class Hub:
                 "sub": user,
                 "client_id": "c",
                 "upstream_claims": encode_hub_claims(
-                    platform="discord", platform_user_id=user, tenants=tenants
+                    platform=self.platform, platform_user_id=user, tenants=tenants
                 ),
             }
             for user, tenants in self.people.items()
@@ -264,7 +274,7 @@ class Hub:
         )
         deps = connection_deps(runtime, self.server, lambda: self.now)
         mcp = build_hub_app(
-            platform="discord",
+            platform=self.platform,
             runtime=runtime,
             auth=StaticTokenVerifier(tokens=tokens),
             billing_config=None,
@@ -316,6 +326,23 @@ class Hub:
 @pytest.fixture
 def hub(sessionmaker: async_sessionmaker[AsyncSession]) -> Hub:
     return Hub(sessionmaker, Server(["search"]))
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_sign_in_on_any_chat_platform_lists_and_runs_its_workspace_connections(
+    sessionmaker: async_sessionmaker[AsyncSession], platform: str
+) -> None:
+    hub = Hub(sessionmaker, Server(["search"]), platform)
+    team = await _workspace(sessionmaker, "Acme", platform=platform)
+    await _connect(sessionmaker, team[0])
+    hub.people["ana"] = team
+
+    async with hub.serving():
+        names = await hub.names("ana")
+        answer, failed = await hub.call("ana", "docs__search")
+
+    assert {n for n in names if "__" in n} == {"docs__search"}, f"got {sorted(names)}"
+    assert (answer, failed) == ("ran search", False)
 
 
 def _direct(names: set[str]) -> set[str]:

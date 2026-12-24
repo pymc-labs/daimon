@@ -16,7 +16,7 @@
       },
       "people": {
         "default": [],
-        "description": "Discord user ids, digits only. Not mentions.",
+        "description": "User ids as the chat platform writes them. Not mentions or names.",
         "items": {
           "type": "string"
         },

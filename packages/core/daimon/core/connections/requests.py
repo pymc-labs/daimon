@@ -41,6 +41,7 @@ from daimon.core.connections.model import (
     manages,
     may_resume,
 )
+from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.continuity.continuation import record_input_continuation
@@ -73,6 +74,7 @@ from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -334,6 +336,9 @@ async def _audience_problem(
             if account is None or account.tenant_id != tenant_id:
                 return problem
         if space_id is not None:
+            tenant = await get_tenant(session, tenant_id)
+            if tenant is None or tenant.platform not in SPACE_MEMBERS:
+                return NO_SPACE_MEMBERS
             named = (await space_ids(session, tenant_id=tenant_id)).named
             if space_id not in named.values():
                 return problem

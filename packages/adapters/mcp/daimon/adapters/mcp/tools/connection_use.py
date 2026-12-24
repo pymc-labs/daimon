@@ -151,9 +151,9 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def found(ctx: Context) -> Found:
         return await look(runtime, await _auth(ctx))
 
-    register_connection_tools(mcp, found, tags={"discord"})
+    register_connection_tools(mcp, found)
 
-    @mcp.tool(annotations=CHANGES, tags={"discord"})
+    @mcp.tool(annotations=CHANGES)
     async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, origin_context_id: str
     ) -> str:

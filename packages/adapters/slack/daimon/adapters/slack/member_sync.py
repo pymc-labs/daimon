@@ -21,6 +21,7 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.connections import requests as connection_requests
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.member_reloads import ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
@@ -165,6 +166,12 @@ class SlackMemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
+                await connection_requests.forget_left(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="slack",
+                    user_ids=[user for user, state in late.items() if state is None],
+                )
         return loaded
 
     async def _replace(self, team_id: str, tenant_id: uuid.UUID) -> bool:
@@ -190,6 +197,9 @@ class SlackMemberSync:
                 workspace_name=name,
                 now=self._clock(),
             )
+            await connection_requests.forget_absent(
+                session, tenant_id=tenant_id, platform="slack", present=members.keys()
+            )
         log.info("slack.members.loaded", team_id=team_id, members=len(members))
         return True
 
@@ -208,6 +218,9 @@ class SlackMemberSync:
             if entry is None:
                 await members_store.delete_member(
                     session, tenant_id=tenant_id, platform_user_id=user_id
+                )
+                await connection_requests.forget_left(
+                    session, tenant_id=tenant_id, platform="slack", user_ids=[user_id]
                 )
             else:
                 await members_store.upsert_member(

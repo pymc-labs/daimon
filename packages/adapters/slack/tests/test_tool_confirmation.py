@@ -19,6 +19,7 @@ from daimon.core.config import TurnSettings
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationPrompt,
+    ConnectionCard,
     ToolRuleCardReference,
     prompt_for_tool_call,
 )
@@ -391,6 +392,54 @@ async def test_tool_words_are_literal_in_card_fallback_and_private_details(
     assert details["thread_ts"] == "1699.9"
     assert details["text"] == f"File: {safe}"
     assert details["mrkdwn"] is False and details["parse"] == "none"
+    waiting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await waiting
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "card", "values"),
+    [
+        (
+            "use_my_connections",
+            {},
+            ConnectionCard(
+                title="Let Helper use your connections in this conversation?",
+                note="It can look things up with your access until tomorrow. "
+                "Changes ask you each time.",
+                denied="Helper cannot use your connections here",
+            ),
+            False,
+        ),
+        (
+            "make_change",
+            {"connection": "Tracker", "tool": "create_issue", "arguments": {"title": "Late"}},
+            ConnectionCard(
+                title="Create issue on Tracker?",
+                note="It uses your own sign-in.",
+                denied="Create issue on Tracker not completed",
+                values=True,
+            ),
+            True,
+        ),
+    ],
+)
+async def test_a_connection_card_is_drawn_as_the_other_approval_cards_are(
+    tool: str, arguments: dict[str, Any], card: ConnectionCard, values: bool
+) -> None:
+    call = ToolCall(tool_use_id="tu_c", server_name="daimon-mcp", tool_name=tool, input=arguments)
+    prompt = prompt_for_tool_call(
+        call, requester_platform_user_id="U1", now=datetime.now(UTC), connection_card=card
+    )
+    cards = SlackConfirmationCards()
+    client = _client()
+    waiting, approve_id = await _post(cards, client, prompt)
+    blocks = client.chat_postMessage.await_args.kwargs["attachments"][0]["blocks"]
+    assert blocks[0]["text"]["text"] == card.title
+    assert blocks[1]["text"]["text"].startswith(card.note)
+    assert ("Late" in blocks[1]["text"]["text"]) is values, "a change shows its own values"
+    await cards.handle_click(_click(approve_id.replace(":approve", ":details"), "U2"))
+    assert card.note in client.chat_postEphemeral.await_args.kwargs["text"]
     waiting.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await waiting

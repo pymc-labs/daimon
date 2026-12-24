@@ -8,7 +8,6 @@ admin) are the core's; the one thing decided here is whether the asker may chang
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,6 +38,7 @@ from daimon.core.connections.agent_use import (
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import hub_address
 from daimon.core.connections.manage_card import CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -56,8 +56,10 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
+from daimon.core.connections.people import NO_SPACE_MEMBERS, PEOPLE, SPACE_MEMBERS, is_id, written
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.platform_words import space_for
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -72,12 +74,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 _NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
-_NOT_HERE = "Connections can only be managed from Discord by a person."
-_UNKNOWN = "Daimon does not know that person. Check their Discord user id."
-_NOT_A_MEMBER = (
-    "That person is not a member of this server, so it cannot be shared with them. "
-    "Check their Discord user id, or ask them to join the server first."
-)
+_NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _CALLS_SHOWN = 30
 
@@ -87,7 +84,8 @@ Handle = Annotated[
     Field(description="The connection's handle from list_connections, or its name."),
 ]
 People = Annotated[
-    tuple[str, ...], Field(description="Discord user ids, digits only. Not mentions.")
+    tuple[str, ...],
+    Field(description="User ids as the chat platform writes them. Not mentions or names."),
 ]
 Everyone = Annotated[bool, Field(description="Everyone, not one person or one Space.")]
 SpaceName = Annotated[str | None, Field(description="The name of a Space.")]
@@ -197,8 +195,15 @@ class _Target:
         return next((s for s in shares if (s.audience, s.person_id, s.space_id) == wanted), None)
 
 
-def _discord(user_id: str | None) -> str | None:
-    return None if user_id is None else f"<@{user_id}>"
+def _unknown(platform: str) -> str:
+    return f"Daimon does not know that person. Check their {PEOPLE[platform].ask}."
+
+
+def _not_a_member(platform: str) -> str:
+    return (
+        f"That person is not a member of this {space_for(platform)}, so it cannot be shared with "
+        f"them. Check their {PEOPLE[platform].ask}, or ask them to join first."
+    )
 
 
 async def _asker(
@@ -211,7 +216,10 @@ async def _asker(
     deps = runtime.connections
     if deps is None:
         raise ToolError(_NOT_SET_UP)
-    if auth.platform != "discord" or auth.platform_user_id is None or not may_own(auth):
+    platform = auth.platform
+    if platform is None or platform not in PEOPLE or auth.platform_user_id is None:
+        raise ToolError(_NOT_HERE)
+    if not may_own(auth):
         raise ToolError(_NOT_HERE)
     if (asking := await live_asker(runtime, auth)) is not None:
         if asking.turn.person is None or asking.turn.person.account_id != auth.account_id:
@@ -223,7 +231,7 @@ async def _asker(
     async with runtime.session_factory() as session:
         admin = await current_admin(session, auth)
     person = Person(
-        auth.tenant_id, auth.account_id, auth.platform, auth.platform_user_id, auth.external_id
+        auth.tenant_id, auth.account_id, platform, auth.platform_user_id, auth.external_id
     )
     return deps, Actor(person, admin), asking
 
@@ -316,27 +324,37 @@ async def _targets(
     space: str | None,
     share: bool = False,
 ) -> list[_Target]:
-    """Who a share is for: each person by Discord user id, everyone, a Space by name. Sharing
-    reaches a member of the workspace who has not used Daimon yet: their principal is made."""
+    """Who a share is for: each person by their platform's user id, everyone, a Space by name.
+    Sharing reaches a member of the workspace who has not used Daimon yet: their principal is
+    made."""
     found: list[_Target] = []
+    platform = auth.platform or ""
+    if space is not None and platform not in SPACE_MEMBERS:
+        raise ToolError(NO_SPACE_MEMBERS)
     async with runtime.session_factory() as session:
         for user_id in dict.fromkeys(people):
-            if re.fullmatch(r"[0-9]{1,20}", user_id) is None:
-                raise ToolError("Name a person by their Discord user id, digits only.")
+            if not is_id(platform, user_id):
+                raise ToolError(f"Name a person by their {PEOPLE[platform].ask}.")
             principal = await find_platform_principal(
-                session, tenant_id=auth.tenant_id, platform="discord", external_id=user_id
+                session, tenant_id=auth.tenant_id, platform=platform, external_id=user_id
             )
             if principal is None:
                 listed = await members.list_member_tenant_ids(
                     session, platform_user_id=user_id, tenant_ids=[auth.tenant_id]
                 )
                 if not share or auth.tenant_id not in listed:
-                    raise ToolError(_NOT_A_MEMBER if share else _UNKNOWN)
+                    raise ToolError(_not_a_member(platform) if share else _unknown(platform))
                 principal = await get_or_create_platform_principal(
-                    session, tenant_id=auth.tenant_id, platform="discord", external_id=user_id
+                    session, tenant_id=auth.tenant_id, platform=platform, external_id=user_id
                 )
                 await session.commit()
-            found.append(_Target(f"<@{user_id}>", "person", person_id=principal.account_id))
+            found.append(
+                _Target(
+                    written(platform, user_id) or "One person",
+                    "person",
+                    person_id=principal.account_id,
+                )
+            )
         if everyone:
             found.append(_Target("Everyone", "everyone"))
         if space is not None:
@@ -350,13 +368,13 @@ async def _targets(
 
 
 async def _share_lines(
-    runtime: McpRuntime, tenant_id: uuid.UUID, shares: Sequence[store.ShareRow]
+    runtime: McpRuntime, tenant_id: uuid.UUID, platform: str, shares: Sequence[store.ShareRow]
 ) -> list[ShareLine]:
     async with runtime.session_factory() as session:
         users = await platform_external_ids(
             session,
             tenant_id=tenant_id,
-            platform="discord",
+            platform=platform,
             account_ids={s.person_id for s in shares if s.person_id is not None},
         )
         named = (await space_ids(session, tenant_id=tenant_id)).named
@@ -369,7 +387,10 @@ async def _share_lines(
             case "space":
                 return (share.space_id and spaces.get(share.space_id)) or "A Space"
             case "person":
-                return _discord(share.person_id and users.get(share.person_id)) or "One person"
+                return (
+                    written(platform, share.person_id and users.get(share.person_id))
+                    or "One person"
+                )
 
     return [ShareLine(who=who(s), state=s.state) for s in shares]
 
@@ -423,16 +444,17 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         )
         for e in entries
     ]
-    coding_tool = None if deps.hub_address is None else CodingTool(address=deps.hub_address)
+    address = hub_address(deps.settings, actor.person.platform)
+    coding_tool = None if address is None else CodingTool(address=address)
     if not actor.admin or only is not None:
         return ConnectionList(connections=lines, coding_tool=coding_tool, note=note)
-    tenant_id = actor.person.tenant_id
+    tenant_id, platform = actor.person.tenant_id, actor.person.platform
     asked = await inbox.open_requests(deps.upstream.sessions, tenant_id)
     async with runtime.session_factory() as session:
         users = await platform_external_ids(
             session,
             tenant_id=tenant_id,
-            platform="discord",
+            platform=platform,
             account_ids={a.share.person_id for a in asked if a.share and a.share.person_id},
         )
     return ConnectionList(
@@ -445,14 +467,15 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
                 kind=a.request.kind,
                 detail=inbox.detail(
                     a,
-                    who=_discord(users.get(a.share.person_id))
+                    who=written(platform, users.get(a.share.person_id))
                     if a.share and a.share.person_id
                     else None,
                 ),
-                asked_by=_discord(
+                asked_by=written(
+                    platform,
                     a.request.requester_platform_user_id
-                    if a.request.requester_platform == "discord"
-                    else None
+                    if a.request.requester_platform == platform
+                    else None,
                 ),
             )
             for a in asked
@@ -493,7 +516,7 @@ async def show_connection_impl(
         changes_asked_for=(
             None if detail.requested_changes is None else words.CHANGES[detail.requested_changes]
         ),
-        shares=await _share_lines(runtime, conn.tenant_id, entry.shares),
+        shares=await _share_lines(runtime, conn.tenant_id, actor.person.platform, entry.shares),
         tools=[
             ToolLine(
                 name=t.name,
@@ -538,7 +561,7 @@ async def list_connection_calls_impl(
     return [
         CallLine(
             at=c.at.isoformat(timespec="minutes"),
-            who=_discord(c.platform_user_id),
+            who=written(actor.person.platform, c.platform_user_id),
             agent=calls.agent_label(c.agent_id, agent_names),
             connection=c.connection_key,
             tool=c.tool,
@@ -561,7 +584,9 @@ async def list_agent_shares_impl(
     found = await views.agent_shares(deps.upstream.sessions, actor.person.tenant_id, target)
     return AgentShareList(
         cannot_be_shared=found.refusal,
-        shares=await _share_lines(runtime, actor.person.tenant_id, found.shares),
+        shares=await _share_lines(
+            runtime, actor.person.tenant_id, actor.person.platform, found.shares
+        ),
     )
 
 
@@ -818,7 +843,7 @@ async def _agent_audience_impl(
 
 
 def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def list_connections(ctx: Context) -> ConnectionList:  # pyright: ignore[reportUnusedFunction]
         """List the connections you can use, each with its handle, status, how people sign in
         and what it may change. An admin also gets the requests waiting for a decision. A
@@ -826,24 +851,24 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         skills and knowledge."""
         return await list_connections_impl(runtime, await _auth(ctx))
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def show_connection(ctx: Context, connection: Handle) -> ConnectionDetail:  # pyright: ignore[reportUnusedFunction]
         """Show one connection: its settings, tools, skills and knowledge, and, to whoever
         manages it, who it is shared with and which agents hold it."""
         return await show_connection_impl(runtime, await _auth(ctx), connection)
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def list_connection_calls(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Annotated[str | None, Field(description="Only this connection.")] = None,
-        person: Annotated[str | None, Field(description="Only this person's Discord id.")] = None,
+        person: Annotated[str | None, Field(description="Only this person's user id.")] = None,
     ) -> list[CallLine]:
         """Admin only: the latest uses of connections, newest first, with the agent that made
         each (agent is empty for a person's own use, who is the person it was for) and whether
         it ran and why not."""
         return await list_connection_calls_impl(runtime, await _auth(ctx), connection, person)
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def list_agent_shares(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         agent: str,
@@ -855,7 +880,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             runtime, await _auth(ctx), agent, expected_ma_agent_id, origin_context_id
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def change_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -884,13 +909,13 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             paused=paused,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def remove_connection(ctx: Context, connection: Handle) -> str:  # pyright: ignore[reportUnusedFunction]
         """Remove a connection: it is taken from its agents and people's sign-ins to it are
         deleted. The person confirms on a card."""
         return await remove_connection_impl(runtime, await _auth(ctx), connection)
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def share_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -909,7 +934,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             space=space,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def unshare_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -927,7 +952,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             space=space,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def review_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -952,7 +977,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             skills=skills,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def give_connection_to_agent(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -980,7 +1005,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id=origin_context_id,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def take_connection_from_agent(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
@@ -998,7 +1023,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id=origin_context_id,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def decide_connection_request(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         requests: Annotated[
@@ -1017,7 +1042,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             runtime, await _auth(ctx), request_ids=requests, approve=approve, skills=skills
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def share_agent(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         agent: str,
@@ -1041,7 +1066,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id=origin_context_id,
         )
 
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool()
     async def unshare_agent(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         agent: str,

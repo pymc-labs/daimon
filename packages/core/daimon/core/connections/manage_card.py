@@ -27,6 +27,7 @@ from daimon.core.connections.model import (
     Refused,
     manages,
 )
+from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores import connections as store
@@ -144,6 +145,8 @@ class _Reading:
         if sent.everyone:
             said.append("everyone here")
         if sent.space is not None:
+            if self.platform not in SPACE_MEMBERS:
+                return Refused(NO_SPACE_MEMBERS)
             async with self.sessions() as session:
                 named = (await space_ids(session, tenant_id=self.tenant_id)).named
             if sent.space not in named:

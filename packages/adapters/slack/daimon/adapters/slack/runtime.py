@@ -16,6 +16,8 @@ from daimon.adapters.slack.output_delivery import NoticeKeys
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -75,6 +77,9 @@ class SlackRuntime:
     # last as long as the process, in a thread and in a private chat alike.
     notice_keys: NoticeKeys = field(default_factory=NoticeKeys)
     noticed_files: NoticedFiles = field(default_factory=NoticedFiles)
+    # Connections, made once so every press and card shares one; None where no encryption
+    # key is set.
+    connections: CallDeps | None = None
 
     @cached_property
     def fernet(self) -> MultiFernet:
@@ -242,6 +247,12 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
                 deployment_default=deployment_default,
                 mcp_token_probe=probe_bearer_token,
                 slack_http=slack_http,
+                connections=build_connection_deps(
+                    sessions=sm,
+                    client=anthropic,
+                    fernet=turn_deps.fernet,
+                    settings=settings,
+                ),
             )
         finally:
             await finish_cleanup(

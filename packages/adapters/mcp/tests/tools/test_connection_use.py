@@ -255,7 +255,22 @@ READ: dict[str, Any] = {"connection": "Tracker", "tool": "list_issues", "argumen
 async def scene(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> Scene:
-    turns = await agent_turns(committing_sessionmaker)
+    return await _scene(committing_sessionmaker, monkeypatch, "discord")
+
+
+@pytest.fixture
+async def slack_scene(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> Scene:
+    return await _scene(committing_sessionmaker, monkeypatch, "slack")
+
+
+async def _scene(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+) -> Scene:
+    turns = await agent_turns(committing_sessionmaker, platform=platform)
     server = Server(["create_issue", "list_issues"])
     server.unmarked = {"create_issue"}
     scene = Scene(turns, server)
@@ -936,6 +951,22 @@ async def test_people_from_outside_read_only_what_an_admin_allowed_there(scene: 
     with pytest.raises(ToolError):
         await scene.call("make_change", CHANGE | {"connection": "tickets"}, identity=held)
     assert scene.server.called == ["list_issues"], "nobody there can approve a change"
+
+
+async def test_on_slack_a_person_uses_their_connections_and_a_shared_channel_is_held(
+    slack_scene: Scene,
+) -> None:
+    """The tools are not hidden from a Slack turn, and the room rules are the core's."""
+    scene = slack_scene
+    await scene.turns.turn()
+    await scene.allow(platform="slack")
+    assert "Tracker" in await scene.call("what_can_i_use"), "in a private chat, their own"
+    assert await scene.call("use_tool", READ) == "ran list_issues"
+    await scene.turns.turn(dm=False, shared_channel=True)
+    held = scene.identity(hold=TurnHold(platform="slack", channel_id="C1", client=False))
+    assert "Tracker" not in await scene.call("what_can_i_use", identity=held)
+    with pytest.raises(ToolError):
+        await scene.call("use_tool", READ, identity=held)
 
 
 async def _refusal(scene: Scene, name: str, sent: dict[str, Any]) -> str:

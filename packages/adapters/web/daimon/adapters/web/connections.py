@@ -494,7 +494,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             connections=[known.row(e) for e in entries],
             pending=pending,
             signed_servers=list(views.signed_servers(call_deps, actor)),
-            hub_address=call_deps.hub_address,
+            hub_address=connection_deps.hub_address(call_deps.settings, actor.person.platform),
         )
 
     @router.post(base, status_code=201)

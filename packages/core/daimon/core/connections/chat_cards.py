@@ -462,7 +462,7 @@ async def _tell_share(
     if user is None or name is None:
         log.info("connection.share_not_told", share_id=str(share.id), reached=user is not None)
         return 0
-    card = shared_card(name, agent=agent is not None, address=hub_address(settings))
+    card = shared_card(name, agent=agent is not None, address=hub_address(settings, platform))
     try:
         return int(await send(tenant_id, user, card) is not None)
     except Exception as err:
