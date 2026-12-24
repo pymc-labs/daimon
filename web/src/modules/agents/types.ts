@@ -20,9 +20,6 @@ export type McpServer = {
   key: string
   name: string
   url: string
-  auth: "oauth" | "token" | "none"
-  /** `agent_mcp_credentials`: stored once per agent, mirrored into each caller's vault. */
-  credential: "connected" | "missing" | "expired" | null
   tools: McpTool[]
   /** False when the server's own tool list could not be read for this viewer. */
   listed?: boolean

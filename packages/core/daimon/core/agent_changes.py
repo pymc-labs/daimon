@@ -138,7 +138,6 @@ def change_effect(key: str, *, backend: Backend) -> Effect:
 
 
 _RULE_LABELS = {"allow": "Allow", "ask": "Ask", "deny": "Deny"}
-_AUTH_LABELS = {"oauth": "OAuth", "token": "Token", "none": "None"}
 
 
 def _model_label(config: AgentConfigDoc) -> str:
@@ -164,15 +163,6 @@ def _diff_servers(a: list[McpServer], b: list[McpServer], add: Callable[..., Non
             continue
         if old.url != server.url:
             add(f"mcp:{key}/url", node, f"{server.name} URL", "edit", old.url, server.url)
-        if old.auth != server.auth:
-            add(
-                f"mcp:{key}/auth",
-                node,
-                f"{server.name} sign-in",
-                "edit",
-                _AUTH_LABELS[old.auth],
-                _AUTH_LABELS[server.auth],
-            )
         old_rules = {tool.name: tool.rule for tool in old.tools}
         for tool in server.tools:
             # A tool the old config did not list ran under the default, allow.
@@ -307,7 +297,7 @@ def unsupported(
     `offered` is the efforts the target model takes; None reads its provider's."""
     for change in changes:
         head = change.key.split(":", 1)[0]
-        if head in ("name", "avatar") or change.key.endswith("/auth"):
+        if head in ("name", "avatar"):
             return f"{change.label} can't be changed here yet. Nothing was saved."
     if b.model.backend != DEFAULT_BACKEND:
         if b.model.speed != "standard":
@@ -418,23 +408,18 @@ def rule_changes(changes: list[Change]) -> list[tuple[str, str]]:
         if not change.key.startswith("mcp:"):
             continue
         server, _sep, tool = change.key.removeprefix("mcp:").partition("/")
-        if tool and tool not in ("url", "auth"):
+        if tool and tool != "url":
             out.append((server, tool))
     return out
 
 
 def revert_target(current: AgentConfigDoc, old: AgentConfigDoc) -> AgentConfigDoc:
-    """``old`` as a revert writes it: name, face, places and sign-in stay as they are. Pure."""
-    auth = {server.key: server.auth for server in current.mcp_servers}
+    """``old`` as a revert writes it: name, face and places stay as they are. Pure."""
     return old.model_copy(
         update={
             "name": current.name,
             "avatar": current.avatar,
             "places": current.places,
-            "mcp_servers": [
-                server.model_copy(update={"auth": auth.get(server.key, server.auth)})
-                for server in old.mcp_servers
-            ],
         }
     )
 

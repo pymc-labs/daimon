@@ -534,7 +534,7 @@ def _free_relay_keys(name: str, taken: set[str]) -> Iterator[str]:
 
 def _with_server(config: AgentConfigDoc, key: str, url: str) -> AgentConfigDoc:
     """`config` with an MCP server at `url`, keyed `key`. Pure."""
-    server = McpServer(key=key, name=key, url=url, auth="none", credential=None, tools=[])
+    server = McpServer(key=key, name=key, url=url, tools=[])
     return config.model_copy(update={"mcp_servers": [*config.mcp_servers, server]})
 
 

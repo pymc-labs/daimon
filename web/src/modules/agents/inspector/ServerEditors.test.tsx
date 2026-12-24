@@ -6,7 +6,7 @@ import type { Agent, AgentConfig, McpServer } from "../types"
 import { ServerEditor } from "./ServerEditors"
 
 const server: McpServer = {
-  key: "notes", name: "Notes", url: "https://notes.example.com/mcp", auth: "token", credential: "connected",
+  key: "notes", name: "Notes", url: "https://notes.example.com/mcp",
   tools: [{ name: "search", description: "Find notes", effect: "read", rule: "allow" }, { name: "save", description: "Save a note", effect: "write", rule: "ask" }],
 }
 const show = (details: boolean, ro = false) => {

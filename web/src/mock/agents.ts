@@ -109,7 +109,7 @@ const skill = (id: string) => clone(SKILLS.find((s) => s.skill_id === id)!)
 
 const SERVERS: Record<string, McpServer> = {
   almanac: {
-    key: "almanac", name: "Almanac", url: "https://almanac.example.com/mcp", auth: "oauth", credential: "connected",
+    key: "almanac", name: "Almanac", url: "https://almanac.example.com/mcp",
     tools: [
       { name: "search", description: "Search documents, tables and briefs", effect: "read", rule: "allow" },
       { name: "ask", description: "Ask the librarian a question", effect: "read", rule: "allow" },
@@ -119,7 +119,7 @@ const SERVERS: Record<string, McpServer> = {
     ],
   },
   github: {
-    key: "github", name: "GitHub", url: "https://api.githubcopilot.com/mcp/", auth: "token", credential: "connected",
+    key: "github", name: "GitHub", url: "https://api.githubcopilot.com/mcp/",
     tools: [
       { name: "get_pull_request", description: "Read a pull request and its diff", effect: "read", rule: "allow" },
       { name: "list_files", description: "List changed files", effect: "read", rule: "allow" },
@@ -128,7 +128,7 @@ const SERVERS: Record<string, McpServer> = {
     ],
   },
   daimon: {
-    key: "daimon", name: "Daimon", url: "https://daimon.example.com/mcp", auth: "none", credential: null,
+    key: "daimon", name: "Daimon", url: "https://daimon.example.com/mcp",
     tools: [
       { name: "read_thread", description: "Read a thread the agent is in", effect: "read", rule: "allow" },
       { name: "schedule_routine", description: "Schedule a routine", effect: "write", rule: "ask" },
@@ -158,7 +158,6 @@ function effectOf(axis: Axis, backend: Backend): Effect {
 }
 
 const RULE = { allow: "Allow", ask: "Ask", deny: "Deny" }
-const AUTH = { oauth: "OAuth", token: "Token", none: "None" }
 
 /** Every difference from `a` to `b`, tagged with when it reaches conversations. */
 export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
@@ -194,7 +193,6 @@ export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
     const o = ma.get(k)
     if (!o) { add({ key: `mcp:${k}`, node: `mcp:${k}`, label: `${m.name} server`, kind: "add", after: m.url }, "mutable"); continue }
     if (o.url !== m.url) add({ key: `mcp:${k}/url`, node: `mcp:${k}`, label: `${m.name} URL`, kind: "edit", before: o.url, after: m.url }, "mutable")
-    if (o.auth !== m.auth) add({ key: `mcp:${k}/auth`, node: `mcp:${k}`, label: `${m.name} sign-in`, kind: "edit", before: AUTH[o.auth], after: AUTH[m.auth] }, "mutable")
     for (const t of m.tools) {
       const ot = o.tools.find((x) => x.name === t.name)
       if (ot && ot.rule !== t.rule) add({ key: `mcp:${k}/${t.name}`, node: `mcp:${k}`, label: `${m.name} ${t.name}`, kind: "edit", before: RULE[ot.rule], after: RULE[t.rule] }, "mutable")
@@ -350,7 +348,7 @@ const current = (r: Rec) => r.versions.at(-1)!
 /** Strip what this viewer may not read: prompt, credentials, reach detail. */
 function redact(c: AgentConfig, full: boolean): AgentConfig {
   if (full) return c
-  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
+  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "" })) }
 }
 
 /** Agents with the data-server node attached. */

@@ -90,7 +90,7 @@ describe("Canvas Connections card", () => {
   })
 
   it("keeps a server still in the definition as a card with no editing in it", async () => {
-    show(true, { mcp_servers: [{ key: "notes", name: "Notes", url: "https://notes.example.com/mcp", auth: "none", credential: null, tools: [{ name: "search", description: "", effect: "read", rule: "allow" }] }] })
+    show(true, { mcp_servers: [{ key: "notes", name: "Notes", url: "https://notes.example.com/mcp", tools: [{ name: "search", description: "", effect: "read", rule: "allow" }] }] })
     expect(await screen.findByLabelText("Notes")).toHaveTextContent("search")
     expect(screen.queryByText("Add server")).toBeNull()
   })
@@ -98,7 +98,7 @@ describe("Canvas Connections card", () => {
 
 describe("Canvas card fold", () => {
   const tools = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, description: "", effect: "read", rule: "allow" }))
-  const big = { mcp_servers: [{ key: "big", name: "Big", url: "https://mcp.example.com", auth: "token", credential: "connected", tools }] }
+  const big = { mcp_servers: [{ key: "big", name: "Big", url: "https://mcp.example.com", tools }] }
 
   beforeEach(() => {
     // jsdom has no layout: rows are 32px and stack, a card body is as tall as its rows, and card bodies
