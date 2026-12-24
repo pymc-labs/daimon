@@ -25,7 +25,7 @@ const open: Connection = {
 
 const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
 
-function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open, calls: ConnectionCall[] = [], asked?: object) {
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/connections", one: Connection = open, calls: ConnectionCall[] = [], asked?: object) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
@@ -79,7 +79,7 @@ describe("Connections", () => {
 
   it("asks for the key after the answer, takes it once, and shows a refusal beside it", async () => {
     const asked = { headline: "Connect Bugs?", facts: ["bugs.example.com"], buttons: answers, needs: "key", chat: "c1" }
-    const at = "/integrations/mcp?request=q1"
+    const at = "/integrations/connections?request=q1"
     show(["connections.use"], [], list, at, open, [], asked)
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("bugs.example.com")).toBeInTheDocument()
@@ -103,7 +103,7 @@ describe("Connections", () => {
     const tab = { opener: {}, location: { href: "" }, close: vi.fn() }
     vi.spyOn(window, "open").mockReturnValueOnce(tab as never)
     vi.mocked(api.post).mockResolvedValueOnce({ link: "https://daimon.example.com/sign-in" } as never)
-    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], { headline: "Connect Bugs?", facts: [], buttons: answers, needs: "sign_in", chat: null })
+    show(["connections.use"], [], list, "/integrations/connections?request=q1", open, [], { headline: "Connect Bugs?", facts: [], buttons: answers, needs: "sign_in", chat: null })
     await userEvent.click(await screen.findByRole("button", { name: "For everyone here" }))
     expect(tab.location.href).toBe("https://daimon.example.com/sign-in")
     expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { choice: "everyone" })
@@ -113,11 +113,11 @@ describe("Connections", () => {
     const tab = vi.spyOn(window, "open")
     vi.mocked(api.post).mockResolvedValue({ link: null } as never)
     const card = { headline: "The shared key for Bugs", facts: [], buttons: [{ label: "Enter it privately", choice: null }], needs: "key", chat: null }
-    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], card)
+    show(["connections.use"], [], list, "/integrations/connections?request=q1", open, [], card)
     await userEvent.type(await screen.findByLabelText("Key"), "k-2{Enter}")
     expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { choice: null, key: "k-2" })
     cleanup()
-    show(["connections.use"], [], list, "/integrations/mcp?request=q2", open, [], { ...card, buttons: answers })
+    show(["connections.use"], [], list, "/integrations/connections?request=q2", open, [], { ...card, buttons: answers })
     await userEvent.click(await screen.findByRole("button", { name: "Cancel" }))
     expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q2", { choice: "cancel" })
     expect(tab).not.toHaveBeenCalled()
@@ -125,7 +125,7 @@ describe("Connections", () => {
 
   it("approves a request from the open connection", async () => {
     vi.mocked(api.post).mockResolvedValue(undefined as never)
-    show(["integrations.view", "integrations.manage", "connections.use"], [request], list, "/integrations/mcp?connection=docs")
+    show(["integrations.view", "integrations.manage", "connections.use"], [request], list, "/integrations/connections?connection=docs")
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
     expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true })
@@ -133,7 +133,7 @@ describe("Connections", () => {
 
   it("approves a first share in one press, and takes the other skills choice from the menu", async () => {
     vi.mocked(api.post).mockResolvedValue(undefined as never)
-    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, first_share: true }], list, "/integrations/mcp?connection=docs")
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, first_share: true }], list, "/integrations/connections?connection=docs")
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
     expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "review" })
@@ -155,7 +155,7 @@ describe("Connections", () => {
       tool("delete_page", { suggested: "none" }), tool("add_page", { suggested: "ask" }), tool("get_page", { kind: "read", level: "full" }),
       tool("Server instructions", { kind: "read", level: "full", instructions: true }),
     ]
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, tools })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, tools })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByRole("combobox", { name: "delete_page level" })).toHaveTextContent("No access")
     expect(within(panel).getByRole("combobox", { name: "add_page level" })).toHaveTextContent("Ask first")
@@ -175,7 +175,7 @@ describe("Connections", () => {
       tool("get_page", { kind: "read", level: "ask" }), tool("get_user", { kind: "read", level: "full" }),
       tool("send_mail", { level: "none", highest: "ask" }),
     ]
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, tools })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, tools })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByRole("combobox", { name: "Reads level" })).toHaveTextContent("Mixed")
     expect(within(panel).getByRole("combobox", { name: "Changes things level" })).toHaveTextContent("No access")
@@ -189,7 +189,7 @@ describe("Connections", () => {
 
   it("leaves out a level a tool cannot have and says that it always asks a person, and where it works only in chat", async () => {
     const tools = [tool("send_mail", { level: "ask", highest: "ask" }), tool("read_inbox", { kind: "read", level: "full", chat_only: true })]
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, tools })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, tools })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("Always asks a person")).toBeInTheDocument()
     expect(within(panel).getAllByText("Always asks a person")).toHaveLength(1)
@@ -200,7 +200,7 @@ describe("Connections", () => {
   })
 
   it("only says a tool's level to someone who may not set it", async () => {
-    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: false, outside: false }, tools: [tool("add_page", { level: "ask" })] })
+    show(["connections.use"], [], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, review: false, outside: false }, tools: [tool("add_page", { level: "ask" })] })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("Ask first")).toBeInTheDocument()
     expect(within(panel).getByText("Changes things")).toBeInTheDocument()
@@ -208,7 +208,7 @@ describe("Connections", () => {
   })
 
   it("says a connection is not set up any more and offers nothing", async () => {
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, status: "withdrawn", can: rights, tools: [tool("add_page", { level: "ask" })] })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, status: "withdrawn", can: rights, tools: [tool("add_page", { level: "ask" })] })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("Docs search is not set up any more. Ask whoever runs Daimon.")).toBeInTheDocument()
     for (const name of ["Share", "Pause"]) expect(within(panel).queryByRole("button", { name })).not.toBeInTheDocument()
@@ -218,27 +218,27 @@ describe("Connections", () => {
   })
 
   it("says the operator still has to open a connection kept to Spaces, once it has one", async () => {
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, spaces_only: true, can: rights, spaces: [{ id: "s1", name: "Finance" }], shares: [{ id: "x", audience: "space", person: null, space: { id: "s1", name: "Finance" }, state: "approved" }] })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, spaces_only: true, can: rights, spaces: [{ id: "s1", name: "Finance" }], shares: [{ id: "x", audience: "space", person: null, space: { id: "s1", name: "Finance" }, state: "approved" }] })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("The operator still has to open this on the server")).toBeInTheDocument()
     cleanup()
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, spaces_only: false, can: rights })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, spaces_only: false, can: rights })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
     expect(screen.queryByText(/operator still has/)).not.toBeInTheDocument()
   })
 
   it("lets an admin open a connection everyone has to people from outside, and nobody else", async () => {
     vi.mocked(api.put).mockResolvedValue({ outside: true } as never)
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, everyone: true, can: { ...rights, outside: true } })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, everyone: true, can: { ...rights, outside: true } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("switch", { name: "People from outside" }))
     expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/outside", { outside: true })
     cleanup()
-    show(manage, [], list, "/integrations/mcp?connection=docs", { ...open, everyone: false, can: { ...rights, outside: true } })
+    show(manage, [], list, "/integrations/connections?connection=docs", { ...open, everyone: false, can: { ...rights, outside: true } })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
     expect(screen.queryByRole("switch")).not.toBeInTheDocument()
     cleanup()
-    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, everyone: true, can: { ...rights, outside: false } })
+    show(["connections.use"], [], list, "/integrations/connections?connection=docs", { ...open, everyone: true, can: { ...rights, outside: false } })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
     expect(screen.queryByRole("switch")).not.toBeInTheDocument()
   })
@@ -246,7 +246,7 @@ describe("Connections", () => {
   it("shows what a Space has in one list, its own connections and the ones everyone has", async () => {
     const fin = { id: "s1", name: "Finance" }
     const data = { ...list, connections: [{ ...row("a", "Ledger"), spaces: [fin] }, { ...row("b", "Wiki"), everyone: true }, { ...row("c", "Mail"), spaces: [{ id: "s2", name: "Sales" }] }] }
-    show(["connections.use"], [], data, "/integrations/mcp?space=s1")
+    show(["connections.use"], [], data, "/integrations/connections?space=s1")
     expect(await screen.findByText("Ledger")).toBeInTheDocument()
     expect(screen.getByText("Wiki")).toBeInTheDocument()
     expect(screen.queryByText("Mail")).not.toBeInTheDocument()
@@ -254,7 +254,7 @@ describe("Connections", () => {
 
   it("does not offer a share to the person who added the connection", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: false, outside: false } })
+    show(["connections.use"], [], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, review: false, outside: false } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
@@ -264,7 +264,7 @@ describe("Connections", () => {
   it("offers only Spaces for a connection that is shared with Spaces alone", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     people.spaces = [{ id: "s1", name: "Finance" }]
-    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, spaces_only: true, can: { edit: true, resume: true, review: true, outside: false } })
+    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/connections?connection=docs", { ...open, spaces_only: true, can: { edit: true, resume: true, review: true, outside: false } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Finance")).toBeInTheDocument()
@@ -279,7 +279,7 @@ describe("Connections", () => {
       id, at, tool: `tool_${id}`, outcome: "ran", reason: null,
       person: person ? { id: "p", name: person } : null, agent: agent ? { id: agent === "Deleted agent" ? "" : "ag1", name: agent, avatar: null } : null,
     })
-    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: true, outside: false } },
+    show(["integrations.view", "integrations.manage", "connections.use"], [], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, review: true, outside: false } },
       [call("a", "Sam", "Analyst"), call("b", null, "Analyst"), call("c", "Sam", null), call("d", "Sam", "Deleted agent")])
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findAllByText("for")).toHaveLength(2)
@@ -288,9 +288,16 @@ describe("Connections", () => {
     expect(within(panel).getByText("Deleted agent")).toBeInTheDocument()
   })
 
-  it("keeps the tab as Tool servers with the feature off", async () => {
-    show(["integrations.view"])
-    expect(await screen.findByRole("link", { name: "Tool servers" })).toBeInTheDocument()
-    expect(screen.queryByText("Add connection")).not.toBeInTheDocument()
+  it("leaves the tab out with the feature off", async () => {
+    show(["integrations.view"], [], list, "/integrations")
+    expect(await screen.findByRole("link", { name: "GitHub" })).toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "Connections" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "Tool servers" })).not.toBeInTheDocument()
+  })
+
+  it("moves the old tool servers address to Connections and keeps what it opens", async () => {
+    show(["connections.use"], [], list, "/integrations/mcp?connection=docs")
+    expect(await screen.findByRole("dialog")).toBeInTheDocument()
+    expect(api.get).toHaveBeenCalledWith("/api/integrations/connections/docs")
   })
 })

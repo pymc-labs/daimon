@@ -17,13 +17,12 @@ import { AddConnection } from "./AddConnection"
 import { ConnectionPanel } from "./ConnectionPanel"
 import { BASE, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
 import { StatusPill } from "./connection-bits"
-import { Mcp } from "./Mcp"
 import { RequestPanel } from "./RequestPanel"
 import { Requests } from "./Requests"
 import { Section } from "./shared"
 import type { ConnectionRow, Connections as Data } from "./types"
 
-/** Outside servers of tools, skills and knowledge linked to the workspace, then the servers behind each agent. */
+/** Outside servers of tools, skills and knowledge linked to the workspace. */
 export function Connections() {
   const can = useCan()
   const q = useQuery({ queryKey: KEY, queryFn: () => api.get<Data>(BASE) })
@@ -33,7 +32,6 @@ export function Connections() {
       <Section title="Connections" aside={q.data?.hub_address && <CodingToolAddress address={q.data.hub_address} />}>
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>
-      {can("integrations.view") && <Section title="Agent servers"><Mcp /></Section>}
       <Drawer param="request" title="Connection">{(id) => <RequestPanel key={id} id={id} />}</Drawer>
     </>
   )

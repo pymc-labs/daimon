@@ -18,16 +18,6 @@ export type Github = {
   trouble: { kind: "push" | "installation"; subject: string; attempts: number; error: string; at: string }[]
 }
 
-export type McpServer = {
-  id: string
-  name: string
-  url: string
-  agents: { id: string; name: string; shared: boolean; signed_in: number }[]
-  signed_in: number
-}
-export type Mcp = { servers: McpServer[] }
-export type McpExpiry = { complete: boolean; servers: { id: string; expired: number; people: string[] }[] }
-
 export type Scope = { id: string; label: string }
 export type ApiToken = { id: string; label: string | null; scopes: string[]; created_at: string; expires_at: string | null }
 export type Tokens = { configured: boolean; scopes: Scope[]; days: number; tokens: ApiToken[] }
