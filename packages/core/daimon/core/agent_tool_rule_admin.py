@@ -13,7 +13,9 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores import connections as connection_store
 from pydantic import BaseModel, ConfigDict
 
 _OFF = "Tool rules are off on this install."
@@ -27,6 +29,15 @@ class AgentRule(BaseModel):
     scope: store.Scope
     revision: int
     active: bool
+
+
+class RuleChoice(BaseModel):
+    """A tool a rule can name, `connection/tool`, with the words a person picks it by."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tool: str
+    label: str
 
 
 def _doc(row: store.AgentToolRule, *, active: bool) -> AgentRule:
@@ -51,6 +62,24 @@ async def list_agent_rules(
             for r in rows
             if r.channel_id is None
         ]
+
+
+async def connection_choices(deps: AgentEditDeps, *, actor: AgentActor) -> list[RuleChoice]:
+    """The tools of the workspace's connections a rule can name: those an admin let run."""
+    require_admin(actor, "Tool rules")
+    async with deps.session_factory() as session:
+        found: list[RuleChoice] = []
+        for conn in await connection_store.list_connections(session, tenant_id=actor.tenant_id):
+            if conn.withdrawn:
+                continue
+            tools = await connection_store.list_tools(
+                session, tenant_id=actor.tenant_id, connection_id=conn.id
+            )
+            names = sorted(
+                {t.name for t in tools if t.level in ("ask", "full") and t.name != INSTRUCTIONS}
+            )
+            found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
+        return found
 
 
 async def set_agent_rule(
