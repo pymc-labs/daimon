@@ -156,6 +156,7 @@ from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_preparation_failed,
 )
+from daimon.core.continuity.private_chats import dispatch_private_continuations
 from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.continuity.watch_notices import poll_watch_notices
@@ -4708,6 +4709,7 @@ class DaimonBot(commands.Bot):
         if self.draining:
             return True
         if wake.thread_id.startswith(DM_SCOPE_PREFIX):
+            self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)
         if wake.thread_id.startswith(CHANNEL_SCOPE_PREFIX):
             return await self._open_scope_timers(wake, run_timer=self._run_channel_timer)
@@ -4755,6 +4757,31 @@ class DaimonBot(commands.Bot):
         )
         return True
 
+    async def _go_on_in_private(self, wake: WakeThread) -> None:
+        """Run what an answered request card lets go on in a private chat."""
+        from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+
+        cog = self.get_cog("DirectMessageCog")
+        if not isinstance(cog, DirectMessageCog):
+            return
+
+        async def tell(row: TaskContinuationRow, text: str) -> None:
+            user_id = int(row.requester_external_user_id)
+            user = self.get_user(user_id) or await self.fetch_user(user_id)
+            await user.send(view=notice_card(text), allowed_mentions=discord.AllowedMentions.none())
+
+        await dispatch_private_continuations(
+            self.runtime.sessionmaker,
+            self.runtime.anthropic,
+            tenant_id=wake.tenant_id,
+            platform="discord",
+            scope_id=wake.thread_id,
+            run_turn=cog.go_on,
+            sent_at=lambda i: discord.utils.snowflake_time(int(i)) if i.isdigit() else None,
+            tell=tell,
+            dispatch_errors=(discord.HTTPException,),
+        )
+
     async def _open_scope_timers(
         self, wake: WakeThread, *, run_timer: RunScopeTimer | None = None
     ) -> bool:
@@ -4774,8 +4801,10 @@ class DaimonBot(commands.Bot):
             now=datetime.now(UTC),
         )
         for row in rows:
+            if row.reason == "private_input_applied" and row.thread_id.startswith(DM_SCOPE_PREFIX):
+                continue  # `_go_on_in_private` runs it.
             if row.reason != "timer":
-                # Nothing but timers runs in a private scope; never leave one listed forever.
+                # Nothing else runs in a private scope; never leave one listed forever.
                 claim = await claim_wake(
                     self.runtime.sessionmaker,
                     idempotency_key=row.idempotency_key,
