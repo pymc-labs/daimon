@@ -5,7 +5,7 @@ server (`aud`), the person (`sub`) and their workspace (`ws`), and the nil agent
 shape `caller_claims` builds for no caller it knows, so it can never pass for an agent's token.
 It carries no `chat` claim, no place and no routine.
 
-Only an operator entry that is a signed server and has opted in (`direct_calls`) is ever
+Only a signed server the operator declared a `connection` is ever
 signed for, and only for a workspace the entry allows. The address is the operator's own, so it
 may be private: the pinning that member-added addresses get (`mcp_tool_session`) does not apply,
 and `SignedTransport` instead sends only to the entry's own origin.
@@ -48,8 +48,8 @@ class DirectCallRefused(Exception):
 def direct_claims(server: SignedIdentityServer, person: Person) -> IdentityClaims:
     """The claims of one direct call, or `DirectCallRefused`.
 
-    Refused unless the entry is a signed server with `direct_calls` and, when it names
-    workspaces, the person's own is one of them. A person with no workspace is refused:
+    Refused unless the entry is a signed server that is a `connection`, and the person's own
+    workspace is one it names. A person with no workspace is refused:
     their token could not say where they are.
     """
     workspace = (
@@ -57,9 +57,9 @@ def direct_claims(server: SignedIdentityServer, person: Person) -> IdentityClaim
     )
     if (
         server.auth != "signed"
-        or not server.direct_calls
+        or not server.connection
         or workspace is None
-        or (server.workspaces is not None and workspace not in server.workspaces)
+        or workspace not in (server.workspaces or ())
     ):
         raise DirectCallRefused(NO_DIRECT_CALLS)
     return IdentityClaims(

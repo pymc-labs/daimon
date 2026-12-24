@@ -20,6 +20,7 @@ from daimon.core.connections import review
 from daimon.core.connections.agent_safety import safety_of
 from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn, pick
 from daimon.core.connections.decide import decide_call
+from daimon.core.connections.declared import within
 from daimon.core.connections.model import Level, Offered, Refused
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
@@ -144,9 +145,10 @@ def behind_of(
         name, sent = str(call.input.get("tool") or ""), call.input.get("arguments")
         arguments = cast("dict[str, object]", sent) if isinstance(sent, dict) else {}
         async with sm() as session:
-            rows = await store.list_tools(
+            noted = await store.list_tools(
                 session, tenant_id=turn.place.tenant_id, connection_id=reach.connection.id
             )
+        rows = within(settings.mcp_identity, reach.connection, noted)
         had = [row for row in review.usable(reach, rows) if row.name == name]
         tool: Offered | None = None
         if had or any(row.name == name for row in rows):

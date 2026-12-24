@@ -17,12 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 
 
-def connection(
-    *,
-    paused: bool = False,
-    skills: str = "review",
-    added_by: uuid.UUID | None = None,
-) -> ConnectionRow:
+def connection(**fields: object) -> ConnectionRow:
     return ConnectionRow.model_validate(
         {
             "id": uuid.uuid4(),
@@ -33,11 +28,12 @@ def connection(
             "sign_in": "none",
             "signed_server": None,
             "key_ciphertext": None,
-            "skills": skills,
-            "paused": paused,
-            "added_by": added_by,
+            "skills": "review",
+            "paused": False,
+            "added_by": None,
             "created_at": NOW,
         }
+        | fields
     )
 
 

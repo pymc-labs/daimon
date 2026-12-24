@@ -21,8 +21,9 @@
   reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
-  ([Connections](docs/connections.md)). An operator opens a signed server to
-  connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential
+  ([Connections](docs/connections.md)). An operator makes a signed server a
+  connection with `connection` in `DAIMON_MCP_IDENTITY__SERVERS`; a company data server
+  is one, and is shared only with Spaces. The credential
   form's check accepts the `connect` and `connection_sign_in` kinds.
   Approval cards for OpenAI and Gemini agents now also show in the web app's chat.
   Once connections are on, capture the tool catalogues of OpenAI and Gemini agents again,

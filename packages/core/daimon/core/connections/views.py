@@ -16,9 +16,10 @@ from datetime import datetime
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review
-from daimon.core.connections.access import reachable, shareable_agent, spaces_of
+from daimon.core.connections.access import list_shares, reachable, shareable_agent, spaces_of
 from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.declared import within
 from daimon.core.connections.model import (
     Actor,
     Offered,
@@ -29,7 +30,6 @@ from daimon.core.connections.model import (
     may_resume,
 )
 from daimon.core.connections.requests import ConnectionStatus, status
-from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
@@ -119,7 +119,7 @@ async def listing(
         reach = {r.connection.id for r in await reachable(sessions, person, now=now)}
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
-        shares = await store.list_shares(session, tenant_id=person.tenant_id)
+        shares = await list_shares(session, tenant_id=person.tenant_id)
         entries: list[Entry] = []
         for conn in connections:
             if (reach is not None and conn.id not in reach) or not (
@@ -226,7 +226,8 @@ async def detail(
     """One connection's screen, or None when there is none or the reader neither manages nor
     reaches it. Where the reader reaches it the server is asked first, so tools, skills and
     knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
-    An admin who does not reach it sees them as last noted, and the server is not asked.
+    An admin who does not reach it sees them as last noted, and the server is not asked; but one
+    that nobody added has nobody to try it out, so it is asked as that admin, for its tools only.
 
     An agent that shows it `in_room` shows what anyone there may see. `unasked` says why it may
     not use the connection now: then the server is not asked either, and `note` says that."""
@@ -255,12 +256,16 @@ async def detail(
             calls.list_knowledge(deps, person, reach),
         )
         note = _asked_note(conn, offered, visible, knowledge)
+    elif reach is None and conn.added_by is None and actor.admin and not conn.withdrawn:
+        offered = await calls.list_tools(deps, person, Reach(conn, tester=False))
+        note = _asked_note(conn, offered)
     signed_in = await _signed_in(deps, person, conn, asked=unasked is None)
 
     async with sessions() as session:
         tenant_id = conn.tenant_id
-        shares = await store.list_shares(session, tenant_id=tenant_id)
-        tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+        shares = await list_shares(session, tenant_id=tenant_id)
+        rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+        tools = within(deps.upstream.identity, conn, rows)
         skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
     shared = any(s.connection_id == conn.id and s.state == "approved" for s in shares)
     return Detail(
@@ -274,22 +279,6 @@ async def detail(
         can_review=actor.admin,
         note=note,
     )
-
-
-def signed_servers(deps: CallDeps, actor: Actor) -> tuple[str, ...]:
-    """The operator's signed servers this admin may pick for a connection; none for anyone
-    else. A server shows only where the operator opened it to direct calls from the admin's
-    workspace."""
-    if not actor.admin:
-        return ()
-    found: list[str] = []
-    for server in deps.upstream.identity.ordinary_servers:
-        try:
-            direct_claims(server, actor.person)
-        except DirectCallRefused:
-            continue
-        found.append(server.name)
-    return tuple(found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,5 +351,4 @@ __all__ = [
     "audience_options",
     "detail",
     "listing",
-    "signed_servers",
 ]

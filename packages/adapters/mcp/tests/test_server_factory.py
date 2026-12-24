@@ -18,6 +18,9 @@ from daimon.core.config import (
     SignedIdentityServer,
 )
 from daimon.core.errors import BootstrapError
+from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.stores.connections import list_connections
+from daimon.testing.factories import make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -119,6 +122,34 @@ def test_factory_requires_a_key_for_every_bearer_server() -> None:
     )
     with pytest.raises(BootstrapError, match="BEARERS needs a key for bearer servers: tools"):
         create_mcp_app(settings=settings)
+
+
+async def test_a_start_makes_the_connections_the_settings_declare(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, workspace_id="g-start")
+    settings = _settings(
+        jwt_secret=SecretStr("a" * 32),
+        public_url=HttpUrl("https://x/mcp"),
+    )
+    settings.mcp_identity = McpIdentitySettings(
+        signing_key=SecretStr(encode_seed(generate_signing_key())),
+        servers=[
+            SignedIdentityServer(
+                name="team-pack",
+                url="https://pack.example.test/mcp",
+                issuer="daimon-test",
+                audience="https://pack.example.test",
+                workspaces=frozenset({"discord:g-start"}),
+                connection=True,
+            )
+        ],
+    )
+    app = create_mcp_app(settings=settings, sessionmaker=committing_sessionmaker)
+    async with app.router.lifespan_context(app), committing_sessionmaker() as session:
+        (conn,) = await list_connections(session, tenant_id=tenant.id)
+    assert (conn.signed_server, conn.added_by) == ("team-pack", None)
 
 
 def test_factory_accepts_valid_settings() -> None:

@@ -23,7 +23,7 @@ If someone already added the address, Daimon says so to those who have the conne
 A coding tool adds a connection for the person alone, without a card.
 
 <!-- knowledge: web -->
-In the web app, open Integrations, then Connections, press **Add connection** and choose the sign-in. Only there can an admin add a server that Daimon signs calls to.
+In the web app, open Integrations, then Connections, press **Add connection** and choose the sign-in.
 <!-- /knowledge -->
 
 In chat, a card asks the person before the agent manages connections: before it changes, removes, shares or reviews one, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves. One press covers one request, with everything it names. Taking a share back asks nothing. If the connection was replaced after the card was shown, nothing is done.
@@ -35,13 +35,15 @@ People sign in to a server in one of these ways:
 | None | The server asks for nothing. | Anyone |
 | Shared key | Everyone uses one key, saved with the connection. | Anyone |
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
-| Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
+| Signed by Daimon | Daimon signs each call with the person who makes it. | An operator |
 
 A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
-An admin picks a signed server from those an operator opened to people's coding tools. An operator opens one with `direct_calls` in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). Set `workspaces` on the entry too: without it, an admin of any workspace can add the server. [Let a server verify who is calling](mcp-servers.md#let-a-server-verify-who-is-calling) explains signed servers.
+An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names, at the next start of the MCP service. A company data server always is one. Admins review its tools and share it: until then nobody can use it. Without its entry nobody reaches it, and its shares and reviews stay for when the entry returns. Nobody can add another connection with such a server's name or address.
+
+A company data server is shared only with Spaces. It cannot be used as a connection yet: people reach company data through the agents it is set up for.
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 

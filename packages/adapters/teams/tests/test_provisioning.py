@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from daimon.adapters.teams.provisioning import provision_configured_tenant
+from daimon.core.config import McpIdentitySettings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
@@ -51,9 +52,9 @@ async def _provision(
             defaults_root=Path("defaults"),
             deployment_default=DeploymentDefault(agent_name="daimon"),
             public_url=None,
-            door_names=frozenset(),
             entra_tenant_id=ENTRA_TENANT_ID,
             signup_credit=Decimal("0"),
+            identity=McpIdentitySettings(),
             admin_ids=admins,
         )
     return await get_tenant_liveness(db_factory, TENANT)

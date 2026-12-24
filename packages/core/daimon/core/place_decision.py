@@ -279,19 +279,38 @@ def restriction_for(restrictions: tuple[Restriction, ...], tool_key: str) -> Res
     return next((r for r in restrictions if r.tool_key == key), None)
 
 
-def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
-    """The one named Space of a room that only its members read, for a member of it; None
-    anywhere else."""
+def _one_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of the room, for a member of it."""
     if (
         isinstance(decision, Placed)
         and decision.classification == "space"
         and decision.standing == "member"
-        and decision.all_readers_internal is True
         and len(decision.spaces) == 1
         and decision.spaces[0].name != spaces.WORKSPACE
     ):
         return decision.spaces[0]
     return None
+
+
+def one_internal_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of a room that only its members read, for a member of it; None
+    anywhere else."""
+    space = _one_space(decision)
+    return space if isinstance(decision, Placed) and decision.all_readers_internal else None
+
+
+def one_guest_space(decision: PlaceDecision) -> OpenSpace | None:
+    """The one named Space of a room that also its guests read, for a member of it; None where
+    the room does not fit the Space, its thread is not confirmed, or it is contained."""
+    space = _one_space(decision)
+    guests = (
+        isinstance(decision, Placed)
+        and not decision.all_readers_internal
+        and decision.fits
+        and decision.thread_confirmed
+        and decision.room_claim != "contained"
+    )
+    return space if guests else None
 
 
 def receiver_restriction(

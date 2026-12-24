@@ -14,7 +14,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
-import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
 import { BASE, KEY, KIND, LEVEL, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
@@ -111,7 +110,7 @@ function Details({ c }: { c: Connection }) {
         </Row>
       )}
       {c.sign_in === "key" && c.can.edit && <Row label="Key"><KeyRow c={c} /></Row>}
-      <Row label="Added by">{c.mine ? "You" : c.added_by?.name ?? ENTITY_FALLBACK.person}</Row>
+      {c.added_by && <Row label="Added by">{c.mine ? "You" : c.added_by.name}</Row>}
     </div>
   )
 }
@@ -149,7 +148,7 @@ function KeyRow({ c }: { c: Connection }) {
 function Shares({ c }: { c: Connection }) {
   const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
 /** One tool and what it may do. A waiting one shows the level Approve gives it. */

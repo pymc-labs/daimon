@@ -9,7 +9,6 @@ request. Pausing and unsharing apply at once. Only admins say what a tool may do
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,8 +17,10 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox
-from daimon.core.connections.access import shareable_agent
+from daimon.core.connections.access import list_shares, set_space_entry, shareable_agent
+from daimon.core.connections.declared import looks_declared, within
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     GONE,
@@ -36,26 +37,27 @@ from daimon.core.connections.model import (
     SignIn,
     SkillsMode,
     Waiting,
+    free_key,
     keys_missing,
     manages,
     may_resume,
 )
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.connections.review import INSTRUCTIONS, waiting
-from daimon.core.connections.signing import DirectCallRefused, direct_claims
-from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
-from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
-from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    PolicyBusyError,
+    PolicyMovedOn,
+    load_access_policy,
+)
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
@@ -76,11 +78,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
-ConnectionStatus = Literal["ready", "waiting", "review", "paused"]
+ConnectionStatus = Literal["ready", "waiting", "review", "paused", "withdrawn"]
 NO_TOOLS: Final[Mapping[str, Level]] = {}
 
 REQUEST_GONE: Final = "This request is gone. Nothing changed."
 DECIDED: Final = "Someone already decided this. Nothing changed."
+SPACES_ONLY: Final = "This connection can only be shared with a Space."
+_BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
 
 
 def status(
@@ -89,8 +93,12 @@ def status(
     tools: list[ConnectionToolRow],
     skills: list[ConnectionSkillRow],
 ) -> ConnectionStatus:
-    """What a list shows for a connection: paused; else waiting while a share waits; else
-    review while a tool or skill of a shared connection waits; else ready."""
+    """What a list shows for a connection: withdrawn where the operator's settings name it no
+    more; else paused; else waiting while a share waits; else review while a tool or skill of a
+    shared connection waits; else ready. One nobody added has nobody trying it out, so what
+    waits there is an admin's to review before it is shared."""
+    if conn.withdrawn:
+        return "withdrawn"
     if conn.paused:
         return "paused"
     own = [s for s in shares if s.connection_id == conn.id]
@@ -100,15 +108,7 @@ def status(
     unchecked = any(t.level is None for t in tools) or (
         conn.skills == "review" and any(s.state == "waiting" for s in skills)
     )
-    return "review" if shared and unchecked else "ready"
-
-
-def _slug(name: str, taken: set[str]) -> str:
-    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:58].strip("-") or "connection"
-    key, number = base, 2
-    while key in taken:
-        key, number = f"{base}-{number}", number + 1
-    return key
+    return "review" if unchecked and (shared or conn.added_by is None) else "ready"
 
 
 async def _connection(
@@ -119,25 +119,16 @@ async def _connection(
     )
 
 
-def _is_door(deps: Deps, key: str, url: str) -> bool:
-    """A connection under a door's name, or at a door's own address or either relay address
-    (identity or connector). A door is reserved for its receiver, so no connection stands in
-    for it."""
-    doors = deps.identity.doors
-    addresses = [door.url for door in doors]
-    if (root := deps.public_url) is not None:
-        addresses += [url(root, door.name) for door in doors for url in (relay_url, connector_url)]
-    return adds_or_repoints_door((), [(key, url)], deps.identity.door_names) or any(
-        same_receiver_endpoint(url, address) is not False for address in addresses
-    )
-
-
-def _address_refusal(deps: Deps, key: str, url: str) -> Refused | None:
-    if get_mcp_server_name_rejection(key) or get_reserved_mcp_rejection(
-        server_name=key, url=url, public_url=deps.public_url
+def _address_refusal(deps: Deps, name: str, key: str, url: str) -> Refused | None:
+    """No connection a person adds passes for Daimon's own, or for a server the operator
+    declared. The refusal is the same, so it does not say which."""
+    if (
+        get_mcp_server_name_rejection(key)
+        or get_reserved_mcp_rejection(server_name=key, url=url, public_url=deps.public_url)
+        or looks_declared(deps.identity, deps.public_url, name=name, key=key, url=url)
     ):
         return Refused("This name or address is kept for Daimon itself. Choose another.")
-    return Refused(DOOR_CONNECTION_REFUSAL) if _is_door(deps, key, url) else None
+    return None
 
 
 def new_refusal(deps: Deps, name: str, url: str) -> Refused | None:
@@ -151,7 +142,7 @@ def new_refusal(deps: Deps, name: str, url: str) -> Refused | None:
         return Refused(
             "Use the public https address of the server, such as https://example.com/mcp."
         )
-    return _address_refusal(deps, _slug(name, set()), url)
+    return _address_refusal(deps, name, free_key(name, ()), url)
 
 
 async def create(
@@ -162,12 +153,11 @@ async def create(
     name: str,
     url: str,
     sign_in: SignIn,
-    signed_server: str | None = None,
 ) -> ConnectionRow | Refused:
     """Save a new connection as `person`'s, at an address already checked."""
     taken = {c.key for c in await store.list_connections(session, tenant_id=person.tenant_id)}
-    key = _slug(name, taken)
-    if (refusal := _address_refusal(deps, key, url)) is not None:
+    key = free_key(name, taken)
+    if (refusal := _address_refusal(deps, name, key, url)) is not None:
         return refusal
     try:
         return await store.create_connection(
@@ -177,54 +167,24 @@ async def create(
             name=name.strip(),
             url=url,
             sign_in=sign_in,
-            signed_server=signed_server,
+            signed_server=None,
             added_by=person.account_id,
         )
     except ConnectionTaken:
         return Refused("Another connection took this name just now. Add it again.")
 
 
-async def add(
-    deps: Deps,
-    actor: Actor,
-    *,
-    name: str,
-    sign_in: SignIn,
-    url: str | None = None,
-    signed_server: str | None = None,
-) -> Outcome:
-    """Add a connection. Anyone may add one that needs no sign-in, a shared key or a personal
-    sign-in, at a public https address. Only an admin adds a signed connection, which
-    names an operator's server and takes its address: any `url` given with it is ignored."""
-    if not name.strip():
-        return Refused("Give the connection a name.")
+async def add(deps: Deps, actor: Actor, *, name: str, sign_in: SignIn, url: str) -> Outcome:
+    """Add a connection that needs no sign-in, a shared key or a personal sign-in, at a public
+    https address. Anyone may. A signed one is the operator's to declare (`declared`)."""
+    if sign_in == "signed":
+        return Refused("Only whoever runs Daimon can add this kind of connection. Ask them.")
     if (missing := keys_missing(deps.fernet, sign_in)) is not None:
         return Refused(missing)
-    if sign_in == "signed":
-        if not actor.admin:
-            return Refused("Only an admin can add this kind of connection. Ask an admin.")
-        entry = next((s for s in deps.identity.ordinary_servers if s.name == signed_server), None)
-        if entry is None:
-            return Refused("This server is not set up for connections. Ask whoever runs Daimon.")
-        try:
-            direct_claims(entry, actor.person)
-        except DirectCallRefused as err:
-            return Refused(str(err))
-        url = entry.url
-    else:
-        signed_server, url = None, url or ""
-        if (refusal := new_refusal(deps, name, url)) is not None:
-            return refusal
+    if (refusal := new_refusal(deps, name, url)) is not None:
+        return refusal
     async with deps.sessions.begin() as session:
-        conn = await create(
-            session,
-            deps,
-            actor.person,
-            name=name,
-            url=url,
-            sign_in=sign_in,
-            signed_server=signed_server,
-        )
+        conn = await create(session, deps, actor.person, name=name, url=url, sign_in=sign_in)
     if isinstance(conn, Refused):
         return conn
     return Done(f"{conn.name} is added.", connection=conn)
@@ -299,7 +259,7 @@ async def _first_share_effects(
 async def _has_approved_share(session: AsyncSession, conn: ConnectionRow) -> bool:
     return any(
         s.state == "approved" and s.connection_id == conn.id
-        for s in await store.list_shares(session, tenant_id=conn.tenant_id)
+        for s in await list_shares(session, tenant_id=conn.tenant_id)
     )
 
 
@@ -382,19 +342,29 @@ async def share(
             return Refused(NOT_YOURS)
         if audience == "person" and person_id == conn.added_by:
             return Refused(f"The person who added {conn.name} already reaches it.")
+        if conn.withdrawn:
+            return Refused(f"{conn.name} is not set up any more. Ask whoever runs Daimon.")
         first = not conn.reviewed
-        row = await store.add_share(
-            session,
-            tenant_id=conn.tenant_id,
-            connection_id=conn.id,
-            audience=audience,
-            person_id=person_id,
-            space_id=space_id,
-            state="approved" if actor.admin else "pending",
-            requested_by=me,
-            decided_by=me if actor.admin else None,
-            now=now,
-        )
+        if conn.kept_to_spaces:
+            if space_id is None:
+                return Refused(SPACES_ONLY)
+            entry = await _space_entry(session, conn, space_id, listed=True, by=me)
+            if isinstance(entry, Refused):
+                return entry
+            row = entry[0]
+        else:
+            row = await store.add_share(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                audience=audience,
+                person_id=person_id,
+                space_id=space_id,
+                state="approved" if actor.admin else "pending",
+                requested_by=me,
+                decided_by=me if actor.admin else None,
+                now=now,
+            )
         if not actor.admin:
             if row.state == "approved":
                 return Done("Already shared.", share=row)
@@ -440,10 +410,26 @@ async def share(
     return Done(" ".join(["Shared.", *(f"{line}." for line in lines)]), share=row)
 
 
+async def _space_entry(
+    session: AsyncSession, conn: ConnectionRow, space_id: uuid.UUID, *, listed: bool, by: uuid.UUID
+) -> tuple[ShareRow, bool] | Refused:
+    """`set_space_entry`, with its refusals in words. Each comes before anything is written."""
+    try:
+        row, lost = await set_space_entry(session, conn, space_id, listed=listed, by=by)
+    except (PolicyMovedOn, PolicyBusyError):
+        return Refused(_BUSY)
+    except AccessPolicyUnreadable as unreadable:
+        return Refused(str(unreadable))
+    return (row, lost) if row is not None else Refused("This Space is gone. Nothing changed.")
+
+
 async def unshare(deps: Deps, actor: Actor, share_id: uuid.UUID) -> Outcome:
-    """Stop sharing a connection. Applies at once."""
+    """Stop sharing a connection. Applies at once. For one kept to its Spaces, the settings its
+    server has for that Space go too, and the answer says so."""
+    tenant_id, lost = actor.person.tenant_id, False
     async with deps.sessions.begin() as session:
-        row = await store.get_share(session, tenant_id=actor.person.tenant_id, share_id=share_id)
+        shares = await list_shares(session, tenant_id=tenant_id)
+        row = next((s for s in shares if s.id == share_id), None)
         conn = (
             await _connection(session, actor, row.connection_id)
             if row is not None and row.connection_id is not None
@@ -453,8 +439,24 @@ async def unshare(deps: Deps, actor: Actor, share_id: uuid.UUID) -> Outcome:
             return Refused("This share is gone. Nothing changed.")
         if not manages(actor, conn):
             return Refused(NOT_YOURS)
-        await store.drop_share(session, tenant_id=conn.tenant_id, share_id=row.id)
-    return Done("Not shared any more.")
+        if conn.kept_to_spaces:
+            assert row.space_id is not None, "the entry that is its share names a Space"
+            me = actor.person.account_id
+            entry = await _space_entry(session, conn, row.space_id, listed=False, by=me)
+            if isinstance(entry, Refused):
+                return entry
+            lost = entry[1]
+            await connection_consents.end_for_share(
+                session,
+                tenant_id=tenant_id,
+                connection_id=conn.id,
+                audience="space",
+                person_id=None,
+            )
+        else:
+            await store.drop_share(session, tenant_id=tenant_id, share_id=row.id)
+    gone = " Its settings for this Space are now only in the operator's file." if lost else ""
+    return Done(f"Not shared any more.{gone}")
 
 
 async def set_skills_mode(
@@ -487,6 +489,8 @@ async def set_outside(
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
+        if conn.kept_to_spaces:
+            return Refused(SPACES_ONLY)
         team_wide = any(
             s.audience == "everyone" and s.state == "approved" and s.connection_id == conn.id
             for s in await store.list_shares(session, tenant_id=conn.tenant_id)
@@ -534,6 +538,7 @@ class Review:
 async def reviewed(
     session: AsyncSession,
     conn: ConnectionRow,
+    identity: McpIdentitySettings,
     *,
     tools: Mapping[str, Level] = NO_TOOLS,
     skills: Sequence[str] = (),
@@ -552,6 +557,11 @@ async def reviewed(
     ]
     if tools.keys() - {row.name for row in rows}:
         return Refused("This connection does not list that tool. Check its tools again.")
+    if over := {a.name for a, b in zip(rows, within(identity, conn, rows), strict=True) if a != b}:
+        always = "always ask" if len(over) > 1 else "always asks"
+        return Refused(
+            f"{', '.join(sorted(over))} {always} a person first. Choose ask first or no access."
+        )
     listed = await store.list_skills(session, **ids)
     approved: dict[str, ConnectionSkillRow] = {}
     for wanted in skills:
@@ -578,7 +588,7 @@ async def review(
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
-        found = await reviewed(session, conn, tools=tools, skills=skills)
+        found = await reviewed(session, conn, deps.identity, tools=tools, skills=skills)
         if isinstance(found, Refused):
             return found
         for name, level in found.levels.items():
@@ -634,14 +644,26 @@ async def _set_paused(
     return Done(f"{conn.name} is {'paused' if paused else 'on again'}.")
 
 
+def remove_refusal(actor: Actor, conn: ConnectionRow) -> Refused | None:
+    """Why this person may not remove the connection. One the operator's settings name would
+    come back, so it is theirs to take away first."""
+    if not manages(actor, conn):
+        return Refused(NOT_YOURS)
+    if conn.signed_server is not None and not conn.withdrawn:
+        return Refused(
+            f"{conn.name} is set up by whoever runs Daimon. Ask them to take it away, or pause it."
+        )
+    return None
+
+
 async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     """Remove a connection and delete people's sign-ins to it."""
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
-        if not manages(actor, conn):
-            return Refused(NOT_YOURS)
+        if (refusal := remove_refusal(actor, conn)) is not None:
+            return refusal
         await delete_connector_tokens_for_agent(session, agent_id=conn.id)
         await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     return Done(f"{conn.name} is removed.")

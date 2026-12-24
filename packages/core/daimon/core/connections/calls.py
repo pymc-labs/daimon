@@ -38,6 +38,7 @@ from daimon.core.connections.decide import (
     decide_call,
     decide_read,
 )
+from daimon.core.connections.declared import within
 from daimon.core.connections.model import (
     GONE,
     Actor,
@@ -621,7 +622,8 @@ async def _listed(
 
 async def _tool_rows(deps: CallDeps, conn: ConnectionRow) -> list[store.ConnectionToolRow]:
     async with deps.upstream.sessions() as session:
-        return await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    return within(deps.upstream.identity, conn, rows)
 
 
 async def list_tools(

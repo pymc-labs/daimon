@@ -32,5 +32,6 @@ STATUS: Final[dict[ConnectionStatus, str]] = {
     "waiting": "Waiting",
     "review": "Needs review",
     "paused": "Paused",
+    "withdrawn": "Not set up any more",
 }
 __all__ = ["KIND", "LEVEL", "SIGN_IN", "SKILLS", "STATUS", "USES", "WAITING"]

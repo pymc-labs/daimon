@@ -39,8 +39,8 @@ export type SignIn = "none" | "key" | "person" | "signed"
 export type Level = "none" | "ask" | "full"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
-/** What the Status pill says: paused, or ready to use; for who manages the connection also a share that waits or something new to review. */
-export type ConnectionStatus = "ready" | "waiting" | "review" | "paused"
+/** What the Status pill says: paused, not set up any more, or ready to use; for who manages the connection also a share that waits or something new to review. */
+export type ConnectionStatus = "ready" | "waiting" | "review" | "paused" | "withdrawn"
 export type ToolKind = "read" | "change"
 
 export type Ref = { id: string; name: string }
@@ -60,6 +60,9 @@ export type ConnectionRow = {
   paused: boolean
   status: ConnectionStatus
   shares: Share[]
+  /** Only a Space can have it, never everyone or one person. */
+  spaces_only: boolean
+  /** Null for a server the operator set up. */
   added_by: Ref | null
   mine: boolean
 }
@@ -67,8 +70,6 @@ export type Connections = {
   connections: ConnectionRow[]
   /** Open requests; 0 unless the reader reviews them. */
   pending: number
-  /** The operator's signed servers, offered to admins adding a Signed connection. */
-  signed_servers: string[]
   /** What to add to a coding tool to use these connections there; null where that is not set up. */
   hub_address: string | null
 }
@@ -91,8 +92,7 @@ export type Connection = ConnectionRow & {
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }
-/** `url` is left out for the signed kinds: they take the operator's server address. */
-export type NewConnection = { name: string; url?: string; sign_in: SignIn; signed_server?: string }
+export type NewConnection = { name: string; url: string; sign_in: Exclude<SignIn, "signed"> }
 export type ConnectionPatch = { skills?: SkillsMode }
 
 /** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */

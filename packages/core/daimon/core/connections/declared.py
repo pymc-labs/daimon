@@ -1,0 +1,193 @@
+"""The connections an operator declares, in `DAIMON_MCP_IDENTITY__SERVERS`.
+
+Each signed server that asks for it (`connection`), and each data server (`door`), is one
+connection in every workspace it names. Nobody added it, so the admins manage it; what they
+decide about it lives in its row, and so do the two properties the rules read
+(`answers_per_person`, `kept_to_spaces`). The rest is read from the declaration when it is
+needed: its address, and which tools always need a person's yes. A server the settings name no
+more is `withdrawn`: its row keeps what was decided, and nobody reaches it.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+import uuid
+from collections.abc import Iterable, Sequence
+from typing import Final
+
+import structlog
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections.model import Level, free_key
+from daimon.core.connections.review import strictest
+from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.errors import StoreError
+from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_server_url import same_receiver_endpoint
+from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
+from daimon.core.stores.tenants import tenant_by_workspace
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
+
+_NEEDS_A_YES: Final = frozenset({"needs_a_person", "file_edit"})
+"""The kinds of tool that never run without a person's yes, whatever level an admin gives."""
+
+
+def _signed(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
+    return [*identity.doors, *(s for s in identity.ordinary_servers if s.auth == "signed")]
+
+
+def servers(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
+    """The declared servers that are connections."""
+    return [s for s in _signed(identity) if s.connection or isinstance(s, DoorServer)]
+
+
+def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer | None:
+    """The declaration behind a signed connection; None where the settings have none."""
+    return next((s for s in servers(identity) if s.name == conn.signed_server), None)
+
+
+def _kept_to_spaces(server: SignedIdentityServer) -> bool:
+    return isinstance(server, DoorServer)
+
+
+def agrees(server: SignedIdentityServer, conn: ConnectionRow) -> bool:
+    """Whether the row says of the server what this process's settings say. They differ for a
+    moment in a deploy, and then the stricter of the two is not known."""
+    return (
+        conn.answers_per_person == server.answers_per_person
+        and conn.kept_to_spaces == _kept_to_spaces(server)
+    )
+
+
+def within(
+    identity: McpIdentitySettings, conn: ConnectionRow, tools: Sequence[ConnectionToolRow]
+) -> list[ConnectionToolRow]:
+    """The connection's tools, each at most at the highest level its declaration allows."""
+    server = server_of(identity, conn) if conn.signed_server is not None else None
+    if not isinstance(server, DoorServer):
+        return list(tools)
+    kinds = dict(server.door.tools)
+
+    def level(tool: ConnectionToolRow) -> Level | None:
+        if tool.level is None or kinds.get(tool.name) not in _NEEDS_A_YES:
+            return tool.level
+        return strictest([tool.level, "ask"])
+
+    return [tool.model_copy(update={"level": level(tool)}) for tool in tools]
+
+
+def _plain(name: str) -> str:
+    """A name without case, spaces and marks, so two that read alike are equal."""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", name).casefold())
+
+
+def looks_declared(
+    identity: McpIdentitySettings, public_url: str | None, *, name: str, key: str, url: str
+) -> bool:
+    """Whether a connection a person adds would pass for a signed server the operator declared,
+    in any workspace: by its key, by the name people read, or by its address, which is the
+    server's own or either address Daimon relays it at."""
+    declared = _signed(identity)
+    addresses = [server.url for server in declared]
+    if public_url is not None:
+        addresses += [at(public_url, s.name) for s in declared for at in (relay_url, connector_url)]
+    return (
+        key in {server.name for server in declared}
+        or _plain(name) in {_plain(server.name) for server in declared}
+        # An address that cannot be compared is not proved to be another one.
+        or any(same_receiver_endpoint(url, address) is not False for address in addresses)
+    )
+
+
+async def refresh(
+    sessions: async_sessionmaker[AsyncSession], identity: McpIdentitySettings
+) -> None:
+    """Make every workspace's signed connections what this process's settings say. One that
+    fails is logged and keeps its rows until the next start, and the others go on: nothing is
+    sent for a row the settings do not agree with."""
+    named = {(workspace, s.name) for s in servers(identity) for workspace in s.workspaces or ()}
+    for workspace in sorted({workspace for workspace, _ in named}):
+        platform, _, external_id = workspace.partition(":")
+        try:
+            async with sessions.begin() as session:
+                tenant = await tenant_by_workspace(
+                    session, platform=platform, external_id=external_id
+                )
+                if tenant is not None:
+                    await _put(session, tenant.id, _named_in(identity, workspace))
+        except (SQLAlchemyError, StoreError, OSError):
+            log.exception("connections.refresh_failed", workspace=workspace)
+    try:
+        async with sessions.begin() as session:
+            if withdrawn := await store.withdraw_signed(session, declared=named):
+                log.info("connections.withdrawn", count=withdrawn)
+    except (SQLAlchemyError, StoreError, OSError):
+        log.exception("connections.withdraw_failed")
+
+
+async def add_new(
+    session: AsyncSession, identity: McpIdentitySettings, *, tenant_id: uuid.UUID, workspace: str
+) -> None:
+    """Make the signed connections a workspace that was just made does not have yet. One it has
+    stays as it is: only `refresh` changes a row."""
+    if not (named := _named_in(identity, workspace)):
+        return
+    rows = await store.list_connections(session, tenant_id=tenant_id)
+    had = {conn.signed_server for conn in rows}
+    await _put(session, tenant_id, [s for s in named if s.name not in had])
+
+
+def _named_in(identity: McpIdentitySettings, workspace: str) -> list[SignedIdentityServer]:
+    return [s for s in servers(identity) if workspace in (s.workspaces or ())]
+
+
+async def _put(
+    session: AsyncSession, tenant_id: uuid.UUID, found: Iterable[SignedIdentityServer]
+) -> None:
+    """The row of each server, made or put back. A person's connection that has its key gets
+    another one, and the rules agents keep under the old key go with it."""
+    await lock_access_policy(session, tenant_id=tenant_id)
+    for server in found:
+        rows = await store.list_connections(session, tenant_id=tenant_id)
+        holder = next(
+            (c for c in rows if c.key == server.name and c.signed_server != server.name), None
+        )
+        if holder is not None:
+            taken = {c.key for c in rows}
+            taken |= await agent_tool_rules.rule_servers(session, tenant_id=tenant_id)
+            key = free_key(holder.key, taken)
+            await store.rename_key(session, tenant_id=tenant_id, connection_id=holder.id, key=key)
+            await agent_tool_rules.copy_server_rules(
+                session,
+                tenant_id=tenant_id,
+                server=holder.key,
+                server_url=holder.url,
+                to=key,
+                set_by="daimon",
+            )
+            log.info("connections.key_changed", connection_id=str(holder.id), key=key)
+        await store.upsert_signed(
+            session,
+            tenant_id=tenant_id,
+            server=server.name,
+            url=server.url,
+            answers_per_person=server.answers_per_person,
+            kept_to_spaces=_kept_to_spaces(server),
+        )
+
+
+__all__ = [
+    "add_new",
+    "agrees",
+    "looks_declared",
+    "refresh",
+    "server_of",
+    "servers",
+    "within",
+]
