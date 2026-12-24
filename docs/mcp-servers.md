@@ -242,7 +242,7 @@ If set, `from_apps` must classify every write.
 | Card member | Rule |
 | --- | --- |
 | `app_note` | Optional wording for a confirmation in the person's own app, up to 120 characters. |
-| `private` | An agent is offered a write only if the write has a card and this is `false`. A card does not enable the write. |
+| `private` | Set this to `true` to offer the write only in private Discord chats. The write still needs permission. |
 | `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use letters of the Latin script, accented ones included (`Zapisz zmianę?`), digits and plain punctuation. |
 | `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
 | Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |

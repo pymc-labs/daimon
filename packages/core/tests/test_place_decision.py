@@ -170,11 +170,17 @@ def _rules(found: Placed | Unplaced) -> set[tuple[str, str]]:
     return {(r.tool_key, r.rule) for r in found.restrictions}
 
 
-async def _name_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+async def _name_spaces(
+    session: AsyncSession, tenant_id: uuid.UUID, *, servers: tuple[str, ...] = ()
+) -> None:
     """Spaces `north` (the team role, pinned to `GENERAL`) and `south` (another role)."""
     part = from_yaml_spaces(
         {
-            "north": {"member_roles": ["710000000000000001"], "rooms": [GENERAL]},
+            "north": {
+                "member_roles": ["710000000000000001"],
+                "rooms": [GENERAL],
+                "mcp_servers": {server: {} for server in servers},
+            },
             "south": {"member_roles": ["710000000000000002"]},
         }
     )

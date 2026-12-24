@@ -6,10 +6,10 @@ for who may read and write where.
 
 ## When Daimon asks
 
-When a connected tool requires approval in chat, the agent posts an **Approve** card first. The card names the action and who may answer, with
-the details behind a button. Only the requester can press Approve or Deny, and the
-card expires after ten minutes. Stopping the turn cancels it, so a late Approve runs
-nothing.
+When a connected tool requires approval in chat, the agent shows a card with the
+action. In shared chats, the card also names who may answer. Only the requester
+can press Approve or Deny. The card expires after ten minutes, and stopping the
+turn cancels it.
 
 Daimon always asks for its own confirmed actions and permission changes.
 [Publishing](permissions.md#publishing) requires confirmation in restricted sessions. For ordinary third-party writes, enable [Tool safety](https://pymc-labs.github.io/daimon/features/) at the deployment level. Reads usually run without a card. An [explicit ask rule](permissions.md#agent-tool-rules) can require a card even for a read.
@@ -17,8 +17,9 @@ Daimon always asks for its own confirmed actions and permission changes.
 When you mention a Claude agent in an eligible public Discord thread, it can
 ask you to approve a change to connected data. The card shows the proposed
 change and updates with the result. In a thread, these changes always need a
-card. Slack and Teams have no cards for these changes. In a private Discord
-chat, a Claude agent can save a Gmail draft without a card.
+card. A private Discord chat with a Claude agent works the same way, without a
+mention. There, the agent can save a Gmail draft without a card. Slack and Teams
+have no cards for these changes.
 
 ## Ask or allow writes
 

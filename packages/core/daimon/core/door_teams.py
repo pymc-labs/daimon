@@ -129,3 +129,7 @@ TEAM_LEFT: Final = (
     "Nothing changed. This person is no longer in that team, or it no longer uses this "
     f"connection. Call {CONNECTED_TEAMS} again to see which teams they can use."
 )
+#: The same on the person's own card.
+TEAM_LEFT_NOTICE: Final = (
+    "Nothing changed. You’re no longer in that team, or it no longer uses this connection."
+)

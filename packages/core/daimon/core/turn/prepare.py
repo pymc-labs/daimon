@@ -2156,7 +2156,6 @@ async def bind_session_impl(
                 declared_door_choice,
                 door_declaration,
                 placed_doors,
-                private_writes,
             )
             from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 
@@ -2222,7 +2221,7 @@ async def bind_session_impl(
                 attended_private = private and admission.dm_routine_relay is None
                 declared = declared_door_choice(item, declaration, private=attended_private)
                 if private:
-                    writes = private_writes(declared, declaration) if attended_private else ()
+                    writes = declared.writes if attended_private else ()
                 else:
                     writes = (
                         tuple(tool for tool in declared.writes if tool != PRIVATE_DRAFT)

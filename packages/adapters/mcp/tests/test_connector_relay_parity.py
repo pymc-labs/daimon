@@ -2033,7 +2033,7 @@ async def test_a_managed_session_without_room_authority_gets_the_write_refusal(r
     rig.receivers = (_receiver(door={"tools": [["read", "read"], ["write", "write"]]}),)
     hold = {"platform": "discord", "channel_id": "channel-1", "client": False}
     for changes in (
-        {SESSION_KIND_CLAIM: "private"},
+        {SESSION_KIND_CLAIM: "private", HOLD_CLAIM: hold},
         {SESSION_KIND_CLAIM: "room", HOLD_CLAIM: hold},
     ):
         claims = _on_claude_claims(rig, **changes)

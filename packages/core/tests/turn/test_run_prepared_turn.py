@@ -7542,6 +7542,8 @@ async def test_turn_uses_executing_door(
         "stop",
         "outside-own-chat",
         "draft",
+        "draft-stale",
+        "draft-unattached",
         "draft-routine",
         "draft-operator-denied",
         "draft-operator-ask",
@@ -7592,7 +7594,13 @@ async def test_private_receiver_provider_pause(
         await places._switch(db, tenant.id, "on")
         settings = places._receiver_settings(writes=("revise", "google_mail_draft"))
         (registration,) = eligible_door_registrations(settings)
-        if case in ("draft", "draft-space-ask", "draft-space-deny"):
+        if case in (
+            "draft",
+            "draft-stale",
+            "draft-unattached",
+            "draft-space-ask",
+            "draft-space-deny",
+        ):
             db.add(
                 Space(
                     id=workspace_space_id(tenant.id),
@@ -7601,8 +7609,11 @@ async def test_private_receiver_provider_pause(
                     label="workspace",
                 )
             )
-            await places._name_spaces(db, tenant.id)
-            await places._facts(db, tenant.id, at=datetime.now(UTC))
+            await places._name_spaces(
+                db, tenant.id, servers=() if case == "draft-unattached" else ("reports",)
+            )
+            at = datetime.now(UTC) - (timedelta(days=1) if case == "draft-stale" else timedelta())
+            await places._facts(db, tenant.id, at=at)
         if case.startswith("draft-space"):
             db.add(
                 places._rule(
@@ -7849,7 +7860,7 @@ async def test_private_receiver_provider_pause(
         ]
     elif case in ("draft-place-raised", "draft-place-unreadable"):
         assert decisions == [("tu_read", "deny", DOOR_CHECK_UNAVAILABLE.deny_message)]
-    elif case in ("routine", "chat", "draft", "new-declaration"):
+    elif case in ("routine", "chat", "draft", "draft-stale", "new-declaration"):
         assert decisions == [("tu_read", "allow", None)]
     else:
         assert decisions == [("tu_read", "deny", refusal)]
