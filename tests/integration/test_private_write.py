@@ -120,7 +120,7 @@ from packages.core.tests.turn.conftest import (
     make_status_idle,
 )
 
-from .test_signed_read import DRAFT_ARGUMENTS, World, _verified_dm_credential, relay
+from .test_signed_read import DRAFT_ARGUMENTS, World, _reported, _verified_dm_credential, relay
 from .test_signed_read import db_committing_engine as db_committing_engine
 from .test_signed_read import db_committing_pool as db_committing_pool
 from .test_signed_read import wire as wire
@@ -266,16 +266,22 @@ def _change(world, tool, arguments=ARGUMENTS):
     return {"connection": world.connected.key, "tool": tool, "arguments": arguments}
 
 
-def _asks(world, tool, arguments=ARGUMENTS):
-    """The agent asks for one change, and the provider pauses on it."""
+def _asks(world, tool, arguments=ARGUMENTS, *, times=1):
+    """The agent asks for one change, and the provider pauses on it. Again after each answer."""
     change = _change(world, tool, arguments)
-    return session_turn_sse(
-        make_mcp_tool_use(
-            event_id="ask", name="make_change", mcp_server_name="daimon-mcp", input=change
-        ),
-        make_status_idle(event_id="pause", stop_reason=make_requires_action(event_ids=["ask"])),
-        *_answers(),
-    )
+    asks = [
+        event
+        for ask in ["ask", "again"][:times]
+        for event in (
+            make_mcp_tool_use(
+                event_id=ask, name="make_change", mcp_server_name="daimon-mcp", input=change
+            ),
+            make_status_idle(
+                event_id=f"p_{ask}", stop_reason=make_requires_action(event_ids=[ask])
+            ),
+        )
+    ]
+    return session_turn_sse(*asks, *_answers())
 
 
 def _answers():
@@ -283,20 +289,6 @@ def _answers():
         make_agent_message(event_id="answer", text="Finished"),
         make_status_idle(event_id="end", stop_reason=make_end_turn()),
     )
-
-
-def _reported(work):
-    """The turn handles a provider failure, so keep how each run of `work` ended for the test."""
-    ended = []
-
-    async def reported():
-        try:
-            await work()
-            ended.append(None)
-        except BaseException as error:
-            ended.append(error)
-
-    return reported, ended
 
 
 async def _during_a_turn(world: World, chat, work, *, suffix=1):
@@ -313,16 +305,17 @@ async def _during_a_turn(world: World, chat, work, *, suffix=1):
 async def _card_turn(
     world: World, discord, tool, arguments=ARGUMENTS, *,
     first=None, press="approve", shown=None, before_press=None, sent=None, suffix=1,
+    times=1,
 ):  # fmt: skip
     """One message of the person: the agent does `first`, then asks for a change. They answer its
-    card with `press`, and after a yes the agent does `sent`. Answers what the turn decided."""
+    card with `press`, and after a yes the agent does `sent`. Answers what the turn decided last."""
     http, bot, cog = discord
     cards, decided = bot._room_write_cards, len(_decisions(world))
     http.enabled.clear()
     works = [_reported(work) if work else (None, []) for work in (first, sent)]
     (world.while_routine_running, _), (world.while_running, _) = works
     world.own_connector_call = True
-    world.next_stream = _asks(world, tool, arguments)
+    world.next_stream = _asks(world, tool, arguments, times=times)
     message = http.says("Save this change", 730000000000000090 + suffix)
     async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
         turn = tasks.create_task(cog.on_message(message))
@@ -338,8 +331,9 @@ async def _card_turn(
     world.while_routine_running = world.while_running = None
     for error in (error for _, ended in works for error in ended if error is not None):
         raise error
-    (decision,) = _decisions(world)[decided:]
-    return decision
+    decisions = _decisions(world)[decided:]
+    assert len(decisions) == times
+    return decisions[-1]
 
 
 async def _rows(world):

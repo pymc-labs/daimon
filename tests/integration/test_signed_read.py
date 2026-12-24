@@ -60,6 +60,7 @@ from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.session_snapshot import (
+    DeclaredReceiver,
     DoorMount,
     DoorSlot,
     fingerprint_identity,
@@ -246,6 +247,20 @@ async def _admitted_room(sessions, transport, *, attended, management=False, gue
         ),
     )
     return room, admission
+
+
+def _reported(work):
+    """The turn handles a provider failure, so keep how each run of `work` ended for the test."""
+    ended = []
+
+    async def reported():
+        try:
+            await work()
+            ended.append(None)
+        except BaseException as error:
+            ended.append(error)
+
+    return reported, ended
 
 
 class World:
@@ -644,20 +659,127 @@ class World:
         ]
         return answer
 
-    async def ask(
-        self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE, deny_message=None
-    ):
-        """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
-        admission = prepared.admission
+    async def read(self, *, tool="read", refused=None):
+        """The agent reads through the connection, and hears the projected answer or `refused`."""
+        sent = len(self.wire.posts)
+        if refused is None:
+            self.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+        arguments = relay.CALL["params"]["arguments"]
+        answer = await self.through_connection("use_tool", tool, arguments)
+        if refused is None:
+            assert answer == READ
+        else:
+            assert answer["isError"] and answer["content"] == [{"type": "text", "text": refused}]
+            assert len(self.wire.posts) == sent
+
+    async def ask(self, prepared, *, message_id=MESSAGE, during=None, refused=None):
+        """Run the mention's turn. The agent does `during`, then reads through the connection,
+        which asks nobody and pauses nothing."""
+
+        async def work():
+            if during is not None:
+                await during()
+            await self.read(refused=refused)
+
+        self.transport.state.stream_scripts[prepared.ma_session_id] = [
+            session_turn_sse(
+                make_agent_message(event_id=f"answer_{message_id}", text="There are 28."),
+                make_status_idle(event_id=f"end_{message_id}", stop_reason=make_end_turn()),
+            )
+        ]
+        self.while_routine_running, ended = _reported(work)
+        sent = len(self.transport.state.sent_batches)
+        try:
+            outcome = await self._turn(prepared, message_id)
+        finally:
+            self.while_routine_running = None
+        assert ended == [None], ended
+        assert outcome.state.error is None and not outcome.recovered
+        assert not self.cards and not self._answers(sent)
+
+    def _answers(self, sent):
+        return [
+            (event["tool_use_id"], event["result"])
+            for _, batch in self.transport.state.sent_batches[sent:]
+            for event in batch
+            if event["type"] == "user.tool_confirmation"
+        ]
+
+    async def attach(self, prepared):
+        """`prepared` as a release before connections left it: the server on the provider's
+        session, its credential in a vault of its own, and both in the session's record.
+        **Goes with the next release**, with `ask_attached` and the tests that use them."""
+        (registration,) = eligible_door_registrations(self.settings)
+        registration = registration.for_session(str(self.settings.mcp.public_url))
+        url, before = registration.local_url, prepared.snapshot
+        # Daimon's own tools and the server's address carry the same token, in the same vault.
+        vault = "vlt_attached"
+        ((home, own),) = [
+            (home, slot)
+            for home, slots in self.vaults.credentials.items()
+            for slot in slots
+            if slot["auth"]["mcp_server_url"].endswith(f"={before.chat_session_id}")
+        ]
+        self.vaults.credentials[home].remove(own)
+        self.vaults.names[vault] = vault
+        at_server = own | {"auth": own["auth"] | {"mcp_server_url": url}}
+        self.vaults.credentials[vault] = [
+            slot | {"id": f"{vault}_{number}", "vault_id": vault}
+            for number, slot in enumerate((own, at_server))
+        ]
+        self.shared_auth = {"mcp_server_url": url, "token": self.ordinary[-1]}
+
+        native = self.transport.state.sessions[prepared.ma_session_id]
+        ask = {"type": "always_ask"}
+        pair = {
+            "type": "mcp_toolset",
+            "mcp_server_name": "tools",
+            "default_config": {"enabled": False, "permission_policy": ask},
+            "configs": [{"name": "read", "enabled": True, "permission_policy": ask}],
+        }
+        body = native.model_dump(mode="json")
+        body["agent"]["mcp_servers"].append({"name": "tools", "type": "url", "url": url})
+        body["agent"]["tools"].append(pair)
+        body["vault_ids"].insert(0, vault)
+        self.transport.state.sessions[prepared.ma_session_id] = type(native).model_validate(body)
+
+        slot = DeclaredReceiver(
+            name="tools", digest=registration.digest, local_url=url, channel_scoped=False
+        )
+        attached = before.model_copy(
+            update={
+                "has_declared_receiver": True,
+                "declared_receivers": (slot,),
+                "receiver_vault_id": vault,
+                "uses_receiver_session_credentials": True,
+            }
+        )
+        async with self.sessions.begin() as db:
+            await record_snapshot(
+                db,
+                id=prepared.mapping_id,
+                snapshot=attached,
+                identity_fingerprint=fingerprint_identity(attached),
+                mutable_fingerprint=fingerprint_mutable(attached),
+            )
+        return replace(prepared, snapshot=attached)
+
+    async def ask_attached(self, prepared):
+        """The mention's turn of a session that still has the server attached. Its provider
+        pauses on the read, which is allowed with no card, and calls the server's address."""
         call = f"sevt_read_{len(self.transport.state.sent_batches)}"
-        self.own_connector_call = own_connector
         self.transport.state.stream_scripts[prepared.ma_session_id] = [self.read_pause_stream(call)]
         sent = len(self.transport.state.sent_batches)
+        outcome = await self._turn(prepared, MESSAGE)
+        assert outcome.state.error is None and not outcome.recovered
+        assert self._answers(sent) == [(call, "allow")] and not self.cards
+        assert self.reads.pop() == (200, relay.PROJECTED) and not self.reads
+
+    async def _turn(self, prepared, message_id):
+        admission = prepared.admission
 
         async def card(prompt):
             self.cards.append(prompt)
-            if own_connector:
-                return "approved"
             raise AssertionError("the read asked a person")
 
         async def same_question():
@@ -681,7 +803,7 @@ class World:
             direct_mention_user_id=ASKER,
             **mention,
         ):
-            outcome = await run_prepared_turn(
+            return await run_prepared_turn(
                 self.deps,
                 prepared,
                 tenant_id=self.room.tenant_id,
@@ -697,32 +819,6 @@ class World:
                 attended=True,
                 **mention,
             )
-        assert outcome.state.error is None and not outcome.recovered
-        answers = [
-            (event["tool_use_id"], event["result"])
-            for _, batch in self.transport.state.sent_batches[sent:]
-            for event in batch
-            if event["type"] == "user.tool_confirmation"
-        ]
-        if deny_message is not None:
-            assert answers == [(call, "deny")]
-            assert self.read_confirmation(call)["deny_message"] == deny_message
-            assert not self.reads and not self.cards
-            return
-        assert answers == [(call, "allow")]
-        if own_connector:
-            assert not self.reads
-            self.cards.clear()
-            self.own_connector_call = False
-            return
-        status, content = self.reads.pop()
-        assert status == 200
-        if refused:
-            assert json.loads(content)["result"]["isError"] is True
-            self.wire.replies.clear()
-        else:
-            assert content == relay.PROJECTED
-        assert not self.reads and not self.cards
 
     async def bind(self, admission=None, *, deps=None, thread_id=THREAD, **options):
         admission = admission or self.admission
@@ -1856,6 +1952,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     assert [(space.name, space.standing) for space in place.spaces] == [("north", "member")]
 
 
+READ = json.loads(relay.PROJECTED)["result"]
 CATALOGUE = (
     b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
     b'{"name":"unlisted","inputSchema":{"type":"object"}},'
@@ -2018,13 +2115,14 @@ async def _assert_approval_token(world, prepared):
     assert carried["jti"] == str(mounted.jti)
 
 
-async def test_no_session_gets_the_server_where_it_is_a_connection(world):
+async def test_an_attached_session_reads_until_its_next_update_drops_the_server(world):
+    """It moves to the connection in the same conversation, and no new session gets the server."""
     await world.start(management=True)
     # Before this release a session was made with no word on connections.
-    attached = await world.bind()
-    assert attached.snapshot.receiver_bindings and len(world.creates) == 1
-    kind = jwt.decode(world.ordinary[-1], options={"verify_signature": False})["session_kind"]
+    old = await world.bind(deps=replace(world.deps, settings=world.undeclared))
     await world.connect()
+    attached = await world.attach(old)
+    await world.ask_attached(attached)
 
     # The switch gives the session Daimon's connection tools, and that update drops the server.
     updated = await world.bind()
@@ -2033,14 +2131,13 @@ async def test_no_session_gets_the_server_where_it_is_a_connection(world):
     assert [server["name"] for server in sent["mcp_servers"]] == ["daimon-mcp"]
     assert {tool.get("mcp_server_name") for tool in sent["tools"]} <= {None, "daimon-mcp"}
     assert updated.snapshot.receiver_bindings == ()
+    await world.ask(updated)
 
     fresh = await world.bind(reuse_existing=False)
     body = world.creates[-1]
-    servers = body["agent"]["mcp_servers"]
-    assert [server["name"] for server in servers] == ["daimon-mcp"]
+    assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["daimon-mcp"]
     assert fresh.snapshot.receiver_bindings == () and len(world.creates) == 2
-    claims = jwt.decode(world.ordinary[-1], options={"verify_signature": False})
-    assert claims["session_kind"] == kind, "its connections still know which room this is"
+    await world.ask(fresh)
 
 
 @pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
