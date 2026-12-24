@@ -26,6 +26,7 @@ from daimon.core.config import Settings
 from daimon.core.connections.access import Sessions, on_the_team, reachable
 from daimon.core.connections.model import OWN_ACCOUNT, Person, Reach, Refused
 from daimon.core.connections.people import person_of
+from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
@@ -51,6 +52,7 @@ from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import get_live_origin
+from daimon.core.stores.watches import get_firing, get_watch
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -242,6 +244,31 @@ async def _set_in_own_turn(
     return row.thread_id if row is not None and mine else ""
 
 
+async def _watch_of_turn(
+    session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
+) -> tuple[PlaceKind, str] | None:
+    """The watch whose report this turn is, when it is its owner's with the agent it was made
+    for: nobody's own message began it, and only the watch's own yes counts in it."""
+    row = await get_running_wake_row(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=None,  # a report runs in a new thread or a private chat
+        owner=origin.id.hex,
+        now=now,
+    )
+    if row is None or row.reason not in WATCH_REASONS:
+        return None
+    firing = await get_firing(session, row.idempotency_key)
+    watch = None if firing is None else await get_watch(session, firing.watch_id)
+    mine = (
+        watch is not None
+        and watch.owner_account_id == place.person
+        and watch.agent_id == origin.responder_ma_agent_id
+    )
+    return ("watch", str(watch.id)) if watch is not None and mine else None
+
+
 async def _page_room(session: AsyncSession, origin: TurnOriginRow) -> RoomKind | None:
     """Who can open the page a web thread asks about; None for any other thread. A page that
     cannot be read counts as open to people from outside."""
@@ -290,6 +317,11 @@ async def turn_of(
         "" if began or place.attended else await _set_in_own_turn(session, origin, place, now=now)
     )
     conversation = (origin.session_thread_id if began else timer) if keeps else ""
+    task = (
+        None
+        if began or place.attended or helps or common or person is None
+        else await _watch_of_turn(session, origin, place, now=now)
+    )
     return AgentTurn(
         place,
         agent_id,
@@ -299,6 +331,7 @@ async def turn_of(
         asked=began or page is not None or (helps and place.attended),
         common=common,
         page=page,
+        task=task,
     )
 
 

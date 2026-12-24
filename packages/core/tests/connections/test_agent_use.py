@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import agent_ownership
-from daimon.core._models import TaskContinuation, WebPerson
+from daimon.core._models import TaskContinuation, Watch, WatchFiring, WebPerson
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
@@ -783,3 +783,79 @@ async def test_a_timer_keeps_the_yes_of_the_turn_that_set_it(world: World) -> No
     assert _open(await world.ready(kept)), "the yes of the turn that set it"
     handed_over = await _timer_turn(world, own_turn=False)
     assert not _open(await world.ready(handed_over)), "a task another agent handed over"
+
+
+async def _report_turn(
+    world: World, *, owner: Any = None, agent: str = AGENT, reason: str = "watch_report"
+) -> tuple[AgentTurn, uuid.UUID]:
+    """The turn that reports what a watch found, run by nobody's message, and the watch's id."""
+    now = datetime.now(UTC)
+    async with world.sessions.begin() as s:
+        watch = Watch(
+            tenant_id=world.tenant.id, owner_account_id=(owner or world.asker).id,
+            owner_external_id="u1", platform=world.platform, parent_channel_id="c1",
+            thread_id="t1", agent_id=agent, agent_name="Analyst", session_id="sesn_t1",
+            instructions="watch", producer=f"p-{uuid.uuid4()}", page_id=uuid.uuid4(),
+            status="active", expires_at=now + timedelta(days=7),
+        )  # fmt: skip
+        s.add(watch)
+        await s.flush()
+        made = await create_origin(
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, platform=world.platform,
+            parent_channel_id="dm:report", thread_id="dm:report", responder_ma_agent_id=AGENT,
+            responder_name="Analyst", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER, expires_at=now + timedelta(days=1),
+            now=now, sender_foreign=False, shared_channel=False, attended=False,
+        )  # fmt: skip
+        key = uuid.uuid4()
+        row = await make_task_continuation(
+            s, tenant_id=world.tenant.id, platform=world.platform, parent_channel_id="c1",
+            thread_id="t1", requester_account_id=world.asker.id, requester_external_user_id="u1",
+            target_ma_agent_id=AGENT, target_name="Analyst", reason=reason, idempotency_key=key,
+        )  # fmt: skip
+        await s.execute(
+            update(TaskContinuation)
+            .where(TaskContinuation.id == row.id)
+            .values(
+                status="claimed", lease_owner=made.id.hex, started_at=now,
+                lease_expires_at=now + timedelta(minutes=5),
+            )
+        )  # fmt: skip
+        s.add(WatchFiring(wake_key=key, watch_id=watch.id, revision=1, generation=1))
+        await s.flush()
+        place = of_turn(made, person=world.asker.id, asker_user_id=None, held=None)
+        return await rule.turn_of(s, made, place, now=now), watch.id
+
+
+async def test_a_watch_report_has_its_owner_s_yes_for_the_watch_and_nothing_more(
+    world: World,
+) -> None:
+    """Claim 3: the turn that reports a watch's finding runs for the watch's owner, and only a
+    yes they gave this watch counts: not another connection, another watch or another person's."""
+    await world.set("agent_connections", "on")
+    turn, watch_id = await _report_turn(world)
+    assert turn.task == ("watch", str(watch_id))
+    assert turn.person is not None and turn.person.account_id == world.asker.id
+    assert not (turn.conversation or turn.own or turn.asked)
+    assert _keys(await world.ready(turn)) == ["all", "named"], "what is shared, before a yes"
+
+    key = turn.standing[0]
+    assert key is not None
+    await world.allow("mine", place=key)
+    assert _keys(await world.ready(turn)) == ["all", "mine", "named"], "the one it was given"
+
+    other_turn, _ = await _report_turn(world)
+    assert other_turn.task != turn.task
+    assert not _open(await world.ready(other_turn)), "another watch has its own"
+
+
+async def test_only_the_watch_of_the_turn_s_person_and_agent_gives_a_task(world: World) -> None:
+    async with world.sessions.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+    for kwargs in (
+        {"owner": other},
+        {"agent": "agent_other"},
+        {"reason": "timer"},
+    ):
+        turn, _ = await _report_turn(world, **kwargs)
+        assert turn.task is None, kwargs
