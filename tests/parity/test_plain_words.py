@@ -267,11 +267,14 @@ def test_person_facing_text_uses_everyday_words() -> None:
 
 
 def test_person_facing_text_has_no_dot_separators() -> None:
+    # Discord keeps the clickable links for a single table row on one line.
+    table_link_separator = ("packages/adapters/discord/daimon/adapters/discord/tables.py", " · ")
     offences = [
         f"{path.relative_to(REPO_ROOT).as_posix()}:{line}: {text[:90]!r}"
         for path in _scanned_files()
         for line, text in _person_facing_text(path)
-        if " · " in text or text.startswith("· ") or text.endswith(" ·")
+        if (" · " in text or text.startswith("· ") or text.endswith(" ·"))
+        and (path.relative_to(REPO_ROOT).as_posix(), text) != table_link_separator
     ]
 
     assert offences == [], (

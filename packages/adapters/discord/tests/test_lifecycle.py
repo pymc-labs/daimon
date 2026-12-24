@@ -3006,7 +3006,10 @@ async def test_rejected_table_upload_retries_original_answer_as_text(status, not
         notify_on_completion=notify,
         requester_id=123,
     )
-    text = "| Name | Value |\n| --- | ---: |\n| Example | 42 |\n\n" + "Tail. " * 500
+    text = (
+        "| Name | Value |\n| --- | ---: |\n| Example | [Open](https://example.com/) |\n\n"
+        + "Tail. " * 500
+    )
     await lifecycle.post_initial()
     with capture_logs() as logs:
         await lifecycle.on_terminal_success(_make_success_state(text))
@@ -3019,6 +3022,9 @@ async def test_rejected_table_upload_retries_original_answer_as_text(status, not
     assert all(part["allowed_mentions"].to_dict()["parse"] == [] for part in delivered)
     assert (
         sum(bool(attempt.get("attachments") or attempt.get("files")) for attempt in attempts) == 1
+    )
+    assert any(
+        "- [Example](<https://example.com/>)" in (part.get("content") or "") for part in attempts
     )
     assert delivered[0]["allowed_mentions"].to_dict().get("users", []) == ([123] if notify else [])
     assert any(entry["event"] == "turn.table_delivery_failed" for entry in logs)
@@ -3608,30 +3614,87 @@ async def test_overflow_keeps_fallback_identity_on_the_visible_notice():
     assert _posted(sends) == [visible], "the notice is the one message"
 
 
-async def test_rendered_table_expansion_respects_last_answer_slot(monkeypatch, tmp_path):
-    lc, sends, edits = _make_lifecycle()
+@pytest.mark.parametrize(("rows", "sealed"), [(99, 0), (14, 4)])
+async def test_rendered_table_expansion_respects_answer_budget(rows: int, sealed: int):
+    from daimon.adapters.discord.split import split_for_discord_safe
+    from daimon.adapters.discord.tables import render_discord_tables
+
+    host = "a" * 52 + ".example"
+    text = "| Link |\n| --- |\n" + "\n".join(
+        f"| https://{host}/results/{index:02} |" for index in range(rows)
+    )
+    cap = 5
+    remaining = cap - sealed
+    assert len(split_for_discord_safe(text, limit=ANSWER_CHUNK_LIMIT)) == remaining
+    rendered, files = await render_discord_tables(text, enabled=True)
+    assert rendered.count(f"- [{host}](<https://") == rows
+    rendered_count = len(
+        split_for_discord_safe(rendered, limit=ANSWER_CHUNK_LIMIT, keep_table_links=True)
+    )
+    assert rendered_count > remaining
+    if sealed:
+        assert rendered_count <= cap
+    for file in files:
+        file.close()
+        file.fp.close()
+
+    lc, sends, _ = _make_lifecycle(render_tables=True, answer_message_cap=cap)
+    await lc.post_initial()
     state = TurnState()
-    for index in range(4):
+    for index in range(sealed):
         state.content.extend(
             [
                 TextBlock(kind="text", text=f"Answer {index}. " + "x" * 600),
-                _tool_use_block(id=str(index), name="bash", input={}),
+                ToolUseBlock(
+                    kind="tool_use", id=str(index), type="agent.tool_use", name="bash", input={}
+                ),
             ]
         )
-    state.content.append(TextBlock(kind="text", text="A compact table."))
-    image_path = tmp_path / "table.png"
-    image_path.write_bytes(b"image")
-    file = discord.File(image_path)
+    state.content.append(TextBlock(kind="text", text=text))
+    created: list[discord.File] = []
+    init_file = discord.File.__init__
 
-    async def expanded_render(text, *, enabled):
-        return "table reference " * 300, [file]
+    def track_file(file, *args, **kwargs):
+        init_file(file, *args, **kwargs)
+        created.append(file)
 
-    monkeypatch.setattr(lifecycle_module, "render_discord_tables", expanded_render)
-    await lc.on_terminal_success(state)
-    assert len(_posted(sends)) == 5, "four sealed posts, then the notice"
+    with patch.object(discord.File, "__init__", autospec=True, side_effect=track_file):
+        await lc.on_terminal_success(state)
+    assert len(_posted(sends)) == sealed + 1
     assert "answer.txt" in sends[-1]["content"]
-    assert "A compact table." in sends[-1]["files"][0].fp.read().decode()
-    assert file.fp.closed
+    [file] = sends[-1]["files"]
+    assert file.filename == "answer.txt"
+    assert file.fp.read().decode() == text
+    [picture] = [attachment for attachment in created if attachment.filename == "table-1.png"]
+    assert picture.fp.closed
+
+
+async def test_table_links_stay_whole_when_one_row_spans_messages():
+    length = ANSWER_CHUNK_LIMIT // 2 + 20
+    first = "https://example.com/" + "a" * length
+    second = "https://example.org/" + "b" * length
+    text = f"| Name | Guide | Reference |\n| --- | --- | --- |\n| Atlas | {first} | {second} |"
+    lc, sends, _ = _make_lifecycle(render_tables=True)
+    await lc.post_initial()
+    await lc.on_terminal_success(_make_success_state(text))
+    first_post, second_post = _posted(sends)
+    assert f"- [Atlas](<{first}>)" in first_post
+    assert f"[Reference](<{second}>)" in second_post
+    assert sends[1]["files"][0].filename == "table-1.png"
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_table_link_too_long_for_a_message_uses_answer_file(extra: int):
+    base = "https://example.com/"
+    address = base + "a" * (ANSWER_CHUNK_LIMIT - len(f"[Atlas](<{base}>)") + extra)
+    text = f"| Name | Guide |\n| --- | --- |\n| Atlas | [Open]({address}) |"
+    lc, sends, _ = _make_lifecycle(render_tables=True)
+    await lc.post_initial()
+    await lc.on_terminal_success(_make_success_state(text))
+    assert len(_posted(sends)) == 1
+    [file] = sends[-1]["files"]
+    assert file.filename == "answer.txt"
+    assert file.fp.read().decode() == text
 
 
 @pytest.mark.parametrize("ending", ["success", "failure"])
