@@ -127,11 +127,13 @@ An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connector or MCP server,
 memory, repository, helper agent or platform, feature or channel skill.
 
-A bundle
-needs an isolated agent; one started without a bundle is an ordinary
-conversation, but an isolated agent has no Daimon tools in any conversation, on
-every provider, apart from its own memory. On a provider other than Claude, Daimon keeps the bundle and the
-first message carries it as a file in the agent's uploads folder, up to 10 MiB.
+A bundle needs an isolated agent. On a provider other than Claude, the first
+message carries it as a file in the agent's uploads folder, up to 10 MiB.
+
+Otherwise an isolated agent's only Daimon tools are its own memory's and, where
+open to it, the six for [connections](connections.md). It cannot ask for a yes,
+so what needs one stays closed.
+
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.
 

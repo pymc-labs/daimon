@@ -16,7 +16,9 @@
   and routines and in the context asked for before each message. In a room it uses only what
   everyone there has. Where people from outside read, only what an admin opened to them works. A
   setting per agent (`agent_connections`) says whether it uses people's connections: On, Ask
-  first or Blocked. Each change waits for that person's press on a card. In chat, so does managing connections, such as sharing or
+  first or Blocked. An isolated agent uses connections too, with six tools for them and no other
+  of Daimon's but its own memory's; it cannot ask for a yes, so what needs one stays closed.
+  Each change waits for that person's press on a card. In chat, so does managing connections, such as sharing or
   reviewing one. Daimon records
   who used which tool, through which agent, and when, never what was sent. Turn it on with
   `daimon features set connections on --tier workspace`
