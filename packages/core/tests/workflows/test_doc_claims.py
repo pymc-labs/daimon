@@ -763,9 +763,9 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Everyone who can open the workflow can see it": _DATA_SEEN,
     "The room must also be one that only the team can read.": _DATA
     + "test_running_step_loses_only_its_changes",
-    "If a change may have been made but the answer is lost": _DATA_AGAIN,
-    "It cannot send the same change again.": _DATA_AGAIN,
-    "If the step then fails, Daimon does not run it again": _DATA_RETRY,
+    "A step cannot send the same change twice": _DATA_AGAIN,
+    "If the answer is lost or unclear, the step is told": _DATA_AGAIN,
+    "If a step fails after a change that may have been made": _DATA_RETRY,
     "The run stops at that step until a person decides": _DATA_RETRY,
     "The same holds when a spending limit stops the step.": _DATA_RETRY,
     "An ask in a thread tags the people it asks.": (
