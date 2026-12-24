@@ -146,7 +146,9 @@ def features_router(runtime: WebRuntime) -> APIRouter:
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
 
-    async def admin_of(caller: WebCaller, needed: str, action: DelegatedAction | None) -> bool:
+    async def admin_of(
+        caller: WebCaller, needed: str | None, action: DelegatedAction | None
+    ) -> bool:
         """A workspace owner or admin may do a delegated action; with no action only a
         server admin (a platform admin or the chat workspace's own admin) may."""
         workspace_admin = needed in caller.capabilities and is_admin(caller.role)
