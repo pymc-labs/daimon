@@ -263,6 +263,12 @@ def _reported(work):
     return reported, ended
 
 
+def _done_once(ended):
+    (error,) = ended
+    if error is not None:
+        raise error
+
+
 class World:
     """One Discord room, the simulated provider and Discord, and what the provider was sent."""
 
@@ -285,6 +291,7 @@ class World:
         self.reads = []
         self.cards = []
         self.own_connector_call = False
+        self.connected = None
         self.key = generate_signing_key()
         self.monkeypatch = monkeypatch
         self.wire = wire
@@ -693,7 +700,7 @@ class World:
             outcome = await self._turn(prepared, message_id)
         finally:
             self.while_routine_running = None
-        assert ended == [None], ended
+        _done_once(ended)
         assert outcome.state.error is None and not outcome.recovered
         assert not self.cards and not self._answers(sent)
 
@@ -2766,16 +2773,20 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         assert (len(world.creates), len(world.wire.calls)) == (creates, sends)
 
 
-async def _verified_dm_credential(world):
+async def _credential(world, kind):
+    """The session's own token, as a call through its connection reads it."""
     verifier = DaimonJWTVerifier(
         secret=relay.DISCOVERY_SECRET.encode(), sessionmaker=world.sessions
     )
-    token = world.shared_auth["token"] if world.shared_auth else world.ordinary[-1]
-    verified = await verifier.verify_token(token)
+    verified = await verifier.verify_token(world.ordinary[-1])
     assert verified is not None
     credential = session_credential(verified.claims)
-    assert credential is not None and credential.session_kind == "private"
-    return replace(credential, connection=not world.shared_auth)
+    assert credential is not None and credential.session_kind == kind
+    return replace(credential, connection=True)
+
+
+async def _verified_dm_credential(world):
+    return await _credential(world, "private")
 
 
 DRAFT_ARGUMENTS = {
