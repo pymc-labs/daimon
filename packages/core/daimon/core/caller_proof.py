@@ -46,7 +46,10 @@ REFUSE_STEP_RULES = "This agent’s or this room’s rules don’t let a workflo
 REFUSE_STEP_SPACE = (
     "The person this workflow runs for has no Space in this room with this data server."
 )
-REFUSE_STEP_READERS = "I couldn’t confirm that everyone who reads this room may see company data."
+REFUSE_STEP_READERS = (
+    "I couldn’t confirm that everyone who reads this room may see company data, or that the "
+    "person this workflow runs for can read it."
+)
 REFUSE_STEP_REPEAT = (
     "This step already sent this exact change, and it may have been made, so it isn’t sent "
     "again. Check whether it was made, or say that you couldn’t confirm it."

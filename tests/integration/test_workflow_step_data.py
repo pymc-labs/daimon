@@ -31,12 +31,14 @@ from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import declared_policy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import agent_tool_rules, workflow_publish_requests, workflow_runs, workflows
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.preflight import Refusal
@@ -124,6 +126,7 @@ class Flow:
         arguments: dict[str, Any] | None = None,
         *,
         reply: Any = None,
+        rpc_id: int | str = 9,
     ) -> tuple[bool, str]:
         """The step's session calls `tool` through the relay: whether the data server got it,
         and the text that came back."""
@@ -133,7 +136,7 @@ class Flow:
         world.wire.replies.append(reply)
         assert world.shared_auth is not None, "the step's session mounts the data server"
         status, body = await world.at_relay(
-            relay.CALL | {"params": {"name": tool, "arguments": arguments or {}}},
+            relay.CALL | {"id": rpc_id, "params": {"name": tool, "arguments": arguments or {}}},
             token=world.shared_auth["token"],
         )
         if reply in world.wire.replies:
@@ -811,6 +814,42 @@ async def test_a_step_that_changed_data_never_starts_again_by_itself(
     assert flow.sent == [("move_item", _RUN)], "the change left once"
     ended = "failed" if each else "unknown"
     assert await flow.step_status() == ended, f"a person decides what is next: {steps}"
+
+
+async def test_a_step_whose_change_never_left_starts_again(world: World) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    flow.ends = engine.Failed("retryable", "The connection dropped.", "transient")
+    # The request fits, and no longer does once it carries its signature.
+    rpc_id = "x" * (MAX_RESPONSE_BYTES - 500)
+    _script(
+        world,
+        lambda: flow.call("move_item", _ARGS, rpc_id=rpc_id),
+        tool="move_item",
+        **_ARGS,
+    )
+    await flow.start()
+
+    assert flow.run_id is not None, "the run started"
+    async with world.sessions() as db:
+        saved = await list_events(db, flow.run_id, types=["write.sent", "write.failed"])
+    assert flow.sent == [], "nothing left"
+    assert [e.type for e in saved] == ["write.sent", "write.failed"], "it is known to have failed"
+    assert await flow.step_status() == "ready", "so the step is tried again"
+
+
+async def test_a_loop_that_returns_to_a_step_sends_its_change_again(world: World) -> None:
+    again = {"when": "${{ steps.a.visits < 2 }}", "to": "a"}
+    nodes = {
+        "a": _step(writes_to=[_SCOPE], max_visits=2, next="more"),
+        "more": {"kind": "branch", "cases": [again], "else": "end"},
+        "end": {"kind": "finish"},
+    }
+    flow = await _flow(world, nodes=nodes)
+    _script(world, lambda: flow.call("move_item", _ARGS), tool="move_item", turns=2, **_ARGS)
+    await flow.start()
+    await run_once(flow.engine)
+
+    assert flow.sent == [("move_item", _RUN)] * 2, "each visit sends it"
 
 
 @pytest.mark.parametrize("mode", ["live", "test"])

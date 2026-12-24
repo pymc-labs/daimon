@@ -19,6 +19,7 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     canonical_post,
+    edit_outcome,
     parse_door_body,
     public_door_answer,
 )
@@ -1782,3 +1783,45 @@ def test_receiver_signs_only_card_writes_on_the_approved_write_path() -> None:
     assert token and audience == document_text(document)
     with pytest.raises(ReservedAudience):
         signer.approved_write_token(REGISTRATION, "discord:19", NOW, DOCUMENT)
+
+
+def _tool_error(**meta: str) -> BufferedDoorReply:
+    result = {
+        "content": [{"type": "text", "text": "No"}],
+        "isError": True,
+        "_meta": {f"daimon/{key}": value for key, value in meta.items()},
+    }
+    return BufferedDoorReply(200, {"jsonrpc": "2.0", "id": 9, "result": result})
+
+
+def _rpc_error(code: int) -> BufferedDoorReply:
+    error = {"code": code, "message": "No"}
+    return BufferedDoorReply(200, {"jsonrpc": "2.0", "id": 9, "error": error})
+
+
+@pytest.mark.parametrize(
+    ("reply", "how", "outcome"),
+    [
+        pytest.param(BufferedDoorReply(200, json.loads(RESULT)), {}, "confirmed", id="good answer"),
+        pytest.param(_tool_error(effect="unchanged"), {}, "failed", id="unchanged"),
+        pytest.param(_tool_error(effect="needs_input"), {}, "failed", id="needs input"),
+        pytest.param(_rpc_error(-32602), {}, "failed", id="refused before running"),
+        pytest.param(None, {"sent": False}, "failed", id="not sent"),
+        pytest.param(_tool_error(), {}, "uncertain", id="no mark"),
+        pytest.param(_tool_error(effect="partial"), {}, "uncertain", id="partial"),
+        pytest.param(_tool_error(effect="changed"), {}, "uncertain", id="changed"),
+        pytest.param(_tool_error(outcome="unconfirmed"), {}, "uncertain", id="unconfirmed"),
+        pytest.param(
+            _tool_error(outcome="unconfirmed", effect="unchanged"),
+            {},
+            "uncertain",
+            id="unconfirmed and unchanged",
+        ),
+        pytest.param(_rpc_error(-32000), {}, "uncertain", id="other error"),
+        pytest.param(BufferedDoorReply(502), {}, "uncertain", id="bad status"),
+        pytest.param(None, {}, "uncertain", id="no reply"),
+        pytest.param(_tool_error(), {"marked": False}, "failed", id="no mark, a file edit"),
+    ],
+)
+def test_a_steps_change_failed_only_when_nothing_changed(reply, how, outcome):
+    assert edit_outcome(reply, **{"sent": True, "marked": True} | how) == outcome
