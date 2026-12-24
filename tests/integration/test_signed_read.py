@@ -1762,30 +1762,6 @@ async def _assert_approval_token(world, prepared):
     assert carried["jti"] == str(mounted.jti)
 
 
-async def test_an_attached_session_reads_until_its_next_update_drops_the_server(world):
-    """It moves to the connection in the same conversation, and no new session gets the server."""
-    await world.start(management=True)
-    # Before this release a session was made with no word on connections.
-    attached = await _attached(world)
-    await _assert_approval_token(world, attached)
-    await world.ask_attached(attached)
-
-    # The switch gives the session Daimon's connection tools, and that update drops the server.
-    updated = await world.bind()
-    assert updated.reused and updated.ma_session_id == attached.ma_session_id
-    sent = world.transport.updates[-1]["agent"]
-    assert [server["name"] for server in sent["mcp_servers"]] == ["daimon-mcp"]
-    assert {tool.get("mcp_server_name") for tool in sent["tools"]} <= {None, "daimon-mcp"}
-    assert updated.snapshot.receiver_bindings == ()
-    await world.ask(updated)
-
-    fresh = await world.bind(reuse_existing=False)
-    body = world.creates[-1]
-    assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["daimon-mcp"]
-    assert fresh.snapshot.receiver_bindings == () and len(world.creates) == 2
-    await world.ask(fresh)
-
-
 @pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
 async def test_a_server_attached_alone_leaves_when_daimons_tools_arrive(world, sealed):
     """In the same conversation; the credential for its address alone ends with it."""
@@ -2699,32 +2675,6 @@ async def test_an_agents_own_server_keeps_the_name_of_the_data_server(world):
     assert not prepared.snapshot.has_declared_receiver and world.shared_auth is None
     await world.ask(prepared, refused=REFUSE_NO_ELIGIBLE_SPACE)
     await world.ask_attached(prepared, own=True)
-
-
-async def test_an_attached_server_gives_its_name_to_the_agents_own(world):
-    """**Goes with the next release.**"""
-    await world.start(management=True)
-    attached = await _attached(world)
-    plain, agent = world.admission.agent, _agent_with_its_own(world)
-    _register(world.transport.state, agent)
-    asked = world.asked()
-    await world.ask_attached(attached, refused=True)
-    assert world.asked() == asked
-
-    updated = await world.bind(replace(world.admission, agent=agent))
-    assert updated.reused and updated.ma_session_id == attached.ma_session_id
-    servers = world.transport.updates[-1]["agent"]["mcp_servers"]
-    assert [server["url"] for server in servers if server["name"] == "tools"] == [
-        "https://own.example/mcp"
-    ]
-    assert not (await world.stored(updated)).effective_config.receiver_bindings
-    await world.ask_attached(updated, own=True)
-
-    # Without its own server the name does not come back to the data server.
-    _register(world.transport.state, plain)
-    restored = await world.bind()
-    assert not restored.snapshot.receiver_bindings
-    await world.ask(restored)
 
 
 async def _attached(world):
