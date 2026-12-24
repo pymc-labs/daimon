@@ -525,6 +525,46 @@ async def test_the_conversation_is_private_to_its_person(chat: Setup) -> None:
     assert chat.created["shared_memory_read_only"] is True
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "private"),
+    [
+        ("connections", "on", True),
+        ("connections", "off", False),
+        ("agent_connections", "off", False),
+    ],
+    ids=["reads-it", "connections-off", "agent-blocked"],
+)
+async def test_an_agent_no_entry_lists_starts_private_only_where_it_reads_company_data(
+    chat: Setup, key: str, value: str, private: bool
+) -> None:
+    unlisted = _personal_receiver(
+        "company", "https://company.example/mcp",
+        workspace=f"discord:{GUILD}", agents=["other"], door=DOOR,
+    )  # fmt: skip
+    signing_key = chat.settings.mcp_identity.signing_key
+    chat.settings.mcp_identity = _personal_registration_settings([unlisted]).mcp_identity
+    chat.settings.mcp_identity.signing_key = signing_key
+    of_agent = key == "agent_connections"
+    target = FeatureTarget("agent", agent_id=AGENT_ID) if of_agent else FeatureTarget("workspace")
+    async with chat.room.sessions.begin() as db:
+        await set_feature_value(
+            db, tenant_id=chat.room.tenant_id, target=target, key=key, value=value,
+            set_by=None, surface="cli",
+        )  # fmt: skip
+    chat.hub = chat.make_hub()
+    made = AsyncMock(
+        return_value=ma_session(
+            id=SESSION, agent_id=AGENT_ID, environment_id="env", status="idle", metadata=chat.stamp
+        )
+    )
+    with patch.object(agent_chat, "create_session", new=made):
+        started = await chat.ask_hub("start_turn", daimon_id=str(chat.agent), message="clicks?")
+    await stop_confirmation_workers()
+    assert not started.get("isError"), started
+    assert made.await_args is not None
+    assert (made.await_args.kwargs["private_dm_id"] is not None) is private
+
+
 async def test_a_conversation_without_the_private_stamp_reads_nothing(chat: Setup) -> None:
     """One opened before this release, by a key, or with a file."""
     del chat.metadata[MA_METADATA_KEY_PRIVATE_DM]

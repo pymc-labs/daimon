@@ -133,7 +133,7 @@ from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.billing import BillingConfig
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.connections.move import before_turn
-from daimon.core.connections.turn_line import agent_chat_line
+from daimon.core.connections.turn_line import agent_chat_line, app_reads_company_data
 from daimon.core.defaults.ma_index import find_environment_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BUDGET_CHANNEL,
@@ -244,6 +244,25 @@ async def _connections(
         agent_id=session.agent.id,
         platform=auth.platform or "",
         room=rules_channel(auth, session),
+    )
+
+
+async def _reads_company_data(
+    runtime: McpRuntime, auth: AuthIdentity, agent: BetaManagedAgentsAgent
+) -> bool:
+    """Whether the person may read company data as themselves in a new conversation with the
+    agent: a server's entry lists it, or it can use such a server's connection for them."""
+    settings, workspace_id = runtime.settings, auth.external_id
+    if takes_personal_reads(settings, workspace_id=workspace_id, agent_name=agent.name):
+        return True
+    return takes_personal_reads(settings, workspace_id=workspace_id) and (
+        await app_reads_company_data(
+            runtime.session_factory,
+            settings,
+            tenant_id=auth.tenant_id,
+            person=auth.account_id,
+            agent_id=agent.id,
+        )
     )
 
 
@@ -1092,7 +1111,7 @@ async def _start_turn_impl(
             if auth.signed_in_person
             and auth.platform == "discord"
             and channel_id is None
-            and takes_personal_reads(runtime.settings, workspace_id=auth.external_id)
+            and await _reads_company_data(runtime, auth, ma_agent)
             else None
         )
         session = await create_session(

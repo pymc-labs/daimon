@@ -141,4 +141,26 @@ async def agent_chat_line(
     return await connections_line(sessions, settings, turn)
 
 
-__all__ = ["agent_chat_line", "connections_line", "line_of", "routine_line"]
+async def app_reads_company_data(
+    sessions: Sessions,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    person: uuid.UUID,
+    agent_id: str,
+) -> bool:
+    """Whether the person can use a connection kept to its Spaces through this agent, from
+    their own coding tool."""
+    async with sessions() as session:
+        turn = await owner_turn(session, of_personal(tenant_id, person=person), agent_id)
+    use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
+    return isinstance(use, AgentUse) and any(r.connection.kept_to_spaces for r in use.usable)
+
+
+__all__ = [
+    "agent_chat_line",
+    "app_reads_company_data",
+    "connections_line",
+    "line_of",
+    "routine_line",
+]

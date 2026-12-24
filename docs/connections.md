@@ -101,7 +101,7 @@ Skills follow the connection's skills setting. With Wait for review, each skill 
 
 Pausing stops every use of a connection at once and keeps its shares and reviews. The person who added it, or an admin, pauses it. An admin resumes it, or that person while it is not shared.
 
-Removing it deletes its shares, reviews, saved key and people's sign-ins too.
+Removing it also deletes its shares, reviews, key and people's sign-ins.
 
 ## Use connections through an agent
 

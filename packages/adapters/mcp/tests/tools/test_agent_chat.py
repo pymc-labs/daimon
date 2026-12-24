@@ -4041,7 +4041,7 @@ async def test_start_turn_opens_a_bound_keys_session_in_its_channel(
     ("signed_in", "agents", "bound", "private"),
     [
         (True, ["test-agent"], None, True),
-        (True, ["other"], None, True),
+        (True, ["other"], None, False),
         (False, ["test-agent"], None, False),
         (False, ["test-agent"], "c-2", False),
     ],
