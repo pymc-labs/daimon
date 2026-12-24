@@ -6,8 +6,9 @@ order `CARD_SECTIONS` gives; this module owns the words and that order so the
 cards cannot drift, and each adapter adds only its own markup.
 
 A tool line names the tool. Its arguments stay off the card, because they can
-hold anything a model or a person typed, keys included. The one exception is
-a short allowlist of the sandbox's own built-in tools, each showing one field
+hold anything a model or a person typed, keys included. One exception is a call
+to a connection, which names the connection and its tool. The other is a short
+allowlist of the sandbox's own built-in tools, each showing one field
 that says where it looked and cannot carry a secret on its own: the search
 query, the web page's host name, the file's base name (`_DETAILS`).
 """
@@ -22,7 +23,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from daimon.core.turn.outcomes import current_outcome, tool_server_names_shown
-from daimon.core.turn.state import ContentBlock, ToolUseBlock, daimon_tool_input
+from daimon.core.turn.state import ContentBlock, ToolUseBlock, called_tool, daimon_tool_input
 from mux.profiles import get_profile
 
 MAX_TOOL_LINES = 6
@@ -268,10 +269,11 @@ def _tool_line(call: ToolUseBlock) -> str:
         if (detail := _built_in_detail(call)) is not None:
             label = f"{label}: {detail}"
     else:
-        icon, label = _humanize(call.name)
+        name, server = called_tool(call)
+        icon, label = _humanize(_one_line(name, _LABEL_MAX_CHARS))
         label = _clip(label)
-        if call.mcp_server_name and tool_server_names_shown():
-            label = f"{label} ({call.mcp_server_name})"
+        if server and tool_server_names_shown():
+            label = f"{label} ({_one_line(server, _DETAIL_MAX_CHARS)})"
     if is_finished:
         icon = _FAILED_ICON if call.status == "failed" else _DONE_ICON
     return f"{icon} {label}"
@@ -283,8 +285,9 @@ def tool_label(call: ToolUseBlock) -> tuple[str, str | None]:
     if narration is not None:
         label = narration.finished if call.status != "pending" else narration.running
         return label, _built_in_detail(call)
-    server = call.mcp_server_name if tool_server_names_shown() else None
-    return _clip(_humanize(call.name)[1]), server
+    name, server = called_tool(call)
+    shown = _one_line(server, _DETAIL_MAX_CHARS) if server and tool_server_names_shown() else None
+    return _clip(_humanize(_one_line(name, _LABEL_MAX_CHARS))[1]), shown
 
 
 def _humanize(name: str) -> tuple[str, str]:
