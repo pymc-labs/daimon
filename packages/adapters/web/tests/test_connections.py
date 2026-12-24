@@ -423,7 +423,7 @@ class _Chat:
     def person(self, who: Who) -> Person:
         return self.people[who]
 
-    def places(self) -> Places:
+    def places(self, who: Who) -> Places:
         return {"channel_id": "web", "parent_channel_id": "web", "origin_thread_id": self.thread}
 
     async def _page(self, row: CredentialRequestRow) -> dict[str, Any]:
