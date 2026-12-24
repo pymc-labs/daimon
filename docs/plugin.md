@@ -25,9 +25,10 @@ reads run with your own Slack visibility. The `artifact_*` tools publish and
 manage [pages](artifacts.md) as you, under the daimon you name. On Discord a
 login also reaches the [connections](connections.md) you can use.
 
-Reading from the Spaces you belong to requires a Discord sign-in and an agent
-set up for company data. Start a fresh conversation without attaching a file.
-You can reopen it only with the same Discord sign-in. After reading company
+Reading company data from the Spaces you belong to requires a Discord sign-in and
+[connections](connections.md) turned on. To read it through an agent, start a fresh
+conversation without attaching a file. You can reopen it only with the same Discord
+sign-in. After reading company
 data, the agent can keep reading and working with company data. Start a new
 conversation for other work, or ask in a Daimon chat. If an admin enables
 `monitor_mcp`, workspace admins can read these answers, including company data.
