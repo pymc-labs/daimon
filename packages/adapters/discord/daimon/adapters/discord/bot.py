@@ -32,7 +32,7 @@ from daimon.adapters.discord.attachments import (
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
 from daimon.adapters.discord.button_message import ButtonMessage
-from daimon.adapters.discord.card import card_edit, card_view, notice_card
+from daimon.adapters.discord.card import TURN_RESTARTED_TITLE, card_edit, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
 from daimon.adapters.discord.context import (
@@ -2162,7 +2162,7 @@ class DaimonBot(commands.Bot):
                             restarted = notice_card(
                                 "This request was interrupted by a restart; reply to retry "
                                 "or @mention Daimon to try again.",
-                                title="Daimon restarted before this request finished.",
+                                title=TURN_RESTARTED_TITLE,
                             )
                             # A single idempotent edit also covers a crash after
                             # Discord accepted it but before the DB commit.
