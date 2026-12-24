@@ -97,6 +97,8 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
         return await _step(runtime, auth, auth.chat_agent_id, auth.workflow_run_id)
     async with runtime.session_factory() as session:
         place, origin = await placed_turn(runtime, auth, session=session)
+        if auth.eval_item_id is not None:  # it checks the agent, for nobody
+            place = CallPlace.unknown(auth.tenant_id, place.platform)
         alone = auth.fire_bound or auth.eval_item_id is not None
         chat = None if alone else await _agent_chat(session, auth, origin)
         if origin is not None and not alone and chat is None:

@@ -9,12 +9,16 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp.tools._live_asker import live_asker
+from daimon.core._models import Artifact
 from daimon.core.agent_chat_turns import agent_chat_scope
+from daimon.core.artifact_pages.model import new_public_id
 from daimon.core.connections.model import Person
 from daimon.core.connections.requests import go_on
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.stores import web_chat
+from daimon.core.stores.artifact_pages import seal_link_secret
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.lead_intake import routine_execution
@@ -23,7 +27,7 @@ from daimon.core.stores.session_settle_state import SessionProvenance, record_ag
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.turn_origins import delete_origin
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.factories import make_routine
+from daimon.testing.factories import make_platform_principal, make_routine, make_web_person
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -54,15 +58,17 @@ async def test_the_person_whose_turn_runs_is_the_asker(turns: Turns, where: str)
 
     assert asking is not None and asking.origin == origin, where
     assert asking.turn.person == _person(turns, turns.ana, "u-ana"), "their chat account, always"
-    assert asking.turn.signer == asking.turn.person, "whose own sign-in the agent may use"
+    assert asking.turn.asks, "and there to answer a card"
     assert (asking.turn.agent_id, asking.turn.conversation) == (AGENT, origin.thread_id), where
 
 
-async def test_a_task_another_agent_hands_over_uses_nobody_s_own_sign_in(turns: Turns) -> None:
+async def test_a_task_another_agent_hands_over_is_for_the_person_but_not_their_own(
+    turns: Turns,
+) -> None:
     await turns.turn(platform_message_id=None)
     asking = await live_asker(turns.runtime, turns.auth())
-    assert asking is not None and asking.turn.person is not None, "it acts for Ana"
-    assert asking.turn.signer is None
+    assert asking is not None and asking.turn.person == _person(turns, turns.ana, "u-ana")
+    assert not asking.turn.own, "so On does not count in it"
 
 
 async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Turns) -> None:
@@ -74,7 +80,10 @@ async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Tur
         auth = turns.auth(thread, requester_account_id=who.id, platform_user_id=None)
         asking = await live_asker(turns.runtime, auth)
         assert asking is not None, "the agent is still at work"
-        assert asking.turn.signer is None, "nobody's own sign-in is used in a shared thread"
+        assert asking.turn.common is (asking.origin is not None), (
+            "nobody's own sign-in is used in a shared thread"
+        )
+        assert not asking.turn.asks, "nor can anybody say yes for the next person"
         return asking.turn.person
 
     first = await turns.turn(turns.ana, dm=False)
@@ -84,6 +93,53 @@ async def test_in_a_shared_hosted_session_each_turn_has_its_own_asker(turns: Tur
     await turns.turn(turns.ben, dm=False)
     assert await asker(turns.ben) == _person(turns, turns.ben, "u-ben"), "now Ben asks"
     assert await asker(turns.ana) is None, "an earlier asker has no turn left"
+
+
+@pytest.mark.parametrize(
+    ("page", "room"), [("workspace", "open"), ("public", "outsiders"), ("gone", None)]
+)
+async def test_a_page_s_question_runs_for_its_viewer_in_the_page_s_own_room(
+    turns: Turns, page: str, room: str | None
+) -> None:
+    """Claim 9. Its text is the page's, so nobody there can say yes, and what it answers with
+    everyone who can open the page may read. Without its page it is an ordinary chat."""
+    async with turns.runtime.session_factory.begin() as session:
+        ids = {"tenant_id": turns.tenant.id, "agent_id": AGENT}
+        artifact = Artifact(
+            public_id=new_public_id(), slug="report", title="Report", owner_account_id=turns.ben.id,
+            access="public" if page == "public" else "workspace", ask=page != "public",
+            link_secret=seal_link_secret(session, "s") if page == "public" else None, **ids,
+        )  # fmt: skip
+        session.add(artifact)
+        await session.flush()
+        thread = await web_chat.create_thread(
+            session, person_id=(await make_web_person(session, account=turns.ana)).id,
+            agent_name="Analyst", title="Ask", **ids,
+            artifact_id=None if page == "gone" else artifact.id,
+        )  # fmt: skip
+    await turns.turn(
+        platform="web", parent_channel_id="web", thread_id=f"web:{thread.id}",
+        platform_channel_id=None, human_invocation=page == "gone",
+    )  # fmt: skip
+
+    asking = await live_asker(turns.runtime, turns.auth())
+
+    assert asking is not None and asking.turn.person == _person(turns, turns.ana, "u-ana")
+    turn = asking.turn
+    assert (turn.page, turn.common, turn.asked) == (room, room is not None, True)
+    assert turn.asks is turn.own is (room is None), "the viewer did not write it"
+
+
+async def test_a_person_with_two_logins_of_one_app_is_nobody(turns: Turns) -> None:
+    """Which of them asks cannot be told, so nothing of either is used, and the turn goes on."""
+    async with turns.runtime.session_factory.begin() as session:
+        await make_platform_principal(
+            session, platform="discord", external_id="u-ana-2", tenant=turns.tenant,
+            account=turns.ana,
+        )  # fmt: skip
+    await turns.turn()
+    asking = await live_asker(turns.runtime, turns.auth())
+    assert asking is not None and asking.turn.person is None
 
 
 @pytest.mark.parametrize("what", ["replaced", "two_turns"])
@@ -96,29 +152,34 @@ async def test_a_session_with_no_one_turn_has_no_asker(turns: Turns, what: str) 
     asking = await live_asker(turns.runtime, turns.auth())
 
     assert asking is not None and asking.turn.person is None, "nobody can be named"
-    assert asking.turn.agent_id == AGENT, "the agent keeps what was given to it"
+    assert asking.turn.agent_id == AGENT, "the agent is still known"
 
 
 @pytest.mark.parametrize(
-    "fields",
+    ("fields", "known", "asked"),
     [
-        {"attended": False},
-        {"helper_of": uuid.uuid4(), "helper_key": "helper-1"},
-        {"sender_foreign": True},
+        ({"attended": False}, True, False),
+        ({"helper_of": uuid.uuid4(), "helper_key": "helper-1"}, True, True),
+        ({"sender_foreign": True}, False, True),
     ],
     ids=["nobody_attends", "helper", "outsider"],
 )
-async def test_a_turn_nobody_asks_in_has_no_asker(turns: Turns, fields: dict[str, Any]) -> None:
-    """Claim 2. A helper's turn carries its person's account and still names nobody."""
+async def test_a_turn_in_which_nobody_can_say_yes(
+    turns: Turns, fields: dict[str, Any], known: bool, asked: bool
+) -> None:
+    """Claim 2. A helper works for its person, who is not in its conversation. Somebody from
+    outside is nobody here, but asks."""
     if "helper_of" in fields:
         fields = fields | {"helper_of": (await turns.turn(chat_session_id="grant-0")).id}
     await turns.turn(**fields)
 
     asking = await live_asker(turns.runtime, turns.auth())
 
-    assert asking is not None and asking.turn.person is None, "nobody asks here"
-    assert asking.turn.signer is None, "nor is anybody's own sign-in used"
-    assert asking.turn.agent_id == AGENT, "the agent is still known"
+    assert asking is not None
+    turn = asking.turn
+    assert turn.person == (_person(turns, turns.ana, "u-ana") if known else None)
+    assert (turn.asked, turn.asks, turn.own, turn.conversation) == (asked, False, False, "")
+    assert turn.agent_id == AGENT, "the agent is still known"
 
 
 @pytest.mark.parametrize(
@@ -133,15 +194,15 @@ async def test_a_turn_nobody_asks_in_has_no_asker(turns: Turns, fields: dict[str
     ids=["routine", "watch_or_timer", "agent_chat", "eval", "held"],
 )
 async def test_a_run_of_the_agent_alone_has_no_asker(turns: Turns, fields: dict[str, Any]) -> None:
-    """Claim 2, also where its owner's own turn runs in the same account at that moment. A member
-    who asks before outsiders has a sign-in it may use; a routine that is gone has no owner."""
+    """Claim 2, also where its owner's own turn runs in the same account at that moment. A
+    member who asks before outsiders is known; a routine that is gone has no owner."""
     await turns.turn()
 
     asking = await live_asker(turns.runtime, turns.auth(**fields))
 
-    assert asking is not None and asking.turn.person is None, "nobody asks here"
-    signs = _person(turns, turns.ana, "u-ana") if "hold" in fields else None
-    assert asking.turn.signer == signs
+    assert asking is not None and not asking.turn.asks, "nobody asks here"
+    known = _person(turns, turns.ana, "u-ana") if "hold" in fields else None
+    assert asking.turn.person == known
     assert asking.turn.agent_id == AGENT, "the agent is still known"
 
 
@@ -153,7 +214,7 @@ async def test_a_workflow_step_that_does_not_run_is_no_agent_at_work(turns: Turn
     assert await live_asker(turns.runtime, ended) is None, "so it reaches no connection"
 
 
-async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
+async def test_a_routine_runs_for_its_owner(turns: Turns) -> None:
     sessions, tenant = turns.runtime.session_factory, turns.tenant
     async with sessions.begin() as session:
         made = await make_routine(session, tenant=tenant, created_by_user_id="u-ben")
@@ -171,14 +232,15 @@ async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
         auth = turns.auth(routine_id=made.id, execution_id=grant[1])
         asking = await live_asker(turns.runtime, auth)
 
-    assert asking is not None and asking.turn.person is None, "nobody asks"
-    assert asking.turn.signer == _person(turns, turns.ben, "u-ben"), "not the credential's account"
+    assert asking is not None and not asking.turn.asked, "nobody asks"
+    assert asking.turn.person == _person(turns, turns.ben, "u-ben"), "not the credential's account"
+    assert asking.turn.task == ("routine", str(made.id)), "whose standing yes counts"
 
 
 @pytest.mark.parametrize("signed_in", [True, False], ids=["signed_in", "agent_key"])
 @pytest.mark.parametrize("room", [None, "C1"], ids=["own", "channel_key"])
 @pytest.mark.parametrize("provider", ["claude", "hosted"])
-async def test_an_agent_chat_uses_the_own_sign_in_of_whose_coding_tool_began_it(
+async def test_an_agent_chat_runs_for_whose_coding_tool_began_it(
     turns: Turns, provider: str, room: str | None, signed_in: bool
 ) -> None:
     chat = uuid.uuid4()
@@ -210,11 +272,11 @@ async def test_an_agent_chat_uses_the_own_sign_in_of_whose_coding_tool_began_it(
     auth = turns.auth(chat_session_id="chat-1", is_chat_execution=True, token_kind="agent")
     asking = await live_asker(turns.runtime, auth)
 
-    assert asking is not None and asking.turn.person is None, "no card can reach them there"
-    assert asking.turn.signer == _person(turns, turns.ana, "u-ana")
-    assert (asking.turn.place.room_id, asking.turn.by_key) == (room, not signed_in or bool(room))
+    assert asking is not None and not asking.turn.asked, "no card can reach them there"
+    assert asking.turn.person == _person(turns, turns.ana, "u-ana")
+    assert (asking.turn.place.room_id, asking.turn.channel) == (room, None), "no channel yes"
     bens = await live_asker(turns.runtime, replace(auth, account_id=turns.ben.id))
-    assert bens is not None and bens.turn.signer is None, "a chat is of one person"
+    assert bens is not None and bens.turn.person is None, "a chat is of one person"
 
 
 async def _begin(session: AsyncSession, origin: TurnOriginRow) -> None:
@@ -259,11 +321,11 @@ async def test_the_turn_after_a_request_card_is_the_presser_s_own(
     asking = await live_asker(turns.runtime, turns.auth())
 
     assert asking is not None and asking.turn.own is asks
-    assert asking.turn.signer == (_person(turns, turns.ana, "u-ana") if asks else None)
+    assert asking.turn.person == _person(turns, turns.ana, "u-ana")
 
 
 @pytest.mark.parametrize(
-    ("key", "who", "agent", "own", "signs"),
+    ("key", "who", "agent", "own", "keeps"),
     [
         (uuid.uuid4(), "ben", AGENT, True, True),
         (uuid.uuid5(uuid.uuid4(), "expires"), "ben", AGENT, True, False),
@@ -273,8 +335,8 @@ async def test_the_turn_after_a_request_card_is_the_presser_s_own(
     ],
     ids=["theirs", "a_machine_s_notice", "someone_else_s", "another_agent_s", "handed_over"],
 )
-async def test_a_timer_uses_the_own_sign_in_of_who_set_it(
-    turns: Turns, key: uuid.UUID, who: str, agent: str, own: bool, signs: bool
+async def test_a_timer_keeps_the_yes_of_the_turn_it_was_set_in(
+    turns: Turns, key: uuid.UUID, who: str, agent: str, own: bool, keeps: bool
 ) -> None:
     """The timer runs in a thread of its own; its turn has the id of the claim that began it."""
     origin = await turns.turn(turns.ben, dm=False, attended=False)
@@ -289,8 +351,9 @@ async def test_a_timer_uses_the_own_sign_in_of_who_set_it(
 
     asking = await live_asker(turns.runtime, turns.auth(turns.ben.id))
 
-    assert asking is not None and asking.turn.person is None, "nobody asks"
-    assert asking.turn.signer == (_person(turns, turns.ben, "u-ben") if signs else None)
+    assert asking is not None and not asking.turn.asks, "nobody asks"
+    assert asking.turn.person == _person(turns, turns.ben, "u-ben")
+    assert bool(asking.turn.conversation) is keeps, "only where they set it themselves"
 
 
 @pytest.mark.parametrize(
