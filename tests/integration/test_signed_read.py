@@ -1324,6 +1324,21 @@ async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(wo
     assert len(world.creates) == 2
 
 
+def test_opening_thread_must_start_from_the_mention_message() -> None:
+    from types import SimpleNamespace
+
+    from daimon.adapters.discord.bot import opening_thread_matches
+
+    destination = SimpleNamespace(
+        id=int(MESSAGE) + 1,
+        parent_id=int(GENERAL),
+        guild=SimpleNamespace(id=int(GUILD)),
+    )
+    assert not opening_thread_matches(
+        destination, message_id=int(MESSAGE), channel_id=int(GENERAL), guild_id=GUILD
+    )
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1351,6 +1366,11 @@ async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(wo
         "replay",
         "webhook",
         "bot",
+        "other-bot",
+        "person-opened",
+        "private-opened",
+        "unlisted-opened",
+        "edited-opened",
     ],
 )
 async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
@@ -1413,8 +1433,16 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     refresh_entered = asyncio.Event()
     release_refresh = asyncio.Event()
     refused = {"refresh-failed", "refresh-raised", "timeout"}
-    successful = {"read", "stored"}
-    reused_thread = case in {"found", "adopted"}
+    successful = {"read", "stored", "found", "adopted", "foreign", "other-bot", "person-opened"}
+    reused_thread = case in {
+        "found",
+        "adopted",
+        "other-bot",
+        "person-opened",
+        "private-opened",
+        "unlisted-opened",
+        "edited-opened",
+    }
     expire_refresh = None
 
     if case == "timeout":
@@ -1439,6 +1467,8 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             return timer
 
         monkeypatch.setattr(loop, "call_later", schedule)
+    if case == "unlisted-opened":
+        monkeypatch.setattr(discord_bot, "FACTS_WAIT_S", 0.0)
 
     def edit_message():
         bot.dispatch(
@@ -1615,8 +1645,10 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         )
         guild._add_channel(channel)
         http.guild_id, http.bot_user_id = int(GUILD), int(BOT)
-        if case == "foreign":
+        if case in {"foreign", "other-bot"}:
             http.bot_user_id = int(NONVIEWER)
+        if case == "person-opened":
+            http.bot_user_id = int(ASKER)
 
         # The REST creation succeeds before the gateway's THREAD_CREATE. Discord also
         # sends the opening message again, with its "has thread" flag and no edit time.
@@ -1626,7 +1658,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
                 guild._add_thread(discord.Thread(guild=guild, state=state, data=data))
             if case == "edit-before":
                 edit_message()
-            if case != "missing":
+            if case not in {"missing", "unlisted-opened"}:
                 world.discord.server.threads.append(
                     {
                         "id": data["id"],
@@ -1653,6 +1685,13 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
             await http.start_thread_with_message(
                 int(GENERAL), int(MESSAGE), name="Existing", auto_archive_duration=1440
             )
+            if case == "private-opened":
+                opened = http.creations[-1]
+                data = json.loads(opened.response_json)
+                data["type"] = 12
+                http.creations[-1] = opened.model_copy(update={"response_json": json.dumps(data)})
+            if case == "edited-opened":
+                event["edited_timestamp"] = datetime.now(UTC).isoformat()
         bot.dispatch("connect")
         if case == "replay":
             await bot.on_message(
@@ -1732,9 +1771,15 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     assert row.ma_agent_id == origin.responder_ma_agent_id == AGENT
     assert origin.platform_channel_id == origin.parent_channel_id == GENERAL
     assert origin.platform_message_id == origin.thread_id == MESSAGE
-    assert origin.public_thread and origin.attended
+    assert origin.public_thread is (case != "private-opened") and origin.attended
     assert any(answer in post.message.payload_json for post in http.posts)
     snapshot = row.effective_config
+
+    if case == "private-opened":
+        assert not snapshot.has_declared_receiver
+        assert origin.direct_mention_message_id is None
+        assert world.shared_auth is None and not world.reads
+        return
 
     if case == "endpoint-collision":
         assert world.discord.server.reads["threads"] == 0

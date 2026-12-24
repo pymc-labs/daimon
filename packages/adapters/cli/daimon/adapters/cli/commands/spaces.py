@@ -870,7 +870,17 @@ async def _audience_facts(
     return _AudienceFacts(hold, room_facts, public_threads, usable)
 
 
-def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _AudienceFacts) -> _Reaches:
+def _reaches(
+    raw: StoredRawFacts,
+    now: datetime,
+    plan: _Plan,
+    audience: _AudienceFacts,
+    *,
+    settings: Settings,
+    default_agent_name: str | None,
+    agent_pins: Mapping[str, str],
+    room_pins: Mapping[str, space_store.Pin],
+) -> _Reaches:
     """What each person reaches today and once Spaces are On, in each room they view and in
     their own place, compared item by item."""
     next_progress = monotonic() + 10
@@ -957,6 +967,10 @@ def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _Audienc
         fit = _data_server_fit(
             placements,
             specs,
+            settings=settings,
+            workspace=f"discord:{raw.facts.guild_id}",
+            agent_name=agent_pins.get(c.id, default_agent_name),
+            stored_pin=room_pins.get(c.id),
             signed_room=c.type in SIGNED_ROOM_TYPES,
             excluded=c.id in plan.policy.excluded_room_ids,
             contained=room_facts[c.id].contained if c.id in room_facts else True,
@@ -984,6 +998,10 @@ def _data_server_fit(
     placements: list[Audience],
     specs: Mapping[str, SpaceSpec],
     *,
+    settings: Settings,
+    workspace: str,
+    agent_name: str | None,
+    stored_pin: space_store.Pin | None,
     signed_room: bool,
     excluded: bool,
     contained: bool,
@@ -1005,8 +1023,52 @@ def _data_server_fit(
     attached = {name for name in opened if specs[name].mcp_servers}
     if not attached:
         return "no data server is attached"
-    if any(found.fits and attached.intersection(found.spaces) for found in placements):
-        return "fits"
+    candidates = {
+        name for found in placements if found.fits for name in attached.intersection(found.spaces)
+    }
+    if candidates:
+        if agent_name is None:
+            return "the room's agent is unknown"
+        eligible = {registration.name for registration in eligible_door_registrations(settings)}
+        declarations = {door.name: door for door in settings.mcp_identity.doors}
+        available = {
+            server
+            for name in candidates
+            for server in specs[name].mcp_servers
+            if server in eligible
+            and (door := declarations[server]).channel_scoped is False
+            and door.workspaces == frozenset({workspace})
+            and any(kind == "read" for _, kind in door.door.tools)
+        }
+        if not available:
+            return "data server is unavailable here"
+        if any(
+            door.channel_scoped and agent_name in door.agents
+            for door in settings.mcp_identity.doors
+        ):
+            return "the agent has a room-scoped identity server"
+        for name in candidates:
+            proposed_pin = name if specs[name].pinned else None
+            if (
+                stored_pin.label if stored_pin and stored_pin.kind == "space" else None
+            ) != proposed_pin:
+                continue
+            if stored_pin is not None and stored_pin.kind != "space":
+                continue
+            if any(
+                agent_name in declarations[server].agents
+                for server in specs[name].mcp_servers
+                if server in available
+            ):
+                return "fits"
+        if any(
+            (stored_pin.label if stored_pin and stored_pin.kind == "space" else None)
+            != (name if specs[name].pinned else None)
+            or (stored_pin is not None and stored_pin.kind != "space")
+            for name in candidates
+        ):
+            return "the stored pin differs from the proposed Space"
+        return "the room's agent is not on the data server's agent list"
     if any(not specs[name].pinned for name in attached):
         return "every viewer must be a staff member of a Space without pinned rooms"
     return "a staff member of the Space must ask"
@@ -1166,6 +1228,8 @@ async def spaces_check(
     console: Console,
     selector: TenantSelector | None,
     path: Path,
+    settings: Settings,
+    default_agent_name: str | None,
     full: bool = False,
 ) -> int:
     """Print what `apply` would change for the file at `path`; change nothing. Totals and
@@ -1178,8 +1242,25 @@ async def spaces_check(
     async with sessions() as session:
         plan = await _plan(session, tenant_id, doc, raw, now)
         agent_pins = await space_store.agent_pins(session, tenant_id=tenant_id)
+        room_pins = await space_store.room_pins(session, tenant_id=tenant_id)
+        default_agent_name = space_store.pin_default(
+            await space_store.status_of(session, tenant_id=tenant_id), default_agent_name
+        )
         audience = await _audience_facts(session, tenant_id, now)
-    found = _reaches(raw, now, plan, audience) if raw is not None and raw.usable(now) else None
+    found = (
+        _reaches(
+            raw,
+            now,
+            plan,
+            audience,
+            settings=settings,
+            default_agent_name=default_agent_name,
+            agent_pins=agent_pins,
+            room_pins=room_pins,
+        )
+        if raw is not None and raw.usable(now)
+        else None
+    )
     refuses = bool(plan.problems) or (plan.on and bool(plan.warnings))
     lines = [
         f"Workspace: {tenant_id}",
@@ -1639,12 +1720,15 @@ def spaces_check_command(
 
     async def run() -> None:
         nonlocal code
-        async with build_runtime(load_settings(), role="migrate") as rt:
+        settings = load_settings()
+        async with build_runtime(settings, role="migrate") as rt:
             code = await spaces_check(
                 sessions=rt.sessionmaker,
                 console=console,
                 selector=_selector(ctx, tenant, guild),
                 path=path,
+                settings=settings,
+                default_agent_name=rt.deployment_default.agent_name,
                 full=full,
             )
 
