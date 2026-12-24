@@ -23,6 +23,7 @@ from daimon.core.connections import inbox, requests, words
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
+from daimon.core.connections.move_notices import tell_admins
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
@@ -276,7 +277,7 @@ async def follow_connection_requests(
             partial(store.unclaim_share, share_id=share.id),
             now,
         )
-    return moved
+    return moved + await tell_admins(sm, settings, platform=platform, send=send, now=now)
 
 
 class _GiveBack(Protocol):
