@@ -8876,8 +8876,11 @@ class Connection(Base):
     """An outside server that people in a workspace reach through Daimon, carrying tools,
     skills and knowledge. `sign_in` says how: nothing, a shared key, a person's own
     sign-in or a signed identity (`signed`). `key` is the short name
-    people and tools use, and never changes; two may have one address. `signed_server` names the
-    operator entry a `signed` connection uses. `reviewed` is set once an admin decided a tool of
+    people and tools use; two may have one address. `signed_server` names the operator entry a
+    `signed` connection uses, and `daimon.core.connections.declared` copies what that entry
+    says: `answers_per_person` (its answers depend on who asks), `kept_to_spaces` (its shares
+    are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
+    more, so nobody reaches it). `reviewed` is set once an admin decided a tool of
     it or it was first shared: a later share approves no tool. `outside` lets it be used where
     people from outside read: only while everyone here has it. Erasure only clears who added
     it."""
@@ -8885,6 +8888,7 @@ class Connection(Base):
     __tablename__ = "connections"
     __table_args__ = (
         UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
+        UniqueConstraint("tenant_id", "signed_server", name="uq_connections_signed_server"),
         CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("sign_in", ("none", "key", "person", "signed"), "connections"),
         _one_of("skills", ("review", "free"), "connections"),
@@ -8906,6 +8910,9 @@ class Connection(Base):
     paused: Mapped[FalseFlag]
     reviewed: Mapped[FalseFlag]
     outside: Mapped[FalseFlag]
+    answers_per_person: Mapped[FalseFlag]
+    kept_to_spaces: Mapped[FalseFlag]
+    withdrawn: Mapped[FalseFlag]
     added_by: Mapped[AccountSetNull]
     created_at: Mapped[TsNow]
 

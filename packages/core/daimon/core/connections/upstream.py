@@ -11,7 +11,7 @@ it again, except that a connection of another workspace is never dialled.
 | none | the connection's, public https, pinned | none |
 | key | the connection's, public https, pinned | the connection's key |
 | person | the connection's, public https, pinned | this person's own token for this connection |
-| signed | the operator entry's | a token signed for this person, fresh per request |
+| signed | the declaration's | a token signed for this person, fresh per request |
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
@@ -29,7 +29,8 @@ from typing import assert_never
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections.declared import agrees, server_of
 from daimon.core.connections.model import KEYS_OFF, Person
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
@@ -131,7 +132,8 @@ async def plan_upstream(
             case "signed":
                 if user is None:
                     return NeedsSignIn(conn)
-                return _Signed(_operator_server(deps.identity, conn), user)
+                server = _operator_server(deps.identity, conn)
+                return server if isinstance(server, Refused) else _Signed(server, user)
             case "key":
                 if fernet is None:
                     return Refused(KEYS_OFF)
@@ -273,10 +275,19 @@ async def open_channel(
         return Refused(str(refusal))
 
 
-def _operator_server(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer:
-    server = next((s for s in identity.ordinary_servers if s.name == conn.signed_server), None)
-    if server is None:
-        raise DirectCallRefused(NO_DIRECT_CALLS)
+def _operator_server(
+    identity: McpIdentitySettings, conn: ConnectionRow
+) -> SignedIdentityServer | Refused:
+    """The declaration a signed connection is dialled by. Where this process's settings and the
+    row differ (a deploy is on), nothing is sent: the row says the rules others apply."""
+    server = server_of(identity, conn)
+    if server is None or conn.withdrawn:
+        return Refused(NO_DIRECT_CALLS)
+    if not agrees(server, conn):
+        return Refused(f"{conn.name} is being set up. Try again in a moment.", again=True)
+    if isinstance(server, DoorServer):
+        # A data server takes each call with a signed document of its own.
+        return Refused(f"{conn.name} cannot be used as a connection yet. Ask whoever runs Daimon.")
     return server
 
 

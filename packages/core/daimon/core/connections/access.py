@@ -5,12 +5,17 @@ here, that person, or a Space they belong to. "Everyone here" is the team (`on_t
 a guest reaches what is shared with them by name and nothing more. A paused connection stays
 in reach, so the person is told it is paused: the gate (`decide`) refuses its every use.
 Where Spaces cannot say who belongs (off, or a read failed) a Space share reaches no one.
+
+Who has a connection kept to its Spaces is written in the access policy, not in a share: the
+Spaces whose entry lists its server (`list_shares`, `set_space_entry`).
+One the operator's settings name no more reaches nobody.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Final
 
@@ -22,11 +27,19 @@ from daimon.core.channel_audience import person_standing
 from daimon.core.connections.model import Person, Reach
 from daimon.core.permissions import agent_permissions
 from daimon.core.place_decision import Operation, Placed, decide_operation
-from daimon.core.spaces import WORKSPACE
+from daimon.core.spaces import WORKSPACE, SpaceSpec
+from daimon.core.spaces import spaces_of as policy_spaces
 from daimon.core.stores import agent_owners, web_people, workspace_members
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    load_access_policy,
+    load_access_policy_and_revision,
+    lock_access_policy,
+    lock_policy_writes_exclusive_retrying,
+    set_access_policy,
+)
+from daimon.core.stores.connections import ConnectionRow, ShareRow
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
@@ -130,13 +143,108 @@ async def _reaching(
     ]
 
 
+def _named_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
+    return policy_spaces({"spaces": policy.spaces, "excluded_room_ids": policy.excluded_room_ids})
+
+
+def _entry_share(conn: ConnectionRow, space_id: uuid.UUID) -> ShareRow:
+    """The share a Space's policy entry is. Its id is made from the connection and the Space, so
+    it is the same on every read."""
+    return ShareRow(
+        id=uuid.uuid5(conn.id, str(space_id)),
+        tenant_id=conn.tenant_id,
+        connection_id=conn.id,
+        agent_id=None,
+        audience="space",
+        person_id=None,
+        space_id=space_id,
+        state="approved",
+        requested_by=None,
+        decided_by=None,
+        decided_at=None,
+        created_at=conn.created_at,
+    )
+
+
+def _entry_shares(
+    kept: Sequence[ConnectionRow], policy: TenantAccessPolicy, named: Mapping[str, uuid.UUID]
+) -> list[ShareRow]:
+    return [
+        _entry_share(conn, named[name])
+        for conn in kept
+        for name, spec in _named_spaces(policy).items()
+        if conn.signed_server in spec.mcp_servers and name in named
+    ]
+
+
+async def list_shares(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[ShareRow]:
+    """Every share in the workspace, of connections and of agents: the one read of who has
+    what. A connection kept to its Spaces has those its policy entries say, and no other."""
+    connections = await store.list_connections(session, tenant_id=tenant_id)
+    kept = {conn.id: conn for conn in connections if conn.kept_to_spaces}
+    shares = await store.list_shares(session, tenant_id=tenant_id)
+    if not kept:
+        return shares
+    others = [share for share in shares if share.connection_id not in kept]
+    try:
+        policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
+    except AccessPolicyUnreadable:  # logged where it is raised; nobody has what it would share
+        return others
+    named = (await space_ids(session, tenant_id=tenant_id)).named
+    return [*others, *_entry_shares(list(kept.values()), policy, named)]
+
+
+async def set_space_entry(
+    session: AsyncSession,
+    conn: ConnectionRow,
+    space_id: uuid.UUID,
+    *,
+    listed: bool,
+    by: uuid.UUID,
+) -> tuple[ShareRow | None, bool]:
+    """List a kept connection's server in a Space's policy entry, without settings, or take it
+    out with the settings it has there. Call it first in the transaction: it takes the policy's
+    write lock and changes only what it then reads, so a Spaces file applied at the same moment
+    is lost by neither. Returns the share the entry is (None where the policy names no such
+    Space) and whether settings went with it."""
+    tenant_id, server = conn.tenant_id, conn.signed_server
+    assert server is not None, "only an operator's server is kept to its Spaces"
+    await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
+    await lock_access_policy(session, tenant_id=tenant_id)
+    policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+    named = (await space_ids(session, tenant_id=tenant_id)).named
+    specs = _named_spaces(policy)
+    name = next((name for name in specs if named.get(name) == space_id), None)
+    if name is None:
+        return None, False
+    spec = specs[name]
+    had = bool(spec.server_settings.get(server))
+    if listed != (server in spec.mcp_servers):
+        settings = {key: value for key, value in spec.server_settings.items() if key != server}
+        servers = tuple(each for each in spec.mcp_servers if each != server)
+        if listed:
+            servers = (*servers, server)
+        specs[name] = replace(spec, mcp_servers=servers, server_settings=settings)
+        await set_access_policy(
+            session,
+            tenant_id=tenant_id,
+            policy=policy.model_copy(
+                update={"spaces": {each: one.to_json() for each, one in specs.items()}}
+            ),
+            base=base,
+            written_by=by,
+            why=f"{conn.name} {'shared with' if listed else 'not shared any more with'} {name}",
+        )
+    return _entry_share(conn, space_id), had and not listed
+
+
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
     """Every connection of the person's workspace they reach, by key. The adder reaches
     theirs as the tester until a share is approved. A paused one is among them: `decide`
     refuses it, and `review` offers none of its tools or skills."""
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
-        shares = await store.list_shares(session, tenant_id=person.tenant_id)
+        shares = await list_shares(session, tenant_id=person.tenant_id)
     approved = [s for s in shares if s.state == "approved" and s.connection_id is not None]
     reaching = await _reaching(sessions, person, approved, now)
     shared = {s.connection_id for s in approved}
@@ -147,6 +255,7 @@ async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tup
             shares=tuple(s for s in reaching if s.connection_id == conn.id),
         )
         for conn in connections
+        if not conn.withdrawn
     )
     return tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
 
@@ -174,4 +283,12 @@ def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -
     return None
 
 
-__all__ = ["agents_shared", "on_the_team", "reachable", "shareable_agent", "spaces_of"]
+__all__ = [
+    "agents_shared",
+    "list_shares",
+    "on_the_team",
+    "reachable",
+    "set_space_entry",
+    "shareable_agent",
+    "spaces_of",
+]

@@ -1,0 +1,457 @@
+"""The operator's declared servers as connections: who reaches a data server kept to its Spaces,
+what a deploy does to the rows, and sharing at the moment a Spaces file is applied."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import dataclasses
+import uuid
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from daimon.core._models import FeatureValue, Space
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Subject
+from daimon.core.config import McpIdentitySettings
+from daimon.core.connections import declared, requests
+from daimon.core.connections.access import list_shares, reachable
+from daimon.core.connections.decide import decide_call
+from daimon.core.connections.model import Actor, Deps, Done, Person, Reach, Refused
+from daimon.core.connections.review import tool_notes, tool_standing
+from daimon.core.connections.views import listing
+from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import agent_tool_rules, audience_facts
+from daimon.core.stores import connections as store
+from daimon.core.stores import discord_raw_facts as raw_facts
+from daimon.core.stores.access_policy import (
+    PolicyMovedOn,
+    load_access_policy,
+    load_access_policy_and_revision,
+    set_access_policy,
+)
+from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..stores.test_discord_raw_facts import FACTS
+from .conftest import World
+from .support import NOW
+
+Sessions = async_sessionmaker[AsyncSession]
+HERE, ELSEWHERE = "discord:g-here", "discord:g-elsewhere"
+TEAM, OTHER = "710000000000000001", "710000000000000002"
+LEDGER: dict[str, JsonValue] = {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
+    "audience": "ledger", "workspaces": [HERE],
+    "door": {"tools": [["summary", "read"], ["book", "needs_a_person"]]},
+}  # fmt: skip
+PACK: dict[str, JsonValue] = {
+    "name": "team-pack", "url": "https://pack.example.com/mcp", "issuer": "daimon",
+    "audience": "pack", "workspaces": [HERE], "connection": True, "answers_per_person": False,
+}  # fmt: skip
+
+
+TOOLS: list[dict[str, JsonValue]] = [
+    {"name": "summary", "inputSchema": {}, "annotations": {"readOnlyHint": True}},
+    {"name": "book", "inputSchema": {}},
+]
+
+
+def _settings(*servers: dict[str, JsonValue]) -> McpIdentitySettings:
+    return McpIdentitySettings.model_validate({"servers": list(servers)})
+
+
+@dataclass
+class Place:
+    """A workspace with two Spaces, `north` (one member) and `south` (nobody), and an admin who
+    is in neither. No Space lists a server yet."""
+
+    deps: Deps
+    tenant_id: uuid.UUID
+    member: Person
+    outsider: Person
+    admin: Actor
+
+    async def rows(self) -> dict[str, ConnectionRow]:
+        async with self.deps.sessions() as session:
+            found = await store.list_connections(session, tenant_id=self.tenant_id)
+        return {conn.key: conn for conn in found}
+
+    async def reached(self, person: Person) -> list[str]:
+        found = await reachable(self.deps.sessions, person, now=NOW)
+        return [reach.connection.key for reach in found]
+
+    async def listed(self, actor: Actor) -> list[str]:
+        """What the person's list of connections names."""
+        found = await listing(self.deps.sessions, actor, now=NOW)
+        return [entry.connection.key for entry in found]
+
+    async def entries(self) -> dict[str, tuple[str, ...]]:
+        """The servers each Space's policy entry lists."""
+        async with self.deps.sessions() as session:
+            policy = await load_access_policy(session, tenant_id=self.tenant_id)
+            shares = await list_shares(session, tenant_id=self.tenant_id)
+        listed = {
+            name: tuple(policy.spaces[name]["mcp_servers"])  # type: ignore[arg-type]
+            for name in policy.spaces
+        }
+        spaces = {share.space_id for share in shares if share.audience == "space"}
+        assert spaces == {named_space_id(self.tenant_id, n) for n, had in listed.items() if had}, (
+            "the entry is the share"
+        )
+        return listed
+
+    def north(self) -> uuid.UUID:
+        return named_space_id(self.tenant_id, "north")
+
+
+@pytest.fixture
+async def place(world: World) -> Place:
+    sessions = world.deps.sessions
+    async with sessions.begin() as s:
+        tenant = await make_tenant(s, workspace_id="g-here")
+        people: list[Person] = []
+        for discord in ("730000000000000001", "730000000000000088", "730000000000000099"):
+            account = await make_account(s, tenant=tenant)
+            await make_platform_principal(
+                s, platform="discord", external_id=discord, tenant=tenant, account=account
+            )
+            people.append(Person(tenant.id, account.id, "discord", discord, "g-here"))
+        s.add(Space(id=workspace_space_id(tenant.id), tenant_id=tenant.id, kind="workspace",
+                    label="workspace"))  # fmt: skip
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=tenant.id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=tenant.id, facts=FACTS, generation=generation, now=NOW
+        )
+        named = from_yaml_spaces(
+            {"north": {"member_roles": [TEAM]}, "south": {"member_roles": [OTHER]}}
+        )
+        await set_access_policy(
+            s, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(named)
+        )
+        await put_named_spaces(s, tenant_id=tenant.id, rooms={"north": (), "south": ()})
+        s.add(FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on",
+                           surface="cli"))  # fmt: skip
+        await make_tenant(s, workspace_id="g-elsewhere")
+    member, outsider, admin = people
+    deps = dataclasses.replace(world.deps, identity=_settings(LEDGER, PACK))
+    return Place(deps, tenant.id, member, outsider, Actor(admin, admin=True))
+
+
+async def _shared_with_north(place: Place) -> ConnectionRow:
+    """The data server's connection, shared with `north`, its two tools noted and waiting."""
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    conn = (await place.rows())["ledger"]
+    done = await requests.share(
+        place.deps, place.admin, conn.id, audience="space", space_id=place.north()
+    )
+    assert isinstance(done, Done), done
+    async with place.deps.sessions.begin() as session:
+        await store.note_tools(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(TOOLS)
+        )
+    return conn
+
+
+async def test_a_declaration_makes_a_row_in_the_workspaces_it_names_and_opens_nothing(
+    place: Place, world: World
+) -> None:
+    plain = PACK | {"name": "records", "connection": False, "answers_per_person": True}
+    await declared.refresh(place.deps.sessions, _settings(LEDGER, PACK, plain))
+
+    rows = await place.rows()
+    assert {k: (c.answers_per_person, c.kept_to_spaces, c.added_by) for k, c in rows.items()} == {
+        "ledger": (True, True, None),
+        "team-pack": (False, False, None),
+    }, "a signed server that did not ask to be a connection is none"
+    assert rows["team-pack"].url == PACK["url"], "the address is the operator's"
+    for person in (place.member, place.outsider, place.admin.person):
+        assert await place.reached(person) == [], "neither is shared with anyone"
+        assert await place.listed(Actor(person, admin=False)) == []
+    assert await place.listed(place.admin) == ["ledger", "team-pack"], "an admin manages both"
+    async with world.deps.sessions() as session:
+        there = await store.list_connections(session, tenant_id=world.tenant_id)
+    assert there == [], "another workspace has no row"
+    assert await listing(world.deps.sessions, world.admin, now=NOW) == [], "nor reads a name"
+
+
+async def test_a_data_server_is_reached_by_the_members_of_the_spaces_that_list_it(
+    place: Place,
+) -> None:
+    conn = await _shared_with_north(place)
+    assert await place.entries() == {"north": ("ledger",), "south": ()}
+    assert await place.reached(place.member) == ["ledger"]
+    for person in (place.outsider, place.admin.person):
+        assert await place.reached(person) == [], "an admin outside the Space reaches it no more"
+    assert await place.listed(Actor(place.outsider, admin=False)) == [], "nor reads its name"
+
+    left = dataclasses.replace(FACTS, members=())
+    async with place.deps.sessions.begin() as s:
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=place.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=place.tenant_id, facts=left, generation=generation, now=NOW
+        )
+    assert await place.reached(place.member) == [], "someone who left the Space"
+    assert await place.listed(Actor(place.member, admin=False)) == []
+    assert conn.added_by is None
+
+
+async def test_its_tools_wait_for_an_admin_and_one_that_asks_a_person_stays_so(
+    place: Place,
+) -> None:
+    conn = await _shared_with_north(place)
+    ids = {"tenant_id": place.tenant_id, "connection_id": conn.id}
+
+    async def code(tool: str) -> str:
+        async with place.deps.sessions() as session:
+            rows = await store.list_tools(session, **ids)
+        reach = Reach(conn, tester=False)
+        found = tool_standing(reach, TOOLS, declared.within(place.deps.identity, conn, rows), tool)
+        return decide_call(reach, found, "direct", app=False).code
+
+    assert await code("summary") == await code("book") == "tool_waiting"
+    over = await requests.review(place.deps, place.admin, conn.id, tools={"book": "full"})
+    assert isinstance(over, Refused) and "book always asks a person first" in over.text, over
+    async with place.deps.sessions.begin() as session:
+        await store.set_tool(
+            session, **ids, name="book", level="full", by=place.admin.person.account_id, now=NOW
+        )
+        rows = await store.list_tools(session, **ids)
+    levels = {t.name: t.level for t in declared.within(place.deps.identity, conn, rows)}
+    assert levels == {"summary": None, "book": "ask"}, "a level from before the setting is capped"
+
+
+@pytest.mark.parametrize("settings", [_settings(PACK), _settings()])
+async def test_a_declaration_taken_away_ends_its_reach_and_one_put_back_opens_no_more(
+    place: Place, settings: McpIdentitySettings
+) -> None:
+    conn = await _shared_with_north(place)
+    await requests.review(place.deps, place.admin, conn.id, tools={"summary": "full"})
+    async with place.deps.sessions() as session:
+        before = await store.list_tools(session, tenant_id=place.tenant_id, connection_id=conn.id)
+    assert (await place.reached(place.member)) == ["ledger"]
+    still = await requests.remove(place.deps, place.admin, conn.id)
+    assert isinstance(still, Refused) and "whoever runs Daimon" in still.text, "it would come back"
+
+    await declared.refresh(place.deps.sessions, settings)
+    assert await place.reached(place.member) == []
+    assert (await place.rows())["ledger"].withdrawn
+    (entry,) = [
+        e for e in await listing(place.deps.sessions, place.admin, now=NOW)
+        if e.connection.id == conn.id
+    ]  # fmt: skip
+    assert entry.status == "withdrawn", "admins read that it is not set up any more"
+    assert await place.entries() == {"north": ("ledger",), "south": ()}, "who had it stays"
+    more = await requests.share(place.deps, place.admin, conn.id, audience="space",
+                                space_id=named_space_id(place.tenant_id, "south"))  # fmt: skip
+    assert isinstance(more, Refused), more
+
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    back = (await place.rows())["ledger"]
+    assert (back.id, back.withdrawn) == (conn.id, False)
+    assert await place.reached(place.member) == ["ledger"]
+    assert await place.reached(place.outsider) == []
+    async with place.deps.sessions() as session:
+        after = await store.list_tools(session, tenant_id=place.tenant_id, connection_id=conn.id)
+    assert after == before, "each tool as it was"
+
+    await declared.refresh(place.deps.sessions, settings)
+    assert isinstance(await requests.remove(place.deps, place.admin, conn.id), Done)
+    assert "ledger" not in await place.rows()
+
+
+async def test_a_person_s_connection_with_that_key_gets_another_and_its_rules_go_along(
+    place: Place,
+) -> None:
+    async with place.deps.sessions.begin() as session:
+        theirs = await store.create_connection(
+            session, tenant_id=place.tenant_id, key="team-pack", name="Team pack",
+            url="https://mine.example.com/mcp", sign_in="none", signed_server=None,
+            added_by=place.member.account_id,
+        )  # fmt: skip
+        for tool, url in (("look", theirs.url), ("other", "https://other.example.com/mcp")):
+            await agent_tool_rules.set_rule(
+                session, tenant_id=place.tenant_id, agent_id="agent_1", agent_name="helper",
+                tool_key=f"team-pack/{tool}", server_url=url, rule="deny",
+                set_by="admin", actor=Subject(is_admin=True),
+            )  # fmt: skip
+
+    for _ in range(2):  # a second start changes nothing
+        await declared.refresh(place.deps.sessions, place.deps.identity)
+
+    rows = await place.rows()
+    assert set(rows) == {"ledger", "team-pack", "team-pack-2"}
+    assert rows["team-pack-2"].id == theirs.id and rows["team-pack"].signed_server == "team-pack"
+    assert await place.reached(place.member) == ["team-pack-2"], "theirs, and not the operator's"
+    async with place.deps.sessions() as session:
+        servers = await agent_tool_rules.rule_servers(session, tenant_id=place.tenant_id)
+        rules = await agent_tool_rules.list_rules(session, tenant_id=place.tenant_id)
+    assert servers == {"team-pack", "team-pack-2"}
+    assert sorted(r.tool_key for r in rules) == [
+        "team-pack-2/look", "team-pack/look", "team-pack/other",
+    ], "a rule about another server of that name is not theirs"  # fmt: skip
+
+
+async def test_a_data_server_is_shared_with_a_space_and_nobody_else(place: Place) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    conn = (await place.rows())["ledger"]
+    only = Refused(requests.SPACES_ONLY)
+    share = requests.share
+    assert await share(place.deps, place.admin, conn.id, audience="everyone") == only
+    named = await share(
+        place.deps, place.admin, conn.id, audience="person", person_id=place.outsider.account_id
+    )
+    assert named == only
+    assert await requests.set_outside(place.deps, place.admin, conn.id, outside=True) == only
+    assert await place.entries() == {"north": (), "south": ()}
+
+
+async def _apply(place: Place, session: AsyncSession, *, read_first: bool) -> None:
+    """`spaces apply`: write the file that names one more Space, on the revision it read."""
+    policy, base = await load_access_policy_and_revision(session, tenant_id=place.tenant_id)
+    west = from_yaml_spaces({"west": {"member_roles": [OTHER]}})["spaces"]
+    if read_first:
+        await _stop_or_share(place, share=True)
+    await set_access_policy(
+        session,
+        tenant_id=place.tenant_id,
+        policy=policy.model_copy(update={"spaces": {**policy.spaces, **west}}),  # type: ignore[dict-item]
+        base=base,
+    )
+
+
+async def _stop_or_share(place: Place, *, share: bool) -> requests.Outcome:
+    conn = (await place.rows())["ledger"]
+    if share:
+        return await requests.share(
+            place.deps, place.admin, conn.id, audience="space", space_id=place.north()
+        )
+    async with place.deps.sessions() as session:
+        (entry,) = await list_shares(session, tenant_id=place.tenant_id)
+    return await requests.unshare(place.deps, place.admin, entry.id)
+
+
+@pytest.mark.parametrize("share", [True, False])
+async def test_a_share_or_stop_while_a_spaces_file_is_written_loses_neither(
+    place: Place, share: bool
+) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    if not share:
+        await _stop_or_share(place, share=True)
+
+    async with place.deps.sessions.begin() as session:
+        await _apply(place, session, read_first=False)
+        pressed = asyncio.create_task(_stop_or_share(place, share=share))
+        await asyncio.sleep(0.2)
+        assert not pressed.done(), "the press waits for the file"
+    done = await pressed
+
+    assert isinstance(done, Done), done
+    assert await place.entries() == {
+        "north": ("ledger",) if share else (), "south": (), "west": (),
+    }  # fmt: skip
+
+
+async def test_a_spaces_file_read_before_a_share_does_not_undo_it(place: Place) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    with pytest.raises(PolicyMovedOn):
+        async with place.deps.sessions.begin() as session:
+            await _apply(place, session, read_first=True)
+    assert await place.entries() == {"north": ("ledger",), "south": ()}
+
+
+async def test_stop_says_when_settings_for_the_space_go_with_it(place: Place) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    named = from_yaml_spaces(
+        {"north": {"member_roles": [TEAM], "mcp_servers": {"ledger": {"region": "north"}}}}
+    )
+    async with place.deps.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=place.tenant_id, policy=TenantAccessPolicy.model_validate(named)
+        )
+    again = await _stop_or_share(place, share=True)
+    assert isinstance(again, Done), "it is listed already"
+    async with place.deps.sessions() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+    assert policy.spaces["north"]["mcp_servers"] == {"ledger": {"region": "north"}}, "kept"  # type: ignore[index]
+
+    done = await _stop_or_share(place, share=False)
+    assert isinstance(done, Done) and done.text == (
+        "Not shared any more. Its settings for this Space are now only in the operator's file."
+    )
+
+
+async def test_an_upgrade_with_the_settings_of_today_opens_nothing(place: Place) -> None:
+    """A data server the Spaces file lists already shows to that Space's members, and none of its
+    tools runs before an admin reviews it. A pack that is no connection yet makes no row."""
+    listed = from_yaml_spaces({"north": {"member_roles": [TEAM], "mcp_servers": ["ledger"]}})
+    async with place.deps.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=place.tenant_id, policy=TenantAccessPolicy.model_validate(listed)
+        )
+    old_pack = {k: v for k, v in PACK.items() if k not in ("connection", "answers_per_person")}
+    await declared.refresh(place.deps.sessions, _settings(LEDGER, old_pack))
+
+    conn = (await place.rows())["ledger"]
+    assert set(await place.rows()) == {"ledger"} and not conn.reviewed
+    assert await place.reached(place.member) == ["ledger"]
+    assert await place.reached(place.outsider) == []
+
+
+async def test_a_workspace_that_is_made_has_the_connections_that_name_it(
+    committing_sessionmaker: Sessions,
+) -> None:
+    settings = _settings(LEDGER, PACK | {"workspaces": [ELSEWHERE]})
+
+    async def made(workspace_id: str) -> tuple[uuid.UUID, list[str]]:
+        result = await provision_tenant(
+            committing_sessionmaker, platform="discord", workspace_id=workspace_id,
+            identity=settings,
+        )  # fmt: skip
+        async with committing_sessionmaker() as session:
+            rows = await store.list_connections(session, tenant_id=result.tenant_id)
+        return result.tenant_id, [conn.key for conn in rows]
+
+    tenant_id, keys = await made("g-here")
+    assert keys == ["ledger"]
+    assert (await made("g-elsewhere"))[1] == ["team-pack"]
+    assert (await made("g-third"))[1] == []
+    await declared.refresh(committing_sessionmaker, _settings())
+    assert await made("g-here") == (tenant_id, ["ledger"])
+    async with committing_sessionmaker() as session:
+        (row,) = await store.list_connections(session, tenant_id=tenant_id)
+    assert row.withdrawn, "only a start of the service puts a withdrawn one back"
+
+
+#: Who makes a workspace that no operator's server names.
+NO_SERVERS = {
+    "core/defaults/apply.py": "the command line's own workspace",
+    "core/smoke.py": "a workspace of the smoke check",
+    "core/evals/eval_tenant.py": "a workspace of the evals",
+}
+
+
+def test_every_path_that_makes_a_workspace_says_which_servers_the_operator_has() -> None:
+    packages = Path(__file__).parents[3]
+    without: set[str] = set()
+    calls = 0
+    for path in packages.glob("**/daimon/**/*.py"):
+        if "testing" in path.parts or ".venv" in path.parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("provision_tenant"):
+                calls += 1
+                if "identity" not in {keyword.arg for keyword in node.keywords}:
+                    without.add(str(path).rsplit("/daimon/", 1)[1])
+    assert calls > len(NO_SERVERS), "the check found the paths"
+    assert without == set(NO_SERVERS)

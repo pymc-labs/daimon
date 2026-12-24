@@ -28,7 +28,7 @@ Code = Literal[
     "rule_denied",
     "sign_in_needed",
 ]
-"""Why a call is refused. `not_here` comes from `agent_use`, `not_set_up` and `sign_in_needed`
+"""Why a call is refused. `not_here` comes from `agent_use` too; `not_set_up` and `sign_in_needed`
 from dialing the server (no key yet, no sign-in yet), not from this gate; they share the
 vocabulary the call record uses."""
 
@@ -157,6 +157,11 @@ def decide_call(
     assert reach is not None, "a missing reach was refused above"
     if tool is None:
         return _refuse("no_such_tool", f"{reach.connection.name} has no tool with that name.")
+    if reach.reads_only and not tool.reads:
+        return _refuse(
+            "not_here",
+            "Guests read this room, so nothing can be changed from here. Ask me in a private chat.",
+        )
     return decide_level(tool.level, rule, read=tool.reads, via=via, app=app, attended=attended)
 
 

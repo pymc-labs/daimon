@@ -10,7 +10,7 @@ The vocabularies here are the one definition: the rules that read these rows imp
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, cast
@@ -26,7 +26,7 @@ from daimon.core.errors import StoreError
 from daimon.core.stores import connection_consents, locked_batch_ids
 from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,6 +67,9 @@ class ConnectionRow(BaseModel):
     paused: bool
     reviewed: bool = False
     outside: bool = False
+    answers_per_person: bool = False
+    kept_to_spaces: bool = False
+    withdrawn: bool = False
     added_by: uuid.UUID | None
     created_at: datetime
 
@@ -224,6 +227,58 @@ async def _update_connection(
         .values(**values)
     )
     return _changed(result)
+
+
+async def rename_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, key: str
+) -> bool:
+    """Give the connection another key: the operator's settings need the one it has."""
+    return await _update_connection(session, tenant_id, connection_id, key=key)
+
+
+async def upsert_signed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    server: str,
+    url: str,
+    answers_per_person: bool,
+    kept_to_spaces: bool,
+) -> None:
+    """The connection of an operator's `server`, which nobody added: made, or put back as the
+    settings say. What admins decided about it stays."""
+    says = {
+        "url": url,
+        "answers_per_person": answers_per_person,
+        "kept_to_spaces": kept_to_spaces,
+        "withdrawn": False,
+    }
+    await session.execute(
+        insert(Connection)
+        .values(
+            tenant_id=tenant_id, key=server, name=server, sign_in="signed", signed_server=server,
+            **says,
+        )
+        .on_conflict_do_update(constraint="uq_connections_signed_server", set_=says)
+    )  # fmt: skip
+
+
+async def withdraw_signed(session: AsyncSession, *, declared: Collection[tuple[str, str]]) -> int:
+    """Withdraw each signed connection, in every workspace, whose server is not `declared` for
+    it: pairs of a workspace (`<platform>:<its id there>`) and a server. Returns how many."""
+    result = await session.execute(
+        update(Connection)
+        .where(
+            Connection.sign_in == "signed",
+            Connection.withdrawn.is_(False),
+            Connection.tenant_id == Tenant.id,
+            tuple_(Tenant.platform + ":" + Tenant.external_id, Connection.signed_server).not_in(
+                declared
+            ),
+        )
+        .values(withdrawn=True)
+    )
+    return cast(CursorResult[Any], result).rowcount
 
 
 async def set_key(

@@ -17,9 +17,10 @@ from typing import Annotated, Final
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_github import agent_name_of
+from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
 from daimon.core.connections import inbox, requests, views
-from daimon.core.connections.access import Sessions
+from daimon.core.connections.access import Sessions, list_shares
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -30,7 +31,6 @@ from daimon.core.connections.model import (
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
-from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow, Level, SkillsMode
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.platform_names import KnownName, get_user_names
@@ -106,8 +106,14 @@ class _ShareAgent(_Audience):
 class _Reading:
     """One card being written: who asks, and what the workspace holds."""
 
-    def __init__(self, sessions: Sessions, client: AsyncAnthropic | None, actor: Actor) -> None:
-        self.sessions, self.client, self.actor = sessions, client, actor
+    def __init__(
+        self,
+        sessions: Sessions,
+        identity: McpIdentitySettings,
+        client: AsyncAnthropic | None,
+        actor: Actor,
+    ) -> None:
+        self.sessions, self.identity, self.client, self.actor = sessions, identity, client, actor
         self.tenant_id, self.platform = actor.person.tenant_id, actor.person.platform or ""
 
     async def connection(self, name: str) -> ConnectionRow | Refused:
@@ -158,7 +164,7 @@ class _Reading:
         async with self.sessions() as session:
             shares = [
                 s
-                for s in await store.list_shares(session, tenant_id=conn.tenant_id)
+                for s in await list_shares(session, tenant_id=conn.tenant_id)
                 if s.connection_id == conn.id and s.state == "approved"
             ]
             spaces = {
@@ -169,7 +175,8 @@ class _Reading:
         who = ["everyone here"] if any(s.audience == "everyone" for s in shares) else []
         who += [f"the Space {_words(spaces.get(s.space_id, ''))}" for s in shares if s.space_id]
         who += [_count(people, "person", "people")] if people else []
-        return f"Who has it: {', '.join(who) or 'only the person who added it'}."
+        nobody = "nobody yet" if conn.added_by is None else "only the person who added it"
+        return f"Who has it: {', '.join(who) or nobody}."
 
 
 def _words(value: object) -> str:
@@ -212,6 +219,8 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
         return Refused(ADMIN_ONLY)
     if (sent.skills, sent.paused, sent.outside) == (None, None, None):
         return Refused(NOTHING_NAMED)
+    if sent.outside is not None and conn.kept_to_spaces:
+        return Refused(requests.SPACES_ONLY)
     lines: list[str] = []
     if sent.skills is not None:
         free = sent.skills == "free"
@@ -230,6 +239,8 @@ async def _remove(on: _Reading, sent: _Remove) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
         return conn
+    if (refusal := requests.remove_refusal(on.actor, conn)) is not None:
+        return refusal
     name = _name(conn.name)
     lines = ["It is deleted for everyone, with people's sign-ins to it.", await on.holders(conn)]
     return _card(f"Remove {name}?", f"{name} not removed", lines)
@@ -239,6 +250,8 @@ async def _share(on: _Reading, sent: _Share) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
         return conn
+    if conn.kept_to_spaces and (sent.people or sent.everyone):
+        return Refused(requests.SPACES_ONLY)
     who = await on.audience(sent)
     if isinstance(who, Refused):
         return who
@@ -262,7 +275,9 @@ async def _review(on: _Reading, sent: _Review) -> ConnectionCard | Refused:
     if isinstance(conn, Refused):
         return conn
     async with on.sessions() as session:
-        found = await requests.reviewed(session, conn, tools=sent.tools, skills=sent.skills)
+        found = await requests.reviewed(
+            session, conn, on.identity, tools=sent.tools, skills=sent.skills
+        )
     if isinstance(found, Refused):
         return found
     name = _name(conn.name)
@@ -380,12 +395,16 @@ async def _written(on: _Reading, call: ToolCall) -> ConnectionCard | Refused:
 
 
 async def manage_card(
-    sessions: Sessions, client: AsyncAnthropic | None, actor: Actor, call: ToolCall
+    sessions: Sessions,
+    identity: McpIdentitySettings,
+    client: AsyncAnthropic | None,
+    actor: Actor,
+    call: ToolCall,
 ) -> ConnectionCard | Refused:
     """The card for one call of a tool that manages connections, for the person who asks, or
     why there is none. A connection they do not see gets the answer of one that is not there."""
     try:
-        card = await _written(_Reading(sessions, client, actor), call)
+        card = await _written(_Reading(sessions, identity, client, actor), call)
     except ValidationError:
         return Refused(UNREADABLE)
     if isinstance(card, ConnectionCard) and len(headline_words(card.note)) > CHANGE_VALUES_LIMIT:

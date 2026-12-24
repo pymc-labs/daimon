@@ -2556,10 +2556,13 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
-    # True: people's coding tools may call this server through Daimon, each call signed for
-    # that person (`daimon.core.connections.signing`). Off by default; a signed server only.
+    # True: this server is a connection in each workspace it names
+    # (`daimon.core.connections.declared`), its calls signed for the person who asks
+    # (`daimon.core.connections.signing`). A signed server only. A door always is one.
     # Left out of a dump while off, so a door's registration digest keeps its bytes.
-    direct_calls: bool = Field(default=False, exclude_if=lambda value: value is False)
+    connection: bool = Field(default=False, exclude_if=lambda value: value is False)
+    # False: the connection answers everyone it is shared with alike.
+    answers_per_person: bool = Field(default=True, exclude_if=lambda value: value is True)
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2567,8 +2570,10 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
-        if self.direct_calls and self.auth != "signed":
-            raise ValueError("direct_calls needs a signed server")
+        if self.connection and (self.auth != "signed" or not self.workspaces):
+            raise ValueError("connection needs a signed server and its workspaces")
+        if not self.answers_per_person and not self.connection:
+            raise ValueError("answers_per_person needs connection")
         return self
 
     @model_validator(mode="after")
@@ -2874,7 +2879,7 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door audience")
         if self.workspaces is None or len(self.workspaces) != 1:
             raise ValueError("invalid door workspace")
-        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.direct_calls:
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.connection:
             raise ValueError("invalid door registration")
         return self
 
@@ -2979,8 +2984,10 @@ class McpIdentitySettings(BaseModel):
             "each POST of the work's outcome to it wakes the conversation once. Each call "
             "gets its own link to one watch per conversation, which lasts a day after the "
             "latest call. Needs the watches feature and DAIMON_WATCHES__CALLBACK_BASE_URL. "
-            "Set direct_calls to true on a signed server so people's coding tools may call it "
-            "through Daimon, each call signed for that person with no agent. "
+            "Set connection to true on a signed server to make it a connection in each of its "
+            "workspaces, which it must then name: admins check its tools and share it, and each "
+            "call is signed for the person who asks. Set answers_per_person to false as well if "
+            "it answers everyone alike. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."

@@ -21,6 +21,9 @@ daimon.core.spaces.decide
 daimon.core.spaces._may_use
 daimon.core.spaces._all_viewers_in
 daimon.core.place_decision.decide_operation
+daimon.core.connections.access.reachable
+daimon.core.connections.access.list_shares
+daimon.core.connections.declared.within
 daimon.core.operation_policy.decide_operation
 daimon.core.authz.authorize
 daimon.core.channel_audience.audience_mode

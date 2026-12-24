@@ -162,7 +162,9 @@ async def connection_card(
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
             return Refused(YOUR_OWN)
-        return await manage_card(sessions, client, Actor(turn.person, admin), call)
+        return await manage_card(
+            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
+        )
     if call.tool_name == "use_my_connections" and call.input.get("routine"):
         return await _routine_card(sessions, settings, turn, call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))

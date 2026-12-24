@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import jwt
 import pytest
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Person
 from daimon.core.connections.signing import NIL_AGENT, NO_DIRECT_CALLS, SignedTransport
 from daimon.core.connections.upstream import Refused, UpstreamDeps, open_upstream
@@ -46,13 +46,13 @@ def _server(**changes: Any) -> SignedIdentityServer:
         "url": URL,
         "issuer": "daimon-test",
         "audience": AUDIENCE,
-        "direct_calls": True,
+        "connection": True,
         "workspaces": frozenset({"discord:g-1"}),
     } | changes
     return SignedIdentityServer(**fields)
 
 
-def _conn(signed_server: str | None = "records") -> ConnectionRow:
+def _conn(signed_server: str | None = "records", **fields: Any) -> ConnectionRow:
     return ConnectionRow(
         id=uuid.uuid4(),
         tenant_id=PERSON.tenant_id,
@@ -66,6 +66,7 @@ def _conn(signed_server: str | None = "records") -> ConnectionRow:
         paused=False,
         added_by=None,
         created_at=NOW,
+        **({"answers_per_person": True} | fields),
     )
 
 
@@ -144,7 +145,7 @@ async def test_a_direct_call_is_signed_for_the_person_and_fresh_on_every_request
 
 @pytest.mark.parametrize(
     "case",
-    ["opt_out", "other_workspace", "bearer_entry", "no_key", "unknown_entry"],
+    ["opt_out", "other_workspace", "bearer_entry", "no_key", "unknown_entry", "withdrawn"],
 )
 async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_allows_it(
     case: str,
@@ -154,7 +155,7 @@ async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_
     conn = _conn()
     key = True
     if case == "opt_out":
-        server = _server(direct_calls=False)
+        server = _server(connection=False)
     elif case == "other_workspace":
         server = _server(workspaces=frozenset({"discord:g-2"}))
     elif case == "bearer_entry":
@@ -167,6 +168,8 @@ async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_
         )
     elif case == "no_key":
         key = False
+    elif case == "withdrawn":
+        conn = _conn(withdrawn=True)
     else:
         conn = _conn("missing")
     deps = _deps(operator, server, key=key)
@@ -174,6 +177,40 @@ async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_
         refused = await open_upstream(deps, PERSON, conn, stack=stack)
     assert refused == Refused(NO_DIRECT_CALLS), case
     assert operator.requests == 0, "no request, signed or not, left Daimon"
+
+
+@pytest.mark.parametrize("row", [{"answers_per_person": False}, {"kept_to_spaces": True}])
+async def test_nothing_is_sent_while_the_settings_and_the_row_differ(row: dict[str, bool]) -> None:
+    """In a deploy two services hold different settings; neither opens more than the stricter."""
+    operator = Operator()
+    async with AsyncExitStack() as stack:
+        refused = await open_upstream(
+            _deps(operator, _server()), PERSON, _conn(**row), stack=stack
+        )  # fmt: skip
+    assert refused == Refused("Records is being set up. Try again in a moment.", again=True)
+    assert operator.requests == 0
+
+
+async def test_a_data_server_is_not_called_as_a_connection() -> None:
+    operator = Operator()
+    door = DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": URL,
+            "issuer": "daimon-test",
+            "audience": "records",
+            "workspaces": ["discord:g-1"],
+            "door": {"tools": [["summary", "read"]]},
+        }  # fmt: skip
+    )
+    async with AsyncExitStack() as stack:
+        refused = await open_upstream(
+            _deps(operator, door), PERSON, _conn(kept_to_spaces=True), stack=stack
+        )
+    assert isinstance(refused, Refused) and refused.text.startswith(
+        "Records cannot be used as a connection yet."
+    ), refused
+    assert operator.requests == 0
 
 
 async def test_a_signed_request_goes_only_to_the_servers_own_address() -> None:
@@ -197,13 +234,14 @@ async def test_a_signed_request_goes_only_to_the_servers_own_address() -> None:
     assert len(sent) == 1, "the other address got nothing"
 
 
-def test_only_a_signed_server_can_take_direct_calls() -> None:
-    with pytest.raises(ValueError, match="direct_calls needs a signed server"):
-        SignedIdentityServer(
-            name="records",
-            url=URL,
-            auth="bearer",
-            workspaces=frozenset({"discord:g-1"}),
-            agents=("a",),
-            direct_calls=True,
-        )
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"auth": "bearer", "issuer": "", "audience": "", "agents": ("a",)},
+        {"workspaces": None},
+        {"workspaces": frozenset()},
+    ],
+)
+def test_a_connection_is_a_signed_server_that_names_its_workspaces(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="connection needs a signed server and its workspaces"):
+        _server(**changes)
