@@ -411,7 +411,6 @@ class DoorAuthority:
     relay: RelayBinding
     hold: TurnHold | None
     seal_ids: frozenset[str]
-    connection: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,8 +441,7 @@ class SessionCredential:
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
     connection: bool = False
     """The call came through the server's connection. The person's reach, the agent's setting and
-    the room have let it through, so neither the declaration's agents nor what was attached to
-    the session when it was made counts."""
+    the room have let it through, so nothing has to be attached to the session."""
     by_rule: bool = False
     """An admin gave the tool full access, so the change needs no press on a card."""
 
@@ -471,7 +469,6 @@ async def check_door_authority(
     try:
         if (
             parse_door_binding(authority.relay.claim()) != authority.relay
-            or not (authority.connection or authority.relay.agent_name in declaration.agents)
             or (
                 authority.hold is not None
                 and parse_hold_claim(hold_claim(authority.hold)) != authority.hold
@@ -552,7 +549,6 @@ async def session_door_facts(
         relay=RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
         hold=credential.hold,
         seal_ids=seal_ids,
-        connection=credential.connection,
     )
     try:
         await check_door_authority(session, settings=settings, authority=authority)

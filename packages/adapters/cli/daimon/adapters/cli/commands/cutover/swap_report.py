@@ -374,12 +374,6 @@ async def _report(
                 target=None,
                 reason="The saved rule owner is not an active workspace agent.",
             )
-        elif owner is not None and owner not in request.destination.agents:
-            move = replace(
-                move,
-                target=None,
-                reason="The receiver does not list the saved rule owner.",
-            )
         elif owner is not None and counts[owner] != 1:
             move = replace(
                 move,

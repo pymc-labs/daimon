@@ -1460,7 +1460,7 @@ def _conversion_server(settings: Settings, server: str) -> None:
             )
         _conversion_error(f'There is no signed receiver named "{server}". Nothing was written.', 3)
     registration = DoorRegistration.from_declaration(door, settings.mcp.public_url)
-    if registration is None or not door.agents:
+    if registration is None:
         _conversion_error(
             f'The signed receiver "{server}" is unavailable for Space conversion. '
             "Check its registration. Nothing was written.",

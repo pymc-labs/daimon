@@ -273,8 +273,6 @@ def _settings_inputs(
         if (
             type(declaration) is not DoorServer
             or type(door) is not DoorSettings
-            or type(cast(object, declaration.agents)) is not tuple
-            or not all(_name(name) for name in declaration.agents)
             or type(cast(object, declaration.workspaces)) is not frozenset
             or type(cast(object, declaration.channel_scoped)) is not bool
             or type(cast(object, door.personal_claims)) is not bool

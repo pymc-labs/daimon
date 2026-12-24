@@ -724,7 +724,7 @@ async def _decide_room_routine_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if not (credential.connection or agent.name in declaration.agents) or not saved_agent_matches(
+    if not saved_agent_matches(
         agent, tenant_id=tenant_id, ma_agent_id=routine.agent_id, agent_name=agent.name
     ):
         raise ReadRefused("access")
