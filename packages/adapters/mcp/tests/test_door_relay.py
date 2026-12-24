@@ -889,6 +889,8 @@ async def test_hosted_company_reads_through_the_connector_relay(
     signed_call, read_setup, wire, profile, case, monkeypatch, call_log
 ):
     from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.mux_compat import create_owned_agent, retrieve_agent, source_agent_record
     from daimon.core.stores.direct_messages import (
         DirectMessageRow,
@@ -1018,6 +1020,22 @@ async def test_hosted_company_reads_through_the_connector_relay(
             assert hosted_receiver_names(settings, manifest_request) == (
                 () if case == "scoped-relay" else ("tools",)
             )
+        # Where connections are on nothing is mounted, and the turn still records who asks.
+        on = ResolvedFeature("connections", "on", "workspace")
+        place = FeaturePlace(origin.tenant_id, "discord")
+        preparation.admission = replace(
+            preparation.admission, features=FeatureSnapshot(place, 0, {"connections": on})
+        )
+        preparation.verified_counterpart = None
+        preparation.target_spec = SimpleNamespace(
+            model=ModelRef(provider=profile.provider, id="example")
+        )
+        assert not await _hosted_receiver_names(
+            preparation, source, provider=profile.provider, on_name_conflict=None
+        )
+        assert hosted_receiver_names(settings, preparation) == (
+            () if case in {"sealed", "scoped-relay"} else ("tools",)
+        )
         if not private:
             await setup.change_origin(responder_ma_agent_id=ma_agent_id)
 

@@ -61,7 +61,7 @@ from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.contracts.resources import MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, JsonValue, SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -775,10 +775,21 @@ async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(install: I
     async with install.sessions.begin() as session:
         shares = await store.list_shares(session, tenant_id=install.tenant_id)
         yes = await connection_consents.list_people(session, tenant_id=install.tenant_id)
+        covered = set(await session.scalars(text("SELECT connection_id FROM connection_consents")))
         listed = [{"name": name} for name in ("summary", "book", "wipe")]
         for conn in (pack, ledger):
             await review.note_listing(session, conn, listed, now=install.now)
     assert {share.connection_id for share in shares} == {pack.id}, "nobody gains the other pack"
     assert yes == {install.people[0].account_id}, "the routine that reads them goes on"
+    assert covered == {pack.id, ledger.id}, "each of them"
     assert await install.levels(pack) == {"summary": "ask", "book": "ask", "wipe": "none"}
     assert (await install.levels(ledger))["summary"] == "full", "a read of the declaration"
+
+
+async def test_an_address_of_daimon_s_own_is_no_connection(install: Install) -> None:
+    """The operator took the server away, and the agent still holds its relay address."""
+    url = relay_url("https://daimon.example.com/mcp", "gone")
+    install.agent(name="gone", url=url)
+    await install.sweep()
+    assert [server["url"] for server in install.servers()] == [url]
+    assert await install.held() == []

@@ -23,7 +23,7 @@ from daimon.core.connections.model import Level, free_key
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.door_selection import CallWhere, ToolFit, tool_fit
+from daimon.core.door_selection import CallWhere, ToolFit, has_own_card, tool_fit
 from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint
@@ -39,6 +39,11 @@ log = structlog.get_logger(__name__)
 
 _NEEDS_A_YES: Final = frozenset({"needs_a_person", "file_edit"})
 """The kinds of tool that never run without a person's yes, whatever level an admin gives."""
+
+
+def every(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
+    """Every server the operator declared, a connection or not."""
+    return [*identity.doors, *identity.ordinary_servers]
 
 
 def _signed(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
@@ -57,6 +62,14 @@ def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdent
 
 def _kept_to_spaces(server: SignedIdentityServer) -> bool:
     return isinstance(server, DoorServer)
+
+
+def reads_of(identity: McpIdentitySettings) -> list[tuple[SignedIdentityServer, frozenset[str]]]:
+    """The servers kept to Spaces, each with the tools its declaration says only read."""
+    return [
+        (server, frozenset(name for name, kind in server.door.tools if kind == "read"))
+        for server in identity.doors
+    ]
 
 
 def agrees(server: SignedIdentityServer, conn: ConnectionRow) -> bool:
@@ -111,6 +124,13 @@ def fit(identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: Ca
     describes the server's tools. Listing and calling both ask this."""
     server = server_of(identity, conn) if conn.signed_server is not None else None
     return tool_fit(server.door, tool, where) if isinstance(server, DoorServer) else "runs"
+
+
+def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: str) -> str | None:
+    """The name of the connection's server when it declares a card of its own for this tool."""
+    server = server_of(identity, conn) if conn.signed_server is not None else None
+    own = isinstance(server, DoorServer) and has_own_card(server.door, tool)
+    return server.name if server is not None and own else None
 
 
 def _plain(name: str) -> str:
@@ -217,9 +237,12 @@ __all__ = [
     "Limit",
     "add_new",
     "agrees",
+    "every",
     "fit",
     "limits",
     "looks_declared",
+    "own_card_server",
+    "reads_of",
     "refresh",
     "server_of",
     "servers",

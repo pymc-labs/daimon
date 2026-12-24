@@ -1,8 +1,9 @@
 """Edits to one Google file a person opened from their own app.
 
-The agent asks (`prepare_file_access`), the person's app says yes at the hub
-(`allow_document_edits`), and for 30 minutes that Daimon conversation reads the file's outline
-and edits it. Every edit goes through `decide_personal` and is recorded in the same transaction.
+The agent asks (`prepare_file_access`), or the app itself by using a file that is not open. The
+person's app says yes at the hub (`allow_document_edits`), and for 30 minutes that Daimon
+conversation, or that person's apps, read the file's outline and edit it. Every edit goes through
+`decide_personal` and is recorded in the same transaction.
 """
 
 from __future__ import annotations
@@ -76,6 +77,8 @@ NOT_OPEN = (
     "approval_required: the person hasn't allowed this file in this conversation. Call "
     "prepare_file_access first."
 )
+OWN_APP = "own app"
+"""In place of an agent's setup, for a file open to the person's own apps."""
 VIEW_ONLY = "You can open this file but not change it. Ask its owner for edit access."
 _NAMES = {"document": "Google Doc", "spreadsheet": "Google Sheet", "presentation": "Google Slides"}
 
@@ -115,6 +118,10 @@ async def _number(db: AsyncSession) -> int | None:
     return switch.generation if switch.enabled else None
 
 
+class NotOpen(ChangeRefused):
+    """The file is not open here, or not any more."""
+
+
 class _Closed(Exception):
     def __init__(self, why: store.Closed) -> None:
         super().__init__(why)
@@ -150,12 +157,12 @@ class FileDesk:
         return found
 
     @staticmethod
-    def _where(driver: AgentChatDriver, target: PersonalRegistration) -> Conversation:
+    def _where(driver: Entrance, target: PersonalRegistration) -> Conversation:
         return Conversation(
             driver.tenant_id,
             driver.account_id,
             driver.platform_user_id,
-            driver.grant,
+            driver.grant if isinstance(driver, AgentChatDriver) else None,
             driver.agent_id,
             target.registration.name,
             "app",
@@ -164,15 +171,16 @@ class FileDesk:
     async def prepare(
         self,
         *,
-        driver: AgentChatDriver,
+        driver: Entrance,
         token: str,
         target: PersonalRegistration,
         file: str,
-        agent: str,
+        agent: str | None,
         setup: str,
     ) -> Change:
-        """Ask the server what this file is, then keep one request to open it."""
-        server = self._declared(target)
+        """Ask the server what this file is, then keep one request to open it. `agent` is None
+        for the person's own app."""
+        server, where = self._declared(target), self._where(driver, target)
         tool = next((t for t, use in server.door.from_apps.items() if use == "facts"), None)
         async with self._sessions() as db:
             switch = await changes.read_switch(db)
@@ -198,7 +206,7 @@ class FileDesk:
             account_id=driver.account_id,
             platform_user_id=driver.platform_user_id,
             agent_id=driver.agent_id,
-            conversation=driver.grant,
+            conversation=where.id,
             server=target.registration.name,
             registration=registration_digest(server),
             tool=tool,
@@ -345,10 +353,39 @@ class FileDesk:
             said.append("Requests to open a file no longer wait.")
         return "\n".join(said) or "No file was open."
 
+    async def use(
+        self,
+        *,
+        person: HubPerson,
+        token: str,
+        target: PersonalRegistration,
+        tool: str,
+        arguments: dict[str, JsonValue],
+    ) -> str | Change:
+        """Use a file from the person's own app: the answer, or the request to open it first."""
+        kind = dict(self._declared(target).door.tools).get(tool)
+        send = self.read if kind == "read" else self.edit
+        file = arguments.get("file")
+        if not isinstance(file, str):
+            raise ChangeRefused(f"{NOTHING} Pass the file's id as `file`.")
+        try:
+            return await send(
+                driver=person,
+                token=token,
+                target=target,
+                tool=tool,
+                arguments=arguments,
+                setup=OWN_APP,
+            )
+        except NotOpen:
+            return await self.prepare(
+                driver=person, token=token, target=target, file=file, agent=None, setup=OWN_APP
+            )
+
     async def read(
         self,
         *,
-        driver: AgentChatDriver,
+        driver: Entrance,
         token: str,
         target: PersonalRegistration,
         tool: str,
@@ -379,7 +416,7 @@ class FileDesk:
     async def edit(
         self,
         *,
-        driver: AgentChatDriver,
+        driver: Entrance,
         token: str,
         target: PersonalRegistration,
         tool: str,
@@ -469,9 +506,9 @@ class FileDesk:
         note("refused", "file_not_open")
         if why == "changed":
             await self._gone(where, "agent_changed")
-        return ChangeRefused(NOT_OPEN if why == "none" else EDIT_REFUSED[why])
+        return NotOpen(NOT_OPEN if why == "none" else EDIT_REFUSED[why])
 
-    async def agent_gone(self, driver: AgentChatDriver, target: PersonalRegistration) -> None:
+    async def agent_gone(self, driver: Entrance, target: PersonalRegistration) -> None:
         await self._gone(self._where(driver, target), "agent_gone")
 
     async def _gone(self, where: Conversation, reason: store.End) -> None:
@@ -480,7 +517,7 @@ class FileDesk:
 
     async def _admit(
         self,
-        entrance: AgentChatDriver | HubPerson,
+        entrance: Entrance,
         token: str,
         target: PersonalRegistration,
         tool: str,
@@ -489,6 +526,7 @@ class FileDesk:
         step: Step | None = None,
         approved: FileGrantWrite | None = None,
     ) -> PersonalDecision:
+        await self._changes.check(entrance, target, tool)
         try:
             return await self._decide(
                 entrance=entrance,
@@ -550,13 +588,15 @@ def _quoted(name: str) -> str:
     return f'"{clean[:79] + "…" if len(clean) > 80 else clean or "Untitled file"}"'
 
 
-def _line(facts: FileFacts, workspace: str | None, agent: str) -> str:
+def _line(facts: FileFacts, workspace: str | None, agent: str | None) -> str:
     where = {"document": "document", "spreadsheet": "spreadsheets", "presentation": "presentation"}
     place = "" if workspace is None else f"Server: {_quoted(workspace)}. "
-    owner = f" Owner: {_quoted(facts.owner)}." if facts.owner else ""
+    place += "" if agent is None else f"Agent: {_quoted(agent)}. "
+    owner = f"Owner: {_quoted(facts.owner)}. " if facts.owner else ""
+    source = "your own apps" if agent is None else "this Daimon conversation"
     return (
         f"Let Daimon read the outline of and edit the {_NAMES[facts.kind]} {_quoted(facts.title)}. "
-        f"{place}Agent: {_quoted(agent)}.{owner} "
-        f"Link: docs.google.com/{where[facts.kind]}/d/{facts.id}. From this Daimon conversation, "
+        f"{place}{owner}"
+        f"Link: docs.google.com/{where[facts.kind]}/d/{facts.id}. From {source}, "
         "30 minutes, up to 100 edits. You won't be asked about each one."
     )

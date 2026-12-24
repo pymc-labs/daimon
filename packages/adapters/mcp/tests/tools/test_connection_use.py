@@ -23,7 +23,6 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
-from daimon.adapters.mcp.tools._company_note import AGENT_NOTE
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
@@ -1254,24 +1253,6 @@ async def test_the_turn_after_her_press_is_as_much_hers_as_the_one_that_asked(
         assert await scene.call("use_tool", READ) == "ran list_issues"
     else:
         assert await _refusal(scene, "use_tool", READ) == rule.YOUR_OWN
-
-
-async def test_a_list_ends_with_the_company_data_the_session_already_has(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def held(*_: object) -> str:
-        return AGENT_NOTE
-
-    await scene.turns.turn()
-    await scene.allow()
-    find = {"query": "issues"}
-    assert AGENT_NOTE not in await scene.call("what_can_i_use") + await scene.call(
-        "find_tools", find
-    )
-    monkeypatch.setattr(connection_use, "agent_note", held)
-    for listed in (await scene.call("what_can_i_use"), await scene.call("find_tools", find)):
-        assert listed.endswith(AGENT_NOTE)
-        assert "Tracker" in listed
 
 
 async def test_a_room_never_hears_of_a_connection_of_one_person(scene: Scene) -> None:

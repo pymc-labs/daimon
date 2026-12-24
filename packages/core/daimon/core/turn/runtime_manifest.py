@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
@@ -32,7 +32,7 @@ from daimon.core.caller_resources import (
     CALLER_RESOURCES_ID,
     CALLER_VAULT_PREFIX,
 )
-from daimon.core.config import get_repo_memory_settings
+from daimon.core.config import DoorServer, get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
@@ -590,6 +590,18 @@ def _hosted_receiver_place(request: ProviderPreparationRequest) -> bool:
     )
 
 
+def _serves_tenant(door: DoorServer, tenant_id: UUID) -> bool:
+    from daimon.core.ma_identity import derive_tenant_uuid
+
+    if not door.workspaces or len(door.workspaces) != 1:
+        return False
+    platform, _, external_id = next(iter(door.workspaces)).partition(":")
+    return (
+        platform == "discord"
+        and derive_tenant_uuid(platform=platform, workspace_id=external_id) == tenant_id
+    )
+
+
 async def _hosted_receiver_names(
     request: ProviderPreparationRequest,
     source: BackendAgent,
@@ -603,12 +615,12 @@ async def _hosted_receiver_names(
         eligible_agent_doors,
         saved_agent_matches,
     )
-    from daimon.core.ma_identity import derive_tenant_uuid
     from mux.drivers.gemini import native_server_name
 
     settings, saved = request.deps.settings, request.admission.agent
     if (
         settings is None
+        or request.admission.uses_connections
         or settings.mcp.public_url is None
         or not settings.mcp_identity.doors
         or not _hosted_receiver_place(request)
@@ -623,19 +635,10 @@ async def _hosted_receiver_names(
     ):
         return ()
 
-    def serves_workspace(workspaces: Collection[str] | None) -> bool:
-        if not workspaces or len(workspaces) != 1:
-            return False
-        platform, _, external_id = next(iter(workspaces)).partition(":")
-        return (
-            platform == "discord"
-            and derive_tenant_uuid(platform=platform, workspace_id=external_id) == request.tenant_id
-        )
-
     candidates = [
         pair
         for pair in eligible_agent_doors(settings, saved, provider=provider)
-        if serves_workspace(pair[1].workspaces)
+        if _serves_tenant(pair[1], request.tenant_id)
     ]
     if not candidates:
         return ()
@@ -669,7 +672,9 @@ async def _hosted_receiver_names(
 def hosted_receiver_names(
     settings: Settings | None, request: ProviderPreparationRequest
 ) -> tuple[str, ...]:
-    """The receiver names on the verified target after collisions and provider limits."""
+    """The receiver names on the verified target after collisions and provider limits. Where
+    connections are on, none is on it: the names are of those the turn may read by connection,
+    which needs the same record of who asks."""
     from daimon.core.connector_relay import relay_url
     from daimon.core.door_selection import eligible_agent_doors
     from mux.drivers.gemini import native_server_name
@@ -688,6 +693,12 @@ def hosted_receiver_names(
     ):
         return ()
     saved = request.admission.agent
+    if request.admission.uses_connections:
+        doors = eligible_agent_doors(
+            settings, saved, provider=target.model.provider, any_agent=True
+        )
+        usable = (door.name for _, door in doors if _serves_tenant(door, request.tenant_id))
+        return tuple(sorted(usable)) if _hosted_receiver_place(request) else ()
     normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
     own = {normalize(server.name) for server in saved.mcp_servers}
     declared = {

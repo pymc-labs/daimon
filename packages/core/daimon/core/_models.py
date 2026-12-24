@@ -2966,7 +2966,8 @@ class CompanyDataSwitch(Base):
 
 
 class CompanyDataChange(Base):
-    """One change an agent prepared, which only the same person's own app can confirm.
+    """One change an agent prepared, which only the same person's own app can confirm, or one that
+    app sent itself, which has no agent and no conversation.
 
     `conversation` is the agent chat's grant. `arguments` is what is sent; `change` and
     `details` are the words the person saw. `dispatch_started_at` is committed before the first
@@ -3012,8 +3013,8 @@ class CompanyDataChange(Base):
         ForeignKey("accounts.id", ondelete="CASCADE"), index=True
     )
     platform_user_id: Mapped[str]
-    agent_id: Mapped[uuid.UUID]
-    conversation: Mapped[str]
+    agent_id: Mapped[uuid.UUID | None]
+    conversation: Mapped[str | None]
     server: Mapped[str]
     registration: Mapped[str]
     tool: Mapped[str]
@@ -5088,9 +5089,13 @@ class WriteProof(Base):
              = (status IN ('denied','expired','retired','done','failed','unconfirmed')))
         AND (status != 'pending' OR answered_at IS NULL)
         AND (status NOT IN ('approved','denied','claimed','done','failed','unconfirmed')
-             OR (answered_at IS NOT NULL AND card->'posted' = 'true'::jsonb))
+             OR (answered_at IS NOT NULL
+                 AND (card->'posted' = 'true'::jsonb OR allowed_by IS NOT NULL)))
         """,
             name="ck_write_proofs_states",
+        ),
+        CheckConstraint(
+            "allowed_by IS NULL OR allowed_by IN ('rule')", name="ck_write_proofs_allowed_by"
         ),
         CheckConstraint(
             """
@@ -5223,6 +5228,7 @@ class WriteProof(Base):
     finished_at: Mapped[datetime | None]
     unconfirmed_at: Mapped[datetime | None]
     receipt: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    allowed_by: Mapped[str | None]
 
 
 _WRITE_PROOF_UNCERTAINTY_GUARD = (
@@ -9352,8 +9358,9 @@ class DoorOffer(Base):
 class FileGrant(Base):
     """One person's permission to edit one file for a while, from one conversation.
 
-    `chat`: a card in a private chat asks first. `app`: the person's own app asked. Only
-    `stores.file_grants` writes it.
+    `chat`: a card in a private chat asks first. `app`: the person's own app asked, for an agent
+    it talks to or, with no agent and no conversation, for itself. Only `stores.file_grants`
+    writes it.
     """
 
     __tablename__ = "file_grants"
@@ -9402,8 +9409,8 @@ class FileGrant(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[AccountFK]
-    conversation: Mapped[str]
-    agent_id: Mapped[uuid.UUID]
+    conversation: Mapped[str | None]
+    agent_id: Mapped[uuid.UUID | None]
     server: Mapped[str]
     platform_user_id: Mapped[str]
     origin: Mapped[str]

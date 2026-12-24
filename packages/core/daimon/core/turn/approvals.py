@@ -116,8 +116,19 @@ SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]
 """The waiting update a skill-approval call names, read from the mirror."""
 
 
-ConnectionCardFor = Callable[[ToolCall], Awaitable[ConnectionCard | str]]
+@dataclass(frozen=True, slots=True)
+class OwnCard:
+    """A change the server declares a card of its own for. `call` is that change as the server's
+    own tool would be called, under the id of the call that asked for it."""
+
+    call: ToolCall
+
+
+ConnectionCardFor = Callable[[ToolCall], Awaitable[ConnectionCard | OwnCard | str]]
 """What a card about connections shows, read from the database, or why there is no card."""
+
+OwnCardFor = Callable[[ToolCall], Awaitable[ToolConfirmationResult]]
+"""Shows the server's own card for a change and waits for the person's answer."""
 
 
 def channel_for_tool_rules(
@@ -518,34 +529,50 @@ async def decide_room_write(
     stopped: asyncio.Event,
     turn_ends_at: float,
     clock: Callable[[], datetime],
+    connection: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None,
 ) -> ToolConfirmationResult:
+    """Show the server's own card for a change and wait for the press. `connection` reads the
+    live session of a change made through the server's connection: nothing is attached for it,
+    so the credential is the one of Daimon's own tools, and that session holds it."""
     from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
+    from daimon.core.mcp_server_url import session_mcp_url
     from daimon.core.mcp_vault import mounted_room_credential
     from daimon.core.stores.audience_facts import FACTS_WAIT_S
 
     if (
+        call.tool_name
+        not in declared_door_choice(registration, declaration, private=pin.private).writes
+    ):
+        return DOOR_WRITE_DENIED
+    if connection is not None:
+        if (root := settings.mcp.public_url) is None:
+            return DOOR_WRITE_DENIED
+        url, vault_ids = session_mcp_url(str(root), pin.grant), None
+    elif (
         snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
-        or call.tool_name
-        not in declared_door_choice(registration, declaration, private=pin.private).writes
         or (installed := installed_door_registration(settings, snapshot, registration)) is None
     ):
         return DOOR_WRITE_DENIED
+    else:
+        url, vault_ids = installed.local_url, [snapshot.receiver_vault_id]
     try:
         loop = asyncio.get_running_loop()
         try:
             async with asyncio.timeout_at(min(loop.time() + FACTS_WAIT_S, turn_ends_at)):
+                if connection is not None:
+                    vault_ids = (await connection()).vault_ids
                 credential = await mounted_room_credential(
                     client,
-                    vault_id=snapshot.receiver_vault_id,
+                    vault_ids=vault_ids or (),
                     tenant_id=pin.tenant_id,
                     account_id=pin.account_id,
                     agent_id=pin.agent_id,
                     grant=pin.grant,
-                    receiver=installed.name,
-                    url=installed.local_url,
+                    receiver=registration.name,
+                    url=url,
                     asker_user_id=asker_user_id,
                     sessions=sessions,
                     scope=scope,
@@ -561,6 +588,7 @@ async def decide_room_write(
             log.info("door.approval_refused", reason="credential_missing")
         if credential is None or stopped.is_set():
             return DOOR_WRITE_DENIED
+        credential = replace(credential, connection=connection is not None)
         issued = await issue_approval(
             sessions,
             settings=settings,
@@ -1197,6 +1225,10 @@ def card_timeout(policy: ToolSafetyPolicy, *, now: datetime) -> timedelta:
     return max(timedelta(0), min(timeout, deadline - CARD_TURN_MARGIN - now))
 
 
+async def _no_own_card(call: ToolCall) -> ToolConfirmationResult:
+    return DOOR_WRITE_DENIED
+
+
 def interactive_decider(
     policy: ToolSafetyPolicy,
     *,
@@ -1213,6 +1245,7 @@ def interactive_decider(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     connection_card_for: ConnectionCardFor | None = None,
+    own_card_for: OwnCardFor | None = None,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1315,6 +1348,9 @@ def interactive_decider(
                 # Named boundary: a failed read means no card, so the call is denied below.
                 log.warning("tool_safety.connection_card_read_failed", tool=call.key)
             else:
+                if isinstance(found, OwnCard):
+                    # Its own checks read the rules again at the press and at the send.
+                    return await (own_card_for or _no_own_card)(found.call)
                 if isinstance(found, ConnectionCard):
                     connection_card = found
                 elif found is not None:
@@ -1413,6 +1449,7 @@ def chat_tool_confirmation(
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
     connection_card_for: ConnectionCardFor | None = None,
+    own_card_for: OwnCardFor | None = None,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1443,6 +1480,7 @@ def chat_tool_confirmation(
             server_urls=server_urls,
             skill_update_for=skill_update_for,
             connection_card_for=connection_card_for,
+            own_card_for=own_card_for,
         )
         if attended
         else unattended_decider(

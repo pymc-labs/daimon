@@ -175,7 +175,7 @@ class HostCallGate:
         from daimon.adapters.mcp.tools._call_place import web_origin
         from daimon.adapters.mcp.tools._live_asker import live_asker
         from daimon.adapters.mcp.tools._own_card import post_own_card
-        from daimon.core.confirmation import reach_title
+        from daimon.core.confirmation import ConnectionCard, reach_title
         from daimon.core.connections.agent_safety import connection_card
         from daimon.core.connections.agent_use import own_turn
         from daimon.core.connections.model import Refused
@@ -302,8 +302,10 @@ class HostCallGate:
                 client=self._runtime.client,
                 admin=admin,
             )
-            if isinstance(card, Refused):
-                raise _refuse("no_connection_card", card.text)
+            if not isinstance(card, ConnectionCard):
+                # A server's own card is shown by the turn of a Claude agent only.
+                text = card.text if isinstance(card, Refused) else host_calls.REFUSED_TEXT
+                raise _refuse("no_connection_card", text)
             title, note = card.title, card.note
             values = card.values
         async with self._runtime.session_factory() as session:

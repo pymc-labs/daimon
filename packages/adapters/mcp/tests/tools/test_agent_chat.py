@@ -4037,23 +4037,10 @@ async def test_start_turn_opens_a_bound_keys_session_in_its_channel(
     assert kwargs["memory_read_only"] is bool(seal), "a sealed channel's memory is read-only"
 
 
-@pytest.mark.parametrize(
-    ("signed_in", "agents", "bound", "private"),
-    [
-        (True, ["test-agent"], None, True),
-        (True, ["other"], None, False),
-        (False, ["test-agent"], None, False),
-        (False, ["test-agent"], "c-2", False),
-    ],
-    ids=["can-read-company-data", "not-in-its-list", "a-key", "a-channels-key"],
-)
-async def test_a_chat_that_can_read_company_data_starts_private_to_its_person(
+async def test_the_agents_an_entry_lists_make_no_chat_private(
     db_session_factory: async_sessionmaker[AsyncSession],
-    signed_in: bool,
-    agents: list[str],
-    bound: str | None,
-    private: bool,
 ) -> None:
+    """Only a connection the agent can use for the person does (test_agent_company_data)."""
     await _seal_tenant(db_session_factory, sealed=())
     router = _agent_and_env_router()
     router.add("POST", r"/v1/sessions/([^/]+)/events", _boundary_send_response)
@@ -4062,12 +4049,12 @@ async def test_a_chat_that_can_read_company_data_starts_private_to_its_person(
         session_factory=db_session_factory,
         environment_name=_ENV_NAME,
     )
-    receiver = _personal_receiver("company", "https://company.example/mcp", agents=agents)
+    receiver = _personal_receiver("company", "https://company.example/mcp", agents=["test-agent"])
     configured = _personal_registration_settings([receiver])
     runtime.settings.mcp = configured.mcp
     runtime.settings.hub = configured.hub
     runtime.settings.mcp_identity = configured.mcp_identity
-    auth = replace(_bound_auth(bound), external_id="19", signed_in_person=signed_in)
+    auth = replace(_bound_auth(None), external_id="19", signed_in_person=True)
     create = AsyncMock(
         return_value=ma_session(
             id="ses_test001", agent_id=_MA_AGENT_ID, environment_id=_ENV_ID, status="running"
@@ -4077,8 +4064,8 @@ async def test_a_chat_that_can_read_company_data_starts_private_to_its_person(
         await _start_turn_impl(runtime, auth, "hi")
     assert create.await_args is not None
     kwargs = create.await_args.kwargs
-    assert bool(kwargs.get("shared_memory_read_only")) is private
-    assert kwargs.get("private_dm_id") == (f"person:{_ACCOUNT_ID}" if private else None)
+    assert not kwargs.get("shared_memory_read_only")
+    assert kwargs.get("private_dm_id") is None
 
 
 @pytest.mark.parametrize(

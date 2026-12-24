@@ -231,7 +231,7 @@ If set, `from_apps` must classify every write.
 
 | `from_apps` value | For | Meaning |
 | --- | --- | --- |
-| `everyday`, `sensitive` | `write`, `needs_a_person` | The person confirms the change in their own app. |
+| `everyday`, `sensitive` | `write`, `needs_a_person` | The person makes the change from their own app, which asks them. |
 | `chat_only` | `write`, `needs_a_person` | The change needs a Daimon chat. |
 | `file` | `file_edit`, `read` | Works on one of the person's files. Required for `file_edit`. Declaring one does not enable it. |
 | `facts` | `read` | Names a file for Daimon. Hidden from agents. |

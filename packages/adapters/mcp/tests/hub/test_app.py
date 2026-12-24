@@ -103,7 +103,11 @@ def inspection_desks(runtime: McpRuntime) -> tuple[ChangeDesk, FileDesk]:
         client=runtime.client,
         deployment=runtime.deployment_default,
     )
-    desk = ChangeDesk(sessions, settings=settings, signer=signer, decide=decide)
+
+    async def allowed(*_: object) -> str | None:
+        raise AssertionError("listing tools asks for no permission")
+
+    desk = ChangeDesk(sessions, settings=settings, signer=signer, decide=decide, allowed=allowed)
     files = FileDesk(sessions, settings=settings, signer=signer, decide=decide, changes=desk)
     return desk, files
 

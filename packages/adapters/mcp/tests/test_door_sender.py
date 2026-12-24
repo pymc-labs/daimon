@@ -34,6 +34,7 @@ from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.builders import new_routine_execution
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
+from sqlalchemy import text
 
 from packages.core.tests.conftest import origin_clock as origin_clock
 from packages.core.tests.test_door_decision import (
@@ -89,7 +90,7 @@ class Both:
         )
 
     async def address(self, tool: str = "read", reply: Any = None) -> dict[str, Any]:
-        self.wire.replies.append(reply)
+        self.wire.replies.extend([_list_or(reply)] * 2)
         call = CALL | {"params": CALL["params"] | {"name": tool}}
         transport = httpx.ASGITransport(app=self.app)
         async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
@@ -135,9 +136,9 @@ def _reply(body: bytes, *, connection: bool = False) -> Any:
     return _json_reply(body.replace(b'"id":9', b'"id":1') if connection else body)
 
 
-async def _on(db: Any, tenant: Any, key: str, target: FeatureTarget) -> None:
+async def _on(db: Any, tenant: Any, key: str, target: FeatureTarget, *, value: str = "on") -> None:
     await set_feature_value(
-        db, tenant_id=tenant, target=target, key=key, value="on", set_by=None, surface="cli"
+        db, tenant_id=tenant, target=target, key=key, value=value, set_by=None, surface="cli"
     )
 
 
@@ -317,6 +318,28 @@ PLACES = {
     "workspace-not-declared": (lambda b: _declared(b, workspaces=["discord:12345"]), False, False),
     "agent-not-declared": (lambda both: _declared(both, agents=["another"]), False, True),
 }
+
+
+@pytest.mark.parametrize(
+    ("level", "said"),
+    [("full", ""), ("ask", "Call make_change"), ("none", "no access"), (None, "waiting")],
+)
+async def test_the_address_follows_the_level_of_the_tool(both: Both, level: Any, said: str) -> None:
+    """A session from before still has the server attached, with no card for a read."""
+    tenant = both.setup.room.tenant_id
+    tool = {"tenant_id": tenant, "connection_id": both.id, "name": "read"}
+    async with both.setup.sessions.begin() as db:
+        if level is None:
+            await db.execute(text("update connection_tools set level = null"))
+        else:
+            await connections.set_tool(db, **tool, level=level, by=None, now=datetime.now(UTC))
+    answer = await both.address(reply=_reply(RESULT))
+    assert answer["isError"] is bool(said), answer
+    assert said in answer["content"][0]["text"] and both.sent() == ([] if said else ["read"])
+
+    async with both.setup.sessions.begin() as db:
+        await _on(db, tenant, "connections", FeatureTarget("workspace"), value="off")
+    assert not (await both.address(reply=_reply(RESULT)))["isError"], "no level without the feature"
 
 
 @pytest.mark.parametrize(("change", "old", "new"), PLACES.values(), ids=PLACES)

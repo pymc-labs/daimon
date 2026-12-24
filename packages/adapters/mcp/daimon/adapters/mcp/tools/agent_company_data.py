@@ -45,6 +45,7 @@ from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.agent_chat import session_setup
+from daimon.adapters.mcp.tools.connection_use import look
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note
 from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM, private_person_stamp
 from daimon.core.door_registration import PersonalRegistration, personal_registrations
@@ -96,7 +97,6 @@ class _Decide(Protocol):
         token: str,
         target: PersonalRegistration,
         admitted: DoorRequest,
-        any_agent: bool = False,
     ) -> PersonalDecision: ...
 
 
@@ -195,27 +195,33 @@ def register_agent_company_data_tools(
             raise ToolError(refusal_answer("connection")[1])
         return digest(session_setup(agent))
 
-    def _target(workspace: str | None, server: str | None, agent_name: str) -> PersonalRegistration:
-        settings = runtime.settings
-        names = (
-            {server}
-            if server is not None
-            else {
-                door.name
-                for door in settings.mcp_identity.doors
-                if agent_name in (door.agents or ())
-            }
-        )
-        targets = [
+    async def _target(
+        auth: AuthIdentity, driver: AgentChatDriver, server: str | None
+    ) -> PersonalRegistration:
+        """The server the agent may use for this person now, through its connection."""
+        try:
+            sources = (await look(runtime, auth)).sources
+        except ToolError:
+            sources = ()
+        names = {source.reach.connection.signed_server for source in sources}
+        mine = [
             target
-            for target in personal_registrations(settings)
-            if target.workspace_id == workspace and target.registration.name in names
+            for target in personal_registrations(runtime.settings)
+            if target.workspace_id == auth.external_id
+            and server in (None, target.registration.name)
         ]
+        targets = [target for target in mine if target.registration.name in names]
         if len(targets) > 1:
             note("refused", "connection")
             choices = ", ".join(sorted(target.registration.name for target in targets))
             raise ToolError(f"This agent has several company-data servers. Pass server: {choices}.")
         if not targets:
+            if not await driver.confirm(runtime.session_factory):
+                note("refused", "driver")
+                raise ToolError(BUSY)
+            for target in mine:
+                # Giving the agent the server back must not bring a permission back.
+                await files.agent_gone(driver, target)
             note("refused", "connection")
             raise ToolError(refusal_answer("connection")[1])
         return targets[0]
@@ -226,7 +232,7 @@ def register_agent_company_data_tools(
         # Who asks comes first: nobody else learns which servers exist.
         auth = await _auth(ctx)
         session_id, driver, token, agent = await _driver(auth)
-        return session_id, driver, token, _target(auth.external_id, server, agent.name), agent
+        return session_id, driver, token, await _target(auth, driver, server), agent
 
     async def _call(
         driver: AgentChatDriver,
@@ -236,7 +242,6 @@ def register_agent_company_data_tools(
         params: dict[str, JsonValue],
         *,
         for_change: str | None = None,
-        any_agent: bool = False,
     ) -> tuple[PersonalDecision, dict[str, JsonValue]]:
         """Exchange one personal request. Callers handing read content to the agent use _ask."""
         body: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": 1, "method": method}
@@ -248,7 +253,6 @@ def register_agent_company_data_tools(
                 token=token,
                 target=target,
                 admitted=DoorRequest(body, PROTOCOL_VERSION),
-                any_agent=any_agent,
             )
         except PersonalRefused as refused:
             note_refused(refused)
@@ -455,7 +459,7 @@ def register_agent_company_data_tools(
             session_id, driver, token, target, agent = await _requester(ctx, server)
             if not files.works_on_a_file(target, tool):
                 params: dict[str, JsonValue] = {"name": tool, "arguments": arguments}
-                _, result = await _call(driver, token, target, "tools/call", params, any_agent=True)
+                _, result = await _call(driver, token, target, "tools/call", params)
                 await _mark_read(session_id)
                 return result
             try:

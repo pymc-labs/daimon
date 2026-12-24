@@ -288,7 +288,6 @@ async def _observe(
     approved: CardWrite | FileGrantWrite | None,
     step: Step | None,
     file_use: FileUse | None,
-    any_agent: bool,
 ) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
@@ -350,9 +349,7 @@ async def _observe(
                 for agent in agents[identity.tenant_id]
                 if derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent.id)
                 == entrance.agent_id
-            )
-            if any_agent
-            else None,
+            ),
         )
         _require_live(limit)
         outcome: PersonalDecision | None = None
@@ -427,12 +424,10 @@ async def decide_personal(
     approved: CardWrite | FileGrantWrite | None = None,
     step: Step | None = None,
     file_use: FileUse | None = None,
-    any_agent: bool = False,
 ) -> PersonalDecision:
     """Decide one request. `step` is written in the same transaction, under the same locks, as
-    the last check, so it commits only if everything still holds. `any_agent` is a call through
-    the connection: the declaration's list of agents does not count, and only the entrance's own
-    agent's rules do."""
+    the last check, so it commits only if everything still holds. Only the rules of the
+    entrance's own agent count; which agents and tools may be used, the server's connection says."""
     started = asyncio.get_running_loop().time()
     ready_by = started + FACTS_WAIT_S
     try:
@@ -453,7 +448,6 @@ async def decide_personal(
                 approved,
                 step,
                 file_use,
-                any_agent,
             )
     except PersonalRefused:
         raise

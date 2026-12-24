@@ -84,7 +84,9 @@ class Sender(Protocol):
     where, and which Spaces read the answer. Only the MCP service has one, as only it holds the
     key. It decides no access."""
 
-    def open(self, server: DoorServer, caller: Person | AgentTurn, limits: Limits) -> Opened: ...
+    def open(
+        self, server: DoorServer, caller: Person | AgentTurn, limits: Limits, *, by_rule: bool
+    ) -> Opened: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,10 +236,12 @@ async def open_upstream(
     plan: Plan | None = None,
     turn: AgentTurn | None = None,
     limits: Limits = INTERACTIVE_LIMITS,
+    by_rule: bool = False,
 ) -> Opened | NeedsSignIn | Refused:
     """An initialised session, closed when `stack` closes; or why there is none. `plan` is
     what `plan_upstream` gave, when the caller already has it; `limits` bound each request,
-    except a call through a `Sender`, which has its own.
+    except a call through a `Sender`, which has its own. `by_rule` says an agent makes a change
+    without asking first, as an admin gave the tool full access: a `Sender` signs that.
 
     A network failure raises `McpCallError`, as a call on the session would.
     """
@@ -249,7 +253,7 @@ async def open_upstream(
     try:
         match plan:
             case _Sent(server, sender, caller):
-                return sender.open(server, caller, limits)
+                return sender.open(server, caller, limits, by_rule=by_rule)
             case _Public(token):
                 opened = mcp_tool_session(
                     conn.url,

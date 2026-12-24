@@ -90,6 +90,7 @@ class BotFrameworkAPI(StrictFake):
         self.route("GET", f"{_CONVERSATION}/pagedMembers", self._roster)
         # A team without its Entra group: Graph reads (history, files) are skipped.
         self.route("GET", r"/[^/]+/v3/teams/([^/]+)", self._team)
+        self.route("GET", r"/[^/]+/v3/teams/([^/]+)/conversations", self._channels)
 
     def route(self, method: str, path: str, handler: Handler) -> None:
         if self._budget is not None:
@@ -98,6 +99,12 @@ class BotFrameworkAPI(StrictFake):
 
     def _team(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         return httpx.Response(200, json={"id": match[1], "name": "Sim"})
+
+    def _channels(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        """Documented: the General channel has its team's id and no name:
+        https://learn.microsoft.com/microsoftteams/platform/bots/how-to/get-teams-context"""
+        general = {"id": unquote(match[1]), "name": None, "type": "standard"}
+        return httpx.Response(200, json={"conversations": [general]})
 
     def refuse(self, status: int, message: str, param: str | None = None) -> httpx.Response:
         return httpx.Response(status, json={"error": {"code": "BadArgument", "message": message}})

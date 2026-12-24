@@ -51,7 +51,7 @@ from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
-from daimon_door import ToolKind, may_run_under_sitting
+from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
 from mux.contracts.ids import Scope
 from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
 from pydantic import BaseModel, TypeAdapter
@@ -63,11 +63,13 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
 
-CallWhere = Literal["private", "hosted", "room", "run", "app", "own_app", "nowhere"]
-"""Where a connection is used: a private chat (`hosted`: with an agent another provider runs), a
-room, a routine's run, a conversation with an agent asked from an app, or a person's own app."""
-ToolFit = Literal["runs", "prepared", "no"]
-"""`prepared`: listed, for its inputs, though only the tools that prepare a change start it."""
+CallWhere = Literal["private", "hosted", "room", "hosted_room", "run", "app", "own_app", "nowhere"]
+"""Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
+another provider runs, which changes nothing there), a routine's run, a conversation with an
+agent asked from an app, or a person's own app."""
+ToolFit = Literal["runs", "prepared", "in_chat", "no"]
+"""`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
+`in_chat`: a change that is made only in a chat, never from an app."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +79,9 @@ class DoorRequest:
     caller: CallPlace
     run_account: uuid.UUID | None = None
     room_writes: bool = True
+    attach: bool = True
+    """False where connections are on: the session's credential still proves who asks and where,
+    and the server is used through its connection."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,15 +121,16 @@ def door_declaration(settings: Settings, registration: DoorRegistration) -> Door
 
 
 def routine_read_receivers(
-    settings: Settings, candidates: Collection[DoorRegistration], agent_name: str
+    settings: Settings, candidates: Collection[DoorRegistration], agent_name: str | None
 ) -> tuple[tuple[DoorRegistration, DoorServer], ...]:
-    """A private routine can discover only declared, unscoped reads for its agent."""
+    """A private routine can discover only declared, unscoped reads for its agent, or for any
+    agent (None) where the server is used through its connection."""
     return tuple(
         (registration, door)
         for registration in candidates
         if (door := door_declaration(settings, registration)) is not None
         and door.channel_scoped is False
-        and agent_name in door.agents
+        and (agent_name is None or agent_name in door.agents)
         and any(kind == "read" for _, kind in door.door.tools)
     )
 
@@ -153,15 +159,30 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
     if kind is None or where == "nowhere" or (app and not door.personal_claims):
         return "no"
     use = door.from_apps.get(tool)
-    if where == "app" and use in ("file", "everyday", "sensitive"):
-        if kind == "read":
-            return "runs"
-        # Without a card there is nothing for the person to confirm.
-        return "prepared" if use == "file" or tool in door.cards else "no"
-    if kind != "read" or (app and use is not None):
+    if app and use == "chat_only":
+        return "in_chat"
+    if app and use in ("file", "everyday", "sensitive"):
+        # Without a card there are no words for what the change does.
+        if use != "file" and tool not in door.cards:
+            return "no"
+        return "prepared" if where == "app" and kind != "read" else "runs"
+    if app and use is not None:
         return "no"
+    if kind != "read":
+        private = where == "private"
+        shown = where in ("room", "private") and _write_shown(door, tool, kind, private=private)
+        # A room's draft would be read by everyone there.
+        return "runs" if shown and (private or tool != PRIVATE_DRAFT) else "no"
     private = where in ("private", "hosted") or (app and not personal_google(door, tool))
-    return "runs" if _read_shown(door, tool, private=private, hosted=where == "hosted") else "no"
+    hosted = where in ("hosted", "hosted_room")
+    return "runs" if _read_shown(door, tool, private=private, hosted=hosted) else "no"
+
+
+def has_own_card(door: DoorSettings, tool: str) -> bool:
+    """Whether a person allows this tool on a card of the server's own: each change with its
+    exact values, or edits to one file. A Gmail draft has none."""
+    kind = dict(door.tools).get(tool)
+    return tool != PRIVATE_DRAFT and (needs_exact_card(kind) or may_run_under_sitting(kind))
 
 
 def _card_shown(door: DoorSettings, tool: str, *, private: bool) -> DoorCard | None:
@@ -538,11 +559,18 @@ def is_room_routine(caller: CallPlace) -> bool:
 
 
 def room_routine_request(
-    settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
+    settings: Settings,
+    caller: CallPlace,
+    *,
+    agent: BetaManagedAgentsAgent,
+    account_id: uuid.UUID,
+    attach: bool = True,
 ) -> DoorRequest | None:
     candidates = eligible_door_registrations(settings)
-    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
-        return DoorRequest(settings, candidates, caller, run_account=account_id)
+    if is_room_routine(caller) and eligible_agent_doors(
+        settings, agent, candidates=candidates, any_agent=not attach
+    ):
+        return DoorRequest(settings, candidates, caller, run_account=account_id, attach=attach)
     return None
 
 
@@ -556,7 +584,7 @@ async def placed_doors(
 ) -> tuple[DoorChoice, ...]:
     private_listing = _private_catalogue_caller(request.caller)
     room_routine = is_room_routine(request.caller)
-    if not request.candidates or not (
+    if not (request.attach and request.candidates) or not (
         _personal_caller(request.caller) or private_listing or room_routine
     ):
         return ()

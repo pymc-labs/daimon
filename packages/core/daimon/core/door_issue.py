@@ -36,7 +36,7 @@ from daimon.core.door_approval import (
 )
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import (
-    installed_door_registration,
+    called_door_registration,
     memory_access_permitted,
     ordinary_connections_clear,
     private_memory_access_permitted,
@@ -127,7 +127,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import CardWrite, Document, JsonValue, digest
+from daimon_door import CardWrite, Document, GateOff, JsonValue, digest
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease
 from sqlalchemy.exc import MultipleResultsFound
@@ -158,8 +158,8 @@ class IssuedApproval:
     hold_until: datetime | None = None
 
 
-#: Build the audience document of the confirmed evidence around the approved card.
-type WriteDocument = Callable[[CardWrite], Document]
+#: Build the audience document of the confirmed evidence around what allowed the write.
+type WriteDocument = Callable[[CardWrite | GateOff], Document]
 
 
 _SAID: Final = {
@@ -394,25 +394,8 @@ async def _issue(
         )
         pin, server = target.pin, target.server
         p = pin.execution
-        if p.private and asks_for_team(server, tool):
-            offer = await door_offers.fresh(
-                db,
-                teams_key(
-                    tenant_id=p.tenant_id,
-                    account_id=p.account_id,
-                    conversation=p.thread_id,
-                    agent_id=p.agent_id,
-                    server=server.name,
-                    tool=tool,
-                ),
-            )
-            unsettled = team_refusal(
-                None if offer is None else read_teams(offer.facts, tool=tool),
-                tool=tool,
-                team=named_team(arguments.ordered),
-            )
-            if unsettled is not None:
-                return _refuse("team", unsettled)
+        if (unsettled := await team_unsettled(db, target, arguments)) is not None:
+            return _refuse("team", unsettled)
         execution = target.subject.evidence.execution
         author_id = pin.stamp.author_id
         expires_at = int(execution.recovery_deadline.timestamp())
@@ -568,16 +551,20 @@ async def identify_write(
     p = pin.execution
     if tool not in declared_door_choice(registration, server, private=p.private).writes:
         raise WriteAuthorityRefused("policy_denied")
-    if p.agent_name not in server.agents:
+    if not (credential.connection or p.agent_name in server.agents):
         raise WriteAuthorityRefused("access")
     if origin_id is not None and p.origin_id != origin_id:
         raise ExecutionRefused("changed")
     execution = session_write_execution(original, credential)
     snapshot = original.mapping.effective_config
     seals = original.mapping.seal_ids
-    if snapshot is None or seals is None or not snapshot.declared_receivers:
+    if (
+        snapshot is None
+        or seals is None
+        or not (credential.connection or snapshot.declared_receivers)
+    ):
         raise ExecutionRefused("changed")
-    installed = installed_door_registration(settings, snapshot, registration)
+    installed = called_door_registration(settings, snapshot, registration, credential)
     if installed is None:
         raise ExecutionRefused("changed")
     facts = await session_door_facts(
@@ -612,6 +599,31 @@ async def identify_write(
     )
 
 
+async def team_unsettled(
+    db: AsyncSession, target: WriteIdentity, arguments: ExactArguments
+) -> str | None:
+    """Why a private change must first settle which team it is for; None when nothing is open."""
+    p, server, tool = target.pin.execution, target.server, target.subject.tool
+    if not (p.private and asks_for_team(server, tool)):
+        return None
+    offer = await door_offers.fresh(
+        db,
+        teams_key(
+            tenant_id=p.tenant_id,
+            account_id=p.account_id,
+            conversation=p.thread_id,
+            agent_id=p.agent_id,
+            server=server.name,
+            tool=tool,
+        ),
+    )
+    return team_refusal(
+        None if offer is None else read_teams(offer.facts, tool=tool),
+        tool=tool,
+        team=named_team(arguments.ordered),
+    )
+
+
 async def write_comparison(
     target: WriteIdentity,
     *,
@@ -633,7 +645,14 @@ async def write_comparison(
     loop = asyncio.get_running_loop()
     choice = declared_door_choice(installed, server, private=p.private)
     saved, provider_session = await fetch_provider_records(
-        client, pin, server, installed, tool, original, write=True
+        client,
+        pin,
+        server,
+        installed,
+        tool,
+        original,
+        write=True,
+        connection=credential.connection,
     )
     if turn_ends_at <= loop.time():
         raise ExecutionRefused("expired")
@@ -681,13 +700,21 @@ async def write_comparison(
             agent_name=p.agent_name,
             policy=policy,
             live=live,
+            connection=credential.connection,
         )
         if isinstance(candidate, EvidenceRefused):
             raise WriteAuthorityRefused(candidate.reason)
         connections = await door_connections(
             db, tenant_id=p.tenant_id, agent_id=p.agent_id, account_id=p.account_id
         )
-        if not ordinary_connections_clear(provider_session, saved, choice, tool, connections):
+        if not ordinary_connections_clear(
+            provider_session,
+            saved,
+            choice,
+            tool,
+            connections,
+            installed=not credential.connection,
+        ):
             raise ExecutionRefused("changed")
         return candidate
 
@@ -726,7 +753,9 @@ async def write_comparison(
         cutoff = min(credential_deadline, evidence.deadline, turn_ends_at)
         if on_confirm is not None:
             on_confirm(
-                lambda card: replace(read_document_for(evidence), operation=card), cutoff, current
+                lambda allowed: replace(read_document_for(evidence), operation=allowed),
+                cutoff,
+                current,
             )
         return write_proofs.LockedAuthority(authority, matching), cutoff
 
@@ -802,7 +831,14 @@ async def _private_write_comparison(
         connections = await door_connections(
             db, tenant_id=p.tenant_id, agent_id=p.agent_id, account_id=p.account_id
         )
-        if not ordinary_connections_clear(provider_session, saved, choice, tool, connections):
+        if not ordinary_connections_clear(
+            provider_session,
+            saved,
+            choice,
+            tool,
+            connections,
+            installed=not credential.connection,
+        ):
             raise ExecutionRefused("changed")
         return scope
 
@@ -876,7 +912,7 @@ async def _private_write_comparison(
         authority = write_proofs.Live(current.origin.expires_at, current.lease.expires_at)
         matching = {key: authority for key, stored in records.items() if stored == subject}
         if on_confirm is not None:
-            on_confirm(lambda card: private_read_document(scope, card), cutoff, current)
+            on_confirm(lambda allowed: private_read_document(scope, allowed), cutoff, current)
         return write_proofs.LockedAuthority(authority, matching), cutoff
 
     return observe, confirm

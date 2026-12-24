@@ -758,7 +758,11 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
     if root is None or door is None:
         raise IncompleteSwapRead("Choose a configured signed receiver.")
     registration = DoorRegistration.from_declaration(door, root)
-    if registration is None or registration not in eligible_door_registrations(settings):
+    if (
+        registration is None
+        or not door.agents
+        or registration not in eligible_door_registrations(settings)
+    ):
         raise IncompleteSwapRead("Choose an eligible signed receiver.")
     workspaces = tuple(door.workspaces or ())
     if len(workspaces) != 1:

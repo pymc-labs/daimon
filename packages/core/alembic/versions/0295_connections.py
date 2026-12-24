@@ -22,9 +22,12 @@ later ones.
 without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
 they are for and what a `connect` card showed. It and `task_continuations` record whether the
-person's own turn began them (`own_turn`). Contract only for the replaced check on
-`credential_requests.kind`, which accepts every kind the release still running writes, and the
-owner column that may now be empty, which the release still running reads as no owner.
+person's own turn began them (`own_turn`). `write_proofs.allowed_by` marks a write an admin's
+full access allowed, with no card; `company_data_changes` and `file_grants` leave out the agent
+and conversation of what a person's own app does itself. Contract only for the replaced checks on
+`credential_requests.kind` and `write_proofs`, which accept everything the release still running
+writes, and the columns that may now be empty, which that release reads as no owner or never
+looks for.
 
 downgrade: destructive
 schema: contract
@@ -45,6 +48,22 @@ depends_on: str | None = None
 _UUID = postgresql.UUID(as_uuid=True)
 _KINDS = "'env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', 'watch_credential'"
 _OWN_TURN = ("credential_requests", "task_continuations")
+_PROOF_STATES = """
+status IN ('pending','approved','denied','expired','retired',
+           'claimed','done','failed','unconfirmed')
+AND ((claimed_at IS NOT NULL) = (status IN ('claimed','done','failed','unconfirmed')))
+AND ((finished_at IS NOT NULL)
+     = (status IN ('denied','expired','retired','done','failed','unconfirmed')))
+AND (status != 'pending' OR answered_at IS NULL)
+AND (status NOT IN ('approved','denied','claimed','done','failed','unconfirmed')
+     OR (answered_at IS NOT NULL AND {posted}))
+"""
+_POSTED = "card->'posted' = 'true'::jsonb"
+_BY_AGENT = [
+    (table, column)
+    for table in ("company_data_changes", "file_grants")
+    for column in ("agent_id", "conversation")
+]
 
 
 def _now(name: str) -> sa.Column[datetime]:
@@ -88,6 +107,21 @@ def _one_of(table: str, column: str, values: str, *, nullable: bool = False) -> 
     return sa.CheckConstraint(
         f"{column} IS NULL OR {rule}" if nullable else rule, name=f"ck_{table}_{column}"
     )
+
+
+def _proof_states(posted: str) -> None:
+    op.drop_constraint("ck_write_proofs_states", "write_proofs", type_="check")
+    op.create_check_constraint(
+        "ck_write_proofs_states", "write_proofs", _PROOF_STATES.format(posted=posted)
+    )
+
+
+def allow_by_rule() -> None:
+    op.add_column("write_proofs", sa.Column("allowed_by", sa.Text(), nullable=True))
+    op.create_check_constraint(
+        "ck_write_proofs_allowed_by", "write_proofs", "allowed_by IS NULL OR allowed_by IN ('rule')"
+    )
+    _proof_states(f"({_POSTED} OR allowed_by IS NOT NULL)")
 
 
 def upgrade() -> None:
@@ -388,8 +422,18 @@ def upgrade() -> None:
         )
     op.add_column("workspace_members", sa.Column("is_guest", sa.Boolean(), nullable=True))
 
+    allow_by_rule()
+    for table, column in _BY_AGENT:
+        op.alter_column(table, column, nullable=True)
+
 
 def downgrade() -> None:
+    for table, column in _BY_AGENT:
+        op.execute(f"DELETE FROM {table} WHERE {column} IS NULL")
+        op.alter_column(table, column, nullable=False)
+    op.execute("DELETE FROM write_proofs WHERE allowed_by IS NOT NULL")
+    _proof_states(_POSTED)
+    op.drop_column("write_proofs", "allowed_by")
     op.drop_column("workspace_members", "is_guest")
     op.execute("DELETE FROM agent_owner WHERE owner_account_id IS NULL")
     op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")

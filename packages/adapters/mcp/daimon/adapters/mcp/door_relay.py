@@ -25,9 +25,12 @@ from daimon.adapters.mcp.door_transport import (
     public_door_answer,
     rpc_refusal_message,
 )
-from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE
+from daimon.core.caller_proof import REFUSE_DISCORD_ACCESS_UNAVAILABLE, REFUSE_NO_ELIGIBLE_SPACE
 from daimon.core.company_data_calls import note, open_call, server_time
 from daimon.core.config import DoorServer, Settings
+from daimon.core.connections.agent_use import UNCHECKED
+from daimon.core.connections.model import Person
+from daimon.core.connections.people import person_of
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_approval import REFUSE_ROOM_MENTION
 from daimon.core.door_decision import (
@@ -53,6 +56,7 @@ from daimon.core.door_teams import (
     teams_facts,
     teams_key,
 )
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.mcp_auth import (
     SessionCredential,
 )
@@ -66,6 +70,7 @@ from starlette.responses import JSONResponse, Response
 
 __all__ = [
     "SessionRequest",
+    "at_its_level",
     "build_door_handler",
     "log_hosted_refusal",
     "receiver_tool_error",
@@ -249,6 +254,42 @@ class SessionRequest:
         return DoorRequest(normalize_door_body(self.body), PROTOCOL_VERSION)
 
 
+def at_its_level(
+    handler: Callable[[SessionRequest], Awaitable[Response]],
+    *,
+    settings: Settings,
+    sessions: Sessions,
+    refused: Callable[[Person, str, str], Awaitable[str | None]],
+) -> Callable[[SessionRequest], Awaitable[Response]]:
+    """`handler`, also for a session that had the server attached before connections were on: its
+    calls need the same share, Space and level as one through the connection (`refused`)."""
+
+    async def why_not(
+        credential: SessionCredential | HostedCredential, server: str, tool: str
+    ) -> str | None:
+        place = FeaturePlace(credential.tenant_id, "discord")
+        async with sessions() as db:
+            if not (await feature_in(db, settings, place, "connections")).on:
+                return None
+            person = await person_of(db, credential.tenant_id, credential.account_id)
+        return REFUSE_NO_ELIGIBLE_SPACE if person is None else await refused(person, server, tool)
+
+    async def checked(request: SessionRequest) -> Response:
+        tool = _called(request.body) if request.body["method"] == "tools/call" else None
+        if isinstance(tool, str) and not request.credential.connection:
+            try:
+                why = await why_not(request.credential, request.declaration.name, tool)
+            except Exception as error:
+                log.warning("door.level_unchecked", error_type=type(error).__name__)
+                why = UNCHECKED
+            if why is not None:
+                note("refused", "tool")
+                return receiver_tool_error(request.body["id"], why)
+        return await handler(request)
+
+    return checked
+
+
 def build_door_handler(
     *,
     settings: Settings,
@@ -266,6 +307,7 @@ def build_door_handler(
     ) -> None:
         """Keep the teams for a later approval, with a bounded wait before returning the read."""
         where, asked_at = asked
+        assert where.id is not None and where.agent_id is not None, "a session has both"
         result = None if answer is None else answer.get("result")
         if not isinstance(result, dict) or result.get("isError") is True:
             return

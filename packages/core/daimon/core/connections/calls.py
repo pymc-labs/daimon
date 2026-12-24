@@ -27,7 +27,7 @@ from typing import Final, Literal
 
 import httpx
 import structlog
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import review, sign_in, standing
 from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
@@ -181,13 +181,23 @@ def _check_place(deps: CallDeps, caller: Caller, conn: ConnectionRow, tool: Offe
     """End a call of a tool that does not work where it is called."""
     if tool is None:
         return
-    match fit(deps.upstream.identity, conn, tool.name, _where(caller)):
+    if (text := not_here(deps.upstream.identity, conn, tool.name, _where(caller))) is not None:
+        raise _Stop("not_here", text)
+
+
+def not_here(
+    identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: CallWhere
+) -> str | None:
+    """Why this tool of the connection does not work where it is used, None where it does."""
+    match fit(identity, conn, tool, where):
         case "runs":
-            return
+            return None
         case "prepared":
-            raise _Stop("not_here", PREPARE_FIRST)
+            return PREPARE_FIRST
+        case "in_chat":
+            return ONLY_IN_CHAT
         case "no":
-            raise _Stop("not_here", NOT_IN_THIS_PLACE.format(name=conn.name))
+            return NOT_IN_THIS_PLACE.format(name=conn.name)
 
 
 def _access(caller: Caller) -> Person | None:
@@ -208,6 +218,7 @@ ASK_ME: Final = (
 SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
 
 NOT_IN_THIS_PLACE: Final = "This tool of {name} does not work here. Ask an admin where it does."
+ONLY_IN_CHAT: Final = "Nothing changed. This change can only be made in a Daimon chat."
 PREPARE_FIRST: Final = (
     "Nothing changed. The person confirms this change in their own app: use "
     "prepare_company_data_change, or prepare_file_access and then edit_open_file for a file."
@@ -687,7 +698,20 @@ async def list_tools(
     rows, where = await _tool_rows(deps, reach.connection), _where(caller)
     offered = review.offered(reach, listed, rows, app=isinstance(caller, Person))
     return [
-        t for t in offered if fit(deps.upstream.identity, reach.connection, t.name, where) != "no"
+        t
+        for t in offered
+        if fit(deps.upstream.identity, reach.connection, t.name, where) in ("runs", "prepared")
+    ]
+
+
+async def only_in_chat(deps: CallDeps, caller: Caller, reach: Reach) -> list[str]:
+    """The changes of the connection that work in a chat but not where the caller is."""
+    rows, where = await _tool_rows(deps, reach.connection), _where(caller)
+    return [
+        row.name
+        for row in rows
+        if row.level not in (None, "none")
+        and fit(deps.upstream.identity, reach.connection, row.name, where) == "in_chat"
     ]
 
 
@@ -729,6 +753,30 @@ async def readable(
     except _Stop as stop:
         return Refused(stop.text, stop.again)
     return next(entry for entry in listed if entry.get("name") == tool)
+
+
+async def refusal(
+    deps: CallDeps, person: Person, connection_key: str, tool: str, *, attached: bool = False
+) -> str | None:
+    """Why this person may not use this tool from an app now, None where they may: for a change
+    or a file that Daimon sends by another way than `call`, checked again right before it does.
+    `attached`: an agent asks for them in a session that has the server from before, which has
+    a card for a change and none for a read. The caller knows whether the tool works from there.
+    Nothing is recorded."""
+    try:
+        reach = await _reach(deps, person, connection_key)
+        if (gate := decide_read(reach)).verdict == "refuse":
+            raise _Stop(gate.code, gate.text)
+        assert reach is not None, "a missing reach was refused above"
+        listed = await _listed(deps, person, reach, patient=True)
+        rows = await _tool_rows(deps, reach.connection)
+        standing = review.tool_standing(reach, listed, rows, tool)
+        reads = attached and standing is not None and standing.reads
+        via = "use_tool" if reads else "make_change"
+        decision = decide_call(reach, standing, via, app=not attached)
+    except _Stop as stop:
+        return stop.text
+    return None if decision.verdict == "run" else decision.text
 
 
 async def call(
@@ -779,6 +827,7 @@ async def call(
                     stack=stack,
                     turn=_turn(caller),
                     limits=limits,
+                    by_rule=via == "use_tool" and not standing.reads,
                 )
                 if isinstance(opened, NeedsSignIn | Refused):
                     raise _unreached(opened)

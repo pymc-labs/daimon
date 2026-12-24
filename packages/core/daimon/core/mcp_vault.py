@@ -1053,7 +1053,7 @@ async def _select_relay_read_slot(
 async def mounted_room_credential(
     client: AsyncAnthropic,
     *,
-    vault_id: str,
+    vault_ids: Sequence[str],
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     agent_id: uuid.UUID,
@@ -1066,10 +1066,11 @@ async def mounted_room_credential(
     now: dt.datetime,
     session_kind: SessionKind = "room",
 ) -> SessionCredential | None:
-    """Identify the actual receiver credential without minting a twin."""
+    """Identify the actual credential the session's calls carry, without minting a twin."""
     _require_door_scope(scope, account_id, tenant_id)
     matches = [
         credential
+        for vault_id in vault_ids
         async for credential in list_credentials(client, vault_id, scope=scope)
         if credential.auth.type == "static_bearer"
         and same_mcp_url(credential.auth.mcp_server_url, url)

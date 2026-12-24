@@ -877,19 +877,27 @@ def create_mcp_app(
         if identity.doors:
             if signer is not None:
                 from daimon.adapters.mcp.company_data_changes import ChangeDesk
-                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.door_relay import at_its_level, build_door_handler
                 from daimon.adapters.mcp.file_access import FileDesk
                 from daimon.adapters.mcp.personal_decision import decide_personal
+                from daimon.core.connections.calls import refusal
                 from daimon.core.discord_admission import DiscordAdmission
 
                 # The session relay and personal tools share one Discord reader.
                 discord = DiscordAdmission(effective_settings, effective_sessionmaker)
-                signed_room = build_door_handler(
+                assert runtime.connections is not None, "built above"
+                allowed = partial(refusal, runtime.connections)
+                signed_room = at_its_level(
+                    build_door_handler(
+                        settings=effective_settings,
+                        discord=discord,
+                        signer=signer,
+                        client=effective_anthropic,
+                        sessions=effective_sessionmaker,
+                    ),
                     settings=effective_settings,
-                    discord=discord,
-                    signer=signer,
-                    client=effective_anthropic,
                     sessions=effective_sessionmaker,
+                    refused=partial(allowed, attached=True),
                 )
                 app.state.decide_personal = partial(
                     decide_personal,
@@ -908,6 +916,7 @@ def create_mcp_app(
                     settings=effective_settings,
                     signer=signer,
                     decide=app.state.decide_personal,
+                    allowed=allowed,
                 )
                 app.state.change_desk = desk
                 files = FileDesk(
@@ -968,8 +977,16 @@ def create_mcp_app(
         )
         if sender is not None and app_read is not None:
             from daimon.adapters.mcp.door_sender import Routes
+            from daimon.adapters.mcp.tools.hub import wait_left
 
-            sender.routes = Routes(relay, app_read, app.state.decide_personal)
+            sender.routes = Routes(
+                relay,
+                app_read,
+                app.state.decide_personal,
+                app.state.change_desk,
+                app.state.file_desk,
+                wait_left,
+            )
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])

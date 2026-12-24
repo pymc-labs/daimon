@@ -60,6 +60,7 @@ from daimon.core.config import (
     Settings,
     SlackSettings,
 )
+from daimon.core.connections.calls import refusal
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import DeploymentDefault
@@ -230,7 +231,19 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         client=client,
         deployment=deployment,
     )
-    desk = ChangeDesk(sessionmaker, settings=settings, signer=signer, decide=decide)
+    connections = build_connection_deps(
+        sessions=sessionmaker,
+        client=client,
+        fernet=build_multifernet(tuple(k.get_secret_value() for k in settings.crypto.keys)),
+        settings=settings,
+    )
+    desk = ChangeDesk(
+        sessionmaker,
+        settings=settings,
+        signer=signer,
+        decide=decide,
+        allowed=partial(refusal, connections),
+    )
     files = FileDesk(sessionmaker, settings=settings, signer=signer, decide=decide, changes=desk)
     hub = build_hub_app(
         platform="discord",
@@ -242,12 +255,7 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
-        connections=build_connection_deps(
-            sessions=sessionmaker,
-            client=AsyncAnthropic(api_key="placeholder"),
-            fernet=build_multifernet(tuple(k.get_secret_value() for k in settings.crypto.keys)),
-            settings=settings,
-        ),
+        connections=connections,
         desk=desk,
         files=files,
     )

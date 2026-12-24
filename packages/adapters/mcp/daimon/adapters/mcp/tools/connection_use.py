@@ -25,7 +25,6 @@ from daimon.adapters.mcp.connection_tools import (
 )
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
-from daimon.adapters.mcp.tools._company_note import agent_note
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import calls, standing
@@ -139,7 +138,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         # Before a yes the closing line alone answers: "none" would be a guess.
         empty="" if use.closed else NONE,
         lacking=[_Lacked(deps, caller, reach) for reach in use.lacking],
-        notes=tuple(filter(None, [use.closed, await agent_note(runtime, auth)])),
+        notes=() if use.closed is None else (use.closed,),
     )
 
 

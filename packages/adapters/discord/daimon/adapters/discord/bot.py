@@ -6863,7 +6863,12 @@ class DaimonBot(commands.Bot):
             not hosted_receiver_backend
             and is_opening_mention(thread, self.user)
             and receiver_settings is not None
-            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+            and eligible_agent_doors(
+                receiver_settings,
+                agent,
+                workspace=f"discord:{guild_id}",
+                any_agent=admission.uses_connections,
+            )
         ):
             admission = await open_receiver_place(admission)
 

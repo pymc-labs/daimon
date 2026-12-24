@@ -312,7 +312,7 @@ class Read:
 @dataclass(frozen=True, slots=True)
 class CardWrite:
     """The person approved exactly this write. From a live caller: on a card Daimon showed. From
-    a person's own client: that client, signed in as the person, sent back exactly this change.
+    a person's own client: that client, signed in as the person, sent exactly this change.
     Daimon did not see a person approve it. `id` names the approval; `op` is the digest of the
     server, the tool and the signed arguments string (CONTRACT section 5)."""
 

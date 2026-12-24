@@ -24,8 +24,8 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.channel_backend import agent_native_provider
-from daimon.core.config import DoorServer, Settings
-from daimon.core.connections import definitions, move_runs, moved, review
+from daimon.core.config import Settings, SignedIdentityServer
+from daimon.core.connections import declared, definitions, move_runs, moved, review
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import Server, is_record, outside_servers
@@ -158,7 +158,7 @@ async def keep_data_servers(
             for conn in await store.list_connections(session, tenant_id=tenant_id)
             if conn.signed_server is not None and not conn.withdrawn
         }
-        for server in deps.settings.mcp_identity.doors:
+        for server, reads in declared.reads_of(deps.settings.mcp_identity):
             if (conn := found.get(server.name)) is None:
                 continue
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
@@ -167,7 +167,7 @@ async def keep_data_servers(
                 if agent.name in server.agents and str(agent.id) not in kept:
                     place = await Place.read(session, deps, tenant_id, agent)
                     if not place.late:
-                        await place.keep(server, conn, agent)
+                        await place.keep(server, reads, conn, agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,17 +401,18 @@ class Place:
         return lost
 
     async def keep(
-        self, server: DoorServer, conn: ConnectionRow, agent: BetaManagedAgentsAgent
+        self,
+        server: SignedIdentityServer,
+        reads: Collection[str],
+        conn: ConnectionRow,
+        agent: BetaManagedAgentsAgent,
     ) -> None:
         """`keep_data_servers`, for one of them."""
         says = self.said(Server(server.name, server.url, {}))
         safety = Safety.model_validate(says.safety)
-        reads = {
-            f"{server.name}{SERVER_SEPARATOR}{tool}": "read"
-            for tool, kind in server.door.tools
-            if kind == "read"
-        }
-        policy = safety.policy.model_copy(update={"effects": {**safety.policy.effects, **reads}})
+        only_read = {f"{server.name}{SERVER_SEPARATOR}{tool}": "read" for tool in reads}
+        effects = {**safety.policy.effects, **only_read}
+        policy = safety.policy.model_copy(update={"effects": effects})
         safety = safety.model_copy(update={"policy": policy, "asked": False})
         noted = {"entry": None, "connection_id": conn.id, "safety": safety.model_dump(mode="json")}
         await moves.save(self.session, says.model_copy(update=noted))

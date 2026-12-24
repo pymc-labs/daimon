@@ -167,6 +167,8 @@ class Connection:
             if tools:
                 shown = (f"{t.name} ({_kind(t)})" for t in tools)
                 lines.append(f"  Tools: {', '.join(shown)}")
+            if chat_only := await calls.only_in_chat(*use):
+                lines.append(f"  Only in a Daimon chat: {', '.join(chat_only)}")
             if self.only is None and (said := await calls.instructions(*use)):
                 lines.append(f"  {INSTRUCTIONS}: {said}")
         if isinstance(skills, list) and skills:

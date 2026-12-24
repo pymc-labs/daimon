@@ -371,6 +371,11 @@ async def _list_my_sessions_impl(
     ] + await _provider_chat.listed(runtime, auth, agent_id=str(agent.id), agent_name=agent.name)
 
 
+def wait_left() -> float:
+    """How long this request may still wait for something that goes on without it."""
+    return request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left()
+
+
 def register_hub_tools(
     mcp: FastMCP,
     runtime: McpRuntime,
@@ -384,7 +389,7 @@ def register_hub_tools(
             mcp,
             desk,
             files,
-            wait_left=lambda: request_budget(HUB_REQUEST_S, HUB_FINISH_S).wait_left(),
+            wait_left=wait_left,
         )
 
     async def _with_changes(

@@ -572,7 +572,7 @@ async def test_every_caller_in_core_goes_by_the_tables(
 
 def test_only_the_declaration_and_the_sender_ask_which_kind_of_server_it_is() -> None:
     """Everything else asks a connection's properties, so no rule holds for one server and is
-    forgotten for the next. The move reads the operator's servers out of old definitions."""
+    forgotten for the next."""
     mcp = PACKAGES / "adapters/mcp/daimon/adapters/mcp"
     shared = {
         *CALLS.parent.glob("*.py"),
@@ -582,5 +582,4 @@ def test_only_the_declaration_and_the_sender_ask_which_kind_of_server_it_is() ->
     }
     asks = {"DoorServer", "door", "doors", "door_registrations", "personal_registrations"}
     asking = {path.name for path in shared if _names(ast.parse(path.read_text())) & asks}
-    move = {"definitions.py", "move.py"}
-    assert asking == {"declared.py", "upstream.py"} | move
+    assert asking == {"declared.py", "upstream.py"}

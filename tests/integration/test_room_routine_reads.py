@@ -26,6 +26,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
+from daimon.core.connections import standing
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.headless_runner import StepTurn, run_turn
@@ -41,6 +42,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.agent_memory_stores import insert_memory_store
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
@@ -450,6 +452,42 @@ async def test_room_routine_finishes_without_receiver(world: World, scenario: st
     if isinstance(effective, dict):
         assert "tools" not in {s["name"] for s in effective.get("mcp_servers", ())}
     assert not world.wire.calls
+
+
+@pytest.mark.parametrize("kind", ["channel", "dm"])
+async def test_a_routine_reads_through_the_connection_with_nothing_attached(
+    world: World, kind: str
+) -> None:
+    async def open_dm(_token: object, _owner: str) -> str:
+        return "730000000000000090"
+
+    world.monkeypatch.setattr("daimon.adapters.scheduler.main.open_discord_dm", open_dm)
+    await _start(world)
+    await world.connect("read")
+    routine = await _routine(world, kind=kind)
+    async with world.sessions.begin() as db:
+        await set_dm_enabled(db, tenant_id=routine.tenant_id, enabled=True)
+        await standing.allow(
+            db, tenant_id=routine.tenant_id, account_id=world.admission.account_id,
+            agent_id=AGENT, kind="routine", place_id=str(routine.id),
+            connection_ids=[world.connected.id],
+        )  # fmt: skip
+    answers = []
+
+    async def during() -> None:
+        read = relay.CALL["params"]["arguments"]
+        answers.append(await world.through_connection("use_tool", "read", read))
+
+    world.while_routine_running = during
+    await _tick(world)
+    await _finished(world, routine)
+    (session,) = world.creates
+    assert "tools" not in {server["name"] for server in session["agent"]["mcp_servers"]}
+    assert world.shared_auth is None and len(answers) == 1
+    assert not answers[0].get("isError"), answers
+    (call,) = [call for _, _, call in world.wire.calls if call is not None]
+    assert isinstance(call.document.caller, UnattendedCaller)
+    assert call.document.place.kind == ("space" if kind == "channel" else "private")
 
 
 async def test_second_room_read_obeys_current_agent_pin(world: World) -> None:

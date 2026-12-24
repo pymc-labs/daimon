@@ -2,7 +2,8 @@
 route its caller has.
 
 An agent's call becomes the signed request the relay makes for its turn, one asked from an app
-the read its conversation makes, and one from a person's own app that person's own read. Each
+the read its conversation makes, and one from a person's own app that person's own read, change
+or use of a file, which is recorded before it is sent and never sent twice. Each
 route checks and records the call as it does without a connection, and signs which Spaces read
 the answer. What the connection's gate decided first is not decided here again.
 """
@@ -11,21 +12,28 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import httpx
+from daimon.adapters.mcp.company_data_changes import (
+    ChangeDesk,
+    ChangeRefused,
+    values_of,
+)
 from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     public_door_answer,
 )
+from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.personal_decision import HubPerson, PersonalDecision, PersonalRefused
 from daimon.adapters.mcp.personal_protocol import catalogue_agrees
 from daimon.adapters.mcp.personal_relay import exchange_personal, note_refused, refusal_text
-from daimon.core.company_data_calls import CallLog, OpenCall
+from daimon.adapters.mcp.tools.hub_changes import app_asks, asked
+from daimon.core.company_data_calls import CallLog, OpenCall, note
 from daimon.core.config import DoorServer, Settings
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.model import Person
@@ -34,8 +42,9 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.mcp_tool_call import Limits, McpCallError, strict_json
+from daimon.core.stores.company_data_changes import Change
 from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.dependencies import get_access_token, get_context
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
@@ -59,18 +68,21 @@ class Decide(Protocol):
         token: str,
         target: PersonalRegistration,
         admitted: DoorRequest,
-        any_agent: bool = False,
     ) -> PersonalDecision: ...
 
 
 @dataclass(frozen=True, slots=True)
 class Routes:
     """How each caller's calls are made: by the relay, by an app's conversation, and by a
-    person's own decision."""
+    person's own decision, with the desks that keep their changes and open files. `wait_left` is
+    how long a request may wait for a change."""
 
     relay: ConnectorRelay
     read: Read
     decide: Decide
+    desk: ChangeDesk
+    files: FileDesk
+    wait_left: Callable[[], float]
 
 
 class DoorSender:
@@ -89,8 +101,10 @@ class DoorSender:
         self.transport = transport
         self.routes: Routes | None = None
 
-    def open(self, server: DoorServer, caller: Person | AgentTurn, limits: Limits) -> _Session:
-        return _Session(self, server, caller, limits)
+    def open(
+        self, server: DoorServer, caller: Person | AgentTurn, limits: Limits, *, by_rule: bool
+    ) -> _Session:
+        return _Session(self, server, caller, limits, by_rule)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +113,7 @@ class _Session:
     server: DoorServer
     caller: Person | AgentTurn
     limits: Limits
+    by_rule: bool
 
     @property
     def instructions(self) -> str | None:
@@ -151,7 +166,7 @@ class _Session:
         if routes is None:
             return _said(NO_ANSWER)
         if isinstance(caller, Person):
-            return await _worded(self._own_read(routes.decide, caller, name, arguments))
+            return await _worded(self._own_call(routes, caller, name, dict(arguments)))
         claims = _claims_of(caller)
         if claims is None:
             return _said(NOT_THIS_TURN)
@@ -165,14 +180,14 @@ class _Session:
         }
         raw = json.dumps(message).encode()
         response = await routes.relay.answer(
-            self.server.name, claims, message, raw, connection=True
+            self.server.name, claims, message, raw, connection=True, by_rule=self.by_rule
         )
         return _result(bytes(response.body))
 
-    async def _own_read(
-        self, decide: Decide, person: Person, name: str, arguments: Mapping[str, JsonValue]
+    async def _own_call(
+        self, routes: Routes, person: Person, name: str, arguments: dict[str, JsonValue]
     ) -> dict[str, JsonValue]:
-        """A read from the person's own app, as that person."""
+        """A call from the person's own app, as that person."""
         access = get_access_token()
         if access is None or access.expires_at is None:
             raise ToolError(SIGN_IN)
@@ -193,17 +208,40 @@ class _Session:
             platform=person.platform,
         )
         with self.sender.calls.call(record):
+            door, entrance = (
+                self.server.door,
+                HubPerson(
+                    person.tenant_id,
+                    person.account_id,
+                    person.platform_user_id,
+                    None,
+                    datetime.fromtimestamp(access.expires_at, UTC),
+                ),
+            )
             try:
                 if target is None:
                     raise PersonalRefused("connection")
-                decision = await decide(
-                    entrance=HubPerson(
-                        person.tenant_id,
-                        person.account_id,
-                        person.platform_user_id,
-                        None,
-                        datetime.fromtimestamp(access.expires_at, UTC),
-                    ),
+                if door.from_apps.get(name) == "file":
+                    used = await routes.files.use(
+                        person=entrance,
+                        token=access.token,
+                        target=target,
+                        tool=name,
+                        arguments=arguments,
+                    )
+                    return _text(used) if isinstance(used, str) else _to_confirm(used)
+                if dict(door.tools).get(name) != "read":
+                    row, said = await routes.desk.send_now(
+                        person=entrance,
+                        token=access.token,
+                        target=target,
+                        tool=name,
+                        arguments=arguments,
+                        wait_left=routes.wait_left,
+                    )
+                    return _made(row, said)
+                decision = await routes.decide(
+                    entrance=entrance,
                     token=access.token,
                     target=target,
                     admitted=DoorRequest(
@@ -211,12 +249,15 @@ class _Session:
                             "jsonrpc": "2.0",
                             "id": 1,
                             "method": "tools/call",
-                            "params": {"name": name, "arguments": dict(arguments)},
+                            "params": {"name": name, "arguments": arguments},
                         },
                         PROTOCOL_VERSION,
                     ),
-                    any_agent=True,
                 )
+            except ChangeRefused as refused:
+                if record.outcome is None:
+                    note("refused", "not_admitted")
+                raise ToolError(str(refused)) from None
             except PersonalRefused as refused:
                 note_refused(refused)
                 raise ToolError(refusal_text(refused)) from None
@@ -242,8 +283,25 @@ def _claims_of(turn: AgentTurn) -> Mapping[str, object] | None:
     return claims if named == (str(tenant), str(turn.person.account_id), str(agent)) else None
 
 
+def _text(text: str) -> dict[str, JsonValue]:
+    return {"content": [{"type": "text", "text": text}]}
+
+
 def _said(text: str) -> dict[str, JsonValue]:
-    return {"content": [{"type": "text", "text": text}], "isError": True}
+    return {**_text(text), "isError": True}
+
+
+def _made(row: Change, said: str) -> dict[str, JsonValue]:
+    """How a change ended, in the words the person's app gets when it confirms one."""
+    if failed := row.state not in ("changed", "unchanged", "running"):
+        note("unknown" if row.state == "unknown" else "tool_error", row.state)
+    return {**_text(said), "structuredContent": {**values_of(row)}, "isError": failed}
+
+
+def _to_confirm(row: Change) -> dict[str, JsonValue]:
+    """The request to open a file, which the app's person answers first."""
+    text, values = asked(row, app_asks(get_context()))
+    return {**_text(text), "structuredContent": {"changes": [{**values}]}, "isError": True}
 
 
 async def _worded(read: Awaitable[dict[str, JsonValue]]) -> dict[str, JsonValue]:
