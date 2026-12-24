@@ -222,10 +222,16 @@ async def test_mode_off_reads_no_fact_and_posts(world: _World) -> None:
     assert (world.mode_reads, world.fact_reads) == (1, 0)
 
 
-async def test_a_changed_space_stops_the_answer_before_a_post(world: _World) -> None:
+@pytest.mark.parametrize("final_space", ["south", ""])
+async def test_a_changed_space_stops_the_answer_before_a_post(
+    world: _World, final_space: str
+) -> None:
     current = "north"
+    checks = 0
 
     async def space() -> str:
+        nonlocal checks
+        checks += 1
         return current
 
     check = audience_output_check(
@@ -243,11 +249,30 @@ async def test_a_changed_space_stops_the_answer_before_a_post(world: _World) -> 
     await gate.guarded_output(send)()
     current = "north"
     await gate.guarded_output(send)()
-    current = "south"
+    current = final_space
     with pytest.raises(AdmissionDenied) as denied:
         await gate.guarded_output(send)()
-    assert denied.value.detail == "audience_contained"
+    assert denied.value.detail == "room_access_changed"
     assert send.await_count == 3
+    assert checks == 4, "one Space lookup per write, including the stale fact"
+
+
+async def test_an_outside_reader_keeps_the_outside_reader_stop_when_space_also_changes(
+    world: _World,
+) -> None:
+    async def space() -> str:
+        return ""
+
+    check = audience_output_check(
+        _Sessions(),  # type: ignore[arg-type]
+        tenant_id=TENANT, platform="discord", channel_id="room-1", thread_id=None,
+        hold=None, agent="helper", space_binding="north", space_check=space,
+    )  # fmt: skip
+    assert check is not None
+    world.facts["room-1"] = CONTAINED
+    with pytest.raises(AdmissionDenied) as denied:
+        await check()
+    assert denied.value.detail == "audience_contained"
 
 
 async def test_an_outsider_added_between_the_internal_read_and_the_post_blocks_the_post(

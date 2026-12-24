@@ -136,7 +136,11 @@ from daimon.core.agent_identity import (
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
+from daimon.core.audience_refusal import (
+    AUDIENCE_CONTAINED,
+    AUDIENCE_UNCONFIRMED,
+    ROOM_ACCESS_CHANGED,
+)
 from daimon.core.authz import build_agent_ref
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
@@ -706,7 +710,7 @@ async def end_card_refused_by_the_room(
 
     At the turn's ceiling the run swallows the refusal of its last write, so the card would
     stay as if still working while its record is retired. It ends here with the refusal's own
-    fixed text (people outside the team can see the room, or Daimon could not check who can),
+    fixed text (outside readers, changed data access, or facts it could not check),
     through the end card's exemption. The refusal is the latch's: nothing is checked or
     waited for again. Best effort: the record is retired after it either way."""
     latch = current.audience_latch
@@ -715,7 +719,7 @@ async def end_card_refused_by_the_room(
         end_card is None
         or current.ended
         or refusal is None
-        or refusal.detail not in (AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED)
+        or refusal.detail not in (AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED, ROOM_ACCESS_CHANGED)
     ):
         return
     try:

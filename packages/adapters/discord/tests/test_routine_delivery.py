@@ -14,6 +14,7 @@ from daimon.adapters.discord.routine_delivery import make_discord_routine_poster
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.agent_post_identity import fallback_name_prefix
+from daimon.core.audience_refusal import AUDIENCE_STOPPED, ROOM_ACCESS_STOPPED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef
@@ -1583,19 +1584,33 @@ async def test_a_held_fire_posts_in_a_thread_under_its_contained_room(
     thread.send.assert_awaited_once()
 
 
+@pytest.mark.parametrize("space_binding", [None, "north"])
 async def test_an_unheld_result_is_not_posted_in_a_room_outsiders_can_now_read(
     audience: _Audience,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    space_binding: str | None,
 ) -> None:
     audience.contained = {"555"}
-    row = await _stored(db_session, {"held": False})
+    row = await _stored(db_session, {"held": False, "space_binding": space_binding})
     channel = _text_channel()
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     channel.send.assert_not_awaited()
     assert dms.sent == []
+
+
+async def test_a_routine_with_changed_room_access_uses_the_shared_stop_words(
+    audience: _Audience,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    row = await _stored(db_session, {"held": False, "space_binding": "north"})
+    channel = _text_channel()
+    outcome = await _poster(db_session_factory, channel)(row)
+    assert (outcome.status, outcome.note) == ("skipped", ROOM_ACCESS_STOPPED)
+    channel.send.assert_not_awaited()
 
 
 async def test_a_legacy_result_keeps_todays_logic(
@@ -1622,7 +1637,7 @@ async def test_a_legacy_result_counts_as_unheld_in_mode_on(
     channel = _text_channel()
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     channel.send.assert_not_awaited()
     assert dms.sent == []
 
@@ -1681,7 +1696,7 @@ async def test_an_audience_change_between_chunks_stops_the_rest_of_the_result(
     channel.send = AsyncMock(side_effect=send)
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     assert channel.send.await_count == 1, "the second chunk was never sent"
     assert dms.sent == []
 

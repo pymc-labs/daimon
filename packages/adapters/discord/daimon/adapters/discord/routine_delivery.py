@@ -39,6 +39,11 @@ from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.agent_post_identity import fallback_name_prefix
+from daimon.core.audience_refusal import (
+    AUDIENCE_CONTAINED,
+    ROOM_ACCESS_CHANGED,
+    room_stop_words,
+)
 from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authorize
 from daimon.core.channel_tidy import record_turn_post
 from daimon.core.config import DirectMessagePolicy
@@ -599,8 +604,6 @@ def make_discord_poster(
         except Exception as exc:
             log.warning("routine.delivery_audience_unreadable", error_type=type(exc).__name__)
             return DeliveryOutcome(status="skipped", note="audience_unreadable")
-        if await gate.space_changed(job):
-            return DeliveryOutcome(status="skipped", note="audience_contained")
         decision = authorize(
             policy,
             subject=Subject(),
@@ -614,10 +617,12 @@ def make_discord_poster(
             hold=gate.post_hold,
             audience=audience,
         )
-        if decision.reason == "audience_contained":
+        if decision.reason == AUDIENCE_CONTAINED:
             # A result made outside a room that outsiders can now read stays out of it.
             log.info("routine.delivery_refused", routine_id=str(job.id), reason=decision.reason)
-            return DeliveryOutcome(status="skipped", note="audience_contained")
+            return DeliveryOutcome(status="skipped", note=room_stop_words(AUDIENCE_CONTAINED))
+        if await gate.space_changed(job):
+            return DeliveryOutcome(status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED))
         if not decision:
             log.info("routine.delivery_refused", routine_id=str(job.id), reason="protected_channel")
             return await fallback("protected_channel")
@@ -627,9 +632,11 @@ def make_discord_poster(
             """The audience check, asked again before each chunk: a room can become one that
             outsiders read while a long result is still going out."""
             # `shadow` logged its record at the first check; only `on` refuses a chunk.
-            if await gate.space_changed(job):
-                return DeliveryOutcome(status="skipped", note="audience_contained")
             if gate.mode != "on" or not gate.stored.recorded:
+                if await gate.space_changed(job):
+                    return DeliveryOutcome(
+                        status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED)
+                    )
                 return None
             try:
                 fresh = await gate.audience(target.channel_id, parent_channel_id)
@@ -649,9 +656,11 @@ def make_discord_poster(
                 hold=gate.post_hold,
                 audience=fresh,
             )
-            if again.reason == "audience_contained":
+            if again.reason == AUDIENCE_CONTAINED:
                 log.info("routine.delivery_refused", routine_id=str(job.id), reason=again.reason)
-                return DeliveryOutcome(status="skipped", note="audience_contained")
+                return DeliveryOutcome(status="skipped", note=room_stop_words(AUDIENCE_CONTAINED))
+            if await gate.space_changed(job):
+                return DeliveryOutcome(status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED))
             return None
 
         delivery_id = job.delivery_id or uuid.uuid4()  # the chunks are one reply for delete_reply
