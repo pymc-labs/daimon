@@ -40,6 +40,7 @@ from daimon.core.turn.status_lines import (
     format_tool_lines,
     has_running_tool,
     in_card_order,
+    literal_text,
     roll_draft,
 )
 from microsoft_teams.api import Account, Attachment, MentionEntity, MessageActivityInput
@@ -79,6 +80,8 @@ ASK_HUMAN_DIALOG = "ask_human"
 VOTE_UP_DIALOG = "feedback_up"
 VOTE_DOWN_DIALOG = "feedback_down"
 _FALLBACK_MAX_CHARS = 100
+# Teams makes a link of an address between these, and `<at>` a mention.
+_ANGLES = str.maketrans("<>", "‹›")
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +183,12 @@ def live_card(state: CardState, *, now: float, cancel_key: str) -> AdaptiveCard:
         if lines:
             sections[name] = [
                 TextBlock(text=SECTION_LABELS[name], size="Small", wrap=True),
-                TextBlock(text="\n\n".join(lines), font_type="Monospace", size="Small", wrap=True),
+                TextBlock(
+                    text="\n\n".join(literal_text(line).translate(_ANGLES) for line in lines),
+                    font_type="Monospace",
+                    size="Small",
+                    wrap=True,
+                ),
             ]
     body.extend(element for section in in_card_order(sections) for element in section)
     body.append(TextBlock(text=format_duration(elapsed), is_subtle=True, size="Small", wrap=True))

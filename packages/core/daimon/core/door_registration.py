@@ -68,6 +68,8 @@ def registration_digest(door: DoorServer) -> str:
     # Erasure is separate from reads. The two read permissions enter
     # only when enabled, so old declarations keep their exact bytes.
     del declared["erasure"]
+    # Titles are words on a progress card: a reworded one must not close approvals in flight.
+    declared.pop("titles", None)
     for key in ("personal_claims", "private_answers"):
         if declared[key] is False:
             del declared[key]

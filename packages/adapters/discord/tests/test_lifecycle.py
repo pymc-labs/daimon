@@ -2032,7 +2032,7 @@ class TestStatusCardFromTurnState:
 
         card = _card(edits[-1][1])
         assert card.title == "Working on it…"
-        assert "**Details**\n`🔍 Search issues (tracker)`" in card.description
+        assert "**Details**\n-# 🔍 Search issues \\(tracker\\)" in card.description
         assert "private words" not in card.content, "a tool line never shows its arguments"
 
     async def test_message_draft_shares_the_status_card(self) -> None:

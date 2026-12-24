@@ -7,11 +7,11 @@ with Slack; this module adds the Discord markup. No discord or anthropic
 imports.
 
 The card's text is one block within Discord's 2,000 characters: a bold
-headline, the quoted draft lines, the Plan and Details blocks, and one small
-`-# ` line for the time and money. A Components V2 card with no stripe shows it
-(`card.LiveCardView`). The answer is plain message text, so its links keep
-their previews; it carries that line as its last line (`summary_line`), which
-is why answers split at `ANSWER_CHUNK_LIMIT`.
+headline, the quoted draft lines, the Plan and Details blocks in small grey lines
+(`card_lines`), and one small `-# ` line for the time and money. A Components V2
+card with no stripe shows it (`card.LiveCardView`). The answer is plain message
+text, so its links keep their previews; it carries that line as its last line
+(`summary_line`), which is why answers split at `ANSWER_CHUNK_LIMIT`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import itertools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from daimon.core.turn.card_state import (
     CardEvent as _CardEvent,
@@ -40,6 +40,7 @@ from daimon.core.turn.card_state import (
 )
 from daimon.core.turn.notices import TerminationNotice, fit_notice
 from daimon.core.turn.status_lines import (
+    LINE_STARTS,
     SECTION_LABELS,
     SUMMARY_GAP,
     draft_log,
@@ -122,9 +123,34 @@ def _bold(word: str) -> str:
     return f"**{word}**"
 
 
-def _code_lines(lines: tuple[str, ...]) -> str | None:
-    """Each line as inline code, one per line; None when there are none."""
-    return "\n".join(f"`{line.replace('`', "'")}`" for line in lines) if lines else None
+# Discord also treats mentions, custom emoji, timestamps, addresses and list marks as markup.
+_ADDRESS_OR_EMOJI = re.compile(r":(?=//|[A-Za-z0-9+-]*[A-Za-z][A-Za-z0-9+-]*:)")
+_LIST_MARK = re.compile(r"\A(\d*)([-+.])")
+_MASS_MENTION = re.compile(r"@(?=everyone|here)")
+
+
+def _escape_line(line: str) -> str:
+    """One card line that Discord draws exactly as written, whoever wrote it."""
+    line = _ADDRESS_OR_EMOJI.sub(r"\\:", escape_markdown(line).replace("<", "\\<"))
+    # A backslash stops the drawing of a mass mention but not the ping, so split the word.
+    return _LIST_MARK.sub(r"\1\\\2", _MASS_MENTION.sub("@\u200b", line))
+
+
+CardLineLook = Literal["small", "plain", "block"]
+
+
+def card_lines(lines: tuple[str, ...], *, look: CardLineLook = "small") -> str | None:
+    """The plan or the tool lines as one text, a row each; None when there are none.
+
+    The one place their look is chosen: ``small`` grey rows, ``plain`` text, or one code
+    ``block``. Discord reads ``-# `` at the start of a row only, so each row has its own.
+    """
+    if not lines:
+        return None
+    if look == "block":
+        return "\n".join(("```", *(line.replace("`", "'") for line in lines), "```"))
+    mark = _SUBTEXT if look == "small" else ""
+    return "\n".join(f"{mark}{_escape_line(line)}" for line in lines)
 
 
 def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
@@ -165,8 +191,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         )
 
     # In progress: the latest draft lines under the headline, then the plan
-    # and the tool lines (`embed_fields`), each line inline code so their
-    # emoji look alike.
+    # and the tool lines (`embed_fields`), drawn alike by `card_lines`.
     elapsed_seconds = now - state.started_at if now is not None and state.started_at else None
 
     def headline(bold: Callable[[str], str]) -> str:
@@ -191,8 +216,8 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         headline=headline(_bold),
         description="\n".join(f"> {escape_markdown(line)}" for line in draft_lines),
         footer=_clip(footer, _FOOTER_MAX_CHARS) if footer else None,
-        plan=_code_lines(state.plan_lines),
-        details=_code_lines(state.tool_lines),
+        plan=card_lines(state.plan_lines),
+        details=card_lines(state.tool_lines),
     )
 
 
@@ -291,8 +316,9 @@ def is_working_content(text: str) -> bool:
     """Whether ``text`` is an in-progress card (`card_content`), never a finished answer.
 
     The first line is a working headline and every other line is one the
-    in-progress card draws: a quoted draft, a block's name, an inline-code
-    line, or the small footer line. A ``-# name`` byline above the headline
+    in-progress card draws: a quoted draft, a block's name, a plan or tool
+    line in any look (`card_lines`; one in inline code is from a release before it),
+    or the small footer line. A ``-# name`` byline above the headline
     (`fallback_name_prefix`, when the agent's webhook can't be used) is allowed.
     """
     lines = text.split("\n")
@@ -301,7 +327,7 @@ def is_working_content(text: str) -> bool:
     first, *rest = lines
     return is_working_headline(first) and all(
         not line
-        or line.startswith(("> ", _SUBTEXT))
+        or line.startswith(("> ", _SUBTEXT, *LINE_STARTS, "\\+"))
         or line in _SECTION_HEADS
         or (len(line) >= 2 and line[0] == line[-1] == "`")
         for line in rest

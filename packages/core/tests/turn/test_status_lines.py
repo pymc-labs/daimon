@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import pytest
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES, TITLE_MAX_CHARS
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock
 from daimon.core.turn.status_lines import (
@@ -21,13 +23,14 @@ from daimon.core.turn.status_lines import (
     format_tool_lines,
     has_running_tool,
     in_card_order,
+    literal_text,
     roll_draft,
     tool_label,
 )
 
 ToolType = Literal["agent.tool_use", "agent.custom_tool_use", "agent.mcp_tool_use"]
-# A pending plan step has no icon: an em and an en space keep it in line.
-_PENDING = "\u2007\u2007\u2007"
+# A pending plan step shows an empty box.
+_PENDING = "☐ "
 
 
 def _call(
@@ -458,7 +461,7 @@ def test_a_long_plan_folds_finished_steps_then_cuts_the_tail() -> None:
     assert len(lines) == MAX_PLAN_LINES, "the plan stays within its line budget"
     assert lines[0] == "☑️ 4 done", "finished steps at the top fold into one line"
     assert lines[1] == "⏳ now", "the step in progress stays in view"
-    assert lines[-1] == f"{_PENDING}+2 more", "what does not fit is counted"
+    assert lines[-1] == "+2 more", "what does not fit is counted, like the tool lines' +N earlier"
 
 
 def test_plan_lines_skip_failed_calls_and_malformed_steps() -> None:
@@ -476,15 +479,110 @@ def test_a_plan_update_leaves_the_tool_lines_only_when_the_plan_is_shown() -> No
     assert format_tool_lines(content, plan_shown=True) == ("⏳ Running a command",), (
         "the plan is drawn as the checklist, not as a tool line"
     )
-    assert format_tool_lines(content) == ("⏳ Update plan (daimon-mcp)", "⏳ Running a command"), (
-        "with progress plans off the call is an ordinary tool line"
-    )
+    assert format_tool_lines(content) == (
+        "⏳ Update the plan",
+        "⏳ Running a command",
+    ), "with progress plans off the call is an ordinary tool line"
 
 
 def test_the_card_reads_updates_then_plan_then_tool_lines() -> None:
     assert CARD_SECTIONS == ("updates", "plan", "tools"), "the latest updates lead the card"
     drawn = in_card_order({"tools": "T", "plan": None, "updates": "U"})
     assert drawn == ["U", "T"], "sections follow CARD_SECTIONS and an empty one drops out"
+
+
+def _observing(titles: Mapping[str, Mapping[str, str]]) -> TurnObservation:
+    observation = TurnObservation(sessionmaker=None, tenant_id=None, platform="discord")  # type: ignore[arg-type]
+    observation.tool_titles = titles
+    return observation
+
+
+def _mcp(name: str, server: str, **fields: object) -> ToolUseBlock:
+    return _call(name, type="agent.mcp_tool_use", server=server, **fields)  # type: ignore[arg-type]
+
+
+def test_a_tool_shows_its_servers_title_and_the_icon_alone_says_how_it_went() -> None:
+    """One phrase per tool; a tool nobody titled, or of another server, is named from its code."""
+    content: list[ContentBlock] = [
+        _call("records_find", "complete", type="agent.mcp_tool_use", server="library"),
+        _call("records_find", "failed", type="agent.mcp_tool_use", server="library"),
+        _mcp("records_find", "library"),
+        _mcp("records_find", "other"),
+        _mcp("shelf_read", "library"),
+    ]
+    with _observing({"library": {"records_find": "Find a book"}}).activate():
+        lines = format_tool_lines(content)
+        assert tool_label(content[0]) == ("Find a book", "library"), "the web app says it too"  # type: ignore[arg-type]
+    assert lines == (
+        "☑️ Find a book (library)",
+        "🚫 Find a book (library)",
+        "⏳ Find a book (library)",
+        "⏳ Records find (other)",
+        "🔍 Shelf read (library)",
+    ), "a title belongs to one server's tool"
+    assert format_tool_lines([_mcp("records_find", "library")]) == ("⏳ Records find (library)",), (
+        "outside a turn that knows the titles, the code name is spelled out as before"
+    )
+
+
+def test_daimons_own_tools_show_their_titles_also_through_the_search_proxy() -> None:
+    direct = _mcp("read_thread", DAIMON_SERVER_NAME)
+    proxied = _mcp("call_tool", DAIMON_SERVER_NAME, input={"name": "post", "arguments": {"t": "x"}})
+    unknown = _mcp("unknown_tool", DAIMON_SERVER_NAME)
+    lines = format_tool_lines(
+        [
+            direct,
+            proxied,
+            _mcp("call_tool", DAIMON_SERVER_NAME, input={"name": "typed-secret"}),
+            _mcp("read_thread", "elsewhere"),
+            unknown,
+        ]
+    )
+    assert lines == (
+        "🔍 Read a thread",
+        "⏳ Post a message",
+        "⏳ Use a Daimon tool",
+        "🔍 Read thread (elsewhere)",
+        "⏳ Unknown tool (daimon-mcp)",
+    ), "a proxied call names the tool it runs, but only from Daimon's own list"
+    assert tool_label(direct) == ("Read a thread", None)
+    assert tool_label(proxied) == ("Post a message", None)
+    assert tool_label(unknown) == ("Unknown tool", DAIMON_SERVER_NAME)
+
+
+@pytest.mark.parametrize(
+    ("title", "shown"),
+    [
+        ("**Read**\n# [x](https://e.example) <@1>", "**Read** # [x](https://e.example) <@1>"),
+        ("Read\u202eelif a\u200b now", "Read elif a now"),
+        ("y" * 500, "y" * 47 + "…"),
+        (" \n\u202e ", "Records find"),
+    ],
+)
+def test_an_outside_title_is_one_short_printable_line(title: str, shown: str) -> None:
+    """Markup is left for each app to escape; nothing here can hide, reorder or add a line."""
+    with _observing({"library": {"records_find": title}}).activate():
+        assert format_tool_lines([_mcp("records_find", "library")]) == (f"⏳ {shown} (library)",)
+
+
+def test_every_daimon_title_is_short_and_plain() -> None:
+    for name, title in DAIMON_TOOL_TITLES.items():
+        assert len(title) <= TITLE_MAX_CHARS, f"{name}: too long"
+        assert title[0].isupper() and title[-1] not in ".…", f"{name}: sentence case, no period"
+        assert "_" not in title and "`" not in title, f"{name}: no code words"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("Read *all* ~the~ _files_", "Read ∗all∗ ∼the∼ ˍfilesˍ"),
+        ("Read a file: my_notes_2.md", "Read a file: my_notes_2.md"),
+        ("[Click](https://e.example)", "[Click] (https://e.example)"),
+        ("Party :tada: at 10:30", "Party ∶tada∶ at 10:30"),
+    ],
+)
+def test_literal_text_leaves_no_markup_for_apps_without_an_escape(text: str, shown: str) -> None:
+    assert literal_text(text) == shown
 
 
 def test_server_suffix_hidden_when_the_setting_hides_it() -> None:
