@@ -6,7 +6,7 @@ daimon.adapters.mcp.tools._session_gate.session_card_gap
 daimon.adapters.mcp.tools._card.require_card
 daimon.core.turn.approvals.daimon_rule_tools_for
 daimon.core.turn.approvals.agent_rule_lookup
-daimon.core.turn.approvals.decide_door_pause
+daimon.core.turn.approvals.attached_pause
 daimon.core.turn.approvals.tool_call_verdict
 daimon.core.tool_safety.decide_tool_call
 daimon.core.tool_safety.has_confirmation_gate
